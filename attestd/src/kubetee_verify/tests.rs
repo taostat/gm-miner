@@ -1180,14 +1180,23 @@ async fn a_body_dropped_early_retires_its_connection() {
 
 #[tokio::test]
 async fn a_connection_that_expires_while_idle_is_not_reused() {
-    let short = Limits {
-        max_age: Duration::from_millis(300),
+    // Age is counted from the start of attestation, so the budget must cover
+    // an attestation on a loaded machine. Backdate the pooled connection to
+    // the edge of a generous budget rather than racing a tight one.
+    let max_age = Duration::from_secs(30);
+    let remaining = Duration::from_millis(300);
+    let aged = Limits {
+        max_age,
         ..Limits::default()
     };
-    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, short).await;
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, aged).await;
     round_trip(&verifier, TARGETS[0]).await;
+    let backdate = max_age.checked_sub(remaining).unwrap();
+    let mut connection = verifier.pool.take().unwrap();
+    connection.attested_at = Instant::now().checked_sub(backdate).unwrap();
+    verifier.pool.give_back(connection);
     assert_eq!(verifier.idle_connections(), 1, "pooled while fresh");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(remaining + Duration::from_millis(100)).await;
     round_trip(&verifier, TARGETS[0]).await;
     assert_eq!(counts(&upstream), (2, 2, 2));
 }
