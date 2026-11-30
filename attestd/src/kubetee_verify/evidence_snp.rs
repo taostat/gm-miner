@@ -16,9 +16,11 @@
 //!      genuinely traceable to AMD.
 //!   3. **Report signature** — the report's ECDSA P-384/SHA-384 signature over
 //!      `to_bytes()[..0x2a0]`, checked against the root-anchored VCEK.
-//!   4. **Policy + identity** — the guest policy debug bit is clear, and the
-//!      measured registers (`measurement`, `host_data`) are read from the signed
-//!      report for the caller to match against its expected reference.
+//!   4. **Policy + identity** — after authentication, debugging and
+//!      migration-agent association must be disallowed, VMPL must be 0, and the
+//!      report version must be 3..=5. The measured registers (`measurement`,
+//!      `host_data`) are read from the signed report for the caller to match
+//!      against its expected reference.
 //!
 //! Every check fails closed: a mismatch, a malformed field, or an absent
 //! expected value is an error, never a pass. Field offsets follow the AMD
@@ -43,9 +45,6 @@ const POLICY: std::ops::Range<usize> = 0x0008..0x0010;
 const REPORT_DATA: std::ops::Range<usize> = 0x0050..0x0090;
 const MEASUREMENT: std::ops::Range<usize> = 0x0090..0x00C0;
 const HOST_DATA: std::ops::Range<usize> = 0x00C0..0x00E0;
-
-/// `SNP_GUEST_POLICY` DEBUG bit — a debuggable guest is never trusted.
-const POLICY_DEBUG_BIT: u64 = 1 << 3;
 
 /// The measured registers of the SNP guest that produced a report.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,10 +191,36 @@ fn verify_anchored_chain(cert_chain: &[CertEntry]) -> Result<Chain> {
     Ok(chain)
 }
 
+/// Enforce SNP report policy only after chain and report-signature authentication.
+/// Direct synthetic mutations of a parsed report can exercise this private seam
+/// in unit tests without being represented as genuinely signed negative reports.
+fn enforce_post_auth_policy(report: &AttestationReport) -> Result<()> {
+    ensure!(
+        !report.policy.debug_allowed(),
+        "SNP guest policy has DEBUG_ALLOWED set"
+    );
+    ensure!(
+        !report.policy.migrate_ma_allowed(),
+        "SNP guest policy has MIGRATE_MA_ALLOWED set"
+    );
+    ensure!(
+        report.vmpl == 0,
+        "SNP report VMPL is {}, expected 0",
+        report.vmpl
+    );
+    ensure!(
+        (3..=5).contains(&report.version),
+        "SNP report version is {}, expected 3..=5",
+        report.version
+    );
+    Ok(())
+}
+
 /// Full SNP appraisal of `evidence`: parse the AMD-signed `raw_report`, verify
-/// the root-anchored chain and report signature, reject a debug guest, and
-/// cross-check the committed `report_data` against `quote_report_data`. Returns
-/// the measured registers for the caller to match against its reference.
+/// the root-anchored chain and report signature, enforce guest policy, VMPL and
+/// report version, and cross-check the committed `report_data` against
+/// `quote_report_data`. Returns the measured registers for the caller to match
+/// against its reference.
 ///
 /// `quote_report_data` is the `evidence.quote_report_data` field (base64, 64
 /// bytes) — when present it must equal the report's `report_data` (anti-swap).
@@ -205,9 +230,10 @@ fn verify_anchored_chain(cert_chain: &[CertEntry]) -> Result<Chain> {
 /// Fails closed on every appraisal gate: an unparseable `raw_report`, a
 /// `cert_chain` that does not anchor to a known AMD root or does not verify
 /// ARK→ASK→VCEK, a report signature that does not verify against the VCEK over
-/// `to_bytes()[..0x2a0]`, the DEBUG policy bit set, a malformed policy field,
-/// or a `quote_report_data` that does not match the committed `report_data`.
-/// Any error means the evidence is untrusted and no measurements are returned.
+/// `to_bytes()[..0x2a0]`, `DEBUG` or `MIGRATE_MA` allowed, nonzero VMPL, a report
+/// version outside 3..=5, a malformed policy field, or a `quote_report_data`
+/// that does not match the committed `report_data`. Any error means the evidence
+/// is untrusted and no measurements are returned.
 pub fn verify_snp(
     evidence: &SnpEvidence,
     quote_report_data: Option<&str>,
@@ -221,6 +247,7 @@ pub fn verify_snp(
     (&chain, &report)
         .verify()
         .map_err(|_| anyhow::anyhow!("SNP report signature does NOT verify against the VCEK"))?;
+    enforce_post_auth_policy(&report)?;
 
     // Measured registers + policy straight from the signed ABI layout.
     let mut report_data = [0u8; 64];
@@ -233,10 +260,6 @@ pub fn verify_snp(
         bytes[POLICY]
             .try_into()
             .context("SNP policy field is not 8 bytes")?,
-    );
-    ensure!(
-        policy & POLICY_DEBUG_BIT == 0,
-        "SNP report has the DEBUG policy bit set (policy {policy:#x})"
     );
 
     // Cross-check: the committed report_data must equal evidence.quote_report_data.
@@ -266,9 +289,69 @@ mod tests {
     use super::*;
     use crate::kubetee_verify::binding;
 
+    // Synthetic mutations below exercise only the private post-authentication
+    // policy seam on parsed copies of the genuine report. They are not genuine
+    // signed negative fixtures; the production caller authenticates first.
     #[test]
-    fn the_policy_debug_bit_is_the_abi_bit_3() {
-        assert_eq!(POLICY_DEBUG_BIT, 0b1000);
+    fn post_authentication_policy_accepts_the_current_normal_fixture() {
+        let report = live_report();
+        assert_eq!(report.version, 5);
+        assert_eq!(report.vmpl, 0);
+        assert!(!report.policy.debug_allowed());
+        assert!(!report.policy.migrate_ma_allowed());
+        assert_eq!(
+            u64::from_le_bytes(report.policy.to_bytes().unwrap()),
+            0x30000
+        );
+        enforce_post_auth_policy(&report).unwrap();
+    }
+
+    #[test]
+    fn post_authentication_policy_rejects_debug_allowed_at_abi_bit_19() {
+        let mut report = live_report();
+        assert!(!report.policy.debug_allowed());
+        report.policy.set_debug_allowed(true);
+        assert!(report.policy.debug_allowed());
+        assert_eq!(
+            u64::from_le_bytes(report.policy.to_bytes().unwrap()),
+            0xb0000,
+            "the parsed fixture policy is 0x30000; DEBUG_ALLOWED adds bit 19"
+        );
+        let error = enforce_post_auth_policy(&report).unwrap_err();
+        assert_eq!(error.to_string(), "SNP guest policy has DEBUG_ALLOWED set");
+    }
+
+    #[test]
+    fn post_authentication_policy_rejects_migrate_ma_allowed() {
+        let mut report = live_report();
+        report.policy.set_migrate_ma_allowed(true);
+        assert!(report.policy.migrate_ma_allowed());
+        let error = enforce_post_auth_policy(&report).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "SNP guest policy has MIGRATE_MA_ALLOWED set"
+        );
+    }
+
+    #[test]
+    fn post_authentication_policy_rejects_vmpl_1() {
+        let mut report = live_report();
+        report.vmpl = 1;
+        let error = enforce_post_auth_policy(&report).unwrap_err();
+        assert_eq!(error.to_string(), "SNP report VMPL is 1, expected 0");
+    }
+
+    #[test]
+    fn post_authentication_policy_rejects_report_versions_2_and_6() {
+        for version in [2, 6] {
+            let mut report = live_report();
+            report.version = version;
+            let error = enforce_post_auth_policy(&report).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("SNP report version is {version}, expected 3..=5")
+            );
+        }
     }
 
     #[test]
@@ -314,6 +397,10 @@ mod tests {
 
     fn live_snp() -> SnpEvidence {
         parse_snp(&live_root()["evidence"]["snp"]).unwrap()
+    }
+
+    fn live_report() -> AttestationReport {
+        ByteParser::from_bytes(&live_snp().raw_report).unwrap()
     }
 
     fn live_qrd() -> String {
@@ -365,8 +452,8 @@ mod tests {
             hex::encode(m.host_data),
             "2c66167de055e8d6cd0e2073c4e959e242e544f9e0e124eeed18a1938191f118"
         );
-        assert_eq!(m.policy, 0x30000, "debug bit clear (policy 0x30000)");
-        assert_eq!(m.policy & POLICY_DEBUG_BIT, 0);
+        assert_eq!(m.policy, 0x30000);
+        assert!(!live_report().policy.debug_allowed());
     }
 
     #[test]
@@ -407,12 +494,18 @@ mod tests {
     }
 
     #[test]
-    fn a_debug_guest_is_rejected_despite_a_valid_signature() {
-        // The hardware signature is checked first, so flipping the policy bit
-        // invalidates it — the debug guest must be rejected either way.
+    fn a_debug_policy_mutation_breaks_the_signature_before_policy_appraisal() {
+        // This raw signed-byte mutation exercises signature authentication only:
+        // it is not a valid signed debug report or a post-authentication policy
+        // test. The synthetic parsed-report policy tests above are the latter.
         let mut snp = live_snp();
-        snp.raw_report[POLICY.start] |= u8::try_from(POLICY_DEBUG_BIT).unwrap();
-        assert!(verify_snp(&snp, Some(&live_qrd())).is_err());
+        let policy = u64::from_le_bytes(snp.raw_report[POLICY].try_into().unwrap());
+        snp.raw_report[POLICY].copy_from_slice(&(policy | 0x80000).to_le_bytes());
+        let error = verify_snp(&snp, Some(&live_qrd())).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "SNP report signature does NOT verify against the VCEK"
+        );
     }
 
     #[test]
