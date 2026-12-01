@@ -10,7 +10,9 @@
 //!   2. the VCEK must be the key AMD issued for this chip at the firmware
 //!      level the report claims — AMD writes both into the VCEK's own
 //!      extensions, under its signature;
-//!   3. every certificate in the chain must be inside its validity period.
+//!   3. every certificate in the chain must be inside its validity period;
+//!   4. the SEV firmware must be at or above the level AMD published for
+//!      AMD-SB-3059, with that bulletin's mitigation verified by the firmware.
 //!
 //! The checks follow the ones in the earlier SEV-SNP verifier (#428), without
 //! its second fetch of the VCEK from AMD's key server: the served VCEK is
@@ -81,6 +83,24 @@ impl Generation {
     /// Turin adds a fifth firmware component, and shortens the chip ID.
     fn is_turin(self) -> bool {
         matches!(self, Self::Turin)
+    }
+
+    /// The lowest `TCB[SNP]` AMD-SB-3059 (CVE-2026-0462) lists as mitigated.
+    const fn sb_3059_snp_floor(self) -> u8 {
+        match self {
+            Self::Milan => 0x1f,
+            Self::Genoa => 0x1e,
+            Self::Turin => 0x08,
+        }
+    }
+
+    /// The mitigation-vector bit AMD-SB-3059 assigns to its fix.
+    const fn sb_3059_mitigation_bit(self) -> u32 {
+        match self {
+            Self::Milan => 8,
+            Self::Genoa => 6,
+            Self::Turin => 12,
+        }
     }
 }
 
@@ -239,6 +259,60 @@ pub(crate) fn ensure_vcek_issued_for(
     Ok(())
 }
 
+/// Check that `report` comes from SEV firmware at or above the AMD-SB-3059
+/// level, with that bulletin's mitigation verified.
+///
+/// The guest must have been launched at the level, and the platform must
+/// still report it. The mitigation vectors exist from report version 5; an
+/// older report cannot show the mitigation and is refused.
+///
+/// Call it only for an authenticated report.
+///
+/// # Errors
+///
+/// Returns an error when the launch or reported `TCB[SNP]` is below the
+/// generation's level, the report predates the mitigation vectors, or the
+/// bulletin's bit is clear in the launch or current vector.
+pub(crate) fn ensure_firmware_floor(
+    report: &AttestationReport,
+    generation: Generation,
+) -> Result<()> {
+    let minimum = generation.sb_3059_snp_floor();
+    ensure!(
+        report.launch_tcb.snp >= minimum,
+        "SNP launch TCB is below AMD's {generation} minimum TCB[SNP] {minimum:#04x}"
+    );
+    ensure!(
+        report.reported_tcb.snp >= minimum,
+        "SNP reported TCB is below AMD's {generation} minimum TCB[SNP] {minimum:#04x}"
+    );
+
+    ensure!(
+        report.version >= 5,
+        "SNP report version {} lacks AMD-SB-3059 mitigation vectors",
+        report.version
+    );
+    let launch = report
+        .launch_mit_vector
+        .context("SNP report lacks launch_mit_vector")?;
+    let current = report
+        .current_mit_vector
+        .context("SNP report lacks current_mit_vector")?;
+    // SEV-SNP ABI section 3.5: the vectors are the mitigations the firmware
+    // has verified, kept apart from TCB[SNP].
+    let bit = generation.sb_3059_mitigation_bit();
+    let mask = 1_u64 << bit;
+    ensure!(
+        launch & mask != 0,
+        "AMD-SB-3059 mitigation bit {bit} is absent from launch_mit_vector"
+    );
+    ensure!(
+        current & mask != 0,
+        "AMD-SB-3059 mitigation bit {bit} is absent from current_mit_vector"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![expect(
@@ -252,14 +326,26 @@ mod tests {
     use crate::kubetee_verify::evidence_snp::{parse_snp, SnpEvidence};
 
     const V2_SNP_LIVE: &str = include_str!("../../tests/fixtures/kubetee/snp/v2-snp-live.json");
+    /// Recorded from the same gateway before its hosts took the AMD-SB-3059
+    /// firmware: genuine evidence, `TCB[SNP]` 28, mitigation bit clear.
+    const V2_SNP_BELOW_FLOOR: &str =
+        include_str!("../../tests/fixtures/kubetee/snp/v2-snp-below-floor.json");
+
+    fn evidence(fixture: &str) -> SnpEvidence {
+        let root: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        parse_snp(&root["evidence"]["snp"]).unwrap()
+    }
 
     fn recorded() -> SnpEvidence {
-        let root: serde_json::Value = serde_json::from_str(V2_SNP_LIVE).unwrap();
-        parse_snp(&root["evidence"]["snp"]).unwrap()
+        evidence(V2_SNP_LIVE)
     }
 
     fn recorded_report() -> AttestationReport {
         ByteParser::from_bytes(&recorded().raw_report).unwrap()
+    }
+
+    fn below_floor_report() -> AttestationReport {
+        ByteParser::from_bytes(&evidence(V2_SNP_BELOW_FLOOR).raw_report).unwrap()
     }
 
     fn recorded_certificate(kind: &str) -> Vec<u8> {
@@ -358,7 +444,7 @@ mod tests {
         report.reported_tcb.snp += 2;
         assert_eq!(
             refused(&report),
-            "VCEK was issued for SNP firmware 28, the report claims 30"
+            "VCEK was issued for SNP firmware 30, the report claims 32"
         );
 
         let mut report = recorded_report();
@@ -414,24 +500,157 @@ mod tests {
         );
     }
 
-    /// The recorded VCEK is valid from 2026-11-30T20:04:39Z for seven years.
+    /// The recorded VCEK is valid from 2026-11-30T22:57:13Z for seven years.
     #[test]
     fn a_certificate_is_refused_outside_its_validity_period() {
         let vcek = recorded_certificate("VCEK");
-        ensure_valid_at("VCEK", &vcek, at("2026-11-30T20:04:39Z")).unwrap();
-        ensure_valid_at("VCEK", &vcek, at("2033-11-30T20:04:39Z")).unwrap();
+        ensure_valid_at("VCEK", &vcek, at("2026-11-30T22:57:13Z")).unwrap();
+        ensure_valid_at("VCEK", &vcek, at("2033-11-30T22:57:13Z")).unwrap();
         assert_eq!(
-            ensure_valid_at("VCEK", &vcek, at("2026-11-30T20:04:38Z"))
+            ensure_valid_at("VCEK", &vcek, at("2026-11-30T22:57:12Z"))
                 .unwrap_err()
                 .to_string(),
-            "SNP VCEK certificate is not valid at 2026-11-30T20:04:38Z"
+            "SNP VCEK certificate is not valid at 2026-11-30T22:57:12Z"
         );
         assert_eq!(
-            ensure_valid_at("VCEK", &vcek, at("2033-11-30T20:04:40Z"))
+            ensure_valid_at("VCEK", &vcek, at("2033-11-30T22:57:14Z"))
                 .unwrap_err()
                 .to_string(),
-            "SNP VCEK certificate is not valid at 2033-11-30T20:04:40Z"
+            "SNP VCEK certificate is not valid at 2033-11-30T22:57:14Z"
         );
         assert!(ensure_valid_at("VCEK", b"not a certificate", at("2027-01-01T00:00:00Z")).is_err());
+    }
+
+    #[test]
+    fn the_recorded_report_is_at_the_amd_sb_3059_level() {
+        let report = recorded_report();
+        assert_eq!(report.reported_tcb.snp, 0x1e);
+        assert_eq!(report.launch_mit_vector, Some(0x3ff));
+        ensure_firmware_floor(&report, Generation::Genoa).unwrap();
+    }
+
+    /// Genuine evidence from the same hosts before the firmware update.
+    #[test]
+    fn a_report_from_firmware_below_the_level_is_refused() {
+        let report = below_floor_report();
+        assert_eq!(report.reported_tcb.snp, 0x1c);
+        assert_eq!(
+            ensure_firmware_floor(&report, Generation::Genoa)
+                .unwrap_err()
+                .to_string(),
+            "SNP launch TCB is below AMD's Genoa minimum TCB[SNP] 0x1e"
+        );
+    }
+
+    #[test]
+    fn the_launch_and_the_reported_level_are_both_held_to_the_floor() {
+        let mut report = recorded_report();
+        report.launch_tcb.snp = 0x1d;
+        assert_eq!(
+            ensure_firmware_floor(&report, Generation::Genoa)
+                .unwrap_err()
+                .to_string(),
+            "SNP launch TCB is below AMD's Genoa minimum TCB[SNP] 0x1e"
+        );
+
+        let mut report = recorded_report();
+        report.reported_tcb.snp = 0x1d;
+        assert_eq!(
+            ensure_firmware_floor(&report, Generation::Genoa)
+                .unwrap_err()
+                .to_string(),
+            "SNP reported TCB is below AMD's Genoa minimum TCB[SNP] 0x1e"
+        );
+    }
+
+    /// The level alone is not enough: the firmware must also report the
+    /// bulletin's mitigation as verified, at launch and now.
+    #[test]
+    fn a_report_without_the_mitigation_bit_is_refused() {
+        let cleared = 0x3ff & !(1_u64 << 6);
+
+        let mut report = recorded_report();
+        report.launch_mit_vector = Some(cleared);
+        assert_eq!(
+            ensure_firmware_floor(&report, Generation::Genoa)
+                .unwrap_err()
+                .to_string(),
+            "AMD-SB-3059 mitigation bit 6 is absent from launch_mit_vector"
+        );
+
+        let mut report = recorded_report();
+        report.current_mit_vector = Some(cleared);
+        assert_eq!(
+            ensure_firmware_floor(&report, Generation::Genoa)
+                .unwrap_err()
+                .to_string(),
+            "AMD-SB-3059 mitigation bit 6 is absent from current_mit_vector"
+        );
+    }
+
+    #[test]
+    fn a_report_that_cannot_show_the_mitigation_is_refused() {
+        let mut report = recorded_report();
+        report.version = 3;
+        assert_eq!(
+            ensure_firmware_floor(&report, Generation::Genoa)
+                .unwrap_err()
+                .to_string(),
+            "SNP report version 3 lacks AMD-SB-3059 mitigation vectors"
+        );
+
+        let mut report = recorded_report();
+        report.launch_mit_vector = None;
+        assert_eq!(
+            ensure_firmware_floor(&report, Generation::Genoa)
+                .unwrap_err()
+                .to_string(),
+            "SNP report lacks launch_mit_vector"
+        );
+
+        let mut report = recorded_report();
+        report.current_mit_vector = None;
+        assert_eq!(
+            ensure_firmware_floor(&report, Generation::Genoa)
+                .unwrap_err()
+                .to_string(),
+            "SNP report lacks current_mit_vector"
+        );
+    }
+
+    /// AMD-SB-3059, "TCB Values for SNP Attestation" and "Mitigation Bit".
+    #[test]
+    fn each_generation_has_its_own_level_and_mitigation_bit() {
+        for (generation, floor, bit) in [
+            (Generation::Milan, 0x1f_u8, 8_u32),
+            (Generation::Genoa, 0x1e, 6),
+            (Generation::Turin, 0x08, 12),
+        ] {
+            let mut report = recorded_report();
+            report.launch_tcb.snp = floor;
+            report.reported_tcb.snp = floor;
+            report.launch_mit_vector = Some(1_u64 << bit);
+            report.current_mit_vector = Some(1_u64 << bit);
+            ensure_firmware_floor(&report, generation).unwrap();
+
+            report.reported_tcb.snp = floor - 1;
+            assert_eq!(
+                ensure_firmware_floor(&report, generation)
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "SNP reported TCB is below AMD's {generation} minimum TCB[SNP] {floor:#04x}"
+                )
+            );
+
+            report.reported_tcb.snp = floor;
+            report.current_mit_vector = Some(!(1_u64 << bit));
+            assert_eq!(
+                ensure_firmware_floor(&report, generation)
+                    .unwrap_err()
+                    .to_string(),
+                format!("AMD-SB-3059 mitigation bit {bit} is absent from current_mit_vector")
+            );
+        }
     }
 }

@@ -21,8 +21,9 @@
 //!   4. **Policy + identity** — after authentication, debugging and
 //!      migration-agent association must be disallowed, VMPL must be 0, and the
 //!      report version must be 3..=5. The VCEK must be the key AMD issued for
-//!      the report's chip at the firmware level it claims (the
-//!      `snp_platform` module). The measured registers
+//!      the report's chip at the firmware level it claims, and that level
+//!      must be at or above the AMD-SB-3059 one with its mitigation verified
+//!      (the `snp_platform` module). The measured registers
 //!      (`measurement`, `host_data`) are read from the signed report for the
 //!      caller to match against its expected reference.
 //!
@@ -204,15 +205,16 @@ fn verify_anchored_chain(
 }
 
 /// Everything checked on a report once it is authenticated: the guest policy,
-/// and that the VCEK it verified under is AMD's key for the chip and firmware
-/// level it claims.
+/// that the VCEK it verified under is AMD's key for the chip and firmware
+/// level it claims, and that this level is at or above the AMD-SB-3059 one.
 fn enforce_post_auth(
     report: &AttestationReport,
     vcek_der: &[u8],
     generation: Generation,
 ) -> Result<()> {
     enforce_post_auth_policy(report)?;
-    snp_platform::ensure_vcek_issued_for(vcek_der, report, generation)
+    snp_platform::ensure_vcek_issued_for(vcek_der, report, generation)?;
+    snp_platform::ensure_firmware_floor(report, generation)
 }
 
 /// Enforce SNP report policy only after chain and report-signature authentication.
@@ -257,7 +259,8 @@ fn enforce_post_auth_policy(report: &AttestationReport) -> Result<()> {
 /// ARK→ASK→VCEK, a report signature that does not verify against the VCEK over
 /// `to_bytes()[..0x2a0]`, `DEBUG` or `MIGRATE_MA` allowed, nonzero VMPL, a report
 /// version outside 3..=5, a VCEK issued for another chip or firmware level than
-/// the report's, a malformed policy field, or a `quote_report_data` that does
+/// the report's, SEV firmware below the AMD-SB-3059 level or without its
+/// mitigation, a malformed policy field, or a `quote_report_data` that does
 /// not match the committed `report_data`. Any error means the evidence is
 /// untrusted and no measurements are returned.
 pub fn verify_snp(
@@ -400,7 +403,43 @@ mod tests {
         let error = enforce_post_auth(&report, &vcek, Generation::Genoa).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "VCEK was issued for SNP firmware 28, the report claims 29"
+            "VCEK was issued for SNP firmware 30, the report claims 31"
+        );
+    }
+
+    #[test]
+    fn an_authenticated_report_must_be_at_the_firmware_floor() {
+        let vcek = live_snp()
+            .cert_chain
+            .into_iter()
+            .find(|entry| entry.cert_type == "VCEK")
+            .unwrap()
+            .der;
+        // The launch level is not in the VCEK, so only the floor refuses this.
+        let mut report = live_report();
+        report.launch_tcb.snp = 0x1d;
+        let error = enforce_post_auth(&report, &vcek, Generation::Genoa).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "SNP launch TCB is below AMD's Genoa minimum TCB[SNP] 0x1e"
+        );
+    }
+
+    /// Recorded from the same gateway before its hosts took the AMD-SB-3059
+    /// firmware. Everything about it is genuine — AMD's chain, the report
+    /// signature, the v2 binding — and it is refused for its firmware alone.
+    #[test]
+    fn genuine_evidence_from_firmware_below_the_floor_is_refused() {
+        let root: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kubetee/snp/v2-snp-below-floor.json"
+        ))
+        .unwrap();
+        let snp = parse_snp(&root["evidence"]["snp"]).unwrap();
+        let quote_report_data = root["evidence"]["quote_report_data"].as_str().unwrap();
+        let error = verify_snp(&snp, Some(quote_report_data), recorded_at()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "SNP launch TCB is below AMD's Genoa minimum TCB[SNP] 0x1e"
         );
     }
 
@@ -431,7 +470,7 @@ mod tests {
     // ---- Golden v2 SNP evidence (captured live from llm.kubetee.ai) ----
     //
     // `v2-snp-live.json` is one complete `GET /v1/attestation` response from
-    // the AMD SEV-SNP gateway (pod `litellm-6fd7f67bd6-2p9bp`, 2026-12-01). It
+    // the AMD SEV-SNP gateway (pod `litellm-6fd7f67bd6-fmx88`, 2026-12-01). It
     // carries genuinely AMD-signed hardware evidence (VCEK/ASK/ARK + a 1184-byte
     // report) bound to a `kubetee.attestation.v2` report_data. The tests below
     // pin that the full appraisal PASSES and that every tamper FAILS CLOSED —
@@ -562,8 +601,8 @@ mod tests {
     fn a_chain_outside_its_validity_period_is_refused() {
         let snp = live_snp();
         for (instant, certificate) in [
-            ("2026-11-30T20:04:38Z", "VCEK"),
-            ("2033-11-30T20:04:40Z", "VCEK"),
+            ("2026-11-30T22:57:12Z", "VCEK"),
+            ("2033-11-30T22:57:14Z", "VCEK"),
             ("2047-01-26T15:34:38Z", "ARK"),
         ] {
             let error = verify_snp(&snp, Some(&live_qrd()), instant.parse().unwrap()).unwrap_err();
