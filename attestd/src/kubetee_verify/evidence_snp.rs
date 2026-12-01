@@ -431,7 +431,7 @@ mod tests {
     // ---- Golden v2 SNP evidence (captured live from llm.kubetee.ai) ----
     //
     // `v2-snp-live.json` is one complete `GET /v1/attestation` response from
-    // the AMD SEV-SNP gateway (pod `litellm-66ccfbc968-hfvk5`, 2026-11-27). It
+    // the AMD SEV-SNP gateway (pod `litellm-6fd7f67bd6-2p9bp`, 2026-12-01). It
     // carries genuinely AMD-signed hardware evidence (VCEK/ASK/ARK + a 1184-byte
     // report) bound to a `kubetee.attestation.v2` report_data. The tests below
     // pin that the full appraisal PASSES and that every tamper FAILS CLOSED —
@@ -455,7 +455,7 @@ mod tests {
 
     /// An instant inside the validity of every recorded certificate.
     fn recorded_at() -> DateTime<Utc> {
-        "2026-11-28T00:00:00Z".parse().unwrap()
+        "2026-12-02T00:00:00Z".parse().unwrap()
     }
 
     fn live_qrd() -> String {
@@ -467,16 +467,19 @@ mod tests {
 
     /// The report's `report_data` (bytes 0x50..0x90) is exactly the
     /// `kubetee.attestation.v2` binding for the bound per-boot key + nonce +
-    /// context. This is the crux of "proving V2": the AMD-signed report commits
-    /// to the v2 key/context/nonce binding.
+    /// context, and the context ends in the digest of the served keyset. This
+    /// is the crux of "proving V2": the AMD-signed report commits to the key,
+    /// the nonce, and — through the context — the keyset naming the TLS key.
     #[test]
-    fn the_report_data_is_the_v2_binding_of_the_served_key_nonce_and_context() {
+    fn the_report_data_is_the_v2_binding_of_the_served_key_nonce_and_keyset() {
         let root = live_root();
         let statement: serde_json::Value =
             serde_json::from_str(root["bindings"]["report_data_statement"].as_str().unwrap())
                 .unwrap();
         assert_eq!(statement["purpose"], binding::PURPOSE);
         let context = statement["context"].as_str().unwrap();
+        let keyset_digest = binding::keyset_digest(&root["keyset"]).unwrap();
+        assert_eq!(context, binding::keyset_context(&keyset_digest));
         let pkix =
             binding::decode_pkix_pubkey(statement["pkix_pubkey_b64url"].as_str().unwrap()).unwrap();
         let nonce = binding::bytes_from_hex32(statement["nonce"].as_str().unwrap()).unwrap();
@@ -493,6 +496,17 @@ mod tests {
             binding::report_data_v2(&pkix, &nonce, "another-context").unwrap(),
             "a different context must derive a different report_data"
         );
+        // The same evidence beside a keyset naming another TLS key: the
+        // context that keyset requires derives a report data AMD never signed.
+        let mut other_keyset = root["keyset"].clone();
+        other_keyset["tls_public_keys"][0]["spki_sha256"] = "00".repeat(32).into();
+        let other_context =
+            binding::keyset_context(&binding::keyset_digest(&other_keyset).unwrap());
+        assert_ne!(
+            m.report_data,
+            binding::report_data_v2(&pkix, &nonce, &other_context).unwrap(),
+            "a keyset naming another TLS key must derive a different report_data"
+        );
     }
 
     #[test]
@@ -505,7 +519,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(m.host_data),
-            "2c66167de055e8d6cd0e2073c4e959e242e544f9e0e124eeed18a1938191f118"
+            "89e2e8860783dfb5d9469df4f82549c7d0bdb8f3cc92a99fb7bdae376c94e9ff"
         );
         assert_eq!(m.policy, 0x30000);
         assert!(!live_report().policy.debug_allowed());
@@ -548,8 +562,8 @@ mod tests {
     fn a_chain_outside_its_validity_period_is_refused() {
         let snp = live_snp();
         for (instant, certificate) in [
-            ("2026-11-26T16:23:16Z", "VCEK"),
-            ("2033-11-26T16:23:18Z", "VCEK"),
+            ("2026-11-30T20:04:38Z", "VCEK"),
+            ("2033-11-30T20:04:40Z", "VCEK"),
             ("2047-01-26T15:34:38Z", "ARK"),
         ] {
             let error = verify_snp(&snp, Some(&live_qrd()), instant.parse().unwrap()).unwrap_err();
