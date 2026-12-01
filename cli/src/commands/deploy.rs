@@ -1103,12 +1103,13 @@ async fn register_image_context(
 ///
 /// Each compose hash uses the root's CA public key as `key_provider_id`; all
 /// rows use the pinned `dstack-0.6.5` OS image hash. The command posts each
-/// pair to `/admin/image-versions` using the registry admin key.
+/// pair, with the app-compose JSON its compose hash covers, to
+/// `/admin/image-versions` using the registry admin key.
 pub(crate) async fn cmd_publish_image_version(
     cfg: &Config,
     flags: PublishImageVersionFlags,
 ) -> Result<()> {
-    use gm_miner_cli::compose_hash::{compute_compose_hash, PINNED_OS_IMAGE_HASH};
+    use gm_miner_cli::compose_hash::{render_app_compose, PINNED_OS_IMAGE_HASH};
     use gm_miner_cli::deploy::fetch_approved_kms_roots;
     use gm_miner_cli::image_version::{
         build_admin_request, post_admin_image_version, GitProvenance,
@@ -1133,10 +1134,10 @@ pub(crate) async fn cmd_publish_image_version(
         repo: Some(flags.git_repo.clone()),
     };
     for kms_root in kms_roots {
-        let compose_hash =
-            compute_compose_hash(&flags.image_ref, network, kms_root.key_provider_id()?)?;
+        let app_compose =
+            render_app_compose(&flags.image_ref, network, kms_root.key_provider_id()?)?;
         let body = build_admin_request(
-            &compose_hash,
+            &app_compose,
             os_image_hash,
             &flags.image_ref,
             network,
@@ -1794,9 +1795,35 @@ mod tests {
         assert!(requests
             .iter()
             .any(|request| request.url.path() == "/capabilities"));
-        assert!(requests
+        let publication = requests
             .iter()
-            .any(|request| request.url.path() == "/admin/image-versions"));
+            .find(|request| request.url.path() == "/admin/image-versions")
+            .expect("the version is published");
+        let body: serde_json::Value =
+            serde_json::from_slice(&publication.body).expect("publication body is JSON");
+        let app_compose = body["app_compose"].as_str().expect("app_compose is sent");
+        assert_eq!(
+            body["compose_hash"].as_str(),
+            Some(gm_miner_cli::compose_hash::app_compose_hash(app_compose).as_str())
+        );
+        assert_eq!(
+            body["compose_hash"].as_str(),
+            Some(
+                gm_miner_cli::compose_hash::compute_compose_hash(
+                    &format!("ghcr.io/taostat/gm-miner@sha256:{}", "a".repeat(64)),
+                    gm_miner_cli::network::Network::Testnet,
+                    "root-ca",
+                )
+                .expect("compose hash computes")
+                .as_str()
+            )
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(app_compose).expect("app_compose is JSON");
+        assert_eq!(
+            parsed.pointer("/requirements/ephemeral_data_disk"),
+            Some(&serde_json::Value::Bool(true))
+        );
     }
 
     #[tokio::test]

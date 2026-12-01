@@ -288,11 +288,32 @@ fn normalize_app_compose(compose: &BTreeMap<String, Value>) -> BTreeMap<String, 
     normalized
 }
 
-/// Serialize the normalized compose object and return its lowercase SHA-256.
-fn hash_app_compose(compose: &BTreeMap<String, Value>) -> anyhow::Result<String> {
-    let canonical = serde_json::to_string(&normalize_app_compose(compose))
-        .map_err(|error| anyhow::anyhow!("serialize app_compose: {error}"))?;
-    Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
+/// Serialize the normalized compose object as the compact, key-sorted JSON dstack stores.
+fn serialize_app_compose(compose: &BTreeMap<String, Value>) -> anyhow::Result<String> {
+    serde_json::to_string(&normalize_app_compose(compose))
+        .map_err(|error| anyhow::anyhow!("serialize app_compose: {error}"))
+}
+
+/// The lowercase SHA-256 of an app-compose JSON string's exact UTF-8 bytes.
+///
+/// dstack measures `sha256(app-compose.json)` as the compose hash.
+#[must_use]
+pub fn app_compose_hash(app_compose: &str) -> String {
+    hex::encode(Sha256::digest(app_compose.as_bytes()))
+}
+
+/// Render the app-compose JSON for an image, network, and selected KMS root.
+///
+/// The string is exactly what [`compute_compose_hash`] hashes.
+///
+/// # Errors
+/// Returns an error if the compose template cannot be rendered.
+pub fn render_app_compose(
+    image_ref: &str,
+    network: Network,
+    key_provider_id: &str,
+) -> anyhow::Result<String> {
+    serialize_app_compose(&build_app_compose(image_ref, network, key_provider_id)?)
 }
 
 /// Compute the compose hash for an image, network, and selected KMS root.
@@ -306,7 +327,11 @@ pub fn compute_compose_hash(
     network: Network,
     key_provider_id: &str,
 ) -> anyhow::Result<String> {
-    hash_app_compose(&build_app_compose(image_ref, network, key_provider_id)?)
+    Ok(app_compose_hash(&render_app_compose(
+        image_ref,
+        network,
+        key_provider_id,
+    )?))
 }
 
 #[cfg(test)]
@@ -317,6 +342,10 @@ pub fn compute_compose_hash(
 )]
 mod tests {
     use super::*;
+
+    fn hash_app_compose(compose: &BTreeMap<String, Value>) -> anyhow::Result<String> {
+        Ok(app_compose_hash(&serialize_app_compose(compose)?))
+    }
 
     const TESTNET_IMAGE_REF: &str =
         "ghcr.io/taostat/gm-miner@sha256:11f99ebde0d1acb944669be8fd0215086e8857de4324ae3fbeab2fcb42c72299";
@@ -446,6 +475,26 @@ mod tests {
 
         assert_eq!(mainnet, OBSERVED_FROM_PHALA_MAINNET_HASH);
         assert_eq!(testnet, OBSERVED_FROM_PHALA_TESTNET_HASH);
+    }
+
+    #[test]
+    fn rendered_app_compose_is_the_hashed_string() {
+        let app_compose = render_app_compose(
+            OBSERVED_FROM_PHALA_IMAGE_REF,
+            Network::Testnet,
+            LIVE_KEY_PROVIDER_ID,
+        )
+        .expect("observed testnet compose must render");
+
+        assert_eq!(
+            app_compose_hash(&app_compose),
+            OBSERVED_FROM_PHALA_TESTNET_HASH
+        );
+        let parsed: Value = serde_json::from_str(&app_compose).expect("app compose is JSON");
+        assert_eq!(
+            parsed.pointer("/requirements/ephemeral_data_disk"),
+            Some(&Value::Bool(true))
+        );
     }
 
     #[test]
