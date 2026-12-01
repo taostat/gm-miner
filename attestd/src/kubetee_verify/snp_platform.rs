@@ -414,23 +414,23 @@ mod tests {
         );
     }
 
-    /// The recorded VCEK is valid from 2026-11-26T16:23:17Z for seven years.
+    /// The recorded VCEK is valid from 2026-11-30T20:04:39Z for seven years.
     #[test]
     fn a_certificate_is_refused_outside_its_validity_period() {
         let vcek = recorded_certificate("VCEK");
-        ensure_valid_at("VCEK", &vcek, at("2026-11-26T16:23:17Z")).unwrap();
-        ensure_valid_at("VCEK", &vcek, at("2033-11-26T16:23:17Z")).unwrap();
+        ensure_valid_at("VCEK", &vcek, at("2026-11-30T20:04:39Z")).unwrap();
+        ensure_valid_at("VCEK", &vcek, at("2033-11-30T20:04:39Z")).unwrap();
         assert_eq!(
-            ensure_valid_at("VCEK", &vcek, at("2026-11-26T16:23:16Z"))
+            ensure_valid_at("VCEK", &vcek, at("2026-11-30T20:04:38Z"))
                 .unwrap_err()
                 .to_string(),
-            "SNP VCEK certificate is not valid at 2026-11-26T16:23:16Z"
+            "SNP VCEK certificate is not valid at 2026-11-30T20:04:38Z"
         );
         assert_eq!(
-            ensure_valid_at("VCEK", &vcek, at("2033-11-26T16:23:18Z"))
+            ensure_valid_at("VCEK", &vcek, at("2033-11-30T20:04:40Z"))
                 .unwrap_err()
                 .to_string(),
-            "SNP VCEK certificate is not valid at 2033-11-26T16:23:18Z"
+            "SNP VCEK certificate is not valid at 2033-11-30T20:04:40Z"
         );
         assert!(ensure_valid_at("VCEK", b"not a certificate", at("2027-01-01T00:00:00Z")).is_err());
     }
