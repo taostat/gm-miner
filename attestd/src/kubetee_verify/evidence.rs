@@ -131,7 +131,7 @@ impl BindingGuard {
                 let digest = &fields.bindings.keyset_digest;
                 let not_after = Self::verify_served_keyset(&fields.keyset, digest, leaf)?;
                 let (report_data, bound_key) =
-                    Self::report_data_and_key_of_statement(served, digest, nonce)?;
+                    Self::report_data_and_key_of_statement(served, digest, nonce, &fields.keyset)?;
                 let binding = Binding {
                     report_data,
                     bound_key,
@@ -152,10 +152,17 @@ impl BindingGuard {
     /// re-derived into the canonical JCS (anti-downgrade — nothing is trusted
     /// as served), its nonce must be the one sent, and the derivation
     /// consumes exactly those fields.
+    ///
+    /// The context must be the one that ends in `keyset_digest`. It is the
+    /// only hashed field that names the keyset, so without it the hardware
+    /// signature would cover the per-boot key and the nonce but not the TLS
+    /// key the keyset names, and a keyset could be swapped under a genuine
+    /// report.
     fn report_data_and_key_of_statement(
         statement: &str,
         keyset_digest: &str,
         nonce: &str,
+        keyset: &Value,
     ) -> Result<([u8; 64], Vec<u8>)> {
         let fields: Value =
             serde_json::from_str(statement).context("v2 report_data_statement is not JSON")?;
@@ -177,6 +184,11 @@ impl BindingGuard {
             stated_nonce == binding::normalize_nonce(nonce)?,
             "v2 statement names a different nonce"
         );
+        ensure!(
+            context == binding::keyset_context(keyset_digest),
+            "v2 statement context does not commit the served keyset"
+        );
+        Self::verify_bound_key_entry(keyset, pkix_b64url)?;
         let recomputed =
             binding::report_data_statement_v2(stated_digest, &stated_nonce, pkix_b64url, context)?;
         ensure!(
@@ -188,6 +200,36 @@ impl BindingGuard {
         let report_data =
             binding::report_data_v2(&pkix, &binding::bytes_from_hex32(&stated_nonce)?, context)?;
         Ok((report_data, bound_key))
+    }
+
+    /// The keyset's own record of the per-boot key: exactly one entry, for
+    /// this host, typed as the per-boot evidence key, naming the key the
+    /// statement binds.
+    fn verify_bound_key_entry(keyset: &Value, pkix_b64url: &str) -> Result<()> {
+        let Some([entry]) = keyset
+            .get("phase6_key_attestation")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+        else {
+            bail!("kubetee.attestation.v2 keyset has no single phase6_key_attestation entry");
+        };
+        let field = |name: &str| entry.get(name).and_then(Value::as_str).unwrap_or_default();
+        for (name, expected) in [
+            ("domain", HOST_DOMAIN),
+            ("key_type", binding::KEY_PURPOSE),
+            ("purpose", binding::PURPOSE),
+        ] {
+            ensure!(
+                field(name) == expected,
+                "kubetee.attestation.v2 keyset entry has {name} {:?}, expected {expected:?}",
+                field(name)
+            );
+        }
+        ensure!(
+            field("pkix_pubkey_b64url") == pkix_b64url,
+            "kubetee.attestation.v2 keyset entry names a different key than the statement"
+        );
+        Ok(())
     }
 
     fn verify_served_keyset(
