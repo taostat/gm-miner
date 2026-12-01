@@ -22,13 +22,9 @@ pub const REGISTRY_ADMIN_KEY_HEADER: &str = "X-API-Key";
 
 /// Body for `POST /admin/image-versions`.
 ///
-/// Mirrors the registry's `AdminImageVersionRequest`: `compose_hash` and
-/// `os_image_hash` are required and must be bare lowercase 64-hex;
-/// `app_compose` is the exact JSON string `compose_hash` is the SHA-256 of,
-/// which the registry verifies against `compose_hash`;
-/// everything else is optional metadata. `status` defaults to `supported`
-/// server-side, so it is omitted here. `image_ref` must be digest-pinned
-/// (`<repo>@sha256:<64-hex>`) to satisfy the registry's pattern.
+/// `app_compose` is the rendered JSON string. `compose_hash` is the SHA-256
+/// of its UTF-8 bytes. Both hashes use lowercase hex. Published image refs
+/// are digest-pinned, and omitting `status` uses the `supported` default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminImageVersionRequest {
     pub compose_hash: String,
@@ -79,12 +75,6 @@ pub struct GitProvenance {
 }
 
 /// Build the admin request body for a rendered app-compose.
-///
-/// `compose_hash` is derived from `app_compose` here, so the two cannot
-/// disagree. `os_image_hash` is normalized (lowercased, `sha256:` prefix
-/// stripped) so it satisfies the registry's `^[0-9a-f]{64}$` pattern.
-/// The `notes` string references the git tag + commit so an operator reading
-/// the allow-list can trace a row back to the release that produced it.
 #[must_use]
 pub fn build_admin_request(
     app_compose: &str,
@@ -361,9 +351,6 @@ mod tests {
         );
     }
 
-    /// The OS hash is normalized to bare lowercase hex so it satisfies the
-    /// registry's `^[0-9a-f]{64}$` pattern even when passed uppercased or
-    /// `sha256:`-prefixed.
     #[test]
     fn admin_request_normalizes_the_os_image_hash() {
         let req = build_admin_request(
@@ -376,8 +363,6 @@ mod tests {
         assert_eq!(req.os_image_hash, "def456");
     }
 
-    /// The registry verifies `compose_hash` against the exact `app_compose`
-    /// bytes it receives.
     #[test]
     fn admin_request_sends_the_app_compose_its_hash_was_computed_from() {
         let image_ref = "ghcr.io/taostat/gm-miner@sha256:3d292284becadcfaf4b722cb5f8183f911429d56090079eafed00fac601267a6";

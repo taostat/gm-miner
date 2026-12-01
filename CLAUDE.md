@@ -79,7 +79,7 @@ cargo test -p gmcli
 | `notifications set/confirm/status/off` | Manage the hotkey's channel through `/miners/me/notifications`; `set <apprise-url> [--digest]` sends a code (`set -` reads stdin), `confirm <code>` verifies six digits, `status` shows delivery health, and `off` removes the channel. Uses the sticky network and miner JWT |
 | `update` | Replace this binary with the latest GitHub release via `axoupdater`, reading the install receipt cargo-dist's shell installer wrote. Takes no config and no token — a stale CLI is often a stale login too |
 | `worker add/list/remove` | Manage the data-plane workers (Phala CVMs) attached to the hotkey |
-| `publish-image-version` | Render the release app-compose offline and upsert the approved `ImageVersion` to the registry with its `compose_hash`, `os_image_hash` and the exact `app_compose` JSON the hash covers, which the registry verifies against the hash (release pipeline; needs the registry admin key) |
+| `publish-image-version` | Publish the rendered `app_compose` string, its `compose_hash`, and the pinned `os_image_hash` to the registry (release pipeline, requires the registry admin key) |
 
 Network selection is a sticky `--network testnet|mainnet` (mainnet by default);
 `--testnet` is the shorthand. The `Network` profile (`cli/src/network.rs`)
