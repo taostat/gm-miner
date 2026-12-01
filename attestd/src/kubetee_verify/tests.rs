@@ -45,8 +45,6 @@ use super::*;
 const FIXTURE_NOW: u64 = 1_793_789_636;
 /// Within the test leaf's validity, which ends in 2126.
 const TEST_KEYSET_NOT_AFTER: &str = "2126-01-01T00:00:00Z";
-/// The v2 binding context the gateway mints (`KUBETEE_V2_CONTEXT`).
-const CONTEXT: &str = "llm.kubetee.ai/tls-possession";
 const ATTESTATION: &[u8] = include_bytes!("../../tests/fixtures/kubetee/attestation.json");
 const SESSION_LEAF: &[u8] = include_bytes!("../../tests/fixtures/kubetee/session_leaf.der");
 const COLLATERAL: &[u8] = include_bytes!("../../tests/fixtures/kubetee/collateral.json");
@@ -140,7 +138,7 @@ struct V2Binding {
     not_after: DateTime<Utc>,
 }
 
-fn keyset_for(leaf: &[u8], not_after: &str) -> Value {
+fn keyset_for(leaf: &[u8], not_after: &str, key: &PerBootKey) -> Value {
     let (_, certificate) = x509_parser::parse_x509_certificate(leaf).unwrap();
     serde_json::json!({
         "subject": format!("{}/{HOST_NAME}", binding::PURPOSE),
@@ -151,6 +149,12 @@ fn keyset_for(leaf: &[u8], not_after: &str) -> Value {
         }],
         "signing_keys": [],
         "e2ee_keys": [],
+        "phase6_key_attestation": [{
+            "domain": HOST_NAME,
+            "key_type": binding::KEY_PURPOSE,
+            "pkix_pubkey_b64url": URL_SAFE_NO_PAD.encode(&key.pkix),
+            "purpose": binding::PURPOSE,
+        }],
     })
 }
 
@@ -163,15 +167,33 @@ fn v2_binding_with(
     not_after: &str,
     report_data: Option<[u8; 64]>,
 ) -> V2Binding {
-    let keyset = keyset_for(leaf, not_after);
+    v2_binding_of_keyset(
+        key,
+        nonce,
+        keyset_for(leaf, not_after, key),
+        not_after,
+        report_data,
+    )
+}
+
+/// [`v2_binding_with`] around an explicit `keyset`, as the gateway mints it:
+/// the hashed context ends in that keyset's digest.
+fn v2_binding_of_keyset(
+    key: &PerBootKey,
+    nonce: &str,
+    keyset: Value,
+    not_after: &str,
+    report_data: Option<[u8; 64]>,
+) -> V2Binding {
     let digest = binding::keyset_digest(&keyset).unwrap();
+    let context = binding::keyset_context(&digest);
     let pkix_b64url = URL_SAFE_NO_PAD.encode(&key.pkix);
     let statement =
-        binding::report_data_statement_v2(&digest, nonce, &pkix_b64url, CONTEXT).unwrap();
+        binding::report_data_statement_v2(&digest, nonce, &pkix_b64url, &context).unwrap();
     let raw_nonce = binding::bytes_from_hex32(&binding::normalize_nonce(nonce).unwrap()).unwrap();
     let report_data = match report_data {
         Some(report_data) => report_data,
-        None => binding::report_data_v2(&key.pkix, &raw_nonce, CONTEXT).unwrap(),
+        None => binding::report_data_v2(&key.pkix, &raw_nonce, &context).unwrap(),
     };
     V2Binding {
         keyset,
@@ -283,7 +305,7 @@ fn the_live_hardware_evidence_verifies_offline_under_a_v2_binding() {
         binding::report_data_v2(
             &key.pkix,
             &binding::bytes_from_hex32(&nonce).unwrap(),
-            CONTEXT
+            &binding::keyset_context(&v2.digest)
         )
         .unwrap()[..48]
     );
@@ -363,7 +385,7 @@ fn a_non_canonical_v2_statement_fails_closed() {
         binding::PURPOSE,
         pkix = URL_SAFE_NO_PAD.encode(&key.pkix),
         digest = v2.digest,
-        ctx = CONTEXT,
+        ctx = binding::keyset_context(&v2.digest),
     );
     let mut body: Value = serde_json::from_slice(&v2_body(&v2, &nonce, None)).unwrap();
     body["bindings"]["report_data_statement"] = Value::from(reordered);
@@ -375,6 +397,174 @@ fn a_non_canonical_v2_statement_fails_closed() {
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("canonical JCS"));
+}
+
+/// The cross-language vector for the keyset-bound context (shared with
+/// `kubetee_binding.py`): the digest of the vector keyset, the context it
+/// yields, and the `report_data` that context hashes to.
+#[test]
+fn the_keyset_bound_context_matches_the_cross_language_kat() {
+    let keyset = serde_json::json!({
+        "not_after": "2030-01-01T00:00:00Z",
+        "subject": "kubetee.attestation.v2/test-vector",
+        "tls_public_keys": [{"domain": "llm.kubetee.ai", "spki_sha256": "0".repeat(64)}],
+    });
+    let digest = binding::keyset_digest(&keyset).unwrap();
+    assert_eq!(
+        digest,
+        "sha256:7a0aaf897b9ab66db76d186bfcb7f13aaa64f6e7cc3ec6737b07fbaf79be659c"
+    );
+    assert_eq!(
+        binding::keyset_context(&digest),
+        "llm.kubetee.ai/tls-possession/\
+         sha256:7a0aaf897b9ab66db76d186bfcb7f13aaa64f6e7cc3ec6737b07fbaf79be659c"
+    );
+    let pkix = hex::decode(
+        "302a300506032b6570032100000102030405060708090a0b0c0d0e0f\
+         101112131415161718191a1b1c1d1e1f",
+    )
+    .unwrap();
+    let context = format!("kubetee-test-context/{digest}");
+    let rd = binding::report_data_v2(&pkix, &[0xaa_u8; 32], &context).unwrap();
+    assert_eq!(
+        hex::encode(rd),
+        "1a32beb4a7694118c0faac67059730d602416c4e890c0d6a6ceb8e47b0652397\
+         7475adef3dd9548d33f6a5325606a0e300000000000000000000000000000000"
+    );
+}
+
+/// The pre-fix wire form: a fixed context that names no keyset. It is
+/// self-consistent, and nothing the hardware signs covers the TLS key.
+#[test]
+fn a_context_that_does_not_commit_the_keyset_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let mut v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let pkix = URL_SAFE_NO_PAD.encode(&key.pkix);
+    for context in [
+        "llm.kubetee.ai/tls-possession".to_owned(),
+        format!("llm.kubetee.ai/tls-possession/sha256:{}", "0".repeat(64)),
+        format!("other.example/tls-possession/{}", v2.digest),
+    ] {
+        v2.statement =
+            binding::report_data_statement_v2(&v2.digest, &nonce, &pkix, &context).unwrap();
+        let error = BindingGuard::run(
+            &v2_body(&v2, &nonce, None),
+            &nonce,
+            TEST_LEAF,
+            fixture_time(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "v2 statement context does not commit the served keyset",
+            "{context}"
+        );
+    }
+}
+
+/// The relay this binding exists to stop: an endpoint outside the guest
+/// terminates TLS on its own key, forwards the nonce to a genuine guest, and
+/// returns that guest's evidence beside a keyset naming the relay's key.
+#[test]
+fn a_keyset_swapped_for_a_relays_serving_key_does_not_match_the_quote() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let guest = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let relay = v2_binding_with(&key, &nonce, SESSION_LEAF, "2026-12-01T00:00:00Z", None);
+    assert_ne!(guest.digest, relay.digest);
+
+    // The relay's keyset under the guest's signed statement: the statement
+    // names the guest's keyset, so the served keyset is not the one it binds.
+    let mut mixed = v2_binding_with(&key, &nonce, SESSION_LEAF, "2026-12-01T00:00:00Z", None);
+    mixed.statement.clone_from(&guest.statement);
+    let error = BindingGuard::run(
+        &v2_body(&mixed, &nonce, None),
+        &nonce,
+        SESSION_LEAF,
+        fixture_time(),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("names a different keyset digest"));
+
+    // A statement rewritten for the relay's keyset is self-consistent, and
+    // derives a report_data the guest's hardware never signed.
+    let bound = BindingGuard::run(
+        &v2_body(&relay, &nonce, None),
+        &nonce,
+        SESSION_LEAF,
+        fixture_time(),
+    )
+    .unwrap();
+    assert_ne!(bound.report_data, guest.report_data);
+    let payload = v2_payload(&relay, &key, &nonce);
+    let mut claims = claims();
+    td_mut(&mut claims).report_data = guest.report_data;
+    let result = verify_attestation(&payload, &nonce, &claims, FIXTURE_NOW, &bound);
+    assert!(format!("{:#}", result.unwrap_err())
+        .contains("report_data is not the kubetee.attestation.v2 binding"));
+}
+
+/// The keyset's own entry for the per-boot key must be the key the statement
+/// binds, typed as the per-boot evidence key for this host.
+#[test]
+fn a_keyset_whose_bound_key_entry_is_absent_or_differs_fails_closed() {
+    let key = PerBootKey::es256();
+    let other = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let entry = |field: &str, value: Value| {
+        let mut keyset = keyset_for(TEST_LEAF, TEST_KEYSET_NOT_AFTER, &key);
+        keyset["phase6_key_attestation"][0][field] = value;
+        keyset
+    };
+    let mut absent = keyset_for(TEST_LEAF, TEST_KEYSET_NOT_AFTER, &key);
+    absent
+        .as_object_mut()
+        .unwrap()
+        .remove("phase6_key_attestation");
+    let mut twice = keyset_for(TEST_LEAF, TEST_KEYSET_NOT_AFTER, &key);
+    let duplicate = twice["phase6_key_attestation"][0].clone();
+    twice["phase6_key_attestation"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    let cases = [
+        (absent, "keyset has no single phase6_key_attestation entry"),
+        (twice, "keyset has no single phase6_key_attestation entry"),
+        (
+            entry(
+                "pkix_pubkey_b64url",
+                Value::from(URL_SAFE_NO_PAD.encode(&other.pkix)),
+            ),
+            "keyset entry names a different key than the statement",
+        ),
+        (
+            entry("key_type", Value::from("tls-serving")),
+            "keyset entry has key_type",
+        ),
+        (
+            entry("purpose", Value::from("kubetee.attestation.v1")),
+            "keyset entry has purpose",
+        ),
+        (
+            entry("domain", Value::from("other.example")),
+            "keyset entry has domain",
+        ),
+    ];
+    for (keyset, expected) in cases {
+        let v2 = v2_binding_of_keyset(&key, &nonce, keyset, TEST_KEYSET_NOT_AFTER, None);
+        let error = BindingGuard::run(
+            &v2_body(&v2, &nonce, None),
+            &nonce,
+            TEST_LEAF,
+            fixture_time(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(expected),
+            "{expected}: {error:#}"
+        );
+    }
 }
 
 #[test]
@@ -403,7 +593,7 @@ fn a_key_possession_over_a_different_report_data_fails_closed() {
     let wrong = binding::report_data_v2(
         &other.pkix,
         &binding::bytes_from_hex32(&nonce).unwrap(),
-        CONTEXT,
+        &binding::keyset_context(&v2.digest),
     )
     .unwrap();
     let mut tampered = payload.clone();
@@ -492,7 +682,7 @@ fn a_served_keyset_for_another_serving_key_fails_closed() {
     let nonce = hex::encode(fixture_nonce());
     let mut v2 = v2_binding_with(&key, &nonce, SESSION_LEAF, TEST_KEYSET_NOT_AFTER, None);
     // Name a keyset built for a different leaf's key.
-    v2.keyset = keyset_for(TEST_LEAF, TEST_KEYSET_NOT_AFTER);
+    v2.keyset = keyset_for(TEST_LEAF, TEST_KEYSET_NOT_AFTER, &key);
     v2.digest = binding::keyset_digest(&v2.keyset).unwrap();
     let error = BindingGuard::run(
         &v2_body(&v2, &nonce, None),

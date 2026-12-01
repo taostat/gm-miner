@@ -40,6 +40,17 @@ pub const POSSESSION_INPUT: &str = "quote_report_data";
 pub const POSSESSION_ALG: &str = "ecdsa-secp256r1-sha256";
 
 const KEYSET_DIGEST_PREFIX: &str = "sha256:";
+/// What the hashed context starts with; the keyset digest follows it.
+pub const CONTEXT_PREFIX: &str = "llm.kubetee.ai/tls-possession";
+
+/// The context a statement must carry for the keyset with `keyset_digest`:
+/// the fixed prefix, then that digest. Hashing it into `report_data` is what
+/// puts the served keyset, and the TLS key it names, under the hardware
+/// signature.
+#[must_use]
+pub fn keyset_context(keyset_digest: &str) -> String {
+    format!("{CONTEXT_PREFIX}/{keyset_digest}")
+}
 
 /// The JSON tree a keyset and a statement are built from.
 #[derive(Clone, Debug)]
