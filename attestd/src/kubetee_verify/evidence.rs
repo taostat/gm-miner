@@ -429,13 +429,14 @@ pub fn verify_attestation_snp(
     quote_report_data: Option<&str>,
     nonce: &str,
     binding: &Binding,
+    now: DateTime<Utc>,
 ) -> Result<TeeMeasurements> {
     ensure!(
         payload.nonce.as_bytes() == nonce.as_bytes(),
         "KubeTEE echoed a different nonce"
     );
     let snp = evidence_snp::parse_snp(evidence_node)?;
-    let measurements = evidence_snp::verify_snp(&snp, quote_report_data)
+    let measurements = evidence_snp::verify_snp(&snp, quote_report_data, now)
         .context("AMD SEV-SNP evidence appraisal")?;
     ensure!(
         measurements.report_data == binding.report_data,
