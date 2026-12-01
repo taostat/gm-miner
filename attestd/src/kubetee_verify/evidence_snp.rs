@@ -10,17 +10,21 @@
 //!      are verified directly (no JSON reconstruction, so the `to_bytes` layout
 //!      footgun is avoided).
 //!   2. **AMD chain + root pin** — ARK→ASK→VCEK built from `cert_chain`, each
-//!      chain leg verified *and the ARK pinned to a known AMD root of trust*
-//!      (Milan/Genoa/Turin from `sev::certs::snp::builtin`). Without the pin a
-//!      forged self-signed chain would verify; the pin is what makes the chain
-//!      genuinely traceable to AMD.
+//!      chain leg verified *and the ARK pinned to AMD's root for the report's
+//!      processor generation* (Milan/Genoa/Turin from
+//!      `sev::certs::snp::builtin`). Without the pin a forged self-signed
+//!      chain would verify; the pin is what makes the chain genuinely
+//!      traceable to AMD. Every certificate must be inside its validity
+//!      period.
 //!   3. **Report signature** — the report's ECDSA P-384/SHA-384 signature over
 //!      `to_bytes()[..0x2a0]`, checked against the root-anchored VCEK.
 //!   4. **Policy + identity** — after authentication, debugging and
 //!      migration-agent association must be disallowed, VMPL must be 0, and the
-//!      report version must be 3..=5. The measured registers (`measurement`,
-//!      `host_data`) are read from the signed report for the caller to match
-//!      against its expected reference.
+//!      report version must be 3..=5. The VCEK must be the key AMD issued for
+//!      the report's chip at the firmware level it claims (the
+//!      `snp_platform` module). The measured registers
+//!      (`measurement`, `host_data`) are read from the signed report for the
+//!      caller to match against its expected reference.
 //!
 //! Every check fails closed: a mismatch, a malformed field, or an absent
 //! expected value is an error, never a pass. Field offsets follow the AMD
@@ -30,9 +34,12 @@
 use anyhow::{ensure, Context, Result};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use sev::certs::snp::{builtin, Certificate, Chain, Verifiable};
+use chrono::{DateTime, Utc};
+use sev::certs::snp::{Certificate, Chain, Verifiable};
 use sev::firmware::guest::AttestationReport;
 use sev::parser::ByteParser;
+
+use crate::kubetee_verify::snp_platform::{self, Generation};
 
 /// AMD SEV-SNP ABI report layout offsets (the fields this verifier reads).
 ///
@@ -145,10 +152,17 @@ pub fn parse_snp(node: &serde_json::Value) -> Result<SnpEvidence> {
 }
 
 /// Build the ARK→ASK→VCEK chain from `cert_chain` (VCEK/ASK/ARK raw-DER
-/// entries), and **pin the ARK to a known AMD root** before verifying the chain
-/// signatures. Fails closed if any leg is absent or the root is not AMD's.
-fn verify_anchored_chain(cert_chain: &[CertEntry]) -> Result<Chain> {
-    let find = |kind: &str| -> Result<Certificate> {
+/// entries), **pin the ARK to AMD's root for `generation`** and check every
+/// certificate's validity period before verifying the chain signatures.
+/// Returns the chain and the VCEK's DER. Fails closed if any leg is absent,
+/// outside its validity at `now`, or the root is not AMD's for the report's
+/// generation.
+fn verify_anchored_chain(
+    cert_chain: &[CertEntry],
+    generation: Generation,
+    now: DateTime<Utc>,
+) -> Result<(Chain, &[u8])> {
+    let find = |kind: &str| -> Result<(Certificate, &[u8])> {
         let mut matches = cert_chain
             .iter()
             .filter(|e| e.cert_type.trim().eq_ignore_ascii_case(kind));
@@ -159,36 +173,46 @@ fn verify_anchored_chain(cert_chain: &[CertEntry]) -> Result<Chain> {
             matches.next().is_none(),
             "snp cert_chain has more than one {kind}"
         );
-        Certificate::from_der(&entry.der).map_err(|e| anyhow::anyhow!("parse {kind}: {e}"))
+        let certificate =
+            Certificate::from_der(&entry.der).map_err(|e| anyhow::anyhow!("parse {kind}: {e}"))?;
+        Ok((certificate, entry.der.as_slice()))
     };
-    let (ark, ask, vcek) = (find("ARK")?, find("ASK")?, find("VCEK")?);
+    let ((ark, ark_der), (ask, ask_der), (vcek, vcek_der)) =
+        (find("ARK")?, find("ASK")?, find("VCEK")?);
 
-    // Root pin: the served ARK must be a known AMD root (Milan/Genoa/Turin).
-    // `Chain::verify` alone only proves self-consistency — a forged self-signed
-    // ARK would pass it. This pin is the actual root of trust.
+    // Root pin: the served ARK must be AMD's root for the generation the
+    // report is from. `Chain::verify` alone only proves self-consistency — a
+    // forged self-signed ARK would pass it. This pin is the actual root of
+    // trust.
     let served_ark_der = ark
         .to_der()
         .map_err(|e| anyhow::anyhow!("served ARK DER: {e}"))?;
-    let roots: [(&str, &[u8]); 3] = [
-        ("Milan", builtin::milan::ARK),
-        ("Genoa", builtin::genoa::ARK),
-        ("Turin", builtin::turin::ARK),
-    ];
-    let anchored = roots.iter().any(|(_, pem)| {
-        Certificate::from_pem(pem)
-            .and_then(|root| root.to_der())
-            .is_ok_and(|root_der| root_der == served_ark_der)
-    });
-    ensure!(
-        anchored,
-        "SNP ARK is not a known AMD root (Milan/Genoa/Turin) — refusing to trust a foreign root"
-    );
+    let anchored = Certificate::from_pem(generation.ark_pem())
+        .and_then(|root| root.to_der())
+        .is_ok_and(|root_der| root_der == served_ark_der);
+    ensure!(anchored, "SNP ARK is not AMD's {generation} root");
+
+    for (name, der) in [("ARK", ark_der), ("ASK", ask_der), ("VCEK", vcek_der)] {
+        snp_platform::ensure_valid_at(name, der, now)?;
+    }
 
     let chain = Chain::from((&ask, &ark, &vcek));
     chain
         .verify()
         .map_err(|_| anyhow::anyhow!("SNP certificate chain does NOT verify (ARK->ASK->VCEK)"))?;
-    Ok(chain)
+    Ok((chain, vcek_der))
+}
+
+/// Everything checked on a report once it is authenticated: the guest policy,
+/// and that the VCEK it verified under is AMD's key for the chip and firmware
+/// level it claims.
+fn enforce_post_auth(
+    report: &AttestationReport,
+    vcek_der: &[u8],
+    generation: Generation,
+) -> Result<()> {
+    enforce_post_auth_policy(report)?;
+    snp_platform::ensure_vcek_issued_for(vcek_der, report, generation)
 }
 
 /// Enforce SNP report policy only after chain and report-signature authentication.
@@ -228,26 +252,32 @@ fn enforce_post_auth_policy(report: &AttestationReport) -> Result<()> {
 /// # Errors
 ///
 /// Fails closed on every appraisal gate: an unparseable `raw_report`, a
-/// `cert_chain` that does not anchor to a known AMD root or does not verify
+/// `cert_chain` that does not anchor to AMD's root for the report's generation,
+/// holds a certificate outside its validity at `now`, or does not verify
 /// ARK→ASK→VCEK, a report signature that does not verify against the VCEK over
 /// `to_bytes()[..0x2a0]`, `DEBUG` or `MIGRATE_MA` allowed, nonzero VMPL, a report
-/// version outside 3..=5, a malformed policy field, or a `quote_report_data`
-/// that does not match the committed `report_data`. Any error means the evidence
-/// is untrusted and no measurements are returned.
+/// version outside 3..=5, a VCEK issued for another chip or firmware level than
+/// the report's, a malformed policy field, or a `quote_report_data` that does
+/// not match the committed `report_data`. Any error means the evidence is
+/// untrusted and no measurements are returned.
 pub fn verify_snp(
     evidence: &SnpEvidence,
     quote_report_data: Option<&str>,
+    now: DateTime<Utc>,
 ) -> Result<SnpMeasurements> {
     let bytes = evidence.raw_report.as_slice();
     // Parse + verify the signed bytes directly (the report the AMD VCEK signed).
     let report: AttestationReport =
         ByteParser::from_bytes(bytes).map_err(|e| anyhow::anyhow!("parse SNP raw_report: {e}"))?;
-    let chain = verify_anchored_chain(&evidence.cert_chain)?;
+    // The generation only selects which AMD root the chain must end in; the
+    // report it is read from is authenticated by the signature check below.
+    let generation = Generation::of(&report)?;
+    let (chain, vcek_der) = verify_anchored_chain(&evidence.cert_chain, generation, now)?;
     // Report signature over to_bytes()[..0x2a0] via the root-anchored VCEK.
     (&chain, &report)
         .verify()
         .map_err(|_| anyhow::anyhow!("SNP report signature does NOT verify against the VCEK"))?;
-    enforce_post_auth_policy(&report)?;
+    enforce_post_auth(&report, vcek_der, generation)?;
 
     // Measured registers + policy straight from the signed ABI layout.
     let mut report_data = [0u8; 64];
@@ -285,6 +315,8 @@ mod tests {
         clippy::unwrap_used,
         reason = "test fixtures intentionally fail hard on malformed local values"
     )]
+
+    use sev::certs::snp::builtin;
 
     use super::*;
     use crate::kubetee_verify::binding;
@@ -355,6 +387,24 @@ mod tests {
     }
 
     #[test]
+    fn an_authenticated_report_must_match_the_vcek_it_verified_under() {
+        let vcek = live_snp()
+            .cert_chain
+            .into_iter()
+            .find(|entry| entry.cert_type == "VCEK")
+            .unwrap()
+            .der;
+        enforce_post_auth(&live_report(), &vcek, Generation::Genoa).unwrap();
+        let mut report = live_report();
+        report.reported_tcb.snp += 1;
+        let error = enforce_post_auth(&report, &vcek, Generation::Genoa).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "VCEK was issued for SNP firmware 28, the report claims 29"
+        );
+    }
+
+    #[test]
     fn decode_b64_accepts_wrapped_urlsafe_and_standard() {
         let raw = [7u8; 32];
         for encode in [
@@ -403,6 +453,11 @@ mod tests {
         ByteParser::from_bytes(&live_snp().raw_report).unwrap()
     }
 
+    /// An instant inside the validity of every recorded certificate.
+    fn recorded_at() -> DateTime<Utc> {
+        "2026-11-28T00:00:00Z".parse().unwrap()
+    }
+
     fn live_qrd() -> String {
         live_root()["evidence"]["quote_report_data"]
             .as_str()
@@ -427,7 +482,7 @@ mod tests {
         let nonce = binding::bytes_from_hex32(statement["nonce"].as_str().unwrap()).unwrap();
         let expected = binding::report_data_v2(&pkix, &nonce, context).unwrap();
         let snp = live_snp();
-        let m = verify_snp(&snp, Some(&live_qrd())).unwrap();
+        let m = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap();
         assert_eq!(
             m.report_data, expected,
             "AMD report_data must commit the v2 binding of the served key/nonce/context"
@@ -443,7 +498,7 @@ mod tests {
     #[test]
     fn the_live_snp_evidence_appraises_to_the_pinned_measurements() {
         let snp = live_snp();
-        let m = verify_snp(&snp, Some(&live_qrd())).unwrap();
+        let m = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap();
         assert_eq!(
             hex::encode(m.measurement),
             "20f0e183b7844cc835118d804699ab8b6cdab297414d8f54d70331378ff0d7fdd8a7548a0253ba561bec21e13a0dcc67"
@@ -471,11 +526,8 @@ mod tests {
             .find(|e| e.cert_type == "ARK")
             .unwrap()
             .der = ask_der;
-        let error = verify_snp(&snp, Some(&live_qrd())).unwrap_err();
-        assert!(
-            error.to_string().contains("not a known AMD root"),
-            "forged ARK must be rejected as an untrusted root, got: {error}"
-        );
+        let error = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap_err();
+        assert_eq!(error.to_string(), "SNP ARK is not AMD's Genoa root");
     }
 
     #[test]
@@ -487,10 +539,25 @@ mod tests {
             .find(|e| e.cert_type == "ARK")
             .unwrap()
             .der = milan_ark.to_der().unwrap();
-        assert!(
-            verify_snp(&snp, Some(&live_qrd())).is_err(),
-            "a known but wrong-generation root must FAIL (this ASK does not chain to Milan)"
-        );
+        // A genuine AMD root, for a generation the report is not from.
+        let error = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap_err();
+        assert_eq!(error.to_string(), "SNP ARK is not AMD's Genoa root");
+    }
+
+    #[test]
+    fn a_chain_outside_its_validity_period_is_refused() {
+        let snp = live_snp();
+        for (instant, certificate) in [
+            ("2026-11-26T16:23:16Z", "VCEK"),
+            ("2033-11-26T16:23:18Z", "VCEK"),
+            ("2047-01-26T15:34:38Z", "ARK"),
+        ] {
+            let error = verify_snp(&snp, Some(&live_qrd()), instant.parse().unwrap()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("SNP {certificate} certificate is not valid at {instant}")
+            );
+        }
     }
 
     #[test]
@@ -501,7 +568,7 @@ mod tests {
         let mut snp = live_snp();
         let policy = u64::from_le_bytes(snp.raw_report[POLICY].try_into().unwrap());
         snp.raw_report[POLICY].copy_from_slice(&(policy | 0x80000).to_le_bytes());
-        let error = verify_snp(&snp, Some(&live_qrd())).unwrap_err();
+        let error = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap_err();
         assert_eq!(
             error.to_string(),
             "SNP report signature does NOT verify against the VCEK"
@@ -518,7 +585,7 @@ mod tests {
         let mut snp = live_snp();
         snp.raw_report[MEASUREMENT.start] ^= 0x01;
         assert!(
-            verify_snp(&snp, Some(&live_qrd())).is_err(),
+            verify_snp(&snp, Some(&live_qrd()), recorded_at()).is_err(),
             "a single flipped signed byte must break the AMD signature"
         );
         // The unsigned tail is not covered by the signature; it holds the
@@ -528,8 +595,8 @@ mod tests {
         let mut tail = live_snp();
         let last = tail.raw_report.len() - 1;
         tail.raw_report[last] ^= 0x01;
-        let tail_m = verify_snp(&tail, Some(&live_qrd())).unwrap();
-        let clean_m = verify_snp(&live_snp(), Some(&live_qrd())).unwrap();
+        let tail_m = verify_snp(&tail, Some(&live_qrd()), recorded_at()).unwrap();
+        let clean_m = verify_snp(&live_snp(), Some(&live_qrd()), recorded_at()).unwrap();
         assert_eq!(
             tail_m.measurement, clean_m.measurement,
             "the unsigned tail is inert: only the signed body is appraised"
@@ -543,13 +610,13 @@ mod tests {
         // impossible without the VCEK).
         let snp = live_snp();
         let other = STANDARD.encode([0u8; 64]);
-        assert!(verify_snp(&snp, Some(&other)).is_err());
+        assert!(verify_snp(&snp, Some(&other), recorded_at()).is_err());
     }
 
     #[test]
     fn an_empty_cert_chain_fails_closed() {
         let mut snp = live_snp();
         snp.cert_chain.clear();
-        assert!(verify_snp(&snp, Some(&live_qrd())).is_err());
+        assert!(verify_snp(&snp, Some(&live_qrd()), recorded_at()).is_err());
     }
 }

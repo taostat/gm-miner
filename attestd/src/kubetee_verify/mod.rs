@@ -18,6 +18,7 @@ pub mod binding;
 pub mod evidence;
 pub mod evidence_snp;
 pub mod pool;
+mod snp_platform;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -382,6 +383,7 @@ impl KubeteeVerifier {
                     quote_report_data.as_deref(),
                     &nonce,
                     &binding,
+                    Utc::now(),
                 )
                 .context("kubetee.attestation.v2 SNP evidence")?,
                 evidence::EvidenceTee::Tdx { quote } => {
