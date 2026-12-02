@@ -2,7 +2,10 @@
 //!
 //! Each upstream connection to `llm.kubetee.ai` is attested before use and
 //! renewed every 10 minutes. On a new TLS 1.3 connection the proxy fetches a
-//! quote bound to a fresh nonce and verifies it: a `kubetee.attestation.v2`
+//! quote bound to a fresh nonce and verifies it. AMD SNP evidence must also
+//! match an exact measurement/host-data pair in `KubeTEE`'s signed, cached
+//! release-measurement document. Every response needs a
+//! `kubetee.attestation.v2`
 //! quote-bound per-boot key binding (the quote's `report_data` is
 //! `SHA-384(tag ‖ framed(pkix) ‖ framed(nonce) ‖ framed(context)) ‖ 16 zero
 //! bytes` for the in-guest generated key the response names), a keyset naming
@@ -18,6 +21,7 @@ pub mod binding;
 pub mod evidence;
 pub mod evidence_snp;
 pub mod pool;
+pub mod reference;
 mod snp_platform;
 
 use std::fmt;
@@ -134,6 +138,7 @@ pub struct KubeteeVerifier {
     nonce: fn() -> [u8; 32],
     limits: Limits,
     pool: Arc<Pool>,
+    references: Option<reference::ReferenceCache>,
 }
 
 impl fmt::Debug for KubeteeVerifier {
@@ -150,17 +155,23 @@ impl KubeteeVerifier {
     ///
     /// # Errors
     ///
-    /// Returns an error when the collateral client cannot be built.
+    /// Returns an error when the collateral client, document client, or TLS
+    /// configuration cannot be built.
     pub fn new() -> Result<Self> {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Ok(Self::with_parts(
+        let mut verifier = Self::with_parts(
             roots,
             None,
             Arc::new(Pccs(tee_evidence::collateral_client()?)),
             tee_evidence::random_nonce,
             Limits::default(),
-        ))
+        );
+        verifier.references = Some(
+            reference::ReferenceCache::production()
+                .context("configure KubeTEE signed SNP release membership")?,
+        );
+        Ok(verifier)
     }
 
     fn with_parts(
@@ -181,6 +192,7 @@ impl KubeteeVerifier {
             nonce,
             limits,
             pool: Arc::new(Pool::new(limits.pool_limits())),
+            references: None,
         }
     }
 
@@ -396,6 +408,14 @@ impl KubeteeVerifier {
                     )?)
                 }
             };
+        if let TeeMeasurements::Snp(snp) = &measurements {
+            self.references
+                .as_ref()
+                .context("KubeTEE SNP reference membership is not configured")?
+                .ensure_member(&snp.measurement, &snp.host_data)
+                .await
+                .context("KubeTEE SNP reference membership")?;
+        }
         binding.ensure_current(Utc::now())?;
         evidence::log_attested(&payload.pod, &measurements);
         Ok((
