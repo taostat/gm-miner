@@ -482,7 +482,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine as _;
     use ed25519_dalek::{Signer as _, SigningKey};
 
     use super::*;
