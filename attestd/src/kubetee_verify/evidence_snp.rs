@@ -37,8 +37,10 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use sev::certs::snp::{Certificate, Chain, Verifiable};
-use sev::firmware::guest::AttestationReport;
+use sev::firmware::guest::{AttestationReport, PlatformInfo};
+use sev::firmware::host::TcbVersion;
 use sev::parser::ByteParser;
+use sha2::Digest as _;
 
 use crate::kubetee_verify::snp_platform::{self, Generation};
 
@@ -49,12 +51,24 @@ use crate::kubetee_verify::snp_platform::{self, Generation};
 /// `0x0050`, the launch digest `measurement` 48 bytes at `0x0090`, and
 /// `host_data` (the Kata init-data digest) 32 bytes at `0x00C0`.
 const REPORT_LEN: usize = 1184;
+#[cfg(test)]
 const POLICY: std::ops::Range<usize> = 0x0008..0x0010;
-const REPORT_DATA: std::ops::Range<usize> = 0x0050..0x0090;
+#[cfg(test)]
 const MEASUREMENT: std::ops::Range<usize> = 0x0090..0x00C0;
-const HOST_DATA: std::ops::Range<usize> = 0x00C0..0x00E0;
 
-/// The measured registers of the SNP guest that produced a report.
+/// The exact ARK/ASK collateral authenticated before the report signature.
+/// This deliberately retains the ARK→ASK intermediate, not an ASK→VCEK CRL
+/// decision, for the subsequent parent-ARK intermediate-CRL appraisal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedIntermediate {
+    pub(crate) generation: Generation,
+    pub ark_der: Vec<u8>,
+    pub ask_der: Vec<u8>,
+    pub vcek_der: Vec<u8>,
+}
+
+/// The measured registers and typed hardware state of an authenticated SNP
+/// report. No field below is recovered from an unsigned report JSON mirror.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnpMeasurements {
     /// The 64-byte `report_data` the AMD report committed (the v2 binding).
@@ -65,22 +79,32 @@ pub struct SnpMeasurements {
     pub host_data: [u8; 32],
     /// The raw `SNP_GUEST_POLICY` (debug + ABI flags).
     pub policy: u64,
+    /// The parsed report whose chain and signature were verified first.
+    pub report: AttestationReport,
+    pub chip_id: [u8; 64],
+    /// Current TCB, distinct from `reported_tcb` used for VCEK derivation.
+    pub current_tcb: TcbVersion,
+    pub platform_info: PlatformInfo,
+    pub(crate) intermediate: VerifiedIntermediate,
+    /// Exact raw evidence retained for non-secret offline replay receipts.
+    pub evidence: SnpEvidence,
 }
 
 /// One `evidence.snp.cert_chain[]` entry (`{cert_type, data:[bytes]}`, raw DER).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertEntry {
     pub cert_type: String,
     pub der: Vec<u8>,
 }
 
 /// The SNP evidence node of a `kubetee.attestation.v2` response.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnpEvidence {
     /// The exact 1184-byte AMD-signed report (`evidence.snp.raw_report`).
     pub raw_report: Vec<u8>,
     /// The `cert_chain` VCEK/ASK/ARK entries (raw DER).
     pub cert_chain: Vec<CertEntry>,
+    report_mirror: serde_json::Value,
 }
 
 fn decode_b64(value: &str) -> Result<Vec<u8>> {
@@ -127,6 +151,18 @@ fn cert_entry(node: &serde_json::Value) -> Result<CertEntry> {
 /// the fail-closed parse boundary, so malformed evidence never reaches the
 /// cryptographic appraisal below it.
 pub fn parse_snp(node: &serde_json::Value) -> Result<SnpEvidence> {
+    let object = node.as_object().context("evidence.snp is not an object")?;
+    ensure!(
+        object.get("schema").and_then(serde_json::Value::as_str) == Some("kubetee.snp-evidence/1"),
+        "evidence.snp has an unsupported schema"
+    );
+    ensure!(
+        object
+            .get("attestation_report")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|report| !report.is_empty()),
+        "evidence.snp.attestation_report mirror is absent or empty"
+    );
     let raw_report = node
         .get("raw_report")
         .and_then(|v| v.as_str())
@@ -136,6 +172,25 @@ pub fn parse_snp(node: &serde_json::Value) -> Result<SnpEvidence> {
         raw_report.len() == REPORT_LEN,
         "evidence.snp.raw_report is {} bytes, expected {REPORT_LEN}",
         raw_report.len()
+    );
+    ensure!(
+        object
+            .get("raw_report_len")
+            .and_then(serde_json::Value::as_u64)
+            == Some(REPORT_LEN as u64),
+        "evidence.snp.raw_report_len does not match the AMD report size"
+    );
+    let raw_sha256 = object
+        .get("raw_report_sha256")
+        .and_then(serde_json::Value::as_str)
+        .context("evidence.snp.raw_report_sha256 missing")?;
+    ensure!(
+        raw_sha256.len() == 64
+            && raw_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && raw_sha256 == hex::encode(sha2::Sha256::digest(&raw_report)),
+        "evidence.snp.raw_report_sha256 does not match raw_report"
     );
     let chain_node = node
         .get("cert_chain")
@@ -149,6 +204,7 @@ pub fn parse_snp(node: &serde_json::Value) -> Result<SnpEvidence> {
     Ok(SnpEvidence {
         raw_report,
         cert_chain,
+        report_mirror: node.clone(),
     })
 }
 
@@ -162,7 +218,7 @@ fn verify_anchored_chain(
     cert_chain: &[CertEntry],
     generation: Generation,
     now: DateTime<Utc>,
-) -> Result<(Chain, &[u8])> {
+) -> Result<(Chain, VerifiedIntermediate)> {
     let find = |kind: &str| -> Result<(Certificate, &[u8])> {
         let mut matches = cert_chain
             .iter()
@@ -201,7 +257,15 @@ fn verify_anchored_chain(
     chain
         .verify()
         .map_err(|_| anyhow::anyhow!("SNP certificate chain does NOT verify (ARK->ASK->VCEK)"))?;
-    Ok((chain, vcek_der))
+    Ok((
+        chain,
+        VerifiedIntermediate {
+            generation,
+            ark_der: ark_der.to_vec(),
+            ask_der: ask_der.to_vec(),
+            vcek_der: vcek_der.to_vec(),
+        },
+    ))
 }
 
 /// Everything checked on a report once it is authenticated: the guest policy,
@@ -214,7 +278,8 @@ fn enforce_post_auth(
 ) -> Result<()> {
     enforce_post_auth_policy(report)?;
     snp_platform::ensure_vcek_issued_for(vcek_der, report, generation)?;
-    snp_platform::ensure_firmware_floor(report, generation)
+    snp_platform::ensure_firmware_floor(report, generation)?;
+    snp_platform::ensure_alias_check_complete(report)
 }
 
 /// Enforce SNP report policy only after chain and report-signature authentication.
@@ -239,6 +304,130 @@ fn enforce_post_auth_policy(report: &AttestationReport) -> Result<()> {
         "SNP report version is {}, expected 3..=5",
         report.version
     );
+    Ok(())
+}
+
+fn mirror_bytes<const N: usize>(value: &serde_json::Value, name: &str) -> Result<[u8; N]> {
+    let values = value
+        .as_array()
+        .with_context(|| format!("SNP report mirror {name} is not an array"))?;
+    ensure!(
+        values.len() == N,
+        "SNP report mirror {name} is not {N} bytes"
+    );
+    let mut decoded = [0_u8; N];
+    for (index, (destination, value)) in decoded.iter_mut().zip(values).enumerate() {
+        *destination = value
+            .as_u64()
+            .and_then(|number| u8::try_from(number).ok())
+            .with_context(|| format!("SNP report mirror {name}[{index}] is not a byte"))?;
+    }
+    Ok(decoded)
+}
+
+fn mirror_tcb(node: &serde_json::Value, name: &str, tcb: TcbVersion) -> Result<()> {
+    let object = node
+        .as_object()
+        .with_context(|| format!("SNP report mirror {name} is not an object"))?;
+    for (field, actual) in [
+        ("bootloader", tcb.bootloader),
+        ("tee", Some(tcb.tee)),
+        ("snp", Some(tcb.snp)),
+        ("microcode", tcb.microcode),
+        ("fmc", tcb.fmc),
+    ] {
+        let mirror = object
+            .get(field)
+            .with_context(|| format!("SNP report mirror {name} lacks {field}"))?;
+        match actual {
+            Some(actual) => ensure!(
+                mirror.as_u64() == Some(u64::from(actual)),
+                "SNP report mirror {name}.{field} disagrees with the authenticated report"
+            ),
+            None => ensure!(
+                mirror.is_null(),
+                "SNP report mirror {name}.{field} has an unexpected value"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Parse the served mirror strictly, but only compare it after authenticating
+/// the raw AMD report. Mirror values never become appraisal inputs.
+fn check_report_mirror(node: &serde_json::Value, report: &AttestationReport) -> Result<()> {
+    let mirror = node
+        .get("attestation_report")
+        .and_then(serde_json::Value::as_object)
+        .context("SNP attestation_report mirror is not an object")?;
+    for (field, actual) in [
+        ("version", u64::from(report.version)),
+        ("vmpl", u64::from(report.vmpl)),
+        (
+            "policy",
+            u64::from_le_bytes(report.policy.to_bytes().map_err(|error| {
+                anyhow::anyhow!("encode authenticated SNP guest policy: {error}")
+            })?),
+        ),
+    ] {
+        ensure!(
+            mirror.get(field).and_then(serde_json::Value::as_u64) == Some(actual),
+            "SNP report mirror {field} disagrees with the authenticated report"
+        );
+    }
+    ensure!(
+        mirror_bytes::<64>(
+            mirror
+                .get("report_data")
+                .context("SNP mirror lacks report_data")?,
+            "report_data"
+        )? == report.report_data,
+        "SNP report mirror report_data disagrees with the authenticated report"
+    );
+    ensure!(
+        mirror_bytes::<48>(
+            mirror
+                .get("measurement")
+                .context("SNP mirror lacks measurement")?,
+            "measurement"
+        )? == report.measurement,
+        "SNP report mirror measurement disagrees with the authenticated report"
+    );
+    ensure!(
+        mirror_bytes::<32>(
+            mirror
+                .get("host_data")
+                .context("SNP mirror lacks host_data")?,
+            "host_data"
+        )? == report.host_data,
+        "SNP report mirror host_data disagrees with the authenticated report"
+    );
+    ensure!(
+        mirror_bytes::<64>(
+            mirror.get("chip_id").context("SNP mirror lacks chip_id")?,
+            "chip_id"
+        )? == report.chip_id,
+        "SNP report mirror chip_id disagrees with the authenticated report"
+    );
+    ensure!(
+        mirror.get("plat_info").and_then(serde_json::Value::as_u64)
+            == Some(u64::from(report.plat_info)),
+        "SNP report mirror plat_info disagrees with the authenticated report"
+    );
+    for (field, tcb) in [
+        ("current_tcb", &report.current_tcb),
+        ("reported_tcb", &report.reported_tcb),
+        ("launch_tcb", &report.launch_tcb),
+        ("committed_tcb", &report.committed_tcb),
+    ] {
+        mirror_tcb(
+            mirror
+                .get(field)
+                .with_context(|| format!("SNP mirror lacks {field}"))?,
+            field,
+            *tcb,
+        )?;
+    }
     Ok(())
 }
 
@@ -275,31 +464,31 @@ pub fn verify_snp(
     // The generation only selects which AMD root the chain must end in; the
     // report it is read from is authenticated by the signature check below.
     let generation = Generation::of(&report)?;
-    let (chain, vcek_der) = verify_anchored_chain(&evidence.cert_chain, generation, now)?;
+    let (chain, intermediate) = verify_anchored_chain(&evidence.cert_chain, generation, now)?;
     // Report signature over to_bytes()[..0x2a0] via the root-anchored VCEK.
     (&chain, &report)
         .verify()
         .map_err(|_| anyhow::anyhow!("SNP report signature does NOT verify against the VCEK"))?;
-    enforce_post_auth(&report, vcek_der, generation)?;
+    enforce_post_auth(&report, &intermediate.vcek_der, generation)?;
+    check_report_mirror(&evidence.report_mirror, &report)?;
 
-    // Measured registers + policy straight from the signed ABI layout.
-    let mut report_data = [0u8; 64];
-    report_data.copy_from_slice(&bytes[REPORT_DATA]);
-    let mut measurement = [0u8; 48];
-    measurement.copy_from_slice(&bytes[MEASUREMENT]);
-    let mut host_data = [0u8; 32];
-    host_data.copy_from_slice(&bytes[HOST_DATA]);
+    // Only after verification, derive measured registers and policy through
+    // sev's typed parser. The unsigned JSON report mirror is never consulted.
+    let report_data = report.report_data;
+    let measurement = report.measurement;
+    let host_data = report.host_data;
     let policy = u64::from_le_bytes(
-        bytes[POLICY]
-            .try_into()
-            .context("SNP policy field is not 8 bytes")?,
+        report
+            .policy
+            .to_bytes()
+            .context("encode parsed SNP guest policy")?,
     );
 
     // Cross-check: the committed report_data must equal evidence.quote_report_data.
     if let Some(qrd) = quote_report_data {
         let qrd = decode_b64(qrd).context("decode evidence.quote_report_data")?;
         ensure!(
-            qrd.as_slice() == &report_data[..],
+            qrd.as_slice() == report_data,
             "SNP report_data does not match evidence.quote_report_data"
         );
     }
@@ -309,6 +498,12 @@ pub fn verify_snp(
         measurement,
         host_data,
         policy,
+        report,
+        chip_id: report.chip_id,
+        current_tcb: report.current_tcb,
+        platform_info: report.plat_info,
+        intermediate,
+        evidence: evidence.clone(),
     })
 }
 
@@ -561,6 +756,22 @@ mod tests {
             "89e2e8860783dfb5d9469df4f82549c7d0bdb8f3cc92a99fb7bdae376c94e9ff"
         );
         assert_eq!(m.policy, 0x30000);
+        assert_eq!(m.report, live_report());
+        assert_eq!(m.chip_id, live_report().chip_id);
+        assert_eq!(m.current_tcb, live_report().current_tcb);
+        assert_eq!(m.platform_info, live_report().plat_info);
+        assert_eq!(m.intermediate.generation, Generation::Genoa);
+        assert_eq!(
+            m.intermediate.ask_der,
+            live_snp()
+                .cert_chain
+                .into_iter()
+                .find(|entry| entry.cert_type == "ASK")
+                .unwrap()
+                .der
+        );
+        assert_eq!(m.evidence.raw_report, live_snp().raw_report);
+        assert!(m.platform_info.alias_check_complete());
         assert!(!live_report().policy.debug_allowed());
     }
 

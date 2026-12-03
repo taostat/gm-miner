@@ -317,8 +317,8 @@ impl Measurements {
 /// ([`evidence_snp::SnpMeasurements`]).
 #[derive(Clone, Debug)]
 pub enum TeeMeasurements {
-    Tdx(Measurements),
-    Snp(evidence_snp::SnpMeasurements),
+    Tdx(Box<Measurements>),
+    Snp(Box<evidence_snp::SnpMeasurements>),
 }
 
 /// Check a verified attestation against the nonce this proxy sent, the
@@ -376,6 +376,7 @@ pub(crate) enum EvidenceTee {
     Snp {
         snp: Value,
         quote_report_data: Option<String>,
+        vm_config: Value,
     },
     /// Intel TDX: a base64 DCAP `quote`.
     Tdx { quote: String },
@@ -390,35 +391,155 @@ pub(crate) enum EvidenceTee {
 ///
 /// Returns an error when the shape is inconsistent or no evidence is present.
 pub(crate) fn evidence_tee(root: &Value) -> Result<EvidenceTee> {
-    let evidence_node = root.get("evidence");
-    let tee = root.get("tee").and_then(Value::as_str).unwrap_or("");
-    let snp_node = evidence_node
-        .and_then(|e| e.get("snp"))
-        .filter(|n| !n.is_null());
-    match (tee, snp_node) {
+    let object = root
+        .as_object()
+        .context("KubeTEE attestation is not an object")?;
+    ensure!(
+        object.get("spec_version").and_then(Value::as_str) == Some(binding::PURPOSE),
+        "KubeTEE attestation spec_version is not kubetee.attestation.v2"
+    );
+    ensure!(
+        object
+            .get("bindings")
+            .and_then(|bindings| bindings.get("version"))
+            .and_then(Value::as_str)
+            == Some(binding::PURPOSE),
+        "KubeTEE attestation binding version is not kubetee.attestation.v2"
+    );
+    let tee = object
+        .get("tee")
+        .and_then(Value::as_str)
+        .context("KubeTEE attestation has no tee")?;
+    ensure!(
+        object.get("tee_type").and_then(Value::as_str) == Some(tee),
+        "KubeTEE tee and tee_type disagree"
+    );
+    let runtime_class = object
+        .get("runtime_class")
+        .and_then(Value::as_str)
+        .context("KubeTEE attestation has no runtime_class")?;
+    let evidence = object
+        .get("evidence")
+        .and_then(Value::as_object)
+        .context("KubeTEE attestation has no evidence object")?;
+    let snp = evidence.get("snp").filter(|node| !node.is_null());
+    match (tee, snp) {
         ("snp", Some(snp)) => {
-            let quote_report_data = evidence_node
-                .and_then(|e| e.get("quote_report_data"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+            ensure!(
+                runtime_class == "kata-qemu-snp-runtime-rs",
+                "KubeTEE SNP runtime_class is not kata-qemu-snp-runtime-rs"
+            );
+            ensure!(
+                snp.as_object().is_some_and(|node| !node.is_empty()),
+                "KubeTEE evidence.snp is not a populated object"
+            );
             Ok(EvidenceTee::Snp {
                 snp: snp.clone(),
-                quote_report_data,
+                quote_report_data: evidence
+                    .get("quote_report_data")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                vm_config: evidence
+                    .get("vm_config")
+                    .context("KubeTEE SNP evidence has no vm_config")?
+                    .clone(),
             })
         }
         ("snp", None) => bail!("KubeTEE tee=snp but evidence.snp is absent"),
-        (_, Some(_)) => bail!("KubeTEE evidence.snp present but tee is not snp"),
-        (_, None) => {
-            let quote = root
+        ("tdx", None) => {
+            ensure!(
+                runtime_class == "kata-qemu-tdx-runtime-rs",
+                "KubeTEE TDX runtime_class is not kata-qemu-tdx-runtime-rs"
+            );
+            let quote = object
                 .get("quote")
                 .and_then(Value::as_str)
                 .filter(|quote| !quote.is_empty())
-                .context("KubeTEE attestation has no TDX quote or SNP evidence")?;
+                .context("KubeTEE attestation has no TDX quote")?;
             Ok(EvidenceTee::Tdx {
                 quote: quote.to_owned(),
             })
         }
+        (_, Some(_)) => bail!("KubeTEE evidence.snp present but tee/tee_type are not snp"),
+        (_, None) => bail!("KubeTEE attestation has neither SNP nor TDX evidence"),
     }
+}
+
+/// Exact public `InitData` retained for an offline appraisal replay receipt.
+#[derive(Clone, Debug)]
+pub struct VerifiedInitData {
+    pub toml: String,
+    pub digest: [u8; 48],
+}
+
+/// Recompute `InitData` from the exact served TOML bytes. Missing, oversized or
+/// mirror-inconsistent configuration is an error, never an `InitData` SKIP/PASS.
+///
+/// # Errors
+/// Returns an error for absent, oversized or wrong-role configuration, invalid
+/// encodings, or a SHA-384/HOST_DATA mismatch with the authenticated report.
+pub fn verify_snp_vm_config(
+    vm_config: &Value,
+    measurements: &evidence_snp::SnpMeasurements,
+) -> Result<VerifiedInitData> {
+    const MAX_INITDATA_BYTES: usize = 1024 * 1024;
+    let object = vm_config
+        .as_object()
+        .context("KubeTEE SNP vm_config is not an object")?;
+    for (field, expected) in [
+        ("algorithm", "sha384"),
+        ("version", "0.1.0"),
+        ("role", "litellm"),
+        ("runtime_class", "kata-qemu-snp-runtime-rs"),
+        ("host_data_semantics", "kata4initdataSha384Truncated32"),
+    ] {
+        ensure!(
+            object.get(field).and_then(Value::as_str) == Some(expected),
+            "KubeTEE SNP vm_config.{field} is not {expected}"
+        );
+    }
+    let toml = object
+        .get("initdata_toml")
+        .and_then(Value::as_str)
+        .filter(|toml| !toml.trim().is_empty())
+        .context("KubeTEE SNP vm_config has no nonempty initdata_toml")?;
+    ensure!(
+        toml.len() <= MAX_INITDATA_BYTES,
+        "KubeTEE SNP initdata_toml exceeds {MAX_INITDATA_BYTES} bytes"
+    );
+    let digest: [u8; 48] = sha2::Sha384::digest(toml.as_bytes()).into();
+    ensure!(
+        digest[..32] == measurements.host_data,
+        "SHA-384(initdata_toml) prefix does not match the authenticated SNP HOST_DATA"
+    );
+    let mirror = object
+        .get("initdata_sha384")
+        .and_then(Value::as_str)
+        .context("KubeTEE SNP vm_config has no initdata_sha384 mirror")?;
+    ensure!(
+        mirror.len() == 96
+            && mirror
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && hex::decode(mirror).ok().as_deref() == Some(digest.as_slice()),
+        "KubeTEE SNP initdata_sha384 mirror does not match SHA-384(exact TOML bytes)"
+    );
+    let host_mirror = object
+        .get("host_data")
+        .and_then(Value::as_str)
+        .context("KubeTEE SNP vm_config has no host_data mirror")?;
+    ensure!(
+        host_mirror.len() == 64
+            && host_mirror
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && hex::decode(host_mirror).ok().as_deref() == Some(measurements.host_data.as_slice()),
+        "KubeTEE SNP host_data mirror does not match the authenticated report"
+    );
+    Ok(VerifiedInitData {
+        toml: toml.to_owned(),
+        digest,
+    })
 }
 
 /// Check an AMD SEV-SNP attestation against the nonce this proxy sent, the
@@ -440,6 +561,7 @@ pub fn verify_attestation_snp(
     payload: &AttestationPayload,
     evidence_node: &serde_json::Value,
     quote_report_data: Option<&str>,
+    vm_config: &serde_json::Value,
     nonce: &str,
     binding: &Binding,
     now: DateTime<Utc>,
@@ -455,12 +577,13 @@ pub fn verify_attestation_snp(
         measurements.report_data == binding.report_data,
         "SNP report_data is not the kubetee.attestation.v2 binding for the nonce sent"
     );
+    verify_snp_vm_config(vm_config, &measurements)?;
     let possession = payload
         .key_possession
         .as_ref()
         .context("KubeTEE attestation has no key_possession")?;
     verify_key_possession(possession, &binding.report_data, &binding.bound_key)?;
-    Ok(TeeMeasurements::Snp(measurements))
+    Ok(TeeMeasurements::Snp(Box::new(measurements)))
 }
 
 fn verify_event_log(log: &str, quoted: &[Register; 4]) -> Result<()> {
@@ -627,8 +750,173 @@ pub fn log_attested(pod: &str, measurements: &TeeMeasurements) {
                 measurement = hex::encode(m.measurement),
                 host_data = hex::encode(m.host_data),
                 policy = m.policy,
+                chip_id = hex::encode(m.chip_id),
                 "KubeTEE connection attested"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod snp_composition_tests {
+    #![expect(clippy::unwrap_used, reason = "genuine fixture assertions")]
+    type ValueMutation = Box<dyn Fn(&mut Value)>;
+
+    use chrono::{DateTime, Utc};
+    use sev::parser::ByteParser;
+
+    use super::*;
+    use crate::kubetee_verify::evidence_snp::{parse_snp, verify_snp};
+
+    const LIVE: &str = include_str!("../../tests/fixtures/kubetee/snp/v2-snp-live.json");
+    const SESSION_LEAF: &[u8] = include_bytes!("../../tests/fixtures/kubetee/snp/session-leaf.der");
+
+    fn root() -> Value {
+        serde_json::from_str(LIVE).unwrap()
+    }
+
+    fn recorded_at() -> DateTime<Utc> {
+        "2026-12-02T00:00:00Z".parse().unwrap()
+    }
+
+    fn authenticated() -> evidence_snp::SnpMeasurements {
+        let root = root();
+        let snp = parse_snp(&root["evidence"]["snp"]).unwrap();
+        verify_snp(
+            &snp,
+            root["evidence"]["quote_report_data"].as_str(),
+            recorded_at(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn coherent_snp_labels_and_populated_evidence_are_required() {
+        assert!(matches!(
+            evidence_tee(&root()).unwrap(),
+            EvidenceTee::Snp { .. }
+        ));
+        for (field, value) in [
+            ("tee", "tdx"),
+            ("tee_type", "tdx"),
+            ("runtime_class", "kata-qemu-tdx-runtime-rs"),
+            ("spec_version", "kubetee.attestation.v1"),
+        ] {
+            let mut changed = root();
+            changed[field] = Value::from(value);
+            assert!(evidence_tee(&changed).is_err(), "accepted {field} mismatch");
+        }
+        let mut absent = root();
+        absent["evidence"]["snp"] = Value::Null;
+        assert!(evidence_tee(&absent).is_err());
+        let mut wrong_binding = root();
+        wrong_binding["bindings"]["version"] = Value::from("kubetee.attestation.v1");
+        assert!(evidence_tee(&wrong_binding).is_err());
+    }
+
+    #[test]
+    fn genuine_exact_initdata_binds_host_data_and_the_full_digest_mirror() {
+        let root = root();
+        let measurements = authenticated();
+        let verified = verify_snp_vm_config(&root["evidence"]["vm_config"], &measurements).unwrap();
+        let expected: [u8; 48] = sha2::Sha384::digest(verified.toml.as_bytes()).into();
+        assert_eq!(verified.digest, expected);
+        assert_eq!(&verified.digest[..32], &measurements.host_data);
+        assert_eq!(
+            verified.digest.as_slice(),
+            hex::decode(
+                root["evidence"]["vm_config"]["initdata_sha384"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap()
+            .as_slice()
+        );
+    }
+
+    #[test]
+    fn malformed_or_missing_initdata_never_skips_or_passes_a_full_snp_bundle() {
+        let measurements = authenticated();
+        let mutations: Vec<ValueMutation> = vec![
+            Box::new(|vm| *vm = Value::Null),
+            Box::new(|vm| {
+                vm.as_object_mut().unwrap().remove("algorithm");
+            }),
+            Box::new(|vm| vm["algorithm"] = "sha256".into()),
+            Box::new(|vm| vm["host_data_semantics"] = "compressed-file-sha256".into()),
+            Box::new(|vm| vm["role"] = "other".into()),
+            Box::new(|vm| vm["runtime_class"] = "kata-qemu-tdx-runtime-rs".into()),
+            Box::new(|vm| vm["initdata_toml"] = "".into()),
+            Box::new(|vm| vm["initdata_toml"] = "  \n\t".into()),
+            Box::new(|vm| vm["initdata_toml"] = 7.into()),
+            Box::new(|vm| vm["initdata_sha384"] = "00".repeat(48).into()),
+            Box::new(|vm| vm["initdata_sha384"] = "ab".into()),
+            Box::new(|vm| vm["host_data"] = "00".repeat(32).into()),
+            Box::new(|vm| {
+                vm["initdata_toml"] = Value::from(format!(
+                    "{}# changed",
+                    vm["initdata_toml"].as_str().unwrap()
+                ));
+            }),
+        ];
+        for (index, mutate) in mutations.into_iter().enumerate() {
+            let mut vm = root()["evidence"]["vm_config"].clone();
+            mutate(&mut vm);
+            assert!(
+                verify_snp_vm_config(&vm, &measurements).is_err(),
+                "mutation {index} passed"
+            );
+        }
+        assert!(verify_snp_vm_config(&Value::Null, &measurements).is_err());
+    }
+
+    #[test]
+    fn strict_snp_schema_and_raw_report_mirrors_cannot_downgrade_the_evidence() {
+        for mutate in [
+            (|snp: &mut Value| snp["schema"] = "other".into()) as fn(&mut Value),
+            |snp| snp["raw_report_len"] = 1183.into(),
+            |snp| snp["raw_report_sha256"] = "00".repeat(32).into(),
+            |snp| snp["attestation_report"] = Value::Null,
+            |snp| snp["attestation_report"]["policy"] = 0.into(),
+            |snp| snp["attestation_report"]["current_tcb"]["snp"] = 0.into(),
+        ] {
+            let mut root = root();
+            mutate(&mut root["evidence"]["snp"]);
+            let parsed = parse_snp(&root["evidence"]["snp"]);
+            if let Ok(snp) = parsed {
+                assert!(verify_snp(
+                    &snp,
+                    root["evidence"]["quote_report_data"].as_str(),
+                    recorded_at()
+                )
+                .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn the_genuine_hardware_and_v2_key_possession_pass_full_composition_appraisal() {
+        let root = root();
+        let bytes = serde_json::to_vec(&root).unwrap();
+        let nonce = root["nonce"].as_str().unwrap();
+        let binding = BindingGuard::run(&bytes, nonce, SESSION_LEAF, recorded_at()).unwrap();
+        let payload: AttestationPayload = serde_json::from_value(root.clone()).unwrap();
+        let measurements = verify_attestation_snp(
+            &payload,
+            &root["evidence"]["snp"],
+            root["evidence"]["quote_report_data"].as_str(),
+            &root["evidence"]["vm_config"],
+            nonce,
+            &binding,
+            recorded_at(),
+        )
+        .unwrap();
+        let TeeMeasurements::Snp(measurements) = measurements else {
+            unreachable!("SNP fixture selected another TEE")
+        };
+        assert_eq!(
+            measurements.report,
+            ByteParser::from_bytes(&measurements.evidence.raw_report).unwrap()
+        );
     }
 }
