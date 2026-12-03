@@ -8,11 +8,14 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use dcap_qvl::policy::QuoteClaims;
 use dcap_qvl::quote::TDReport10;
-use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_FIXED};
+use ring::signature::{
+    UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::Digest as _;
 use tracing::info;
+use x509_parser::oid_registry::{OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_PKCS1_RSAENCRYPTION};
 use x509_parser::parse_x509_certificate;
 use x509_parser::prelude::FromDer;
 use x509_parser::public_key::PublicKey;
@@ -32,6 +35,7 @@ pub struct AttestationPayload {
     pub quote: Option<String>,
     pub cc_eventlog: Option<String>,
     pub key_possession: Option<KeyPossession>,
+    pub tls_possession: Option<TlsPossession>,
     #[serde(default)]
     pub pod: String,
 }
@@ -49,6 +53,15 @@ pub struct KeyPossession {
     pub alg: String,
     /// DER-encoded ECDSA signature, base64.
     pub signature_b64: String,
+}
+
+/// A signature over the request nonce made with the serving certificate's key.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TlsPossession {
+    pub tls_signature: String,
+    pub tls_signature_alg: String,
+    pub tls_signature_input: String,
+    pub tls_cert_sha256: String,
 }
 
 /// The `kubetee.attestation.v2` fields of a response: the served keyset
@@ -460,6 +473,68 @@ fn verify_event_log(log: &str, quoted: &[Register; 4]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Check the pre-retirement TLS-serving-key proof against the established
+/// connection's DER leaf. `sha256(nonce)` means RS256 (RSASSA-PKCS1-v1_5) or
+/// ES256 (ECDSA P-256) with SHA-256 over the exact lowercase nonce text sent
+/// in the request URL. ES256 accepts both DER and fixed-width `r||s`.
+pub(crate) fn verify_tls_possession(
+    possession: &TlsPossession,
+    nonce: &str,
+    leaf: &[u8],
+) -> Result<()> {
+    ensure!(
+        possession.tls_signature_input == "sha256(nonce)",
+        "KubeTEE TLS-possession input is {}, expected sha256(nonce)",
+        possession.tls_signature_input
+    );
+    let claimed = hex::decode(&possession.tls_cert_sha256)
+        .context("decode KubeTEE TLS certificate fingerprint")?;
+    ensure!(
+        claimed.as_slice() == sha2::Sha256::digest(leaf).as_slice(),
+        "KubeTEE TLS-possession names a certificate other than this connection's"
+    );
+    let (_, certificate) = parse_x509_certificate(leaf)
+        .map_err(|error| anyhow!("parse KubeTEE TLS certificate: {error}"))?;
+    let key = certificate.public_key();
+    let signature = STANDARD
+        .decode(&possession.tls_signature)
+        .context("decode KubeTEE TLS-possession signature")?;
+    match possession.tls_signature_alg.as_str() {
+        "RS256" => {
+            ensure!(
+                key.algorithm.algorithm == OID_PKCS1_RSAENCRYPTION,
+                "KubeTEE TLS-possession signature is RS256 but the certificate key is not RSA"
+            );
+            UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, &key.subject_public_key.data)
+                .verify(nonce.as_bytes(), &signature)
+                .map_err(|_| anyhow!("KubeTEE TLS-possession signature does not verify"))
+        }
+        "ES256" => {
+            ensure!(
+                key.algorithm.algorithm == OID_KEY_TYPE_EC_PUBLIC_KEY
+                    && key
+                        .algorithm
+                        .parameters
+                        .as_ref()
+                        .and_then(|parameters| parameters.as_oid().ok())
+                        .is_some_and(|curve| curve == OID_EC_P256),
+                "KubeTEE TLS-possession signature is ES256 but the certificate key is not P-256"
+            );
+            // DER can also be 64 bytes when its integers are short, so length
+            // cannot select between ASN.1 DER and fixed-width r||s.
+            [&ECDSA_P256_SHA256_FIXED, &ECDSA_P256_SHA256_ASN1]
+                .iter()
+                .find_map(|algorithm| {
+                    UnparsedPublicKey::new(*algorithm, &key.subject_public_key.data)
+                        .verify(nonce.as_bytes(), &signature)
+                        .ok()
+                })
+                .ok_or_else(|| anyhow!("KubeTEE TLS-possession signature does not verify"))
+        }
+        other => bail!("KubeTEE TLS-possession signature is {other}, expected ES256 or RS256"),
+    }
 }
 
 /// Check that the key-possession proof verifies over the quote-bound 64-byte

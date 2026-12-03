@@ -379,6 +379,12 @@ impl KubeteeVerifier {
                 .context("kubetee.attestation.v2 binding")?;
         let payload: AttestationPayload =
             serde_json::from_slice(&body).context("decode KubeTEE attestation response")?;
+        let tls_possession = payload
+            .tls_possession
+            .as_ref()
+            .context("KubeTEE attestation has no tls_possession")?;
+        evidence::verify_tls_possession(tls_possession, &nonce, connection.leaf.as_ref())
+            .context("KubeTEE TLS-serving-key possession")?;
         let root: Value =
             serde_json::from_slice(&body).context("decode KubeTEE attestation response")?;
         // Dispatch on the TEE that produced the hardware evidence (AMD SEV-SNP
