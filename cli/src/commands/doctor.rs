@@ -10,10 +10,11 @@ use cloud_probe::cloud_identity_check;
 #[cfg(test)]
 use cloud_probe::{cloud_probe_body, cloud_probe_url};
 use gm_miner_cli::{
-    client::{build_http_client, RegistryClient},
+    client::{build_http_client, RegistryClient, PAYOUT_ADDRESS_CAPABILITY},
     config::{Config, ProviderKeys},
     network::Network,
-    types::MinerStatus,
+    notifications::escape_controls,
+    types::{MinerStatus, PayoutAddressStatus},
 };
 
 use crate::commands::persist::try_refresh_token;
@@ -26,6 +27,8 @@ enum Status {
     /// A normal pre-deploy state worth surfacing but not a failure (e.g. the
     /// hotkey isn't registered yet — the first `deploy` registers it).
     Info,
+    /// An optional setting is absent or not supported by this registry.
+    Warn,
     /// Needs the operator's attention before deploying.
     Fail,
 }
@@ -56,6 +59,14 @@ impl Check {
         }
     }
 
+    fn warn(label: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            status: Status::Warn,
+            label: label.into(),
+            note: detail.into(),
+        }
+    }
+
     fn fail(label: impl Into<String>, fix: impl Into<String>) -> Self {
         Self {
             status: Status::Fail,
@@ -72,6 +83,7 @@ impl Check {
         let (mark, note_prefix) = match self.status {
             Status::Pass => ("[ok]", "      "),
             Status::Info => ("[--]", "      "),
+            Status::Warn => ("[warn]", "      → "),
             Status::Fail => ("[!!]", "      → "),
         };
         println!("  {mark} {}", self.label);
@@ -122,7 +134,8 @@ pub(crate) async fn cmd_doctor(cfg: Config) -> Result<()> {
     ];
     checks.extend(azure_checks(cfg.provider_keys.as_ref()).await);
     checks.extend(unqualified_checks(cfg.provider_keys.as_ref()));
-    checks.push(hotkey_check(cfg).await);
+    checks.push(hotkey_check(cfg.clone()).await);
+    checks.push(payout_address_check(cfg).await);
 
     for check in &checks {
         check.render();
@@ -563,6 +576,57 @@ async fn hotkey_check(cfg: Config) -> Check {
     Check::fail(label, format!("registry returned {status}"))
 }
 
+/// Report payout-address coverage without blocking deployment. An address
+/// confirmed absent is a warning with the command that completes the optional
+/// setup; unsupported registries and unavailable status are informational.
+async fn payout_address_check(cfg: Config) -> Check {
+    const LABEL: &str = "Payout address (Base USDC)";
+    if cfg
+        .active_tokens()
+        .and_then(|tokens| tokens.access_token.as_deref())
+        .is_none()
+    {
+        return Check::info(
+            LABEL,
+            "can't check until you're logged in — run `gmcli login`",
+        );
+    }
+
+    let mut client = RegistryClient::new(cfg);
+    if let Err(error) = client.require_capability(PAYOUT_ADDRESS_CAPABILITY).await {
+        if error
+            .to_string()
+            .contains("this registry does not support payout addresses yet")
+        {
+            return Check::warn(LABEL, error.to_string());
+        }
+        return Check::info(
+            LABEL,
+            format!("couldn't check payout-address support: {error}"),
+        );
+    }
+
+    let status: PayoutAddressStatus = match client.get_payout_address().await {
+        Ok(status) => status,
+        Err(error) => {
+            return Check::info(
+                LABEL,
+                format!("couldn't read payout-address status: {error}"),
+            )
+        }
+    };
+    match status.current {
+        Some(current) => Check::pass(
+            LABEL,
+            format!("{} (Base USDC)", escape_controls(&current.address)),
+        ),
+        None => Check::warn(
+            LABEL,
+            "not set — run `gmcli payout-address set <0x…>` to record a coldkey-authorised address",
+        ),
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -571,7 +635,8 @@ async fn hotkey_check(cfg: Config) -> Check {
 mod tests {
     use super::{
         azure_check, azure_checks, cloud_deployment_checks, cloud_identity_check, cloud_probe_body,
-        cloud_probe_url, deployment_inventory, provider_keys_check, unqualified_checks, Status,
+        cloud_probe_url, deployment_inventory, provider_keys_check, unqualified_checks, Check,
+        Status,
     };
     use gm_azure_verify::{AzureProvider, AzureVerifier, AzureVerifyConfig};
     use gm_miner_cli::config::{Config, ProviderKeys};
@@ -584,6 +649,13 @@ mod tests {
             provider_keys: Some(keys),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn payout_address_warning_does_not_block_doctor() {
+        let check = Check::warn("Payout address", "not set");
+        assert_eq!(check.status, Status::Warn);
+        assert!(!check.is_failure());
     }
 
     #[test]

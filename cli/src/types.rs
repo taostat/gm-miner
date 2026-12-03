@@ -296,6 +296,42 @@ pub struct MinerStatus {
     pub products: Vec<ProductOfferStatus>,
 }
 
+/// A coldkey-authorised payout address challenge returned by
+/// `POST /miners/me/payout-address/challenge`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PayoutAddressChallenge {
+    pub message: String,
+    pub coldkey: String,
+    pub address: String,
+    pub expires_at: String,
+}
+
+/// One confirmed USDC-on-Base payout address in the miner's history.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PayoutAddressEntry {
+    pub chain: String,
+    pub asset: String,
+    pub address: String,
+    pub coldkey: String,
+    pub set_at: String,
+}
+
+/// A pending address challenge returned by `GET /miners/me/payout-address`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PendingPayoutAddress {
+    pub address: String,
+    pub expires_at: String,
+}
+
+/// Current, pending and historical payout addresses returned by the registry.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PayoutAddressStatus {
+    pub current: Option<PayoutAddressEntry>,
+    pub pending: Option<PendingPayoutAddress>,
+    #[serde(default)]
+    pub history: Vec<PayoutAddressEntry>,
+}
+
 /// Per-product eligibility entry in `MinerStatus`.
 ///
 /// The registry only includes rows for products the miner has actually
