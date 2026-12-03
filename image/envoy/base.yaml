@@ -41,6 +41,13 @@ static_resources:
                 ## h2 first, so a client offering both gets h2. Pairs with
                 ## `codec_type: AUTO` on the HCM below.
                 alpn_protocols: ["h2", "http/1.1"]
+                ## Prefer hybrid key exchange; keep Envoy 1.38.9's classical
+                ## defaults for gateways that do not offer ML-KEM.
+                tls_params:
+                  ecdh_curves:
+                    - X25519MLKEM768
+                    - X25519
+                    - P-256
                 tls_certificates:
                   - certificate_chain:
                       filename: /tmp/gm-ratls/cert.pem
