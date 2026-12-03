@@ -31,7 +31,8 @@ use http_body_util::{Either, Full};
 use hyper::service::service_fn;
 use ring::rand::SystemRandom;
 use ring::signature::{
-    EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING,
+    EcdsaKeyPair, KeyPair as _, RsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING,
+    ECDSA_P256_SHA256_FIXED_SIGNING, RSA_PKCS1_SHA256,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest as _, Sha256};
@@ -39,7 +40,10 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 use super::binding;
-use super::evidence::{verify_attestation, Binding, BindingGuard, KeyPossession, Measurements};
+use super::evidence::{
+    verify_attestation, verify_tls_possession, Binding, BindingGuard, KeyPossession, Measurements,
+    TlsPossession,
+};
 use super::*;
 
 const FIXTURE_NOW: u64 = 1_793_789_636;
@@ -51,6 +55,9 @@ const COLLATERAL: &[u8] = include_bytes!("../../tests/fixtures/kubetee/collatera
 const TEST_ROOT: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_ca.der");
 const TEST_LEAF: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_leaf.der");
 const TEST_KEY: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_leaf_key.pk8");
+const EC_SESSION_LEAF: &[u8] = include_bytes!("../../tests/fixtures/kubetee/ec_session_leaf.der");
+const EC_SESSION_KEY: &[u8] =
+    include_bytes!("../../tests/fixtures/kubetee/ec_session_leaf_key.pk8");
 const FIRST_EVENT: &[u8] = b"data: {\"choices\":[]}\n\n";
 const SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n";
 
@@ -64,6 +71,26 @@ const P256_SPKI_HEADER: [u8; 26] = [
 
 fn payload() -> AttestationPayload {
     serde_json::from_slice(ATTESTATION).unwrap()
+}
+
+/// The pre-retirement `tls_signature_input: sha256(nonce)` recipe: RS256's
+/// SHA-256 is applied to the exact lowercase nonce text received in the URL.
+fn rs256_tls_proof(nonce: &str) -> Value {
+    let key = RsaKeyPair::from_pkcs8(TEST_KEY).unwrap();
+    let mut signature = vec![0; key.public().modulus_len()];
+    key.sign(
+        &RSA_PKCS1_SHA256,
+        &SystemRandom::new(),
+        nonce.as_bytes(),
+        &mut signature,
+    )
+    .unwrap();
+    serde_json::json!({
+        "tls_signature": STANDARD.encode(signature),
+        "tls_signature_alg": "RS256",
+        "tls_signature_input": "sha256(nonce)",
+        "tls_cert_sha256": hex::encode(Sha256::digest(TEST_LEAF)),
+    })
 }
 
 fn fixture_nonce() -> [u8; 32] {
@@ -224,6 +251,7 @@ fn v2_body(v2: &V2Binding, nonce: &str, possession: Option<KeyPossession>) -> Ve
         "report_data_statement": v2.statement,
         "keyset_digest": v2.digest,
     });
+    payload["tls_possession"] = rs256_tls_proof(nonce);
     if let Some(possession) = possession {
         payload["key_possession"] = serde_json::json!({
             "input": possession.input,
@@ -327,6 +355,156 @@ fn the_binding_binds_the_per_boot_key() {
     assert_eq!(bound.report_data, v2.report_data);
     assert_eq!(bound.bound_key, key.point);
     assert_eq!(bound.not_after, v2.not_after);
+}
+
+#[test]
+fn the_recorded_pre_retirement_rs256_packet_verifies_against_its_session_leaf() {
+    let recorded = payload();
+    let proof = recorded.tls_possession.as_ref().unwrap();
+    verify_tls_possession(proof, &recorded.nonce, SESSION_LEAF).unwrap();
+}
+
+#[test]
+fn tls_serving_proofs_verify_for_rsa_and_p256_peer_leaves() {
+    let nonce = hex::encode(fixture_nonce());
+    let rsa: TlsPossession = serde_json::from_value(rs256_tls_proof(&nonce)).unwrap();
+    verify_tls_possession(&rsa, &nonce, TEST_LEAF).unwrap();
+
+    let rng = SystemRandom::new();
+    for encoding in [
+        &ECDSA_P256_SHA256_ASN1_SIGNING,
+        &ECDSA_P256_SHA256_FIXED_SIGNING,
+    ] {
+        let key = EcdsaKeyPair::from_pkcs8(encoding, EC_SESSION_KEY, &rng).unwrap();
+        let signature = key.sign(&rng, nonce.as_bytes()).unwrap();
+        let es256 = TlsPossession {
+            tls_signature: STANDARD.encode(signature.as_ref()),
+            tls_signature_alg: "ES256".to_owned(),
+            tls_signature_input: "sha256(nonce)".to_owned(),
+            tls_cert_sha256: hex::encode(Sha256::digest(EC_SESSION_LEAF)),
+        };
+        verify_tls_possession(&es256, &nonce, EC_SESSION_LEAF).unwrap();
+    }
+
+    let short_der = TlsPossession {
+        tls_signature: STANDARD.encode(include_bytes!(
+            "../../tests/fixtures/kubetee/ec_short_der_signature.der"
+        )),
+        tls_signature_alg: "ES256".to_owned(),
+        tls_signature_input: "sha256(nonce)".to_owned(),
+        tls_cert_sha256: hex::encode(Sha256::digest(include_bytes!(
+            "../../tests/fixtures/kubetee/ec_short_der_leaf.der"
+        ))),
+    };
+    verify_tls_possession(
+        &short_der,
+        &nonce,
+        include_bytes!("../../tests/fixtures/kubetee/ec_short_der_leaf.der"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn tls_serving_proofs_reject_wrong_nonces_foreign_keys_and_tampering() {
+    let nonce = hex::encode(fixture_nonce());
+    let rsa: TlsPossession = serde_json::from_value(rs256_tls_proof(&nonce)).unwrap();
+    for proof_nonce in [&hex::encode([5_u8; 32]), &nonce.to_uppercase()] {
+        let error = verify_tls_possession(&rsa, proof_nonce, TEST_LEAF).unwrap_err();
+        assert!(error.to_string().contains("does not verify"));
+    }
+
+    let mut tampered = rsa.clone();
+    let mut signature = STANDARD.decode(&tampered.tls_signature).unwrap();
+    signature[10] ^= 1;
+    tampered.tls_signature = STANDARD.encode(signature);
+    assert!(verify_tls_possession(&tampered, &nonce, TEST_LEAF)
+        .unwrap_err()
+        .to_string()
+        .contains("does not verify"));
+
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let foreign =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let signature = foreign.sign(&rng, nonce.as_bytes()).unwrap();
+    let foreign = TlsPossession {
+        tls_signature: STANDARD.encode(signature.as_ref()),
+        tls_signature_alg: "ES256".to_owned(),
+        tls_signature_input: "sha256(nonce)".to_owned(),
+        tls_cert_sha256: hex::encode(Sha256::digest(EC_SESSION_LEAF)),
+    };
+    assert!(verify_tls_possession(&foreign, &nonce, EC_SESSION_LEAF)
+        .unwrap_err()
+        .to_string()
+        .contains("does not verify"));
+}
+
+#[test]
+fn tls_serving_proofs_reject_malformed_fields_and_foreign_leaves() {
+    let nonce = hex::encode(fixture_nonce());
+    let baseline: TlsPossession = serde_json::from_value(rs256_tls_proof(&nonce)).unwrap();
+    assert!(verify_tls_possession(&baseline, &nonce, TEST_LEAF).is_ok());
+    let reject = |mutate: &dyn Fn(&mut TlsPossession), expected: &str| {
+        let mut proof = baseline.clone();
+        mutate(&mut proof);
+        let error = verify_tls_possession(&proof, &nonce, TEST_LEAF).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    };
+    reject(
+        &|proof| proof.tls_signature = "not-base64!".to_owned(),
+        "decode",
+    );
+    reject(&|proof| proof.tls_signature = "tnv".to_owned(), "decode");
+    reject(&|proof| proof.tls_signature.clear(), "does not verify");
+    reject(
+        &|proof| {
+            let signature = STANDARD.decode(&proof.tls_signature).unwrap();
+            proof.tls_signature = STANDARD.encode(&signature[..16]);
+        },
+        "does not verify",
+    );
+    reject(
+        &|proof| proof.tls_signature_input = "nonce".to_owned(),
+        "input is",
+    );
+    reject(
+        &|proof| proof.tls_signature_alg = "PS256".to_owned(),
+        "expected",
+    );
+    reject(
+        &|proof| proof.tls_signature_alg = "ES256".to_owned(),
+        "not P-256",
+    );
+    reject(
+        &|proof| proof.tls_cert_sha256 = "not hex".to_owned(),
+        "decode",
+    );
+    reject(
+        &|proof| proof.tls_cert_sha256 = "00".repeat(32),
+        "names a certificate",
+    );
+
+    let mut foreign_leaf = baseline.clone();
+    foreign_leaf.tls_cert_sha256 = hex::encode(Sha256::digest(SESSION_LEAF));
+    assert!(verify_tls_possession(&foreign_leaf, &nonce, SESSION_LEAF)
+        .unwrap_err()
+        .to_string()
+        .contains("does not verify"));
+
+    let rng = SystemRandom::new();
+    let key =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, EC_SESSION_KEY, &rng).unwrap();
+    let signature = key.sign(&rng, nonce.as_bytes()).unwrap();
+    let mismatched = TlsPossession {
+        tls_signature: STANDARD.encode(signature.as_ref()),
+        tls_signature_alg: "RS256".to_owned(),
+        tls_signature_input: "sha256(nonce)".to_owned(),
+        tls_cert_sha256: hex::encode(Sha256::digest(EC_SESSION_LEAF)),
+    };
+    assert!(verify_tls_possession(&mismatched, &nonce, EC_SESSION_LEAF)
+        .unwrap_err()
+        .to_string()
+        .contains("not RSA"));
 }
 
 #[test]
@@ -902,6 +1080,12 @@ enum Evidence {
     Unavailable,
     /// A `key_possession` proof under a per-boot key the quote does not bind.
     OtherKey,
+    /// A TLS-serving-key proof over a valid nonce other than the one sent.
+    WrongTlsNonce,
+    MissingTlsProof,
+    NullTlsProof,
+    OpaqueTlsProof,
+    IncompleteTlsProof(&'static str),
     /// The recorded response echoed under a nonce other than the one sent.
     Replayed,
     /// The recorded response without its `keyset` and `bindings`.
@@ -971,6 +1155,24 @@ fn attestation_body(evidence: Evidence) -> Vec<u8> {
     let mut body: Value =
         serde_json::from_slice(&v2_body(&served.v2, &served.nonce, possession)).unwrap();
     body["nonce"] = Value::from(nonce);
+    if matches!(evidence, Evidence::WrongTlsNonce) {
+        // Everything except this proof remains bound to the request nonce.
+        body["tls_possession"] = rs256_tls_proof(&hex::encode([5_u8; 32]));
+    }
+    match evidence {
+        Evidence::MissingTlsProof => {
+            body.as_object_mut().unwrap().remove("tls_possession");
+        }
+        Evidence::NullTlsProof => body["tls_possession"] = Value::Null,
+        Evidence::OpaqueTlsProof => body["tls_possession"] = Value::from("tnv"),
+        Evidence::IncompleteTlsProof(field) => {
+            body["tls_possession"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        }
+        _ => {}
+    }
     if matches!(evidence, Evidence::Unbound) {
         let fields = body.as_object_mut().unwrap();
         fields.remove("keyset");
@@ -1463,6 +1665,53 @@ async fn off_list_requests_are_refused_before_any_connection() {
     }
     tokio::task::yield_now().await;
     assert_eq!(counts(&upstream), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_tls_serving_proof_for_another_nonce_fails_closed() {
+    let (verifier, upstream) = serve(Evidence::WrongTlsNonce, Chat::Served, limits()).await;
+    let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("TLS-possession signature does not verify"),
+        "{error:#}"
+    );
+    assert_eq!(
+        (
+            upstream.attestations.load(Ordering::SeqCst),
+            upstream.chats.load(Ordering::SeqCst)
+        ),
+        (3, 0)
+    );
+}
+
+#[tokio::test]
+async fn missing_null_or_non_object_tls_proofs_fail_closed() {
+    for (evidence, expected) in [
+        (Evidence::MissingTlsProof, "no tls_possession"),
+        (Evidence::NullTlsProof, "no tls_possession"),
+        (Evidence::OpaqueTlsProof, "expected struct TlsPossession"),
+    ] {
+        let (verifier, upstream) = serve(evidence, Chat::Served, limits()).await;
+        let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert_eq!(counts(&upstream), (3, 3, 0));
+    }
+}
+
+#[tokio::test]
+async fn every_tls_proof_field_is_required_before_admission() {
+    for field in [
+        "tls_signature",
+        "tls_signature_alg",
+        "tls_signature_input",
+        "tls_cert_sha256",
+    ] {
+        let (verifier, upstream) =
+            serve(Evidence::IncompleteTlsProof(field), Chat::Served, limits()).await;
+        let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+        assert!(format!("{error:#}").contains(field), "{error:#}");
+        assert_eq!(counts(&upstream), (3, 3, 0));
+    }
 }
 
 #[tokio::test]
