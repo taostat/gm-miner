@@ -67,6 +67,7 @@ pub fn record_byo(registration: Registration, network: Network, ss58: &str) -> R
             record: HotkeyRecord {
                 ss58,
                 name: None,
+                wallet_name: None,
                 verified: true,
             },
             note: format!(

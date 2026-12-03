@@ -29,6 +29,7 @@ async fn earnings_uses_registry_with_no_btcli_or_login() {
     cfg.active_entry_mut().set_registered_hotkey(HotkeyRecord {
         ss58: HOTKEY.to_owned(),
         name: None,
+        wallet_name: None,
         verified: true,
     });
     std::fs::write(

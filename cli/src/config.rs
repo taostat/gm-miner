@@ -125,15 +125,18 @@ impl TokenEntry {
 /// command (login, deploy, doctor, earnings) references. `name` is the
 /// btcli `--wallet.hotkey` name, present only when the hotkey was registered
 /// (or named) through the assisted btcli flow; a bring-your-own ss58 has no
-/// local wallet name. `verified` records whether registration on the subnet
-/// metagraph was confirmed locally — a bring-your-own ss58 entered without
-/// btcli present is recorded unverified and confirmed later by the
-/// registry/gateway on first deploy.
+/// local wallet name. `wallet_name` is the local btcli coldkey wallet name,
+/// when the assisted flow recorded it. `verified` records whether registration
+/// on the subnet metagraph was confirmed locally — a bring-your-own ss58
+/// entered without btcli present is recorded unverified and confirmed later
+/// by the registry/gateway on first deploy.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyRecord {
     pub ss58: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_name: Option<String>,
     #[serde(default)]
     pub verified: bool,
 }
@@ -1442,6 +1445,7 @@ mod tests {
         cfg.active_entry_mut().set_registered_hotkey(HotkeyRecord {
             ss58: "5Test".to_owned(),
             name: Some("miner".to_owned()),
+            wallet_name: Some("coldkey".to_owned()),
             verified: true,
         });
 
