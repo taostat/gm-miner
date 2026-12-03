@@ -245,6 +245,7 @@ fn binding_of(v2: &V2Binding) -> Binding {
 fn v2_body(v2: &V2Binding, nonce: &str, possession: Option<KeyPossession>) -> Vec<u8> {
     let mut payload: Value = serde_json::from_slice(ATTESTATION).unwrap();
     payload["nonce"] = Value::from(nonce.to_owned());
+    payload["spec_version"] = Value::from(binding::PURPOSE);
     payload["keyset"] = v2.keyset.clone();
     payload["bindings"] = serde_json::json!({
         "version": binding::PURPOSE,
@@ -1077,6 +1078,8 @@ enum Chat {
 #[derive(Clone, Copy)]
 enum Evidence {
     Genuine,
+    Snp,
+    SnpMissingInitData,
     Unavailable,
     /// A `key_possession` proof under a per-boot key the quote does not bind.
     OtherKey,
@@ -1141,6 +1144,25 @@ impl QuoteChain for FixtureChain {
 }
 
 fn attestation_body(evidence: Evidence) -> Vec<u8> {
+    if matches!(evidence, Evidence::Snp | Evidence::SnpMissingInitData) {
+        let mut packet: Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/kubetee/snp/v2-snp-live.json"
+        ))
+        .unwrap();
+        let nonce = packet["nonce"].as_str().unwrap();
+        // The public capture predates the four-field proof. Only the local
+        // transport proof is added, under the local test leaf/key. Its nonce,
+        // report bytes, keyset, InitData and quote-bound key proof remain as
+        // captured; no hardware report_data or signature is changed.
+        packet["tls_possession"] = rs256_tls_proof(nonce);
+        if matches!(evidence, Evidence::SnpMissingInitData) {
+            packet["evidence"]
+                .as_object_mut()
+                .unwrap()
+                .remove("vm_config");
+        }
+        return serde_json::to_vec(&packet).unwrap();
+    }
     let served = test_binding();
     let nonce = match evidence {
         Evidence::Replayed => hex::encode([5_u8; 32]),
@@ -1393,6 +1415,86 @@ async fn serve(evidence: Evidence, chat: Chat, limits: Limits) -> (KubeteeVerifi
         fixture_nonce,
         limits,
     );
+    (verifier, upstream)
+}
+
+#[derive(Clone, Copy)]
+enum SnpReference {
+    Healthy,
+    Nonmember,
+    Revoked,
+    Missing,
+}
+
+struct OfflineCrl;
+
+#[async_trait]
+impl snp_collateral::IntermediateCrlFetch for OfflineCrl {
+    async fn fetch(
+        &self,
+        _generation: snp_platform::Generation,
+    ) -> Result<snp_collateral::RetrievedCrl> {
+        anyhow::bail!("no genuine AMD CRL was available for this test")
+    }
+}
+
+fn snp_nonce() -> [u8; 32] {
+    let packet: Value = serde_json::from_slice(include_bytes!(
+        "../../tests/fixtures/kubetee/snp/v2-snp-live.json"
+    ))
+    .unwrap();
+    hex::decode(packet["nonce"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+async fn serve_snp(policy: SnpReference, evidence: Evidence) -> (KubeteeVerifier, Arc<Upstream>) {
+    let (mut verifier, upstream) = serve(evidence, Chat::Served, limits()).await;
+    verifier.nonce = snp_nonce;
+    verifier.tls_binding_leaf =
+        Some(include_bytes!("../../tests/fixtures/kubetee/snp/session-leaf.der").to_vec());
+    verifier.crls = Some(Arc::new(OfflineCrl));
+    if !matches!(policy, SnpReference::Missing) {
+        let mut document: Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/kubetee/snp/tee-measurements-v17.json"
+        ))
+        .unwrap();
+        document.as_object_mut().unwrap().remove("signature");
+        if matches!(policy, SnpReference::Nonmember) {
+            document["release_measurements"][0]["measurement"] = "11".repeat(48).into();
+            document["release_measurements"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+        }
+        if matches!(policy, SnpReference::Revoked) {
+            let packet: Value = serde_json::from_slice(include_bytes!(
+                "../../tests/fixtures/kubetee/snp/v2-snp-live.json"
+            ))
+            .unwrap();
+            let report = evidence_snp::verify_snp(
+                &evidence_snp::parse_snp(&packet["evidence"]["snp"]).unwrap(),
+                packet["evidence"]["quote_report_data"].as_str(),
+                "2026-12-02T00:00:00Z".parse().unwrap(),
+            )
+            .unwrap();
+            let chip = hex::encode(report.chip_id);
+            document["attestation"]["machine_identity"]["active"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|entry| entry["chip_id"].as_str() != Some(chip.as_str()));
+            document["attestation"]["machine_identity"]["revoked"] = serde_json::json!([
+                {"type": "amd-sev-snp-chip-id", "chip_id": chip}
+            ]);
+        }
+        // A different synthetic key re-signs only these synthetic snapshots;
+        // the genuine website fixture on disk is not altered.
+        let (snapshot, key) = reference::synthetic_signed_snapshot_for_test(document).unwrap();
+        verifier.references = Some(
+            reference::ReferenceCache::from_signed_snapshot_for_test(&snapshot, &key).unwrap(),
+        );
+    }
     (verifier, upstream)
 }
 
@@ -1890,4 +1992,62 @@ async fn preflight_reports_the_attested_replica() {
         0,
         "a preflight connection is not pooled"
     );
+}
+
+async fn assert_snp_inference_refused(
+    policy: SnpReference,
+    evidence: Evidence,
+    expected_error: &str,
+) {
+    let (verifier, upstream) = serve_snp(policy, evidence).await;
+    let chat_error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+    assert!(
+        format!("{chat_error:#}").contains(expected_error),
+        "{chat_error:#}"
+    );
+    assert_eq!(upstream.chats.load(Ordering::SeqCst), 0);
+    let request = Request::builder()
+        .uri(MODELS)
+        .header(AUTHORIZATION, "Bearer kt")
+        .body(Body::empty())
+        .unwrap();
+    let models_error = verifier.models(request).await.unwrap_err();
+    assert!(
+        format!("{models_error:#}").contains(expected_error),
+        "{models_error:#}"
+    );
+    assert_eq!(upstream.model_lists.load(Ordering::SeqCst), 0);
+    assert_eq!(upstream.chats.load(Ordering::SeqCst), 0);
+    assert_eq!(upstream.attestations.load(Ordering::SeqCst), 6);
+    assert_eq!(verifier.idle_connections(), 0);
+}
+
+#[tokio::test]
+async fn genuine_snp_without_a_release_pair_makes_no_forward_or_model_inference_call() {
+    assert_snp_inference_refused(SnpReference::Nonmember, Evidence::Snp, "reference").await;
+}
+
+#[tokio::test]
+async fn genuine_snp_revocation_wins_and_makes_no_forward_or_model_inference_call() {
+    assert_snp_inference_refused(SnpReference::Revoked, Evidence::Snp, "reference").await;
+}
+
+#[tokio::test]
+async fn genuine_snp_without_a_reference_or_initdata_makes_no_inference_call() {
+    assert_snp_inference_refused(SnpReference::Missing, Evidence::Snp, "not configured").await;
+    assert_snp_inference_refused(
+        SnpReference::Healthy,
+        Evidence::SnpMissingInitData,
+        "vm_config",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_signed_reference_cannot_bypass_a_required_amd_intermediate_crl() {
+    // This is deliberately not a full healthy proxy control: AMD's required
+    // genuine CRL could not be fetched under the mandated TLS 1.3 transport
+    // in the capture environment. Both real entry paths still MUST refuse
+    // rather than skip CRL or use the synthetic CA's collateral for AMD.
+    assert_snp_inference_refused(SnpReference::Healthy, Evidence::Snp, "revocation").await;
 }

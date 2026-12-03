@@ -313,6 +313,16 @@ pub(crate) fn ensure_firmware_floor(
     Ok(())
 }
 
+/// AMD-SB-3015 alias detection must have completed since reset. Read the bit
+/// through sev's accessor on the authenticated report, never a JSON mirror.
+pub(crate) fn ensure_alias_check_complete(report: &AttestationReport) -> Result<()> {
+    ensure!(
+        report.plat_info.alias_check_complete(),
+        "SNP PLATFORM_INFO.ALIAS_CHECK_COMPLETE is not set"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![expect(
@@ -527,6 +537,20 @@ mod tests {
         assert_eq!(report.reported_tcb.snp, 0x1e);
         assert_eq!(report.launch_mit_vector, Some(0x3ff));
         ensure_firmware_floor(&report, Generation::Genoa).unwrap();
+    }
+
+    #[test]
+    fn alias_completion_is_required_from_the_authenticated_platform_info() {
+        let report = recorded_report();
+        assert!(report.plat_info.alias_check_complete());
+        ensure_alias_check_complete(&report).unwrap();
+
+        // Policy-only mutation after authentication: this parsed report has no
+        // valid signature and is never represented as a signed negative fixture.
+        let mut report = recorded_report();
+        report.plat_info = 0_u64.into();
+        assert!(!report.plat_info.alias_check_complete());
+        assert!(ensure_alias_check_complete(&report).is_err());
     }
 
     /// Genuine evidence from the same hosts before the firmware update.
