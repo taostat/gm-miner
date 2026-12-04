@@ -31,7 +31,7 @@ pub struct ChutesTarget {
 }
 
 /// Every Chutes `-TEE` model gm sources, with the chute Chutes serves it from
-/// (`llm.chutes.ai/v1/models`, 2026-09-23). `--verify-once` re-checks the pairs.
+/// (`llm.chutes.ai/v1/models`). `--verify-once` re-checks the pairs.
 pub const TARGETS: [ChutesTarget; 14] = [
     target("Qwen/Qwen3-32B-TEE", "ac059e33-eb27-541c-b9a9-24b214036475"),
     target(
