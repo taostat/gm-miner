@@ -2,37 +2,48 @@
     clippy::unwrap_used,
     reason = "test fixtures intentionally fail hard on malformed local values"
 )]
+#![expect(
+    clippy::panic,
+    reason = "test helpers assert the recorded TDX fixture shape"
+)]
 
-//! The evidence is one live `kubetee.attestation.v1` `GET /v1/attestation`
-//! response from `llm.kubetee.ai` (2026-11-04, pod
-//! `litellm-5dcbc54579-7rm6g`), the leaf certificate it was served under,
-//! and the Intel collateral for its quote, verified offline at
-//! [`FIXTURE_NOW`].
-//!
-//! The end-to-end tests serve that quote from a local TLS server whose
-//! certificate chains to a test root, and which signs the TLS-possession
-//! proof with its own test key. Its v1 keyset names the test leaf, so the
-//! quote's signature chain is verified for real and its `report_data` is then
-//! set to that keyset's binding: [`FixtureChain`] is the only substitution.
+//! The hardware evidence (quote, collateral, event log) is one live
+//! `kubetee.attestation` `GET /v1/attestation` response from `llm.kubetee.ai`
+//! (2026-11-04, pod `litellm-5dcbc54579-7rm6g`) and the Intel collateral for
+//! its quote. The **binding** is rebuilt as `kubetee.attestation.v2` around a
+//! per-boot generated key (the quote's `report_data` is set to that key's
+//! binding), since v2 is the only contract this proxy accepts. The end-to-end
+//! tests serve that quote from a local TLS server whose certificate chains to
+//! a test root and which signs the v2 key-possession proof with its own
+//! per-boot key. [`FixtureChain`] is the only substitution on the hardware
+//! path.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use dcap_qvl::policy::QuoteClaims;
 use dcap_qvl::quote::{EnclaveReport, Report, TDReport10};
 use dcap_qvl::tcb_info::TcbStatus;
 use http_body_util::{Either, Full};
 use hyper::service::service_fn;
 use ring::rand::SystemRandom;
-use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
+use ring::signature::{
+    EcdsaKeyPair, KeyPair as _, RsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING,
+    ECDSA_P256_SHA256_FIXED_SIGNING, RSA_PKCS1_SHA256,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 use super::binding;
-use super::evidence::{verify_attestation, BindingGuard};
+use super::evidence::{
+    verify_attestation, verify_tls_possession, Binding, BindingGuard, KeyPossession, Measurements,
+    TlsPossession,
+};
 use super::*;
 
 const FIXTURE_NOW: u64 = 1_793_789_636;
@@ -44,11 +55,42 @@ const COLLATERAL: &[u8] = include_bytes!("../../tests/fixtures/kubetee/collatera
 const TEST_ROOT: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_ca.der");
 const TEST_LEAF: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_leaf.der");
 const TEST_KEY: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_leaf_key.pk8");
+const EC_SESSION_LEAF: &[u8] = include_bytes!("../../tests/fixtures/kubetee/ec_session_leaf.der");
+const EC_SESSION_KEY: &[u8] =
+    include_bytes!("../../tests/fixtures/kubetee/ec_session_leaf_key.pk8");
 const FIRST_EVENT: &[u8] = b"data: {\"choices\":[]}\n\n";
 const SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n";
 
+/// The fixed DER `SubjectPublicKeyInfo` header for an uncompressed P-256 key
+/// (RFC 5480 `id-ecPublicKey` + `prime256v1`), followed by the 65-byte SEC1
+/// point. Total DER is 91 bytes.
+const P256_SPKI_HEADER: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
 fn payload() -> AttestationPayload {
     serde_json::from_slice(ATTESTATION).unwrap()
+}
+
+/// The pre-retirement `tls_signature_input: sha256(nonce)` recipe: RS256's
+/// SHA-256 is applied to the exact lowercase nonce text received in the URL.
+fn rs256_tls_proof(nonce: &str) -> Value {
+    let key = RsaKeyPair::from_pkcs8(TEST_KEY).unwrap();
+    let mut signature = vec![0; key.public().modulus_len()];
+    key.sign(
+        &RSA_PKCS1_SHA256,
+        &SystemRandom::new(),
+        nonce.as_bytes(),
+        &mut signature,
+    )
+    .unwrap();
+    serde_json::json!({
+        "tls_signature": STANDARD.encode(signature),
+        "tls_signature_alg": "RS256",
+        "tls_signature_input": "sha256(nonce)",
+        "tls_cert_sha256": hex::encode(Sha256::digest(TEST_LEAF)),
+    })
 }
 
 fn fixture_nonce() -> [u8; 32] {
@@ -60,7 +102,7 @@ fn collateral() -> dcap_qvl::QuoteCollateralV3 {
 }
 
 fn quote() -> Vec<u8> {
-    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload().quote).unwrap()
+    STANDARD.decode(payload().quote.unwrap()).unwrap()
 }
 
 fn claims() -> QuoteClaims {
@@ -79,111 +121,813 @@ fn fixture_time() -> DateTime<Utc> {
     DateTime::from_timestamp(i64::try_from(FIXTURE_NOW).unwrap(), 0).unwrap()
 }
 
-/// The `report_data` the recorded response's v1 statement binds.
-fn bound() -> [u8; 64] {
-    BindingGuard::run(ATTESTATION, &payload().nonce, SESSION_LEAF, fixture_time())
-        .unwrap()
-        .report_data
+/// A per-boot generated P-256 key, the DER SPKI the quote binds, and its raw
+/// uncompressed point.
+struct PerBootKey {
+    pair: EcdsaKeyPair,
+    pkix: Vec<u8>,
+    point: Vec<u8>,
 }
 
-fn standalone(payload: &AttestationPayload, nonce: &str, claims: &QuoteClaims) -> Result<()> {
-    verify_attestation(payload, nonce, SESSION_LEAF, claims, FIXTURE_NOW, &bound()).map(|_| ())
+impl PerBootKey {
+    fn generate(alg: &'static ring::signature::EcdsaSigningAlgorithm) -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap();
+        let point = pair.public_key().as_ref().to_vec();
+        let mut pkix = P256_SPKI_HEADER.to_vec();
+        pkix.extend_from_slice(&point);
+        Self { pair, pkix, point }
+    }
+
+    fn es256() -> Self {
+        Self::generate(&ECDSA_P256_SHA256_ASN1_SIGNING)
+    }
+
+    /// Sign the quote-bound 64-byte `report_data` (DER encoding).
+    fn possession(&self, report_data: &[u8; 64]) -> KeyPossession {
+        let signature = self.pair.sign(&SystemRandom::new(), report_data).unwrap();
+        KeyPossession {
+            input: binding::POSSESSION_INPUT.to_owned(),
+            alg: binding::POSSESSION_ALG.to_owned(),
+            signature_b64: STANDARD.encode(signature.as_ref()),
+        }
+    }
 }
 
-fn failure(result: Result<()>) -> String {
+/// The v2 binding inputs and derived artifacts for a nonce and bound key.
+struct V2Binding {
+    keyset: Value,
+    digest: String,
+    statement: String,
+    report_data: [u8; 64],
+    bound_key: Vec<u8>,
+    not_after: DateTime<Utc>,
+}
+
+fn keyset_for(leaf: &[u8], not_after: &str, key: &PerBootKey) -> Value {
+    let (_, certificate) = x509_parser::parse_x509_certificate(leaf).unwrap();
+    serde_json::json!({
+        "subject": format!("{}/{HOST_NAME}", binding::PURPOSE),
+        "not_after": not_after,
+        "tls_public_keys": [{
+            "domain": HOST_NAME,
+            "spki_sha256": hex::encode(Sha256::digest(certificate.public_key().raw)),
+        }],
+        "signing_keys": [],
+        "e2ee_keys": [],
+        "phase6_key_attestation": [{
+            "domain": HOST_NAME,
+            "key_type": binding::KEY_PURPOSE,
+            "pkix_pubkey_b64url": URL_SAFE_NO_PAD.encode(&key.pkix),
+            "purpose": binding::PURPOSE,
+        }],
+    })
+}
+
+/// Build a self-consistent v2 binding around `key` for `nonce`, with the
+/// `report_data` the quote commits (or the derived one when `None`).
+fn v2_binding_with(
+    key: &PerBootKey,
+    nonce: &str,
+    leaf: &[u8],
+    not_after: &str,
+    report_data: Option<[u8; 64]>,
+) -> V2Binding {
+    v2_binding_of_keyset(
+        key,
+        nonce,
+        keyset_for(leaf, not_after, key),
+        not_after,
+        report_data,
+    )
+}
+
+/// [`v2_binding_with`] around an explicit `keyset`, as the gateway mints it:
+/// the hashed context ends in that keyset's digest.
+fn v2_binding_of_keyset(
+    key: &PerBootKey,
+    nonce: &str,
+    keyset: Value,
+    not_after: &str,
+    report_data: Option<[u8; 64]>,
+) -> V2Binding {
+    let digest = binding::keyset_digest(&keyset).unwrap();
+    let context = binding::keyset_context(&digest);
+    let pkix_b64url = URL_SAFE_NO_PAD.encode(&key.pkix);
+    let statement =
+        binding::report_data_statement_v2(&digest, nonce, &pkix_b64url, &context).unwrap();
+    let raw_nonce = binding::bytes_from_hex32(&binding::normalize_nonce(nonce).unwrap()).unwrap();
+    let report_data = match report_data {
+        Some(report_data) => report_data,
+        None => binding::report_data_v2(&key.pkix, &raw_nonce, &context).unwrap(),
+    };
+    V2Binding {
+        keyset,
+        digest,
+        statement,
+        report_data,
+        bound_key: key.point.clone(),
+        not_after: not_after.parse().unwrap(),
+    }
+}
+
+fn binding_of(v2: &V2Binding) -> Binding {
+    Binding {
+        report_data: v2.report_data,
+        bound_key: v2.bound_key.clone(),
+        not_after: v2.not_after,
+    }
+}
+
+/// The JSON body a v2 response serves for `v2`, with a `key_possession`
+/// proof signed by `key` over the quote-bound `report_data`.
+fn v2_body(v2: &V2Binding, nonce: &str, possession: Option<KeyPossession>) -> Vec<u8> {
+    let mut payload: Value = serde_json::from_slice(ATTESTATION).unwrap();
+    payload["nonce"] = Value::from(nonce.to_owned());
+    payload["spec_version"] = Value::from(binding::PURPOSE);
+    payload["keyset"] = v2.keyset.clone();
+    payload["bindings"] = serde_json::json!({
+        "version": binding::PURPOSE,
+        "report_data_statement": v2.statement,
+        "keyset_digest": v2.digest,
+    });
+    payload["tls_possession"] = rs256_tls_proof(nonce);
+    if let Some(possession) = possession {
+        payload["key_possession"] = serde_json::json!({
+            "input": possession.input,
+            "alg": possession.alg,
+            "signature_b64": possession.signature_b64,
+        });
+    } else {
+        payload["key_possession"] = Value::Null;
+    }
+    serde_json::to_vec(&payload).unwrap()
+}
+
+/// A v2 attestation payload with a `key_possession` proof under `key`.
+fn v2_payload(v2: &V2Binding, key: &PerBootKey, nonce: &str) -> AttestationPayload {
+    let body = v2_body(v2, nonce, Some(key.possession(&v2.report_data)));
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// Verify `payload` against `nonce` and the recorded quote's real chain, with
+/// the quote's `report_data` set to `v2`'s binding (the only substitution).
+fn verify_with_v2(
+    payload: &AttestationPayload,
+    nonce: &str,
+    v2: &V2Binding,
+) -> Result<Measurements> {
+    let mut claims = claims();
+    td_mut(&mut claims).report_data = v2.report_data;
+    verify_attestation(payload, nonce, &claims, FIXTURE_NOW, &binding_of(v2))
+}
+
+/// The `Attestation.measurements` field is the TEE-dispatched enum; the
+/// fixtures are the recorded Intel TDX evidence, so every attested result is
+/// the `Tdx` arm. Panic if that ever changes.
+fn tdx(m: &TeeMeasurements) -> &Measurements {
+    match m {
+        TeeMeasurements::Tdx(t) => t,
+        TeeMeasurements::Snp(_) => panic!("expected TDX measurements"),
+    }
+}
+
+fn failure(result: Result<Measurements>) -> String {
     format!("{:#}", result.unwrap_err())
 }
 
+/// The cross-language derivation KAT (shared with `kubetee_binding.py` and
+/// `kubetee-attestation-verifier`): the frozen `report_data` for a known
+/// `(pkix, nonce, context)` transcript.
 #[test]
-fn the_live_attestation_verifies_offline() {
-    let payload = payload();
-    let binding =
-        BindingGuard::run(ATTESTATION, &payload.nonce, SESSION_LEAF, fixture_time()).unwrap();
-    assert_eq!(
-        binding.not_after,
-        "2026-12-21T10:08:05Z".parse::<DateTime<Utc>>().unwrap()
-    );
-    let measurements = verify_attestation(
-        &payload,
-        &payload.nonce,
-        SESSION_LEAF,
-        &claims(),
-        FIXTURE_NOW,
-        &binding.report_data,
+fn the_v2_report_data_matches_the_cross_language_kat() {
+    let pkix = hex::decode(
+        "302a300506032b6570032100000102030405060708090a0b0c0d0e0f\
+         101112131415161718191a1b1c1d1e1f",
     )
     .unwrap();
+    let nonce = [0xaa_u8; 32];
+    let rd = binding::report_data_v2(&pkix, &nonce, "kubetee-test-context").unwrap();
+    assert_eq!(
+        hex::encode(rd),
+        "7c7f82da79e64d00bb228bf3bd7075ea31b938759d00162f1f1d83021f245e24\
+         eff25929ec5761309dbbc014119dc4c000000000000000000000000000000000"
+            .replace(char::is_whitespace, "")
+    );
+}
+
+/// The end-to-end shape: a v2 response binds the per-boot key and its
+/// `key_possession` verifies under that key.
+#[test]
+fn the_live_hardware_evidence_verifies_offline_under_a_v2_binding() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let payload = v2_payload(&v2, &key, &nonce);
+    let measurements = verify_with_v2(&payload, &nonce, &v2).unwrap();
     assert_eq!(measurements.rtmrs[3], [0; 48], "RTMR3 carries no events");
     assert_ne!(measurements.rtmrs[2], [0; 48]);
+    // The quote-bound report_data is the v2 derivation.
+    assert_eq!(
+        v2.report_data[..48],
+        binding::report_data_v2(
+            &key.pkix,
+            &binding::bytes_from_hex32(&nonce).unwrap(),
+            &binding::keyset_context(&v2.digest)
+        )
+        .unwrap()[..48]
+    );
+    assert!(v2.report_data[48..].iter().all(|b| *b == 0));
 }
 
 #[test]
-fn the_live_response_without_its_v1_fields_fails_closed() {
-    let mut body: Value = serde_json::from_slice(ATTESTATION).unwrap();
+fn the_binding_binds_the_per_boot_key() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let bound = BindingGuard::run(
+        &v2_body(&v2, &nonce, Some(key.possession(&v2.report_data))),
+        &nonce,
+        TEST_LEAF,
+        fixture_time(),
+    )
+    .unwrap();
+    assert_eq!(bound.report_data, v2.report_data);
+    assert_eq!(bound.bound_key, key.point);
+    assert_eq!(bound.not_after, v2.not_after);
+}
+
+#[test]
+fn the_recorded_pre_retirement_rs256_packet_verifies_against_its_session_leaf() {
+    let recorded = payload();
+    let proof = recorded.tls_possession.as_ref().unwrap();
+    verify_tls_possession(proof, &recorded.nonce, SESSION_LEAF).unwrap();
+}
+
+#[test]
+fn tls_serving_proofs_verify_for_rsa_and_p256_peer_leaves() {
+    let nonce = hex::encode(fixture_nonce());
+    let rsa: TlsPossession = serde_json::from_value(rs256_tls_proof(&nonce)).unwrap();
+    verify_tls_possession(&rsa, &nonce, TEST_LEAF).unwrap();
+
+    let rng = SystemRandom::new();
+    for encoding in [
+        &ECDSA_P256_SHA256_ASN1_SIGNING,
+        &ECDSA_P256_SHA256_FIXED_SIGNING,
+    ] {
+        let key = EcdsaKeyPair::from_pkcs8(encoding, EC_SESSION_KEY, &rng).unwrap();
+        let signature = key.sign(&rng, nonce.as_bytes()).unwrap();
+        let es256 = TlsPossession {
+            tls_signature: STANDARD.encode(signature.as_ref()),
+            tls_signature_alg: "ES256".to_owned(),
+            tls_signature_input: "sha256(nonce)".to_owned(),
+            tls_cert_sha256: hex::encode(Sha256::digest(EC_SESSION_LEAF)),
+        };
+        verify_tls_possession(&es256, &nonce, EC_SESSION_LEAF).unwrap();
+    }
+
+    let short_der = TlsPossession {
+        tls_signature: STANDARD.encode(include_bytes!(
+            "../../tests/fixtures/kubetee/ec_short_der_signature.der"
+        )),
+        tls_signature_alg: "ES256".to_owned(),
+        tls_signature_input: "sha256(nonce)".to_owned(),
+        tls_cert_sha256: hex::encode(Sha256::digest(include_bytes!(
+            "../../tests/fixtures/kubetee/ec_short_der_leaf.der"
+        ))),
+    };
+    verify_tls_possession(
+        &short_der,
+        &nonce,
+        include_bytes!("../../tests/fixtures/kubetee/ec_short_der_leaf.der"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn tls_serving_proofs_reject_wrong_nonces_foreign_keys_and_tampering() {
+    let nonce = hex::encode(fixture_nonce());
+    let rsa: TlsPossession = serde_json::from_value(rs256_tls_proof(&nonce)).unwrap();
+    for proof_nonce in [&hex::encode([5_u8; 32]), &nonce.to_uppercase()] {
+        let error = verify_tls_possession(&rsa, proof_nonce, TEST_LEAF).unwrap_err();
+        assert!(error.to_string().contains("does not verify"));
+    }
+
+    let mut tampered = rsa.clone();
+    let mut signature = STANDARD.decode(&tampered.tls_signature).unwrap();
+    signature[10] ^= 1;
+    tampered.tls_signature = STANDARD.encode(signature);
+    assert!(verify_tls_possession(&tampered, &nonce, TEST_LEAF)
+        .unwrap_err()
+        .to_string()
+        .contains("does not verify"));
+
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let foreign =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let signature = foreign.sign(&rng, nonce.as_bytes()).unwrap();
+    let foreign = TlsPossession {
+        tls_signature: STANDARD.encode(signature.as_ref()),
+        tls_signature_alg: "ES256".to_owned(),
+        tls_signature_input: "sha256(nonce)".to_owned(),
+        tls_cert_sha256: hex::encode(Sha256::digest(EC_SESSION_LEAF)),
+    };
+    assert!(verify_tls_possession(&foreign, &nonce, EC_SESSION_LEAF)
+        .unwrap_err()
+        .to_string()
+        .contains("does not verify"));
+}
+
+#[test]
+fn tls_serving_proofs_reject_malformed_fields_and_foreign_leaves() {
+    let nonce = hex::encode(fixture_nonce());
+    let baseline: TlsPossession = serde_json::from_value(rs256_tls_proof(&nonce)).unwrap();
+    assert!(verify_tls_possession(&baseline, &nonce, TEST_LEAF).is_ok());
+    let reject = |mutate: &dyn Fn(&mut TlsPossession), expected: &str| {
+        let mut proof = baseline.clone();
+        mutate(&mut proof);
+        let error = verify_tls_possession(&proof, &nonce, TEST_LEAF).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    };
+    reject(
+        &|proof| proof.tls_signature = "not-base64!".to_owned(),
+        "decode",
+    );
+    reject(&|proof| proof.tls_signature = "tnv".to_owned(), "decode");
+    reject(&|proof| proof.tls_signature.clear(), "does not verify");
+    reject(
+        &|proof| {
+            let signature = STANDARD.decode(&proof.tls_signature).unwrap();
+            proof.tls_signature = STANDARD.encode(&signature[..16]);
+        },
+        "does not verify",
+    );
+    reject(
+        &|proof| proof.tls_signature_input = "nonce".to_owned(),
+        "input is",
+    );
+    reject(
+        &|proof| proof.tls_signature_alg = "PS256".to_owned(),
+        "expected",
+    );
+    reject(
+        &|proof| proof.tls_signature_alg = "ES256".to_owned(),
+        "not P-256",
+    );
+    reject(
+        &|proof| proof.tls_cert_sha256 = "not hex".to_owned(),
+        "decode",
+    );
+    reject(
+        &|proof| proof.tls_cert_sha256 = "00".repeat(32),
+        "names a certificate",
+    );
+
+    let mut foreign_leaf = baseline.clone();
+    foreign_leaf.tls_cert_sha256 = hex::encode(Sha256::digest(SESSION_LEAF));
+    assert!(verify_tls_possession(&foreign_leaf, &nonce, SESSION_LEAF)
+        .unwrap_err()
+        .to_string()
+        .contains("does not verify"));
+
+    let rng = SystemRandom::new();
+    let key =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, EC_SESSION_KEY, &rng).unwrap();
+    let signature = key.sign(&rng, nonce.as_bytes()).unwrap();
+    let mismatched = TlsPossession {
+        tls_signature: STANDARD.encode(signature.as_ref()),
+        tls_signature_alg: "RS256".to_owned(),
+        tls_signature_input: "sha256(nonce)".to_owned(),
+        tls_cert_sha256: hex::encode(Sha256::digest(EC_SESSION_LEAF)),
+    };
+    assert!(verify_tls_possession(&mismatched, &nonce, EC_SESSION_LEAF)
+        .unwrap_err()
+        .to_string()
+        .contains("not RSA"));
+}
+
+#[test]
+fn a_response_without_its_v2_fields_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let mut body: Value = serde_json::from_slice(&v2_body(&v2, &nonce, None)).unwrap();
     let fields = body.as_object_mut().unwrap();
     fields.remove("keyset");
     fields.remove("bindings");
-    let body = serde_json::to_vec(&body).unwrap();
-    let error =
-        BindingGuard::run(&body, &payload().nonce, SESSION_LEAF, fixture_time()).unwrap_err();
-    assert!(format!("{error:#}").contains("no kubetee.attestation.v1 binding"));
+    let error = BindingGuard::run(
+        &serde_json::to_vec(&body).unwrap(),
+        &nonce,
+        TEST_LEAF,
+        fixture_time(),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("no kubetee.attestation.v2 binding"));
+}
+
+#[test]
+fn a_half_v2_response_fails_closed() {
+    let body = br#"{"nonce":"cf954b673d4aa6e859a1ac77f9442cd217de4f3e39c95aebcc8bf6652abafe6a","keyset":{}}"#;
+    let error = BindingGuard::run(body, &payload().nonce, TEST_LEAF, fixture_time()).unwrap_err();
+    assert!(format!("{error:#}").contains("half a v2 binding"));
+}
+
+#[test]
+fn a_non_v2_version_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let mut body: Value = serde_json::from_slice(&v2_body(&v2, &nonce, None)).unwrap();
+    body["bindings"]["version"] = Value::from("kubetee.attestation.v1");
+    let error = BindingGuard::run(
+        &serde_json::to_vec(&body).unwrap(),
+        &nonce,
+        TEST_LEAF,
+        fixture_time(),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("version"));
+}
+
+/// Anti-downgrade: a statement re-serialized outside canonical JCS is not the
+/// derivation's fixed point and is rejected.
+#[test]
+fn a_non_canonical_v2_statement_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    // Shuffle key order + add whitespace: valid JSON, not canonical JCS.
+    let reordered = format!(
+        r#"{{"purpose":"{}","pkix_pubkey_b64url":"{pkix}","nonce":"{nonce}","keyset_digest":"{digest}","context":"{ctx}"}}"#,
+        binding::PURPOSE,
+        pkix = URL_SAFE_NO_PAD.encode(&key.pkix),
+        digest = v2.digest,
+        ctx = binding::keyset_context(&v2.digest),
+    );
+    let mut body: Value = serde_json::from_slice(&v2_body(&v2, &nonce, None)).unwrap();
+    body["bindings"]["report_data_statement"] = Value::from(reordered);
+    let error = BindingGuard::run(
+        &serde_json::to_vec(&body).unwrap(),
+        &nonce,
+        TEST_LEAF,
+        fixture_time(),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("canonical JCS"));
+}
+
+/// The cross-language vector for the keyset-bound context (shared with
+/// `kubetee_binding.py`): the digest of the vector keyset, the context it
+/// yields, and the `report_data` that context hashes to.
+#[test]
+fn the_keyset_bound_context_matches_the_cross_language_kat() {
+    let keyset = serde_json::json!({
+        "not_after": "2030-01-01T00:00:00Z",
+        "subject": "kubetee.attestation.v2/test-vector",
+        "tls_public_keys": [{"domain": "llm.kubetee.ai", "spki_sha256": "0".repeat(64)}],
+    });
+    let digest = binding::keyset_digest(&keyset).unwrap();
+    assert_eq!(
+        digest,
+        "sha256:7a0aaf897b9ab66db76d186bfcb7f13aaa64f6e7cc3ec6737b07fbaf79be659c"
+    );
+    assert_eq!(
+        binding::keyset_context(&digest),
+        "llm.kubetee.ai/tls-possession/\
+         sha256:7a0aaf897b9ab66db76d186bfcb7f13aaa64f6e7cc3ec6737b07fbaf79be659c"
+    );
+    let pkix = hex::decode(
+        "302a300506032b6570032100000102030405060708090a0b0c0d0e0f\
+         101112131415161718191a1b1c1d1e1f",
+    )
+    .unwrap();
+    let context = format!("kubetee-test-context/{digest}");
+    let rd = binding::report_data_v2(&pkix, &[0xaa_u8; 32], &context).unwrap();
+    assert_eq!(
+        hex::encode(rd),
+        "1a32beb4a7694118c0faac67059730d602416c4e890c0d6a6ceb8e47b0652397\
+         7475adef3dd9548d33f6a5325606a0e300000000000000000000000000000000"
+    );
+}
+
+/// The pre-fix wire form: a fixed context that names no keyset. It is
+/// self-consistent, and nothing the hardware signs covers the TLS key.
+#[test]
+fn a_context_that_does_not_commit_the_keyset_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let mut v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let pkix = URL_SAFE_NO_PAD.encode(&key.pkix);
+    for context in [
+        "llm.kubetee.ai/tls-possession".to_owned(),
+        format!("llm.kubetee.ai/tls-possession/sha256:{}", "0".repeat(64)),
+        format!("other.example/tls-possession/{}", v2.digest),
+    ] {
+        v2.statement =
+            binding::report_data_statement_v2(&v2.digest, &nonce, &pkix, &context).unwrap();
+        let error = BindingGuard::run(
+            &v2_body(&v2, &nonce, None),
+            &nonce,
+            TEST_LEAF,
+            fixture_time(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "v2 statement context does not commit the served keyset",
+            "{context}"
+        );
+    }
+}
+
+/// The relay this binding exists to stop: an endpoint outside the guest
+/// terminates TLS on its own key, forwards the nonce to a genuine guest, and
+/// returns that guest's evidence beside a keyset naming the relay's key.
+#[test]
+fn a_keyset_swapped_for_a_relays_serving_key_does_not_match_the_quote() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let guest = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let relay = v2_binding_with(&key, &nonce, SESSION_LEAF, "2026-12-01T00:00:00Z", None);
+    assert_ne!(guest.digest, relay.digest);
+
+    // The relay's keyset under the guest's signed statement: the statement
+    // names the guest's keyset, so the served keyset is not the one it binds.
+    let mut mixed = v2_binding_with(&key, &nonce, SESSION_LEAF, "2026-12-01T00:00:00Z", None);
+    mixed.statement.clone_from(&guest.statement);
+    let error = BindingGuard::run(
+        &v2_body(&mixed, &nonce, None),
+        &nonce,
+        SESSION_LEAF,
+        fixture_time(),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("names a different keyset digest"));
+
+    // A statement rewritten for the relay's keyset is self-consistent, and
+    // derives a report_data the guest's hardware never signed.
+    let bound = BindingGuard::run(
+        &v2_body(&relay, &nonce, None),
+        &nonce,
+        SESSION_LEAF,
+        fixture_time(),
+    )
+    .unwrap();
+    assert_ne!(bound.report_data, guest.report_data);
+    let payload = v2_payload(&relay, &key, &nonce);
+    let mut claims = claims();
+    td_mut(&mut claims).report_data = guest.report_data;
+    let result = verify_attestation(&payload, &nonce, &claims, FIXTURE_NOW, &bound);
+    assert!(format!("{:#}", result.unwrap_err())
+        .contains("report_data is not the kubetee.attestation.v2 binding"));
+}
+
+/// The keyset's own entry for the per-boot key must be the key the statement
+/// binds, typed as the per-boot evidence key for this host.
+#[test]
+fn a_keyset_whose_bound_key_entry_is_absent_or_differs_fails_closed() {
+    let key = PerBootKey::es256();
+    let other = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let entry = |field: &str, value: Value| {
+        let mut keyset = keyset_for(TEST_LEAF, TEST_KEYSET_NOT_AFTER, &key);
+        keyset["phase6_key_attestation"][0][field] = value;
+        keyset
+    };
+    let mut absent = keyset_for(TEST_LEAF, TEST_KEYSET_NOT_AFTER, &key);
+    absent
+        .as_object_mut()
+        .unwrap()
+        .remove("phase6_key_attestation");
+    let mut twice = keyset_for(TEST_LEAF, TEST_KEYSET_NOT_AFTER, &key);
+    let duplicate = twice["phase6_key_attestation"][0].clone();
+    twice["phase6_key_attestation"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    let cases = [
+        (absent, "keyset has no single phase6_key_attestation entry"),
+        (twice, "keyset has no single phase6_key_attestation entry"),
+        (
+            entry(
+                "pkix_pubkey_b64url",
+                Value::from(URL_SAFE_NO_PAD.encode(&other.pkix)),
+            ),
+            "keyset entry names a different key than the statement",
+        ),
+        (
+            entry("key_type", Value::from("tls-serving")),
+            "keyset entry has key_type",
+        ),
+        (
+            entry("purpose", Value::from("kubetee.attestation.v1")),
+            "keyset entry has purpose",
+        ),
+        (
+            entry("domain", Value::from("other.example")),
+            "keyset entry has domain",
+        ),
+    ];
+    for (keyset, expected) in cases {
+        let v2 = v2_binding_of_keyset(&key, &nonce, keyset, TEST_KEYSET_NOT_AFTER, None);
+        let error = BindingGuard::run(
+            &v2_body(&v2, &nonce, None),
+            &nonce,
+            TEST_LEAF,
+            fixture_time(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(expected),
+            "{expected}: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn a_statement_bound_to_a_different_key_reproduces_a_different_report_data() {
+    let key = PerBootKey::es256();
+    let other = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let other_v2 = v2_binding_with(&other, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    assert_ne!(v2.report_data, other_v2.report_data);
+    // A possession proof under the other key must not verify against `v2`.
+    let payload = v2_payload(&v2, &key, &nonce);
+    let mut tampered = payload.clone();
+    tampered.key_possession = Some(other.possession(&v2.report_data));
+    assert!(failure(verify_with_v2(&tampered, &nonce, &v2)).contains("does not verify"));
+}
+
+#[test]
+fn a_key_possession_over_a_different_report_data_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let payload = v2_payload(&v2, &key, &nonce);
+    // Sign the wrong bytes (another key's report_data) under the right key.
+    let other = PerBootKey::es256();
+    let wrong = binding::report_data_v2(
+        &other.pkix,
+        &binding::bytes_from_hex32(&nonce).unwrap(),
+        &binding::keyset_context(&v2.digest),
+    )
+    .unwrap();
+    let mut tampered = payload.clone();
+    tampered.key_possession = Some(key.possession(&wrong));
+    assert!(failure(verify_with_v2(&tampered, &nonce, &v2)).contains("does not verify"));
+}
+
+#[test]
+fn a_missing_key_possession_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let mut payload = v2_payload(&v2, &key, &nonce);
+    payload.key_possession = None;
+    assert!(failure(verify_with_v2(&payload, &nonce, &v2)).contains("no key_possession"));
+}
+
+#[test]
+fn a_key_possession_naming_the_wrong_input_or_algorithm_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let payload = v2_payload(&v2, &key, &nonce);
+
+    let mut wrong_input = payload.clone();
+    let mut p = key.possession(&v2.report_data);
+    p.input = "nonce".to_owned();
+    wrong_input.key_possession = Some(p);
+    assert!(failure(verify_with_v2(&wrong_input, &nonce, &v2)).contains("input is"));
+
+    let mut wrong_alg = payload.clone();
+    let mut p = key.possession(&v2.report_data);
+    p.alg = "RS256".to_owned();
+    wrong_alg.key_possession = Some(p);
+    assert!(failure(verify_with_v2(&wrong_alg, &nonce, &v2)).contains("signature is"));
 }
 
 #[test]
 fn a_quote_carrying_the_sha512_nonce_construction_fails_the_binding() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let payload = v2_payload(&v2, &key, &nonce);
     let mut claims = claims();
-    let nonce = payload().nonce;
-    td_mut(&mut claims).report_data = sha2::Sha512::digest(nonce.as_bytes()).into();
-    assert!(failure(standalone(&payload(), &nonce, &claims)).contains("report_data"));
-}
-
-#[test]
-fn a_different_echoed_nonce_fails_closed() {
-    let mut payload = payload();
-    let nonce = payload.nonce.clone();
-    payload.nonce = hex::encode([7_u8; 32]);
-    assert!(failure(standalone(&payload, &nonce, &claims())).contains("echoed a different nonce"));
-}
-
-#[test]
-fn an_uppercased_echo_is_not_the_nonce_sent() {
-    let mut payload = payload();
-    let nonce = payload.nonce.clone();
-    payload.nonce = nonce.to_uppercase();
-    assert!(failure(standalone(&payload, &nonce, &claims())).contains("echoed a different nonce"));
-}
-
-#[test]
-fn a_replayed_response_under_a_new_nonce_fails_the_statement() {
-    let fresh = hex::encode([9_u8; 32]);
-    let error = BindingGuard::run(ATTESTATION, &fresh, SESSION_LEAF, fixture_time()).unwrap_err();
-    assert!(format!("{error:#}").contains("different nonce"));
-}
-
-#[test]
-fn a_replayed_quote_under_a_restated_nonce_fails_the_binding() {
-    let original: Value = serde_json::from_slice(ATTESTATION).unwrap();
-    let digest = original["bindings"]["keyset_digest"].as_str().unwrap();
-    let mut payload = payload();
-    let fresh = hex::encode([9_u8; 32]);
-    payload.nonce.clone_from(&fresh);
-    let restated = format!(
-        "{{\"keyset_digest\":\"{digest}\",\"nonce\":\"{fresh}\",\"purpose\":\"{}\"}}",
-        binding::PURPOSE
-    );
-    let report_data = binding::report_data_of_statement(&restated, digest, &fresh).unwrap();
-    let result = verify_attestation(
-        &payload,
-        &fresh,
-        SESSION_LEAF,
-        &claims(),
-        FIXTURE_NOW,
-        &report_data,
-    );
+    let mut legacy = [0_u8; 64];
+    legacy[..32].copy_from_slice(&Sha256::digest(nonce.as_bytes()));
+    td_mut(&mut claims).report_data = legacy;
+    let result = verify_attestation(&payload, &nonce, &claims, FIXTURE_NOW, &binding_of(&v2));
     assert!(format!("{:#}", result.unwrap_err()).contains("report_data"));
 }
 
 #[test]
+fn a_different_echoed_nonce_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let mut payload = v2_payload(&v2, &key, &nonce);
+    payload.nonce = hex::encode([7_u8; 32]);
+    assert!(failure(verify_with_v2(&payload, &nonce, &v2)).contains("echoed a different nonce"));
+}
+
+#[test]
+fn an_uppercased_echo_is_not_the_nonce_sent() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let mut payload = v2_payload(&v2, &key, &nonce);
+    payload.nonce = nonce.to_uppercase();
+    assert!(failure(verify_with_v2(&payload, &nonce, &v2)).contains("echoed a different nonce"));
+}
+
+#[test]
+fn a_replayed_response_under_a_new_nonce_fails_the_statement() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let body = v2_body(&v2, &nonce, None);
+    let fresh = hex::encode([9_u8; 32]);
+    let error = BindingGuard::run(&body, &fresh, TEST_LEAF, fixture_time()).unwrap_err();
+    assert!(format!("{error:#}").contains("names a different nonce"));
+}
+
+#[test]
+fn a_served_keyset_for_another_serving_key_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let mut v2 = v2_binding_with(&key, &nonce, SESSION_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    // Name a keyset built for a different leaf's key.
+    v2.keyset = keyset_for(TEST_LEAF, TEST_KEYSET_NOT_AFTER, &key);
+    v2.digest = binding::keyset_digest(&v2.keyset).unwrap();
+    let error = BindingGuard::run(
+        &v2_body(&v2, &nonce, None),
+        &nonce,
+        SESSION_LEAF,
+        fixture_time(),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("serving key"));
+}
+
+#[test]
+fn an_expired_keyset_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, "2000-01-01T00:00:00Z", None);
+    let error = BindingGuard::run(
+        &v2_body(&v2, &nonce, None),
+        &nonce,
+        TEST_LEAF,
+        fixture_time(),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("expired"));
+}
+
+#[test]
+fn a_binding_expires_at_its_deadline_including_after_verification_work() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let deadline = "2026-12-01T00:00:00.123456789Z"
+        .parse::<DateTime<Utc>>()
+        .unwrap();
+    let v2 = v2_binding_with(
+        &key,
+        &nonce,
+        TEST_LEAF,
+        "2026-12-01T00:00:00.123456789Z",
+        None,
+    );
+    let before = deadline - chrono::Duration::nanoseconds(1);
+    let binding =
+        BindingGuard::run(&v2_body(&v2, &nonce, None), &nonce, TEST_LEAF, before).unwrap();
+    assert_eq!(binding.not_after, deadline);
+    binding.ensure_current(before).unwrap();
+    for now in [deadline, deadline + chrono::Duration::nanoseconds(1)] {
+        assert!(binding
+            .ensure_current(now)
+            .unwrap_err()
+            .to_string()
+            .contains("expired"));
+        assert!(
+            BindingGuard::run(&v2_body(&v2, &nonce, None), &nonce, TEST_LEAF, now)
+                .unwrap_err()
+                .to_string()
+                .contains("expired")
+        );
+    }
+}
+
+#[test]
 fn an_sgx_report_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let payload = v2_payload(&v2, &key, &nonce);
     let mut claims = claims();
     claims.report = Report::SgxEnclave(EnclaveReport {
         cpu_svn: [0; 16],
@@ -199,90 +943,72 @@ fn an_sgx_report_fails_closed() {
         reserved4: [0; 60],
         report_data: [0; 64],
     });
-    let payload = payload();
-    assert!(failure(standalone(&payload, &payload.nonce, &claims)).contains("SGX"));
+    let result = verify_attestation(&payload, &nonce, &claims, FIXTURE_NOW, &binding_of(&v2));
+    assert!(format!("{:#}", result.unwrap_err()).contains("SGX"));
 }
 
 #[test]
 fn a_tcb_below_up_to_date_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let payload = v2_payload(&v2, &key, &nonce);
     let mut claims = claims();
     claims.platform.tcb_level.tcb_status = TcbStatus::SWHardeningNeeded;
-    let payload = payload();
-    assert!(failure(standalone(&payload, &payload.nonce, &claims)).contains("TCB"));
+    td_mut(&mut claims).report_data = v2.report_data;
+    let result = verify_attestation(&payload, &nonce, &claims, FIXTURE_NOW, &binding_of(&v2));
+    assert!(format!("{:#}", result.unwrap_err()).contains("TCB"));
 }
 
 #[test]
 fn a_debug_td_fails_closed() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let payload = v2_payload(&v2, &key, &nonce);
     let mut claims = claims();
     td_mut(&mut claims).td_attributes[0] |= 1;
-    let payload = payload();
-    assert!(failure(standalone(&payload, &payload.nonce, &claims)).contains("debug"));
+    td_mut(&mut claims).report_data = v2.report_data;
+    let result = verify_attestation(&payload, &nonce, &claims, FIXTURE_NOW, &binding_of(&v2));
+    assert!(format!("{:#}", result.unwrap_err()).contains("debug"));
 }
 
 #[test]
 fn a_missing_event_log_fails_closed() {
-    let mut payload = payload();
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let mut payload = v2_payload(&v2, &key, &nonce);
     payload.cc_eventlog = None;
-    assert!(failure(standalone(&payload, &payload.nonce, &claims())).contains("cc_eventlog"));
+    assert!(failure(verify_with_v2(&payload, &nonce, &v2)).contains("cc_eventlog"));
 }
 
 #[test]
 fn a_tampered_event_log_does_not_replay() {
-    let mut payload = payload();
-    let engine = base64::engine::general_purpose::STANDARD;
-    let mut log = base64::Engine::decode(&engine, payload.cc_eventlog.as_deref().unwrap()).unwrap();
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let mut payload = v2_payload(&v2, &key, &nonce);
+    let mut log = STANDARD
+        .decode(payload.cc_eventlog.as_deref().unwrap())
+        .unwrap();
     let first_record = 32 + u32::from_le_bytes(log[28..32].try_into().unwrap()) as usize;
     log[first_record + 12 + 2] ^= 1;
-    payload.cc_eventlog = Some(base64::Engine::encode(&engine, log));
-    assert!(failure(standalone(&payload, &payload.nonce, &claims())).contains("RTMR0"));
+    payload.cc_eventlog = Some(STANDARD.encode(log));
+    assert!(failure(verify_with_v2(&payload, &nonce, &v2)).contains("RTMR0"));
 }
 
 #[test]
 fn an_rtmr3_extended_without_events_does_not_replay() {
+    let key = PerBootKey::es256();
+    let nonce = hex::encode(fixture_nonce());
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    let payload = v2_payload(&v2, &key, &nonce);
     let mut claims = claims();
     td_mut(&mut claims).rt_mr3[0] ^= 1;
-    let payload = payload();
-    assert!(failure(standalone(&payload, &payload.nonce, &claims)).contains("RTMR3"));
-}
-
-#[test]
-fn a_proof_for_another_certificate_fails_closed() {
-    let payload = payload();
-    let result = verify_attestation(
-        &payload,
-        &payload.nonce,
-        TEST_LEAF,
-        &claims(),
-        FIXTURE_NOW,
-        &bound(),
-    );
-    assert!(format!("{:#}", result.unwrap_err()).contains("other than this connection's"));
-}
-
-#[test]
-fn a_bad_tls_signature_fails_closed() {
-    let mut payload = payload();
-    let possession = payload.tls_possession.as_mut().unwrap();
-    let engine = base64::engine::general_purpose::STANDARD;
-    let mut signature = base64::Engine::decode(&engine, &possession.tls_signature).unwrap();
-    signature[10] ^= 1;
-    possession.tls_signature = base64::Engine::encode(&engine, signature);
-    assert!(failure(standalone(&payload, &payload.nonce, &claims())).contains("does not verify"));
-}
-
-#[test]
-fn an_unnamed_signature_algorithm_fails_closed() {
-    let mut payload = payload();
-    payload.tls_possession.as_mut().unwrap().tls_signature_alg = "PS256".to_owned();
-    assert!(failure(standalone(&payload, &payload.nonce, &claims()))
-        .contains("expected ES256 or RS256"));
-}
-
-#[test]
-fn an_es256_proof_over_the_rsa_session_key_fails_closed() {
-    let mut payload = payload();
-    payload.tls_possession.as_mut().unwrap().tls_signature_alg = "ES256".to_owned();
-    assert!(failure(standalone(&payload, &payload.nonce, &claims())).contains("not P-256"));
+    td_mut(&mut claims).report_data = v2.report_data;
+    let result = verify_attestation(&payload, &nonce, &claims, FIXTURE_NOW, &binding_of(&v2));
+    assert!(format!("{:#}", result.unwrap_err()).contains("RTMR3"));
 }
 
 #[test]
@@ -352,10 +1078,18 @@ enum Chat {
 #[derive(Clone, Copy)]
 enum Evidence {
     Genuine,
+    Snp,
+    SnpMissingInitData,
     Unavailable,
-    /// The proof the recorded session carried, naming that session's certificate.
-    OtherCertificate,
-    /// The recorded quote, echoed under a nonce other than the one sent.
+    /// A `key_possession` proof under a per-boot key the quote does not bind.
+    OtherKey,
+    /// A TLS-serving-key proof over a valid nonce other than the one sent.
+    WrongTlsNonce,
+    MissingTlsProof,
+    NullTlsProof,
+    OpaqueTlsProof,
+    IncompleteTlsProof(&'static str),
+    /// The recorded response echoed under a nonce other than the one sent.
     Replayed,
     /// The recorded response without its `keyset` and `bindings`.
     Unbound,
@@ -375,41 +1109,27 @@ struct Upstream {
     attestation_requests: Mutex<Vec<(String, HeaderMap, usize)>>,
 }
 
-/// The v1 binding the local upstream serves for the test leaf and the
-/// fixture nonce.
+/// The per-boot key + v2 binding the local upstream serves for the test leaf
+/// and the fixture nonce: one pair for the whole test, since the quote's
+/// `report_data` and the possession signature must agree on it.
 struct TestBinding {
-    keyset: Value,
-    digest: String,
-    statement: String,
-    report_data: [u8; 64],
+    key: PerBootKey,
+    v2: V2Binding,
+    nonce: String,
 }
 
-fn test_binding() -> TestBinding {
-    let (_, leaf) = x509_parser::parse_x509_certificate(TEST_LEAF).unwrap();
-    let keyset = serde_json::json!({
-        "subject": format!("{}/{HOST_NAME}", binding::PURPOSE),
-        "not_after": TEST_KEYSET_NOT_AFTER,
-        "tls_public_keys": [{
-            "domain": HOST_NAME,
-            "spki_sha256": hex::encode(Sha256::digest(leaf.public_key().raw)),
-        }],
-        "signing_keys": [],
-        "e2ee_keys": [],
-    });
-    let digest = binding::recompute_keyset_digest(&keyset).unwrap();
-    let statement = format!(
-        "{{\"keyset_digest\":\"{digest}\",\"nonce\":\"{}\",\"purpose\":\"{}\"}}",
-        payload().nonce,
-        binding::PURPOSE
-    );
-    let report_data =
-        binding::report_data_of_statement(&statement, &digest, &payload().nonce).unwrap();
-    TestBinding {
-        keyset,
-        digest,
-        statement,
-        report_data,
-    }
+/// The recorded quote's `report_data` is replaced — the one substitution — by
+/// the value the served v2 statement derives, exactly as the hardware quote
+/// binds whatever `report_data` the guest minted its binding into.
+static TEST_BINDING: LazyLock<TestBinding> = LazyLock::new(|| {
+    let key = PerBootKey::generate(&ECDSA_P256_SHA256_FIXED_SIGNING);
+    let nonce = payload().nonce.clone();
+    let v2 = v2_binding_with(&key, &nonce, TEST_LEAF, TEST_KEYSET_NOT_AFTER, None);
+    TestBinding { key, v2, nonce }
+});
+
+fn test_binding() -> &'static TestBinding {
+    &TEST_BINDING
 }
 
 struct FixtureChain;
@@ -418,55 +1138,69 @@ struct FixtureChain;
 impl QuoteChain for FixtureChain {
     async fn verify(&self, quote: &[u8]) -> Result<(QuoteClaims, u64)> {
         let mut claims = tee_evidence::verify_signature_chain(quote, collateral(), FIXTURE_NOW)?;
-        td_mut(&mut claims).report_data = test_binding().report_data;
+        td_mut(&mut claims).report_data = test_binding().v2.report_data;
         Ok((claims, FIXTURE_NOW))
     }
 }
 
-fn sign(nonce: &str) -> String {
-    let key = RsaKeyPair::from_pkcs8(TEST_KEY).unwrap();
-    let mut signature = vec![0; key.public().modulus_len()];
-    key.sign(
-        &RSA_PKCS1_SHA256,
-        &SystemRandom::new(),
-        nonce.as_bytes(),
-        &mut signature,
-    )
-    .unwrap();
-    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, signature)
-}
-
 fn attestation_body(evidence: Evidence) -> Vec<u8> {
-    let mut payload: Value = serde_json::from_slice(ATTESTATION).unwrap();
-    let nonce = payload["nonce"].as_str().unwrap().to_owned();
-    if !matches!(evidence, Evidence::OtherCertificate) {
-        payload["tls_possession"] = serde_json::json!({
-            "tls_signature": sign(&nonce),
-            "tls_signature_alg": "RS256",
-            "tls_signature_input": "sha256(nonce)",
-            "tls_cert_sha256": hex::encode(Sha256::digest(TEST_LEAF)),
-        });
+    if matches!(evidence, Evidence::Snp | Evidence::SnpMissingInitData) {
+        let mut packet: Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/kubetee/snp/v2-snp-live.json"
+        ))
+        .unwrap();
+        let nonce = packet["nonce"].as_str().unwrap();
+        // The public capture predates the four-field proof. Only the local
+        // transport proof is added, under the local test leaf/key. Its nonce,
+        // report bytes, keyset, InitData and quote-bound key proof remain as
+        // captured; no hardware report_data or signature is changed.
+        packet["tls_possession"] = rs256_tls_proof(nonce);
+        if matches!(evidence, Evidence::SnpMissingInitData) {
+            packet["evidence"]
+                .as_object_mut()
+                .unwrap()
+                .remove("vm_config");
+        }
+        return serde_json::to_vec(&packet).unwrap();
     }
     let served = test_binding();
-    payload["keyset"] = served.keyset;
-    payload["bindings"] = serde_json::json!({
-        "version": binding::PURPOSE,
-        "report_data_statement": served.statement,
-        "keyset_digest": served.digest,
-    });
-    match evidence {
-        Evidence::Replayed => payload["nonce"] = Value::from(hex::encode([5_u8; 32])),
-        Evidence::Unbound => {
-            let fields = payload.as_object_mut().unwrap();
-            fields.remove("keyset");
-            fields.remove("bindings");
-        }
-        Evidence::Genuine
-        | Evidence::Unavailable
-        | Evidence::OtherCertificate
-        | Evidence::Stalled => {}
+    let nonce = match evidence {
+        Evidence::Replayed => hex::encode([5_u8; 32]),
+        _ => served.nonce.clone(),
+    };
+    // The possession proof is over the served binding's report_data (the same
+    // one FixtureChain puts in the quote), so `Genuine` verifies end to end.
+    let possession = match evidence {
+        Evidence::OtherKey => Some(PerBootKey::es256().possession(&served.v2.report_data)),
+        _ => Some(served.key.possession(&served.v2.report_data)),
+    };
+    let mut body: Value =
+        serde_json::from_slice(&v2_body(&served.v2, &served.nonce, possession)).unwrap();
+    body["nonce"] = Value::from(nonce);
+    if matches!(evidence, Evidence::WrongTlsNonce) {
+        // Everything except this proof remains bound to the request nonce.
+        body["tls_possession"] = rs256_tls_proof(&hex::encode([5_u8; 32]));
     }
-    serde_json::to_vec(&payload).unwrap()
+    match evidence {
+        Evidence::MissingTlsProof => {
+            body.as_object_mut().unwrap().remove("tls_possession");
+        }
+        Evidence::NullTlsProof => body["tls_possession"] = Value::Null,
+        Evidence::OpaqueTlsProof => body["tls_possession"] = Value::from("tnv"),
+        Evidence::IncompleteTlsProof(field) => {
+            body["tls_possession"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        }
+        _ => {}
+    }
+    if matches!(evidence, Evidence::Unbound) {
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("keyset");
+        fields.remove("bindings");
+    }
+    serde_json::to_vec(&body).unwrap()
 }
 
 type Reply = Response<Either<Full<Bytes>, Frames>>;
@@ -684,6 +1418,86 @@ async fn serve(evidence: Evidence, chat: Chat, limits: Limits) -> (KubeteeVerifi
     (verifier, upstream)
 }
 
+#[derive(Clone, Copy)]
+enum SnpReference {
+    Healthy,
+    Nonmember,
+    Revoked,
+    Missing,
+}
+
+struct OfflineCrl;
+
+#[async_trait]
+impl snp_collateral::IntermediateCrlFetch for OfflineCrl {
+    async fn fetch(
+        &self,
+        _generation: snp_platform::Generation,
+    ) -> Result<snp_collateral::RetrievedCrl> {
+        anyhow::bail!("no genuine AMD CRL was available for this test")
+    }
+}
+
+fn snp_nonce() -> [u8; 32] {
+    let packet: Value = serde_json::from_slice(include_bytes!(
+        "../../tests/fixtures/kubetee/snp/v2-snp-live.json"
+    ))
+    .unwrap();
+    hex::decode(packet["nonce"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+async fn serve_snp(policy: SnpReference, evidence: Evidence) -> (KubeteeVerifier, Arc<Upstream>) {
+    let (mut verifier, upstream) = serve(evidence, Chat::Served, limits()).await;
+    verifier.nonce = snp_nonce;
+    verifier.tls_binding_leaf =
+        Some(include_bytes!("../../tests/fixtures/kubetee/snp/session-leaf.der").to_vec());
+    verifier.crls = Some(Arc::new(OfflineCrl));
+    if !matches!(policy, SnpReference::Missing) {
+        let mut document: Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/kubetee/snp/tee-measurements-v17.json"
+        ))
+        .unwrap();
+        document.as_object_mut().unwrap().remove("signature");
+        if matches!(policy, SnpReference::Nonmember) {
+            document["release_measurements"][0]["measurement"] = "11".repeat(48).into();
+            document["release_measurements"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+        }
+        if matches!(policy, SnpReference::Revoked) {
+            let packet: Value = serde_json::from_slice(include_bytes!(
+                "../../tests/fixtures/kubetee/snp/v2-snp-live.json"
+            ))
+            .unwrap();
+            let report = evidence_snp::verify_snp(
+                &evidence_snp::parse_snp(&packet["evidence"]["snp"]).unwrap(),
+                packet["evidence"]["quote_report_data"].as_str(),
+                "2026-12-02T00:00:00Z".parse().unwrap(),
+            )
+            .unwrap();
+            let chip = hex::encode(report.chip_id);
+            document["attestation"]["machine_identity"]["active"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|entry| entry["chip_id"].as_str() != Some(chip.as_str()));
+            document["attestation"]["machine_identity"]["revoked"] = serde_json::json!([
+                {"type": "amd-sev-snp-chip-id", "chip_id": chip}
+            ]);
+        }
+        // A different synthetic key re-signs only these synthetic snapshots;
+        // the genuine website fixture on disk is not altered.
+        let (snapshot, key) = reference::synthetic_signed_snapshot_for_test(document).unwrap();
+        verifier.references = Some(
+            reference::ReferenceCache::from_signed_snapshot_for_test(&snapshot, &key).unwrap(),
+        );
+    }
+    (verifier, upstream)
+}
+
 fn chat(selector: &str) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
@@ -842,7 +1656,6 @@ async fn a_connection_returns_once_its_body_reports_its_end() {
     let (verifier, _) = serve(Evidence::Genuine, Chat::Served, limits()).await;
     let response = verifier.forward(chat(TARGETS[0])).await.unwrap();
     let mut body = response.into_body();
-    // A server writing the response stops polling once the body reports its end.
     while !hyper::body::Body::is_end_stream(&body) {
         body.frame().await.unwrap().unwrap();
     }
@@ -861,14 +1674,23 @@ async fn a_body_dropped_early_retires_its_connection() {
 
 #[tokio::test]
 async fn a_connection_that_expires_while_idle_is_not_reused() {
-    let short = Limits {
-        max_age: Duration::from_millis(300),
+    // Age is counted from the start of attestation, so the budget must cover
+    // an attestation on a loaded machine. Backdate the pooled connection to
+    // the edge of a generous budget rather than racing a tight one.
+    let max_age = Duration::from_secs(30);
+    let remaining = Duration::from_millis(300);
+    let aged = Limits {
+        max_age,
         ..Limits::default()
     };
-    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, short).await;
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, aged).await;
     round_trip(&verifier, TARGETS[0]).await;
+    let backdate = max_age.checked_sub(remaining).unwrap();
+    let mut connection = verifier.pool.take().unwrap();
+    connection.attested_at = Instant::now().checked_sub(backdate).unwrap();
+    verifier.pool.give_back(connection);
     assert_eq!(verifier.idle_connections(), 1, "pooled while fresh");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(remaining + Duration::from_millis(100)).await;
     round_trip(&verifier, TARGETS[0]).await;
     assert_eq!(counts(&upstream), (2, 2, 2));
 }
@@ -948,12 +1770,59 @@ async fn off_list_requests_are_refused_before_any_connection() {
 }
 
 #[tokio::test]
+async fn a_tls_serving_proof_for_another_nonce_fails_closed() {
+    let (verifier, upstream) = serve(Evidence::WrongTlsNonce, Chat::Served, limits()).await;
+    let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("TLS-possession signature does not verify"),
+        "{error:#}"
+    );
+    assert_eq!(
+        (
+            upstream.attestations.load(Ordering::SeqCst),
+            upstream.chats.load(Ordering::SeqCst)
+        ),
+        (3, 0)
+    );
+}
+
+#[tokio::test]
+async fn missing_null_or_non_object_tls_proofs_fail_closed() {
+    for (evidence, expected) in [
+        (Evidence::MissingTlsProof, "no tls_possession"),
+        (Evidence::NullTlsProof, "no tls_possession"),
+        (Evidence::OpaqueTlsProof, "expected struct TlsPossession"),
+    ] {
+        let (verifier, upstream) = serve(evidence, Chat::Served, limits()).await;
+        let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert_eq!(counts(&upstream), (3, 3, 0));
+    }
+}
+
+#[tokio::test]
+async fn every_tls_proof_field_is_required_before_admission() {
+    for field in [
+        "tls_signature",
+        "tls_signature_alg",
+        "tls_signature_input",
+        "tls_cert_sha256",
+    ] {
+        let (verifier, upstream) =
+            serve(Evidence::IncompleteTlsProof(field), Chat::Served, limits()).await;
+        let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+        assert!(format!("{error:#}").contains(field), "{error:#}");
+        assert_eq!(counts(&upstream), (3, 3, 0));
+    }
+}
+
+#[tokio::test]
 async fn a_connection_that_fails_attestation_never_carries_a_chat() {
     for (evidence, expected) in [
         (Evidence::Unavailable, "502"),
-        (Evidence::OtherCertificate, "other than this connection's"),
+        (Evidence::OtherKey, "does not verify"),
         (Evidence::Replayed, "echoed a different nonce"),
-        (Evidence::Unbound, "no kubetee.attestation.v1 binding"),
+        (Evidence::Unbound, "no kubetee.attestation.v2 binding"),
     ] {
         let (verifier, upstream) = serve(evidence, Chat::Served, limits()).await;
         let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
@@ -1105,7 +1974,7 @@ async fn the_model_list_is_fetched_on_an_attested_connection_and_narrowed() {
 
 #[tokio::test]
 async fn the_model_list_is_never_fetched_on_a_connection_that_failed_attestation() {
-    let (verifier, upstream) = serve(Evidence::OtherCertificate, Chat::Served, limits()).await;
+    let (verifier, upstream) = serve(Evidence::OtherKey, Chat::Served, limits()).await;
     let request = Request::builder().uri(MODELS).body(Body::empty()).unwrap();
     assert!(verifier.models(request).await.is_err());
     assert_eq!(counts(&upstream), (3, 3, 0));
@@ -1117,10 +1986,68 @@ async fn preflight_reports_the_attested_replica() {
     let (verifier, _) = serve(Evidence::Genuine, Chat::Served, limits()).await;
     let attested = verifier.preflight().await.unwrap();
     assert_eq!(attested.pod, "litellm-5dcbc54579-7rm6g");
-    assert_eq!(attested.measurements.rtmrs[3], [0; 48]);
+    assert_eq!(tdx(&attested.measurements).rtmrs[3], [0; 48]);
     assert_eq!(
         verifier.idle_connections(),
         0,
         "a preflight connection is not pooled"
     );
+}
+
+async fn assert_snp_inference_refused(
+    policy: SnpReference,
+    evidence: Evidence,
+    expected_error: &str,
+) {
+    let (verifier, upstream) = serve_snp(policy, evidence).await;
+    let chat_error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+    assert!(
+        format!("{chat_error:#}").contains(expected_error),
+        "{chat_error:#}"
+    );
+    assert_eq!(upstream.chats.load(Ordering::SeqCst), 0);
+    let request = Request::builder()
+        .uri(MODELS)
+        .header(AUTHORIZATION, "Bearer kt")
+        .body(Body::empty())
+        .unwrap();
+    let models_error = verifier.models(request).await.unwrap_err();
+    assert!(
+        format!("{models_error:#}").contains(expected_error),
+        "{models_error:#}"
+    );
+    assert_eq!(upstream.model_lists.load(Ordering::SeqCst), 0);
+    assert_eq!(upstream.chats.load(Ordering::SeqCst), 0);
+    assert_eq!(upstream.attestations.load(Ordering::SeqCst), 6);
+    assert_eq!(verifier.idle_connections(), 0);
+}
+
+#[tokio::test]
+async fn genuine_snp_without_a_release_pair_makes_no_forward_or_model_inference_call() {
+    assert_snp_inference_refused(SnpReference::Nonmember, Evidence::Snp, "reference").await;
+}
+
+#[tokio::test]
+async fn genuine_snp_revocation_wins_and_makes_no_forward_or_model_inference_call() {
+    assert_snp_inference_refused(SnpReference::Revoked, Evidence::Snp, "reference").await;
+}
+
+#[tokio::test]
+async fn genuine_snp_without_a_reference_or_initdata_makes_no_inference_call() {
+    assert_snp_inference_refused(SnpReference::Missing, Evidence::Snp, "not configured").await;
+    assert_snp_inference_refused(
+        SnpReference::Healthy,
+        Evidence::SnpMissingInitData,
+        "vm_config",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_signed_reference_cannot_bypass_a_required_amd_intermediate_crl() {
+    // This is deliberately not a full healthy proxy control: AMD's required
+    // genuine CRL could not be fetched under the mandated TLS 1.3 transport
+    // in the capture environment. Both real entry paths still MUST refuse
+    // rather than skip CRL or use the synthetic CA's collateral for AMD.
+    assert_snp_inference_refused(SnpReference::Healthy, Evidence::Snp, "revocation").await;
 }

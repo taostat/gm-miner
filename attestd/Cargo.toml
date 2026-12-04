@@ -76,6 +76,7 @@ chrono = { workspace = true }
 dstack-sdk = { workspace = true }
 gm-azure-verify = { workspace = true }
 dcap-qvl = { workspace = true }
+sev = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
@@ -83,7 +84,8 @@ socket2 = { workspace = true }
 rand = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
-x509-parser = { workspace = true }
+# CRL verification is required; the locked graph already supplies its ring backend.
+x509-parser = { workspace = true, features = ["verify"] }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
 ml-kem = { workspace = true }
