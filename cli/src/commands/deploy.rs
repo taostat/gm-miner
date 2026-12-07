@@ -1098,13 +1098,13 @@ async fn register_image_context(
     })
 }
 
-/// `gmcli publish-image-version` — compute and publish one release row for
-/// each non-expiring KMS root on the selected network.
+/// `gmcli publish-image-version` — compute one release row for each
+/// non-expiring KMS root on the selected network.
 ///
 /// Each compose hash uses the root's CA public key as `key_provider_id`; all
 /// rows use the pinned `dstack-0.6.5` OS image hash. The command posts each
-/// pair, with the app-compose JSON its compose hash covers, to
-/// `/admin/image-versions` using the registry admin key.
+/// request to `/admin/image-versions` unless `--output` writes the request
+/// bodies as JSON.
 pub(crate) async fn cmd_publish_image_version(
     cfg: &Config,
     flags: PublishImageVersionFlags,
@@ -1113,6 +1113,18 @@ pub(crate) async fn cmd_publish_image_version(
     use gm_miner_cli::deploy::fetch_approved_kms_roots;
     use gm_miner_cli::image_version::{
         build_admin_request, post_admin_image_version, GitProvenance,
+    };
+
+    let admin_key = if flags.output.is_none() {
+        Some(
+            flags
+                .registry_admin_key
+                .as_deref()
+                .filter(|key| !key.is_empty())
+                .context("provide REGISTRY_ADMIN_KEY or use --output")?,
+        )
+    } else {
+        None
     };
 
     let network = cfg.resolved_network();
@@ -1133,6 +1145,7 @@ pub(crate) async fn cmd_publish_image_version(
         commit: flags.git_commit.clone(),
         repo: Some(flags.git_repo.clone()),
     };
+    let mut requests = Vec::with_capacity(kms_roots.len());
     for kms_root in kms_roots {
         let app_compose =
             render_app_compose(&flags.image_ref, network, kms_root.key_provider_id()?)?;
@@ -1147,12 +1160,30 @@ pub(crate) async fn cmd_publish_image_version(
         println!("  KMS contract: {}", kms_root.contract_id()?);
         println!("  compose_hash  : {}", body.compose_hash);
         println!("  os_image_hash : {}", body.os_image_hash);
+        requests.push(body);
+    }
+
+    if let Some(output) = flags.output {
+        let json = serde_json::to_vec_pretty(&requests)
+            .context("serialize ImageVersion request bodies")?;
+        std::fs::write(&output, json).with_context(|| {
+            format!("write ImageVersion request bodies to {}", output.display())
+        })?;
+        println!(
+            "Wrote {} ImageVersion request bodies to {}",
+            requests.len(),
+            output.display()
+        );
+        return Ok(());
+    }
+
+    let admin_key = admin_key.context("registry admin key is required to publish")?;
+    for body in &requests {
         println!(
             "Publishing to {registry_url}{} ...",
             gm_miner_cli::image_version::ADMIN_IMAGE_VERSIONS_PATH
         );
-        let action =
-            post_admin_image_version(&registry_url, &flags.registry_admin_key, &body).await?;
+        let action = post_admin_image_version(&registry_url, admin_key, body).await?;
         println!(
             "  {action}: compose_hash={} os_image_hash={}",
             body.compose_hash, body.os_image_hash
@@ -1778,7 +1809,8 @@ mod tests {
             &cfg,
             PublishImageVersionFlags {
                 image_ref: format!("ghcr.io/taostat/gm-miner@sha256:{}", "a".repeat(64)),
-                registry_admin_key: "test-admin-key".to_owned(),
+                registry_admin_key: Some("test-admin-key".to_owned()),
+                output: None,
                 git_tag: Some("v0.1.2".to_owned()),
                 git_commit: None,
                 git_repo: "taostat/gm-miner".to_owned(),
@@ -1824,6 +1856,69 @@ mod tests {
             parsed.pointer("/requirements/ephemeral_data_disk"),
             Some(&serde_json::Value::Bool(true))
         );
+    }
+
+    #[tokio::test]
+    async fn image_publication_output_writes_requests_without_posting() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/kms-roots"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "roots": [{
+                    "ca_pubkey": "root-ca",
+                    "kms_contract_id": "registry-default",
+                    "is_default": true,
+                    "allowed_until": null
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/admin/image-versions"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let directory = tempfile::tempdir().expect("temporary output directory");
+        let output = directory.path().join("requests.json");
+        let cfg = Config {
+            active_network: Some("testnet".to_owned()),
+            networks: HashMap::from([(
+                "testnet".to_owned(),
+                NetworkEntry {
+                    api_url: Some(server.uri()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        cmd_publish_image_version(
+            &cfg,
+            PublishImageVersionFlags {
+                image_ref: format!("ghcr.io/taostat/gm-miner@sha256:{}", "a".repeat(64)),
+                registry_admin_key: None,
+                output: Some(output.clone()),
+                git_tag: Some("v0.1.2-dev".to_owned()),
+                git_commit: Some("a".repeat(40)),
+                git_repo: "taostat/gm-miner".to_owned(),
+            },
+        )
+        .await
+        .expect("request bodies are written without a registry admin key");
+
+        let requests: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output).expect("output file"))
+                .expect("request JSON is well formed");
+        assert_eq!(requests.as_array().map(Vec::len), Some(1));
+        assert_eq!(requests[0]["git_tag"], "v0.1.2-dev");
+        assert!(requests[0]["image_ref"].as_str().is_some());
+
+        let received = server.received_requests().await.expect("requests");
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].url.path(), "/kms-roots");
     }
 
     #[tokio::test]
