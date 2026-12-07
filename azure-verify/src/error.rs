@@ -290,6 +290,8 @@ mod tests {
             label: "Azure Cognitive Services account",
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: "temporary outage".to_owned(),
+            retry_after: None,
+            retry_delay: None,
         });
         assert_eq!(
             classify_verification_error(&transient),
@@ -301,6 +303,8 @@ mod tests {
                 label: "Azure Cognitive Services account",
                 status,
                 body: "throttled".to_owned(),
+                retry_after: None,
+                retry_delay: None,
             });
             assert_eq!(
                 classify_verification_error(&transient_status),
@@ -312,6 +316,8 @@ mod tests {
             label: "Azure Cognitive Services account",
             status: StatusCode::FORBIDDEN,
             body: "access denied".to_owned(),
+            retry_after: None,
+            retry_delay: None,
         });
         assert_eq!(
             classify_verification_error(&definitive_status),
