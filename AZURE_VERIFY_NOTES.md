@@ -11,21 +11,11 @@ The two cannot drift, which is the reason for the crate. A doctor `[ok]` is a pr
 
 With no Azure-backed upstream selected, doctor prints no Azure line at all: the check is skipped, not failed.
 
-### A finding always outranks a transport error
+### Complete reads and findings
 
-The sweep keeps reading ARM after it records a violation, because doctor wants every finding and not just the first. That makes the ordering of the two failure kinds a safety property, not a detail:
+The audit records confirmed findings and continues reading ARM where possible so `gmcli doctor` can report all observed items. If a later request fails, the audit keeps findings already recorded and marks the sweep incomplete. When no finding was observed, the request failure remains a transient verification error.
 
-- **A policy violation is definitive.** It fails the gate, and the periodic loop shuts the miner down.
-- **A transport error (timeout, 408/429/5xx, decode failure) is transient.** The periodic loop tolerates a few in a row, because a genuine Azure hiccup on a clean account must not kill an honest miner.
-
-So a later transport error must never be allowed to replace a finding already recorded. Otherwise an operator could attach a capture sink and then induce throttling on the *next* ARM read: the gate would see a 429, rate it transient, tolerate it, and envoy would keep streaming prompts into the sink for the whole tolerance window.
-
-Two rules, and both are needed — the first is useless without the second:
-
-1. **A recorded finding outranks a transport error.** `AzureAudit::findings_outrank` is the single place this is decided: once `findings` is non-empty a transport failure cannot win, and the audit comes back with `swept_completely: false` to say the list is a floor rather than the whole story.
-2. **Record a violation the moment it is observable, before making another fallible call.** A gate can only prefer a finding that exists. `fetch_paged` therefore returns the pages it *did* read alongside the failure that stopped it (`PagedRead`), and the caller asserts over those items and records before letting the failure through — otherwise an App Insights connection on page 1 would be discarded by a 429 on page 2, nothing would be recorded, and rule 1 would have nothing to prefer. The same applies to the RAI path: a deployment with no `raiPolicyName` is a violation on sight and is recorded even if a later policy read throttles.
-
-The converse of rule 2 matters just as much: a deployment whose RAI policy we never managed to read is **dropped**, not judged (`retain_observable_deployments`). Assessing it against an absent mode would manufacture a definitive finding out of a transient failure — the mirror image of the bug — and would kill honest miners on an Azure hiccup. Transport errors are never converted into findings; the asymmetry is the point.
+Paged reads return the items already received together with any later paging failure. The caller assesses those items before handling the incomplete-read result. A deployment whose RAI policy could not be read is left unjudged, and the sweep cannot count as successful. A capture sweep succeeds only when every required account and project read, deployment read, and referenced RAI policy read completes.
 
 ## Startup gate and continuous verification
 
@@ -49,29 +39,42 @@ The gate fails closed if:
   offline. Non-catalog names are ignored by this binding check. A missing
   deployment is not attestd's concern: registry per-offer probes and the gateway
   handle the upstream 404. `version` is retained as observed ARM evidence.
-- For Azure OpenAI, a non-Anthropic-format deployment references a Responsible AI policy whose `properties.mode` is not `Asynchronous_filter` or legacy `Deferred`. `Blocking`, `Default`, an absent mode, or a deployment with no `properties.raiPolicyName` is treated as synchronous buffering and fails verification. Anthropic-format deployments are excluded because Azure's RAI filter does not govern them.
+- For Azure OpenAI, a non-Anthropic-format deployment references a Responsible AI policy whose `properties.mode` is not `Asynchronous_filter` or legacy `Deferred`. `Blocking`, `Default`, an absent mode, or a deployment with no `properties.raiPolicyName` fails verification. Anthropic-format deployments are excluded because Azure's RAI filter does not govern them.
+- Each Azure OpenAI RAI policy must use the field allowlist described below. Policy checks include the returned ARM resource envelope, `properties.mode`, `basePolicyName`, `type`, and `contentFilters`. Content filters may contain the four standard harm categories (`Hate`, `Sexual`, `Violence`, `Selfharm`) with `Prompt` or `Completion` source, a `Low`/`Medium`/`High` severity, and boolean `enabled` and `blocking` values. The `Jailbreak` filter is allowed only when enabled in annotate-only mode (`blocking: false`, source `Prompt`). Enabled completion-side `Protected Material Text` is allowed with `blocking: true`; enabled completion-side `Protected Material Code` is allowed annotate-only with `blocking: false`. Other filters and policy fields fail verification.
 
-The streaming check uses the same scoped Entra credentials and ARM API version as the account binding check:
+The streaming check uses the same scoped Entra credentials as the account binding check. Deployment reads use `2026-05-01`; RAI policy reads use the latest stable `Microsoft.CognitiveServices/accounts/raiPolicies` API version, `2026-11-01`:
 
 - List deployments: `GET https://management.azure.com/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.CognitiveServices/accounts/{name}/deployments?api-version=2026-05-01`
-- Read each distinct referenced RAI policy: `GET https://management.azure.com/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.CognitiveServices/accounts/{name}/raiPolicies/{raiPolicyName}?api-version=2026-05-01`
+- Read each distinct referenced RAI policy: `GET https://management.azure.com/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.CognitiveServices/accounts/{name}/raiPolicies/{raiPolicyName}?api-version=2026-11-01`
 
-For Azure OpenAI, the verifier reads `value[].properties.raiPolicyName` from non-Anthropic-format deployments, then reads `properties.mode` from each referenced RAI policy. Streaming is considered enabled only when the mode is `Asynchronous_filter` or `Deferred`. The same deployment-list read checks the identity of every catalog-named deployment.
+For Azure OpenAI, the verifier reads `value[].properties.raiPolicyName` from non-Anthropic-format deployments, then reads the full referenced RAI policy object. Streaming is considered enabled only when the mode is `Asynchronous_filter` or `Deferred`; every policy field and filter row is checked against the allowlist. The same deployment-list read checks the identity of every catalog-named deployment.
 The deployment-only poll checks each page before requesting the next, so a known
 binding violation cannot be delayed by a later stalled page. Doctor retains the
 full audit to collect findings across all readable pages. An empty account passes the binding check. Foundry has no ARM streaming-policy check.
 
-For Azure OpenAI's non-Anthropic-format deployments, asynchronous content filtering (streaming-safe, no completion buffering) is required and enforced as gm policy. A synchronous or buffering policy fails the startup gate and continuous verification; there is no operator override.
+For Azure OpenAI's non-Anthropic-format deployments, asynchronous content filtering (streaming-safe, no completion buffering) is required and enforced as gm policy. A synchronous or buffering policy fails the startup gate and continuous verification. A policy finding is fatal and includes the Azure portal setting or ARM field to change.
 
-The account's diagnostic-settings list must be empty. Presence of any setting fails the gate — enabled or not, whatever its categories, whatever its destination. There is no allowlist of "safe" categories: a disabled setting can be enabled between two polls, and a sink using a destination field this verifier does not model would otherwise pass. See the Security boundary section for the operator migration note.
+### RAI policy allowlist
 
-After the startup gate passes and the listener binds, `attestd` re-runs the full Azure owner-capture verification every 900 seconds by default and polls the ARM deployment list for model binding every 60 seconds. Values below 60 seconds are clamped to 60 seconds for the full sweep. Transient verification errors such as Azure management/login network errors, timeouts, HTTP 408/429/5xx responses, or response decode failures are tolerated for 3 consecutive checks by default. A definitive verification failure, such as a catalog-named deployment serving the wrong format or model name, `raiMonitorConfig` becoming non-null, endpoint binding changing, account kind changing, or async filtering being disabled, stops `attestd` immediately with a non-zero exit so the container restarts and the boot-time gate blocks serving. Deployment evidence expires two deployment intervals (120 seconds) after
-the **last successful** binding verification, including the boot observation.
-Failed or stalled polls never move that timestamp forward. Before Envoy starts,
-the serving verifier refreshes expired boot evidence and exposes `/readyz` only
-while every binding is fresh. Fatal verification bypasses graceful draining so
-in-flight attestation or DNS work cannot keep Envoy serving.
+The verifier accepts the ARM resource envelope fields `etag`, `id`, `name`, `systemData`, `tags`, and `type`, plus `properties`. Within `properties`, it accepts `basePolicyName`, `mode`, `type`, and `contentFilters`; absent or empty `customBlocklists`, `customTopics`, and `safetyProviders` mean no attached feature. Non-empty custom blocklists, custom topics, or safety-provider arrays fail. The Azure SDK for Java also models the `customTopics` property and describes it as a list of custom RAI topics ([`RaiPolicyProperties`](https://learn.microsoft.com/en-us/java/api/com.azure.resourcemanager.cognitiveservices.models.raipolicyproperties?view=azure-java-stable)). Metadata fields have their documented string/object shapes.
 
+Within `contentFilters`, the four standard harm categories (`Hate`, `Sexual`, `Violence`, `Selfharm`) are allowed with `Prompt` or `Completion` source, a `Low`, `Medium`, or `High` `severityThreshold`, and boolean `enabled` and `blocking` fields. Microsoft's [DefaultV2 settings](https://learn.microsoft.com/en-us/azure/foundry/guardrails/default-safety-policies) list all four categories on prompts and completions at Medium severity. This verifier retains the existing threshold range for custom policies. If present, `action` must be `BLOCKING` with `blocking: true` or `ANNOTATING` with `blocking: false`.
+
+The following additional rows are allowed only in these shapes:
+
+| Filter | Required shape | Microsoft documentation |
+| --- | --- | --- |
+| `Jailbreak` | `enabled: true`, `blocking: false`, `source: Prompt`; no severity threshold | Microsoft's default policy lists user prompt attack detection on prompts. The [content-filter guide](https://learn.microsoft.com/en-us/azure/foundry-classic/openai/how-to/content-filters) describes direct-attack detection as a prompt-side filter that can filter or annotate. The verifier permits annotation only; blocking mode remains rejected. |
+| `Protected Material Text` | `enabled: true`, `blocking: true`, `source: Completion`; no severity threshold | DefaultV2 lists protected text on completions. Microsoft's [configuration example based on `Microsoft.DefaultV2`](https://learn.microsoft.com/en-us/azure/foundry-classic/foundry-models/how-to/configure-content-filters) shows the ARM row and blocking setting; the [content-filter guide](https://learn.microsoft.com/en-us/azure/foundry-classic/openai/how-to/content-filters) describes it as output-side text detection and blocking. |
+| `Protected Material Code` | `enabled: true`, `blocking: false`, `source: Completion`; no severity threshold | DefaultV2 lists protected code on completions. Microsoft's `Microsoft.DefaultV2` configuration example shows the ARM row in annotate-only mode, which returns code-source and license annotations without blocking the completion. |
+
+Protected-material rows are allowed only in those modes. Indirect-attack/document filtering, PII, Spotlighting, profanity, custom blocklists, additional safety providers, egress policies, blocking-mode jailbreak detection, unrecognized filter names, and unknown fields are rejected. Microsoft documents the policy resource and these other ARM feature fields in the [stable 2026-11-01 RAI policy schema](https://learn.microsoft.com/en-us/azure/templates/microsoft.cognitiveservices/2026-11-01/accounts/raipolicies); Spotlighting, PII filtering, prompt shields, and blocklists are described in the [guardrails overview](https://learn.microsoft.com/en-us/azure/ai-foundry/guardrails/guardrails-overview) and [content-filter configuration](https://learn.microsoft.com/en-us/azure/ai-services/openai/how-to/content-filters).
+
+The representative ARM GET fixtures under `azure-verify/fixtures/` combine Microsoft's [RAI policy GET response and resource metadata schema](https://learn.microsoft.com/en-us/rest/api/aiservices/accountmanagement/rai-policies/get?view=rest-aiservices-accountmanagement-2024-10-01) with the DefaultV2 rows and actions from the linked Microsoft policy documentation. The DefaultV2 reference specifies prompt scope for jailbreak detection but does not specify that row's blocking action; the fixtures use annotate-only there to exercise the allowed mode, while a separate fixture confirms blocking mode fails. `rai-default-v2-constructed-variant.json` is a constructed synchronous policy variant used to test rejection by mode; it is not a verified stock `Microsoft.DefaultV2` GET response. The asynchronous user-managed policy fixture is also a constructed variant. The rejected egress-policy fixture includes the effective `mode` and `defaultAction` returned by GET; Microsoft's [RAI egress policy schema](https://learn.microsoft.com/en-us/javascript/api/@azure/arm-cognitiveservices/raiegresspolicyconfig?view=azure-node-preview) documents that GET returns those effective values. The remaining fixtures provide one complete ARM response for each rejected feature. These are documentation-based fixtures, not live account captures.
+
+The account's diagnostic-settings list must be empty. Any setting fails the gate, regardless of enabled state, category, or destination; the verifier does not classify individual settings as safe. See the Security boundary section for the operator migration note.
+
+After the startup gate passes, `attestd` re-runs the full Azure owner-capture verification every 240 seconds by default and polls the ARM deployment list for model binding every 60 seconds. The full-sweep override remains `GM_AZURE_VERIFY_INTERVAL_SECS`, with values below 60 seconds clamped to 60 seconds. Transient verification errors such as Azure management/login network errors, timeouts, HTTP 408/429/5xx responses, or response decode failures use bounded exponential backoff with jitter when the response has no valid `Retry-After`. A valid `Retry-After` value in seconds or HTTP-date form is honored and capped at 60 seconds. ARM retry cooldowns are keyed by subscription/resource group/account plus request class (`Binding`, `Capture`, `CaptureDeployment`, or `StreamingPolicy`); a cooldown in one class does not delay another class for the same account. Entra token cooldowns are keyed by tenant/client, and access tokens are reused until shortly before their reported expiry. The default `GM_AZURE_VERIFY_TRANSIENT_FAILURE_LIMIT=3` is a warning threshold; reaching it does not stop serving. A capture sweep is successful only when every required scope and policy read succeeds. `/readyz` becomes unavailable when the last successful capture sweep is older than two sweep intervals plus 60 seconds (540 seconds at the default interval). The capture deadline is anchored to the last success; attempts and partial reads do not extend it. Deployment evidence still expires two deployment intervals (120 seconds) after the **last successful** binding verification, including the boot observation. For example, a 429 at t=60 with `Retry-After: 10` schedules a retry no earlier than t=70 and allows a recovered binding to remain fresh; repeated failures cannot stop the worker before the unchanged t=120 evidence deadline. Without a successful retry, verification stops when that deadline is reached. A definitive verification finding or either staleness deadline stops `attestd` with a non-zero exit so the container restarts and the boot gate blocks serving. Before Envoy starts, the serving verifier refreshes expired boot evidence. Fatal verification bypasses graceful draining so in-flight attestation or DNS work cannot keep Envoy serving.
 Envoy validates the Azure OpenAI and Foundry upstreams against the system CA bundle with their configured DNS SAN suffix rules. Bedrock is tighter: its SAN is matched exactly against the constructed `bedrock-mantle.<region>.api.aws` host. Root pinning was dropped because it is out of scope for the operator threat model — a miner operator cannot obtain a valid cert for a Microsoft-owned hostname regardless of the trusted-root set — and a pinned bundle would fail closed if Microsoft rotates its Azure PKI. Direct `api.openai.com` uses the same system CA bundle and exact SAN pin approach.
 
 ## Required miner configuration
@@ -89,11 +92,11 @@ Azure miners must provide:
 
 The Entra app/service principal should have `Reader` scoped to the Azure OpenAI resource so `attestd` can read the account and diagnostic settings without broader permissions.
 
-Azure deployments must use a content-filter RAI policy configured for asynchronous filtering. In ARM, this is the RAI policy `mode`, not a deployment-level `contentFilters` field. The deployment's `properties.raiPolicyName` must point to a policy whose `properties.mode` is `Asynchronous_filter` or `Deferred`; the default synchronous modes buffer completions under `stream:true` and are not allowed for gm Azure miners.
+Azure deployments must use a content-filter RAI policy configured for asynchronous filtering. In ARM, this is the RAI policy `mode`, not a deployment-level `contentFilters` field. The deployment's `properties.raiPolicyName` must point to a policy whose `properties.mode` is `Asynchronous_filter` or `Deferred`, and whose fields pass the allowlist above. The default synchronous modes buffer completions under `stream:true` and are not allowed for gm Azure miners.
 
 ## Security boundary
 
-The owner-capture checks bind the Azure account to the configured endpoint by ARM identity, require every catalog-named deployment to serve its exact canonical model in the adapter's format, and reject secondary storage or monitoring sinks (`userOwnedStorage`, `raiMonitorConfig`). For Azure OpenAI, they also require the ARM-reported RAI policy mode to be `Asynchronous_filter` or `Deferred` for each Azure-governed deployment. This verifies configuration; it does not prove that inference responses are never buffered server-side. These checks run at container startup; the full sweep repeats every 15 minutes and deployment binding is polled every minute. A policy violation detected after startup terminates `attestd` and restarts the container.
+The owner-capture checks bind the Azure account to the configured endpoint by ARM identity, require every catalog-named deployment to serve its exact canonical model in the adapter's format, and reject secondary storage or monitoring sinks (`userOwnedStorage`, `raiMonitorConfig`). For Azure OpenAI, they also require the ARM-reported RAI policy mode to be `Asynchronous_filter` or `Deferred` and the policy to pass the field allowlist for each Azure-governed deployment. This verifies configuration; it does not prove that inference responses are never buffered server-side. These checks run at container startup; the full sweep repeats every 240 seconds by default and deployment binding is polled every minute. `/readyz` requires both binding evidence and a complete capture sweep to be fresh. A policy finding detected after startup terminates `attestd` and restarts the container.
 
 Network operators on the path between the miner CVM and Azure observe only TLS-encrypted ciphertext. Prompt content stays confidential end-to-end through Envoy: the RA-TLS data plane is terminated inside the TEE, and the Azure OpenAI and Foundry upstream connections are validated against the system CA bundle with their configured DNS SAN suffix rules. Bedrock is tighter: its SAN is matched exactly against the constructed `bedrock-mantle.<region>.api.aws` host. The ARM account binding checks verify that the Azure endpoint belongs to the miner's own resource, not a third-party account.
 
@@ -101,7 +104,7 @@ The account must export nothing. The diagnostic-settings list must be **empty** 
 
 Earlier releases only *warned* on unexpected Azure `OpenAI` log categories. That was weaker than this document claimed, and it is now enforced.
 
-**Operator migration.** The gate lives in the miner image, so an already-running miner is unaffected until it deploys a newer image version. A miner that redeploys — including for an unrelated reason, such as adding a provider key — picks up the newest approved image and will fail the boot gate if its Azure account has a diagnostic setting attached. The failure names the setting and prints the `az monitor diagnostic-settings delete` command to remove it. Operators should clear their account before upgrading.
+**Operator migration.** The gate lives in the miner image, so an already-running miner is unaffected until it deploys a newer image version. A miner that redeploys — including for an unrelated reason, such as adding a provider key — picks up the newest approved image and must pass the complete capture and RAI policy checks. Existing policies that previously passed the mode check can now fail if they contain a disallowed filter or field. Run `gmcli doctor` before upgrading and adjust Azure AI Foundry **Content filters** or the policy's ARM `properties` to the allowlist. A diagnostic setting also fails the boot gate; the failure names the setting and prints the `az monitor diagnostic-settings delete` command to remove it.
 
 ## Microsoft Foundry (`ANTHROPIC_UPSTREAM=foundry`)
 
@@ -129,12 +132,10 @@ checks apply to `AIServices` accounts, which are the only kind that has them):
 - `properties.customSubDomainName` binds the ARM account to the configured host
 - `properties.raiMonitorConfig` must be null, `properties.userOwnedStorage` empty
 - the diagnostic-settings list must be **empty** — on the account and on every
-  project. Presence is the failure, not the fields: a disabled setting can be
-  enabled between two polls, and a sink using a destination field this verifier
-  does not model would otherwise pass. Microsoft publishes no field-level schema
-  for the `RequestResponse` category either, so whether it can carry request
-  bodies for this resource kind is unsettled. Requiring zero settings moots all
-  three questions.
+  project. The verifier rejects every setting without interpreting individual
+  fields or categories. Microsoft's field-level documentation for the
+  `RequestResponse` category is incomplete for this resource kind, so the
+  requirement remains an empty list.
 - the account's and every project's `connections` must be empty. An `AppInsights`
   connection alone is enough for Foundry to trace **prompt content** server-side
   with no code change by the caller ("Foundry enables it for you automatically
@@ -155,16 +156,13 @@ read. The connection gate above is what neutralizes it.
 - **Anthropic-side retention.** Anthropic is an independent data processor on
   Foundry and retains prompts and outputs for 30 days, with exceptions-only Trust
   & Safety review; Foundry ZDR is a separate contractual arrangement. No ARM
-  property represents any of this. It is not a gap in the verifier — Azure does
-  not expose it at all — and it is the same posture the `direct` Anthropic
-  backend already carries.
-- **The polling window.** Boot-time plus periodic ARM verification is detection,
-  not prevention: the operator owns the subscription and can enable a capture
-  surface after a poll and remove it before the next. The re-verification
-  interval bounds the exposure window; it does not eliminate it. Closing this
-  properly needs a control outside the operator's authority (e.g. a gm-owned
-  management-group deny assignment). This applies equally to the Azure `OpenAI`
-  backend and is not specific to Foundry.
+  property represents these terms. The `direct` Anthropic backend has the same
+  provider-retention posture.
+- **Azure governance.** Boot-time and periodic ARM checks report the resource
+  configuration observed by each successful sweep; they do not enforce Azure
+  policy. Use Azure governance controls, such as a management-group deny
+  assignment, when continuous enforcement is required. This applies equally to
+  the Azure `OpenAI` backend and is not specific to Foundry.
 
 ### Required miner configuration
 

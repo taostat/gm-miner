@@ -812,7 +812,7 @@ mod tests {
     use gm_azure_verify::{AzureProvider, AzureVerifier, AzureVerifyConfig};
     use gm_miner_cli::config::{Config, ProviderKeys};
     use serde_json::json;
-    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -1388,6 +1388,94 @@ mod tests {
         )
         .await;
         server
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_rejected_rai_policy_with_portal_and_arm_fixes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/tenant/oauth2/v2.0/token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"access_token": "arm-token"})),
+            )
+            .mount(&server)
+            .await;
+        mount_get(
+            &server,
+            ACCOUNT_PATH,
+            json!({
+                "id": ACCOUNT_PATH,
+                "kind": "OpenAI",
+                "properties": {
+                    "customSubDomainName": "acct",
+                    "endpoint": "https://acct.openai.azure.com/"
+                }
+            }),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            json!({"value": []}),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/deployments"),
+            json!({"value": [{
+                "name": "gpt-5.5",
+                "properties": {
+                    "model": {"format": "OpenAI", "name": "gpt-5.5"},
+                    "raiPolicyName": "policy"
+                }
+            }]}),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{ACCOUNT_PATH}/raiPolicies/policy")))
+            .and(query_param("api-version", "2026-11-01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "policy",
+                "properties": {
+                    "mode": "Asynchronous_filter",
+                    "contentFilters": [{
+                        "name": "PII",
+                        "enabled": true,
+                        "blocking": true,
+                        "source": "Completion"
+                    }]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let target = AzureVerifyConfig {
+            provider: AzureProvider::OpenAi,
+            endpoint: "https://acct.openai.azure.com".to_owned(),
+            tenant_id: "tenant".to_owned(),
+            subscription_id: "sub".to_owned(),
+            resource_group: "rg".to_owned(),
+            client_id: "client".to_owned(),
+            client_secret: "secret".to_owned(),
+        };
+        let checks = azure_check(
+            &verifier_for(&server),
+            &target,
+            &reqwest::Client::new(),
+            None,
+        )
+        .await;
+
+        assert_eq!(checks[0].status, Status::Fail);
+        assert!(
+            checks[0].note.contains("PII filtering"),
+            "{}",
+            checks[0].note
+        );
+        assert!(checks[0]
+            .note
+            .contains("Azure AI Foundry > Content filters"));
+        assert!(checks[0].note.contains("properties.contentFilters"));
     }
 
     fn verifier_for(server: &MockServer) -> AzureVerifier {
