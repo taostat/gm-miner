@@ -28,6 +28,15 @@ pub(crate) struct SetApiKeysArgs {
     #[arg(long)]
     bedrock_api_key: Option<String>,
 
+    /// AWS IAM user access key ID for Bedrock runtime verification and serving.
+    #[arg(long)]
+    bedrock_runtime_access_key_id: Option<String>,
+
+    /// AWS IAM user secret access key for Bedrock runtime verification and serving.
+    /// The value is stored locally and never printed by gmcli.
+    #[arg(long)]
+    bedrock_runtime_secret_access_key: Option<String>,
+
     /// Microsoft Foundry (Claude on Azure) settings.
     #[command(flatten)]
     foundry: FoundryArgs,
@@ -113,6 +122,8 @@ impl SetApiKeysArgs {
             anthropic_upstream: self.anthropic_upstream,
             bedrock_region: self.bedrock_region,
             bedrock_api_key: self.bedrock_api_key,
+            bedrock_runtime_access_key_id: self.bedrock_runtime_access_key_id,
+            bedrock_runtime_secret_access_key: self.bedrock_runtime_secret_access_key,
             openai: self.openai,
             openai_upstream: self.openai_upstream,
             azure_openai_endpoint: self.azure_openai_endpoint,
@@ -247,6 +258,13 @@ fn summary_lines(keys: &ProviderKeys) -> Vec<String> {
         &[keys.bedrock_region.as_ref(), keys.bedrock_api_key.as_ref()],
     );
     group(
+        "bedrock-runtime",
+        &[
+            keys.bedrock_runtime_access_key_id.as_ref(),
+            keys.bedrock_runtime_secret_access_key.as_ref(),
+        ],
+    );
+    group(
         "azure-foundry",
         &[
             keys.azure_foundry_endpoint.as_ref(),
@@ -355,6 +373,14 @@ fn validate_update(keys: &ProviderKeys) -> Result<()> {
         ("anthropic", keys.anthropic.as_deref()),
         ("bedrock-region", keys.bedrock_region.as_deref()),
         ("bedrock-api-key", keys.bedrock_api_key.as_deref()),
+        (
+            "bedrock-runtime-access-key-id",
+            keys.bedrock_runtime_access_key_id.as_deref(),
+        ),
+        (
+            "bedrock-runtime-secret-access-key",
+            keys.bedrock_runtime_secret_access_key.as_deref(),
+        ),
         ("openai", keys.openai.as_deref()),
         (
             "azure-openai-endpoint",
@@ -402,6 +428,14 @@ fn merge_update(keys: &mut ProviderKeys, update: ProviderKeys) {
         (&mut keys.anthropic_upstream, update.anthropic_upstream),
         (&mut keys.bedrock_region, update.bedrock_region),
         (&mut keys.bedrock_api_key, update.bedrock_api_key),
+        (
+            &mut keys.bedrock_runtime_access_key_id,
+            update.bedrock_runtime_access_key_id,
+        ),
+        (
+            &mut keys.bedrock_runtime_secret_access_key,
+            update.bedrock_runtime_secret_access_key,
+        ),
         (&mut keys.openai, update.openai),
         (&mut keys.openai_upstream, update.openai_upstream),
         (
@@ -462,9 +496,21 @@ fn merge_update(keys: &mut ProviderKeys, update: ProviderKeys) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "the clap test fixture must fail hard if its arguments cannot be parsed"
+)]
 mod tests {
-    use super::summary_lines;
+    use super::{merge_update, summary_lines};
+    use clap::CommandFactory as _;
+    use clap::Parser as _;
     use gm_miner_cli::config::ProviderKeys;
+
+    #[derive(clap::Parser)]
+    struct TestSetApiKeys {
+        #[command(flatten)]
+        args: super::SetApiKeysArgs,
+    }
 
     fn foundry_keys() -> ProviderKeys {
         ProviderKeys {
@@ -523,6 +569,58 @@ mod tests {
         };
 
         assert_eq!(summary_lines(&keys), ["  bedrock: set"]);
+    }
+
+    #[test]
+    fn bedrock_runtime_credentials_are_merged_and_redacted() {
+        let access_key_id = "AKIA_RUNTIME_ACCESS_ID";
+        let secret_access_key = "runtime-secret-never-print";
+        let mut keys = ProviderKeys::default();
+        merge_update(
+            &mut keys,
+            ProviderKeys {
+                bedrock_runtime_access_key_id: Some(access_key_id.to_owned()),
+                bedrock_runtime_secret_access_key: Some(secret_access_key.to_owned()),
+                ..ProviderKeys::default()
+            },
+        );
+
+        assert_eq!(
+            keys.bedrock_runtime_access_key_id.as_deref(),
+            Some(access_key_id)
+        );
+        assert_eq!(
+            keys.bedrock_runtime_secret_access_key.as_deref(),
+            Some(secret_access_key)
+        );
+        let output = summary_lines(&keys).join("\n");
+        assert!(output.contains("bedrock-runtime: set"));
+        assert!(!output.contains(access_key_id));
+        assert!(!output.contains(secret_access_key));
+    }
+
+    #[test]
+    fn bedrock_runtime_flags_parse_and_keep_the_secret_out_of_help_output() {
+        let parsed = TestSetApiKeys::try_parse_from([
+            "gmcli",
+            "--bedrock-runtime-access-key-id",
+            "AKIAEXAMPLE",
+            "--bedrock-runtime-secret-access-key",
+            "runtime-secret-never-print",
+        ])
+        .expect("both Bedrock runtime flags parse");
+
+        assert_eq!(
+            parsed.args.bedrock_runtime_access_key_id.as_deref(),
+            Some("AKIAEXAMPLE")
+        );
+        assert_eq!(
+            parsed.args.bedrock_runtime_secret_access_key.as_deref(),
+            Some("runtime-secret-never-print")
+        );
+        let help = TestSetApiKeys::command().render_long_help().to_string();
+        assert!(help.contains("--bedrock-runtime-secret-access-key"));
+        assert!(!help.contains("runtime-secret-never-print"));
     }
 
     #[test]
