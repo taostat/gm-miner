@@ -112,6 +112,7 @@ their presence here does not establish registry admission.
 | `DeepSeek V4.1 Flash TEE` | KubeTEE: `kubetee/deepseek/deepseek-v4.1-flash` (`--kubetee`) |
 | `DeepSeek V4.1 Flash 1017` | KubeTEE (TEE sibling): `kubetee/deepseek/deepseek-v4.1-flash-1017` (`--kubetee`) |
 | `DeepSeek V4.1 Flash 1017 TEE` | KubeTEE: `kubetee/deepseek/deepseek-v4.1-flash-1017` (`--kubetee`) |
+| `Ergo 1.0` | Engy: `engy/ergo-1.0` (`--engy`) |
 | `Ergo 1.0 TEE` | Chutes: `chutes/Amazon-FMR/Ergo-TEE` (`--chutes`) |
 | `FLUX.2 klein 4B` | DeepInfra: `deepinfra/black-forest-labs/FLUX-2-klein-4b` (`--deepinfra`); NEAR confidential inference (**disabled in catalog**): `near/black-forest-labs/FLUX.2-klein-4B` (`--near`); KubeTEE (**disabled in catalog**): `kubetee/black-forest-labs/flux.2-klein-4b` (`--kubetee`) |
 | `Gemini 3.1 Flash Image` | Google native `generateContent`: `gemini/gemini-3.1-flash-image` (`--google`) |
