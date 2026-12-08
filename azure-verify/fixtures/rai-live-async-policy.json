@@ -1,0 +1,92 @@
+{
+  "id": "/subscriptions/<redacted>/resourceGroups/<redacted>/providers/Microsoft.CognitiveServices/accounts/<redacted>/raiPolicies/redacted-policy",
+  "type": "Microsoft.CognitiveServices/accounts/raiPolicies",
+  "name": "redacted-policy",
+  "properties": {
+    "format": "ContentFilters",
+    "type": "UserManaged",
+    "mode": "Asynchronous_filter",
+    "basePolicyName": "Microsoft.DefaultV2",
+    "contentFilters": [
+      {
+        "name": "Hate",
+        "severityThreshold": "Medium",
+        "blocking": true,
+        "enabled": true,
+        "source": "Prompt",
+        "action": "NONE"
+      },
+      {
+        "name": "Hate",
+        "severityThreshold": "Medium",
+        "blocking": true,
+        "enabled": true,
+        "source": "Completion",
+        "action": "NONE"
+      },
+      {
+        "name": "Sexual",
+        "severityThreshold": "Medium",
+        "blocking": true,
+        "enabled": true,
+        "source": "Prompt",
+        "action": "NONE"
+      },
+      {
+        "name": "Sexual",
+        "severityThreshold": "Medium",
+        "blocking": true,
+        "enabled": true,
+        "source": "Completion",
+        "action": "NONE"
+      },
+      {
+        "name": "Violence",
+        "severityThreshold": "Medium",
+        "blocking": true,
+        "enabled": true,
+        "source": "Prompt",
+        "action": "NONE"
+      },
+      {
+        "name": "Violence",
+        "severityThreshold": "Medium",
+        "blocking": true,
+        "enabled": true,
+        "source": "Completion",
+        "action": "NONE"
+      },
+      {
+        "name": "Selfharm",
+        "severityThreshold": "Medium",
+        "blocking": true,
+        "enabled": true,
+        "source": "Prompt",
+        "action": "NONE"
+      },
+      {
+        "name": "Selfharm",
+        "severityThreshold": "Medium",
+        "blocking": true,
+        "enabled": true,
+        "source": "Completion",
+        "action": "NONE"
+      },
+      {
+        "name": "Jailbreak",
+        "blocking": true,
+        "enabled": true,
+        "source": "Prompt",
+        "action": "NONE"
+      }
+    ]
+  },
+  "systemData": {
+    "createdBy": "[redacted]",
+    "createdByType": "User",
+    "createdAt": "2026-09-27T19:34:04.059541Z",
+    "lastModifiedBy": "[redacted]",
+    "lastModifiedByType": "User",
+    "lastModifiedAt": "2026-09-27T19:34:04.059541Z"
+  }
+}

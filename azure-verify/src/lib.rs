@@ -958,6 +958,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_2026_11_01_policy_capture_passes_verify_and_audit() {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "OpenAI").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/deployments"),
+            ok_json(serde_json::json!({
+                "value": [{
+                    "name": "gpt-5.5",
+                    "properties": {
+                        "model": {
+                            "format": "OpenAI",
+                            "name": "gpt-5.5",
+                            "version": "2025-08-07"
+                        },
+                        "raiPolicyName": "redacted-policy"
+                    }
+                }]
+            })),
+        )
+        .await;
+        let policy: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/rai-live-async-policy.json"))
+                .expect("live RAI policy fixture must parse");
+        assert_eq!(policy["properties"]["format"], "ContentFilters");
+        let filters = policy["properties"]["contentFilters"]
+            .as_array()
+            .expect("live policy contentFilters array");
+        assert!(
+            filters.iter().all(|filter| filter["action"] == "NONE"),
+            "all captured content-filter actions must be NONE"
+        );
+        let jailbreak = filters
+            .iter()
+            .find(|filter| filter["name"] == "Jailbreak")
+            .expect("live policy Jailbreak row");
+        assert_eq!(jailbreak["enabled"], serde_json::Value::Bool(true));
+        assert_eq!(jailbreak["source"], "Prompt");
+        assert_eq!(jailbreak["blocking"], serde_json::Value::Bool(true));
+
+        Mock::given(method("GET"))
+            .and(path(format!("{ACCOUNT_PATH}/raiPolicies/redacted-policy")))
+            .and(query_param("api-version", "2026-11-01"))
+            .respond_with(ok_json(policy))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let verifier = verifier_for(&server);
+        let target = openai_target();
+        verifier
+            .verify_target(&target)
+            .await
+            .expect("live asynchronous policy capture must pass the boot gate");
+
+        let audit = verifier
+            .audit_target(&target)
+            .await
+            .expect("the live policy response must be auditable");
+        assert!(audit.passed(), "{:#?}", audit.findings);
+        assert!(audit.swept_completely);
+        assert_eq!(audit.findings, Vec::<String>::new());
+    }
+
+    #[tokio::test]
     async fn boot_binding_timestamp_is_before_post_binding_policy_audit() {
         let server = MockServer::start().await;
         mount_token(&server).await;
