@@ -7,6 +7,8 @@ const DEFAULT_VERIFY_INTERVAL_SECS: u64 = 4 * 60;
 const MIN_VERIFY_INTERVAL_SECS: u64 = 60;
 const DEPLOYMENT_VERIFY_INTERVAL_SECS: u64 = 60;
 const CAPTURE_FRESHNESS_SLACK_SECS: u64 = 60;
+const MIN_CHANGE_HISTORY_WINDOW_SECS: u64 = 60 * 60;
+const CHANGE_HISTORY_MARGIN_SECS: u64 = 30 * 60;
 // Retained for environment compatibility; staleness deadlines, not this
 // threshold, determine when a worker must stop after transient failures.
 const DEFAULT_TRANSIENT_FAILURE_LIMIT: u32 = 3;
@@ -136,6 +138,13 @@ impl PeriodicAzureVerifySettings {
             .saturating_mul(2)
             .saturating_add(Duration::from_secs(CAPTURE_FRESHNESS_SLACK_SECS))
     }
+
+    pub(crate) fn change_history_window(self) -> Duration {
+        Duration::from_secs(MIN_CHANGE_HISTORY_WINDOW_SECS).max(
+            self.capture_freshness_window()
+                .saturating_add(Duration::from_secs(CHANGE_HISTORY_MARGIN_SECS)),
+        )
+    }
 }
 
 pub(crate) fn required_env(name: &str) -> Result<String> {
@@ -189,5 +198,36 @@ pub(crate) fn env_u32_at_least(name: &str, default: u32, minimum: u32) -> Result
         }
         Err(VarError::NotPresent) => Ok(default),
         Err(err) => Err(err).with_context(|| format!("read {name}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn change_history_window_has_a_sixty_minute_floor() {
+        let settings = PeriodicAzureVerifySettings {
+            interval: Duration::from_secs(4 * 60),
+            deployment_interval: Duration::from_secs(60),
+            transient_failure_limit: 3,
+        };
+        assert_eq!(
+            settings.change_history_window(),
+            Duration::from_secs(60 * 60)
+        );
+    }
+
+    #[test]
+    fn change_history_window_tracks_capture_freshness_plus_thirty_minutes() {
+        let settings = PeriodicAzureVerifySettings {
+            interval: Duration::from_secs(20 * 60),
+            deployment_interval: Duration::from_secs(60),
+            transient_failure_limit: 3,
+        };
+        assert_eq!(
+            settings.change_history_window(),
+            Duration::from_secs(70 * 60 + 60)
+        );
     }
 }

@@ -77,6 +77,7 @@ async fn run_periodic_azure_verification_with_verifier(
     if targets.is_empty() {
         return;
     }
+    let verifier = verifier.with_change_history_window(settings.change_history_window());
 
     let (failure_tx, mut failure_rx) = mpsc::unbounded_channel();
     let mut tasks = Vec::with_capacity(targets.len().saturating_mul(2));
@@ -380,7 +381,7 @@ mod tests {
     use crate::endpoint::parse_azure_endpoint;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use wiremock::{
-        matchers::{method, path},
+        matchers::{method, path, path_regex},
         Mock, MockServer, ResponseTemplate,
     };
 
@@ -937,6 +938,7 @@ mod tests {
     #[tokio::test]
     async fn slow_capture_sweep_does_not_starve_deployment_poll() {
         let server = MockServer::start().await;
+        mount_activity_log(&server).await;
         Mock::given(method("POST"))
             .and(path("/tenant/oauth2/v2.0/token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1137,6 +1139,7 @@ mod tests {
     }
 
     async fn mount_boot_account(server: &MockServer, account: &str, delay: u64) {
+        mount_activity_log(server).await;
         let base = format!("/subscriptions/subscription/resourceGroups/resource-group/providers/Microsoft.CognitiveServices/accounts/{account}");
         Mock::given(method("GET")).and(path(base.clone())).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id":base, "kind":"AIServices", "properties":{"customSubDomainName":account,"endpoint":format!("https://{account}.services.ai.azure.com/")}
@@ -1173,6 +1176,7 @@ mod tests {
     }
 
     async fn mount_openai_periodic_account(server: &MockServer) {
+        mount_activity_log(server).await;
         let base = "/subscriptions/subscription/resourceGroups/resource-group/providers/Microsoft.CognitiveServices/accounts/acct";
         Mock::given(method("POST"))
             .and(path("/tenant/oauth2/v2.0/token"))
@@ -1218,6 +1222,19 @@ mod tests {
                     }
                 }]
             })))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_activity_log(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/subscriptions/[^/]+/providers/Microsoft\.Insights/eventtypes/management/values$",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": []
+            })))
+            .with_priority(10)
             .mount(server)
             .await;
     }

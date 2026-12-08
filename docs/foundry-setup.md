@@ -158,12 +158,20 @@ for you, but clearing the account first saves a wasted deploy.
 
 ## 5. Create a read-only service principal for `attestd`
 
-`attestd` reads the account from ARM using Entra credentials you supply. It only
-ever reads, so give it `Reader` and scope it to the one account — not the
-resource group, not the subscription:
+`attestd` reads the account from ARM using Entra credentials you supply. Start
+with `Reader` scoped to the account:
 
 ```sh
 az ad sp create-for-rbac --name gm-miner-attestd --role Reader --scopes "<ACCOUNT_ID>"
+```
+
+The service principal also needs `Microsoft.Insights/eventtypes/values/read`
+for the account's resource group. If the Activity Log read returns 403, grant
+`Reader` (or `Monitoring Reader`) on the resource group:
+
+```sh
+az role assignment create --assignee "<APP_ID>" --role "Reader" \
+  --scope "/subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>"
 ```
 
 Keep the `appId`, `password` and `tenant` from the output: they become
@@ -299,7 +307,8 @@ that a deployment with that canonical name exists on the account.
 | Symptom | Cause and fix |
 |---|---|
 | Miner boots, exits non-zero, restarts in a loop right after deploy | A connection, capability host or diagnostic setting on the account or a project. The container log names it; clear it (steps 3–4) and restart. `gmcli doctor` finds the same thing without a deploy |
+| Verification fails with a `change history` message | The Activity Log records a capture-setting change on the account or a project (step 3–4 resources, or an account write). The message names the operation, resource and time, and when it stops being reported; `gmcli doctor` lists the same entries |
 | Doctor or deploy rejects the endpoint | The endpoint must end in `.services.ai.azure.com`. The `cognitiveservices.azure.com` host ARM reports is not the Foundry passthrough (step 2) |
 | Verification fails on account kind | The resource is `kind=OpenAI` (classic Azure OpenAI), not `kind=AIServices`. Create a Foundry resource (step 1) |
-| ARM read fails at boot | The service principal cannot see the account. Confirm the `Reader` assignment is scoped to `<ACCOUNT_ID>` and the tenant/subscription/resource-group fields match it (step 5) |
+| ARM read fails at boot | The service principal cannot see the account or read its Activity Log. Confirm the account-scoped `Reader` assignment and the tenant/subscription/resource-group fields; if the Activity Log returns 403, grant `Reader` (or `Monitoring Reader`) on the resource group (step 5) |
 | Upstream 404s on a model gm lists | Create a deployment named exactly the canonical gm model id serving that same model, then run `gmcli doctor` (steps 6 and 8) |
