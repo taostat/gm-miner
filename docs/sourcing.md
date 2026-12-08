@@ -359,16 +359,25 @@ before serving inference: the verifier requests a quote for a fresh nonce on
 that connection and requires
 
 - the nonce echoed back exactly;
-- a `kubetee.attestation.v1` keyset that names this connection's serving key
-  for `llm.kubetee.ai` and has not expired, and a binding statement over that
-  keyset's digest and the nonce (the `kubetee.attestation.v1` specification
-  §4-5). A response without the v1 `keyset` and `bindings` fields is refused;
-- the Intel TDX quote verifying at `UpToDate` TCB with the debug bit clear;
-- the quote's `report_data` equal to SHA-256 of that statement, zero-padded to
-  64 bytes;
-- the CC event log replaying to the quote's RTMR0-3;
-- KubeTEE's TLS-possession proof naming this connection's certificate, with
-  that certificate's key signing the nonce.
+- a `kubetee.attestation.v2` keyset that names this connection's serving key
+  for `llm.kubetee.ai`, has not expired and does not outlive the certificate,
+  and a canonical binding statement over the per-boot key, the nonce and a
+  context that commits the keyset's digest. A response without the v2 `keyset`
+  and `bindings` fields is refused;
+- TLS-key custody: this connection's certificate carries the per-boot key the
+  statement binds. The guest generates that key and the hardware report
+  commits it, so a serving key held outside the attested guest is refused;
+- the hardware evidence's `report_data` equal to SHA-384 of the statement's
+  framed key, nonce and context, zero-padded to 64 bytes, and the per-boot key
+  signing that `report_data`;
+- on Intel TDX: the quote verifying at `UpToDate` TCB with the debug bit clear,
+  and the CC event log replaying to the quote's RTMR0-3;
+- on AMD SEV-SNP: the report signed by a VCEK that chains to AMD's root for
+  the report's processor generation and was issued for the report's chip and
+  firmware level, that level at or above the AMD-SB-3059 floor, the ASK not
+  revoked by AMD's intermediate CRL, debugging and migration disallowed, VMPL
+  0, and the report's `(measurement, host_data)` pair listed in the signed
+  release document at `https://kubetee.ai/.well-known/tee-measurements.json`.
 
 An attested connection carries one request at a time and is renewed after ten
 minutes from the start of attestation or 100 requests, or when its quote-bound

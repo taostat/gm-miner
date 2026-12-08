@@ -8,14 +8,11 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use dcap_qvl::policy::QuoteClaims;
 use dcap_qvl::quote::TDReport10;
-use ring::signature::{
-    UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256,
-};
+use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_FIXED};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::Digest as _;
 use tracing::info;
-use x509_parser::oid_registry::{OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_PKCS1_RSAENCRYPTION};
 use x509_parser::parse_x509_certificate;
 use x509_parser::prelude::FromDer;
 use x509_parser::public_key::PublicKey;
@@ -35,7 +32,6 @@ pub struct AttestationPayload {
     pub quote: Option<String>,
     pub cc_eventlog: Option<String>,
     pub key_possession: Option<KeyPossession>,
-    pub tls_possession: Option<TlsPossession>,
     #[serde(default)]
     pub pod: String,
 }
@@ -53,15 +49,6 @@ pub struct KeyPossession {
     pub alg: String,
     /// DER-encoded ECDSA signature, base64.
     pub signature_b64: String,
-}
-
-/// A signature over the request nonce made with the serving certificate's key.
-#[derive(Clone, Debug, Deserialize)]
-pub struct TlsPossession {
-    pub tls_signature: String,
-    pub tls_signature_alg: String,
-    pub tls_signature_input: String,
-    pub tls_cert_sha256: String,
 }
 
 /// The `kubetee.attestation.v2` fields of a response: the served keyset
@@ -145,6 +132,7 @@ impl BindingGuard {
                 let not_after = Self::verify_served_keyset(&fields.keyset, digest, leaf)?;
                 let (report_data, bound_key) =
                     Self::report_data_and_key_of_statement(served, digest, nonce, &fields.keyset)?;
+                Self::verify_tls_key_custody(served, leaf)?;
                 let binding = Binding {
                     report_data,
                     bound_key,
@@ -213,6 +201,30 @@ impl BindingGuard {
         let report_data =
             binding::report_data_v2(&pkix, &binding::bytes_from_hex32(&stated_nonce)?, context)?;
         Ok((report_data, bound_key))
+    }
+
+    /// TLS-key custody: this connection's certificate must carry the per-boot
+    /// key the statement binds, byte for byte. The guest generates that key
+    /// and the hardware report commits it, so a serving key held anywhere
+    /// outside the attested guest fails here even when the keyset names it.
+    fn verify_tls_key_custody(statement: &str, leaf: &[u8]) -> Result<()> {
+        let fields: Value =
+            serde_json::from_str(statement).context("v2 report_data_statement is not JSON")?;
+        let pkix_b64url = fields
+            .get("pkix_pubkey_b64url")
+            .and_then(Value::as_str)
+            .context("v2 statement missing pkix_pubkey_b64url")?;
+        let bound = binding::decode_pkix_pubkey(pkix_b64url)?;
+        let (_, certificate) = parse_x509_certificate(leaf)
+            .map_err(|error| anyhow!("parse KubeTEE TLS certificate: {error}"))?;
+        let served = certificate.public_key().raw;
+        ensure!(
+            served == bound.as_slice(),
+            "KubeTEE TLS key custody: the connection's TLS key {} is not the quote-bound per-boot key {}",
+            hex::encode(sha2::Sha256::digest(served)),
+            hex::encode(sha2::Sha256::digest(&bound))
+        );
+        Ok(())
     }
 
     /// The keyset's own record of the per-boot key: exactly one entry, for
@@ -598,68 +610,6 @@ fn verify_event_log(log: &str, quoted: &[Register; 4]) -> Result<()> {
     Ok(())
 }
 
-/// Check the pre-retirement TLS-serving-key proof against the established
-/// connection's DER leaf. `sha256(nonce)` means RS256 (RSASSA-PKCS1-v1_5) or
-/// ES256 (ECDSA P-256) with SHA-256 over the exact lowercase nonce text sent
-/// in the request URL. ES256 accepts both DER and fixed-width `r||s`.
-pub(crate) fn verify_tls_possession(
-    possession: &TlsPossession,
-    nonce: &str,
-    leaf: &[u8],
-) -> Result<()> {
-    ensure!(
-        possession.tls_signature_input == "sha256(nonce)",
-        "KubeTEE TLS-possession input is {}, expected sha256(nonce)",
-        possession.tls_signature_input
-    );
-    let claimed = hex::decode(&possession.tls_cert_sha256)
-        .context("decode KubeTEE TLS certificate fingerprint")?;
-    ensure!(
-        claimed.as_slice() == sha2::Sha256::digest(leaf).as_slice(),
-        "KubeTEE TLS-possession names a certificate other than this connection's"
-    );
-    let (_, certificate) = parse_x509_certificate(leaf)
-        .map_err(|error| anyhow!("parse KubeTEE TLS certificate: {error}"))?;
-    let key = certificate.public_key();
-    let signature = STANDARD
-        .decode(&possession.tls_signature)
-        .context("decode KubeTEE TLS-possession signature")?;
-    match possession.tls_signature_alg.as_str() {
-        "RS256" => {
-            ensure!(
-                key.algorithm.algorithm == OID_PKCS1_RSAENCRYPTION,
-                "KubeTEE TLS-possession signature is RS256 but the certificate key is not RSA"
-            );
-            UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, &key.subject_public_key.data)
-                .verify(nonce.as_bytes(), &signature)
-                .map_err(|_| anyhow!("KubeTEE TLS-possession signature does not verify"))
-        }
-        "ES256" => {
-            ensure!(
-                key.algorithm.algorithm == OID_KEY_TYPE_EC_PUBLIC_KEY
-                    && key
-                        .algorithm
-                        .parameters
-                        .as_ref()
-                        .and_then(|parameters| parameters.as_oid().ok())
-                        .is_some_and(|curve| curve == OID_EC_P256),
-                "KubeTEE TLS-possession signature is ES256 but the certificate key is not P-256"
-            );
-            // DER can also be 64 bytes when its integers are short, so length
-            // cannot select between ASN.1 DER and fixed-width r||s.
-            [&ECDSA_P256_SHA256_FIXED, &ECDSA_P256_SHA256_ASN1]
-                .iter()
-                .find_map(|algorithm| {
-                    UnparsedPublicKey::new(*algorithm, &key.subject_public_key.data)
-                        .verify(nonce.as_bytes(), &signature)
-                        .ok()
-                })
-                .ok_or_else(|| anyhow!("KubeTEE TLS-possession signature does not verify"))
-        }
-        other => bail!("KubeTEE TLS-possession signature is {other}, expected ES256 or RS256"),
-    }
-}
-
 /// Check that the key-possession proof verifies over the quote-bound 64-byte
 /// `report_data` under the **bound** key — the DER SPKI the v2 statement
 /// names — not under the TLS serving key. This is what proves the guest
@@ -770,6 +720,14 @@ mod snp_composition_tests {
 
     const LIVE: &str = include_str!("../../tests/fixtures/kubetee/snp/v2-snp-live.json");
     const SESSION_LEAF: &[u8] = include_bytes!("../../tests/fixtures/kubetee/snp/session-leaf.der");
+    /// A later capture whose TLS leaf carries the quote-bound per-boot key.
+    const CUSTODY: &str = include_str!("../../tests/fixtures/kubetee/snp/v2-snp-custody.json");
+    const CUSTODY_LEAF: &[u8] =
+        include_bytes!("../../tests/fixtures/kubetee/snp/custody-session-leaf.der");
+
+    fn custody_recorded_at() -> DateTime<Utc> {
+        "2026-12-08T11:00:00Z".parse().unwrap()
+    }
 
     fn root() -> Value {
         serde_json::from_str(LIVE).unwrap()
@@ -896,10 +854,11 @@ mod snp_composition_tests {
 
     #[test]
     fn the_genuine_hardware_and_v2_key_possession_pass_full_composition_appraisal() {
-        let root = root();
+        let root: Value = serde_json::from_str(CUSTODY).unwrap();
         let bytes = serde_json::to_vec(&root).unwrap();
         let nonce = root["nonce"].as_str().unwrap();
-        let binding = BindingGuard::run(&bytes, nonce, SESSION_LEAF, recorded_at()).unwrap();
+        let binding =
+            BindingGuard::run(&bytes, nonce, CUSTODY_LEAF, custody_recorded_at()).unwrap();
         let payload: AttestationPayload = serde_json::from_value(root.clone()).unwrap();
         let measurements = verify_attestation_snp(
             &payload,
@@ -908,7 +867,7 @@ mod snp_composition_tests {
             &root["evidence"]["vm_config"],
             nonce,
             &binding,
-            recorded_at(),
+            custody_recorded_at(),
         )
         .unwrap();
         let TeeMeasurements::Snp(measurements) = measurements else {
@@ -917,6 +876,33 @@ mod snp_composition_tests {
         assert_eq!(
             measurements.report,
             ByteParser::from_bytes(&measurements.evidence.raw_report).unwrap()
+        );
+    }
+
+    #[test]
+    fn genuine_evidence_served_under_a_released_tls_key_fails_custody() {
+        // The keyset names the session leaf, and the report binds the
+        // statement, but the leaf's key is not the quote-bound per-boot key.
+        let root = root();
+        let bytes = serde_json::to_vec(&root).unwrap();
+        let nonce = root["nonce"].as_str().unwrap();
+        let error = BindingGuard::run(&bytes, nonce, SESSION_LEAF, recorded_at()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("TLS key custody"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn the_custody_capture_fails_under_any_other_leaf() {
+        let root: Value = serde_json::from_str(CUSTODY).unwrap();
+        let bytes = serde_json::to_vec(&root).unwrap();
+        let nonce = root["nonce"].as_str().unwrap();
+        let error =
+            BindingGuard::run(&bytes, nonce, SESSION_LEAF, custody_recorded_at()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("does not name this connection's serving key"),
+            "{error:#}"
         );
     }
 }
