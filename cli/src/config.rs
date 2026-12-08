@@ -328,7 +328,7 @@ impl NetworkEntry {
 /// Values are stored in `~/.gmcli/config.json` (mode 0600).
 /// Missing fields mean "not configured" — the deploy command treats
 /// a completely absent `provider_keys` section the same as all-None.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct ProviderKeys {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anthropic: Option<String>,
@@ -338,6 +338,12 @@ pub struct ProviderKeys {
     pub bedrock_region: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bedrock_api_key: Option<String>,
+    /// IAM user access key used by Bedrock runtime verification and serving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bedrock_runtime_access_key_id: Option<String>,
+    /// IAM user secret access key used by Bedrock runtime verification and serving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bedrock_runtime_secret_access_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub azure_foundry_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -388,6 +394,25 @@ pub struct ProviderKeys {
     pub moonmath: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub near: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderKeys {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProviderKeys")
+            .field("configured_provider_key", &self.any_set())
+            .field("anthropic_upstream", &self.anthropic_upstream)
+            .field("openai_upstream", &self.openai_upstream)
+            .field(
+                "bedrock_runtime_access_key_id_configured",
+                &self.bedrock_runtime_access_key_id.is_some(),
+            )
+            .field(
+                "bedrock_runtime_secret_access_key_configured",
+                &self.bedrock_runtime_secret_access_key.is_some(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// True when `v` holds a non-empty, non-whitespace value. `Some("")` and
@@ -565,6 +590,8 @@ impl ProviderKeys {
         (anthropic_upstream == "bedrock" && non_empty(self.bedrock_api_key.as_deref()))
             || (anthropic_upstream == "foundry" && non_empty(self.azure_foundry_api_key.as_deref()))
             || (openai_upstream == "azure" && non_empty(self.azure_openai_api_key.as_deref()))
+            || non_empty(self.bedrock_runtime_access_key_id.as_deref())
+            || non_empty(self.bedrock_runtime_secret_access_key.as_deref())
             || self.direct_keys().any(|(_, value)| non_empty(value))
     }
 
@@ -578,6 +605,29 @@ impl ProviderKeys {
     /// a required field.
     pub fn validate_upstreams(&self) -> Result<()> {
         crate::slots::validate_cloud_backend_single_keys(self)?;
+        for (flag, value) in [
+            (
+                "--bedrock-runtime-access-key-id",
+                self.bedrock_runtime_access_key_id.as_deref(),
+            ),
+            (
+                "--bedrock-runtime-secret-access-key",
+                self.bedrock_runtime_secret_access_key.as_deref(),
+            ),
+        ] {
+            if value.is_some_and(|value| value.trim().is_empty()) {
+                anyhow::bail!("{flag} is empty; pass a non-empty value or omit both Bedrock runtime credential flags");
+            }
+        }
+        match (
+            non_empty(self.bedrock_runtime_access_key_id.as_deref()),
+            non_empty(self.bedrock_runtime_secret_access_key.as_deref()),
+        ) {
+            (true, false) | (false, true) => anyhow::bail!(
+                "Bedrock runtime credentials require both --bedrock-runtime-access-key-id and --bedrock-runtime-secret-access-key"
+            ),
+            _ => {}
+        }
         self.validate_anthropic_upstream()?;
         self.validate_openai_upstream()
     }
@@ -1214,6 +1264,46 @@ mod tests {
             .expect_err("Mantle qualification is region-bound")
             .to_string();
         assert!(error.contains("us-east-1"), "{error}");
+    }
+
+    #[test]
+    fn bedrock_runtime_verification_credentials_are_both_or_neither() {
+        let complete = ProviderKeys {
+            bedrock_runtime_access_key_id: Some("AKIAEXAMPLE".to_owned()),
+            bedrock_runtime_secret_access_key: Some("runtime-secret-never-print".to_owned()),
+            ..ProviderKeys::default()
+        };
+        assert!(complete.validate_upstreams().is_ok());
+        assert!(complete.any_set());
+        assert!(!format!("{complete:?}").contains("runtime-secret-never-print"));
+        let serialized = serde_json::to_string(&complete).expect("runtime credentials serialize");
+        let restored: ProviderKeys =
+            serde_json::from_str(&serialized).expect("runtime credentials deserialize");
+        assert_eq!(
+            restored.bedrock_runtime_access_key_id,
+            complete.bedrock_runtime_access_key_id
+        );
+        assert_eq!(
+            restored.bedrock_runtime_secret_access_key,
+            complete.bedrock_runtime_secret_access_key
+        );
+
+        let incomplete = ProviderKeys {
+            bedrock_runtime_access_key_id: Some("AKIAEXAMPLE".to_owned()),
+            ..ProviderKeys::default()
+        };
+        let error = incomplete
+            .validate_upstreams()
+            .expect_err("runtime verifier credentials must be paired")
+            .to_string();
+        assert!(error.contains("--bedrock-runtime-secret-access-key"));
+
+        let empty = ProviderKeys {
+            bedrock_runtime_access_key_id: Some(" ".to_owned()),
+            bedrock_runtime_secret_access_key: Some("runtime-secret-never-print".to_owned()),
+            ..ProviderKeys::default()
+        };
+        assert!(empty.validate_upstreams().is_err());
     }
 
     #[test]

@@ -5,6 +5,10 @@ use anyhow::{bail, Result};
 use gm_azure_verify::{
     AzureAudit, AzureDeployment, AzureProvider, AzureVerifier, AzureVerifyConfig,
 };
+use gm_bedrock_verify::{
+    classify_verification_error, BedrockAudit, BedrockCredentials, BedrockFinding,
+    BedrockTransient, BedrockVerifier, VerificationFailureKind,
+};
 mod cloud_probe;
 use cloud_probe::cloud_identity_check;
 #[cfg(test)]
@@ -18,6 +22,9 @@ use gm_miner_cli::{
 };
 
 use crate::commands::persist::try_refresh_token;
+
+const BEDROCK_RUNTIME_SELECTOR: &str = "global.amazon.ergo-1.0";
+const BEDROCK_RUNTIME_RESPONSE_MODEL: &str = "global.amazon.ergo-1.0";
 
 /// The state of one `doctor` checklist line.
 #[derive(Debug, PartialEq, Eq)]
@@ -80,26 +87,31 @@ impl Check {
     }
 
     fn render(&self) {
+        print!("{}", self.render_text());
+    }
+
+    fn render_text(&self) -> String {
         let (mark, note_prefix) = match self.status {
             Status::Pass => ("[ok]", "      "),
             Status::Info => ("[--]", "      "),
             Status::Warn => ("[warn]", "      → "),
             Status::Fail => ("[!!]", "      → "),
         };
-        println!("  {mark} {}", self.label);
+        let mut lines = vec![format!("  {mark} {}", self.label)];
         if self.note.is_empty() {
-            return;
+            return format!("{}\n", lines.join("\n"));
         }
         // A note can run to several lines (the Azure check lists one finding —
         // and the `az` command that clears it — per capture surface it found).
         // Only the first line carries the mark's prefix; the rest align under it.
         for (i, line) in self.note.lines().enumerate() {
             if i == 0 {
-                println!("{note_prefix}{line}");
+                lines.push(format!("{note_prefix}{line}"));
             } else {
-                println!("        {line}");
+                lines.push(format!("        {line}"));
             }
         }
+        format!("{}\n", lines.join("\n"))
     }
 }
 
@@ -133,6 +145,7 @@ pub(crate) async fn cmd_doctor(cfg: Config) -> Result<()> {
         phala_api_key_check(&cfg),
     ];
     checks.extend(azure_checks(cfg.provider_keys.as_ref()).await);
+    checks.extend(bedrock_checks(cfg.provider_keys.as_ref()).await);
     checks.extend(unqualified_checks(cfg.provider_keys.as_ref()));
     checks.push(hotkey_check(cfg.clone()).await);
     checks.push(payout_address_check(cfg).await);
@@ -304,6 +317,229 @@ async fn azure_checks(keys: Option<&ProviderKeys>) -> Vec<Check> {
         checks.extend(azure_check(&verifier, target, &client, api_key).await);
     }
     checks
+}
+
+/// Run the stage 1 Bedrock account audit for the documented first runtime
+/// binding. The account key pair is independent of the existing Mantle API key.
+async fn bedrock_checks(keys: Option<&ProviderKeys>) -> Vec<Check> {
+    let Some(keys) = keys else { return Vec::new() };
+    let access_key_id = keys.bedrock_runtime_access_key_id.as_deref();
+    let secret_access_key = keys.bedrock_runtime_secret_access_key.as_deref();
+    let (access_key_id, secret_access_key) = match (access_key_id, secret_access_key) {
+        (None, None) => return Vec::new(),
+        (Some(access_key_id), Some(secret_access_key))
+            if !access_key_id.trim().is_empty() && !secret_access_key.trim().is_empty() =>
+        {
+            (access_key_id, secret_access_key)
+        }
+        _ => {
+            return vec![Check::fail(
+                "Bedrock runtime credentials",
+                "set both non-empty --bedrock-runtime-access-key-id and --bedrock-runtime-secret-access-key values; credential values are never shown",
+            )]
+        }
+    };
+    let verifier = match BedrockVerifier::new() {
+        Ok(verifier) => verifier,
+        Err(error) => {
+            return vec![Check::fail(
+                "Bedrock runtime account",
+                format!("couldn't create the HTTPS verification client: {error:#}"),
+            )]
+        }
+    };
+    let credentials = BedrockCredentials::new(access_key_id, secret_access_key);
+    let selectors = vec![BEDROCK_RUNTIME_SELECTOR.to_owned()];
+    match verifier
+        .audit_region(&credentials, "us-east-2", &selectors)
+        .await
+    {
+        Ok(audit) => {
+            let mut checks = bedrock_audit_checks(&audit);
+            if audit.passed() {
+                let probe = verifier
+                    .chat_completion_model_echo(
+                        &credentials,
+                        "us-east-2",
+                        BEDROCK_RUNTIME_SELECTOR,
+                    )
+                    .await;
+                if let Some(binding_check) = checks
+                    .iter_mut()
+                    .find(|check| check.label == "Bedrock binding amazon/ergo-1.0")
+                {
+                    *binding_check = bedrock_model_probe_check("us-east-2", probe);
+                }
+            }
+            checks
+        }
+        Err(error) => vec![Check::fail(
+            "Bedrock runtime account",
+            format!("couldn't run the Bedrock verification: {error:#}; check the two Bedrock runtime credential flags"),
+        )],
+    }
+}
+
+fn bedrock_audit_checks(audit: &BedrockAudit) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let c0_finding = audit.findings.iter().find(|finding| finding.check == "C0");
+    let c0_transient = audit
+        .transient_errors
+        .iter()
+        .find(|error| error.check == "C0");
+    match (c0_finding, c0_transient, audit.account_id.as_deref(), audit.principal_arn.as_deref()) {
+        (Some(finding), _, _, _) => checks.push(bedrock_finding_check("Bedrock runtime account", finding)),
+        (None, Some(error), _, _) => checks.push(bedrock_transient_check("Bedrock runtime account", error)),
+        (None, None, Some(account_id), Some(principal_arn)) => checks.push(Check::pass(
+            "Bedrock runtime account",
+            format!("account ...{}, {}", account_id_suffix(account_id), principal_label(principal_arn)),
+        )),
+        _ => checks.push(Check::fail(
+            "Bedrock runtime account",
+            "AWS did not return an account identity; check that the IAM user access key is active and belongs to the intended account",
+        )),
+    }
+
+    let regional_findings = audit
+        .findings
+        .iter()
+        .filter(|finding| finding.check != "C0" && finding.check != "C8")
+        .collect::<Vec<_>>();
+    let regional_transients = audit
+        .transient_errors
+        .iter()
+        .filter(|error| error.check != "C0" && error.check != "C8")
+        .collect::<Vec<_>>();
+    if regional_findings.is_empty() && regional_transients.is_empty() {
+        checks.push(Check::pass(
+            format!("Bedrock runtime {}", audit.region),
+            "invocation logging off; retention mode none; no retention storage; no trusted access program enabled; no enforced guardrail (account, organization)",
+        ));
+    } else {
+        let mut notes = Vec::new();
+        for finding in regional_findings {
+            notes.push(format!(
+                "{}: {}\nfix: {}",
+                finding.check, finding.message, finding.fix
+            ));
+        }
+        for error in regional_transients {
+            notes.push(format!(
+                "{} could not be verified: {}; retry when AWS is available and check the IAM read policy",
+                error.check, error.message
+            ));
+        }
+        checks.push(Check::fail(
+            format!("Bedrock runtime {}", audit.region),
+            notes.join("\n"),
+        ));
+    }
+
+    let binding_label = "Bedrock binding amazon/ergo-1.0";
+    let c8_findings = audit
+        .findings
+        .iter()
+        .filter(|finding| finding.check == "C8")
+        .collect::<Vec<_>>();
+    let c8_transients = audit
+        .transient_errors
+        .iter()
+        .filter(|error| error.check == "C8")
+        .collect::<Vec<_>>();
+    if c8_findings.is_empty() && c8_transients.is_empty() {
+        checks.push(Check::info(
+            binding_label,
+            if audit.passed() {
+                format!(
+                    "global.amazon.ergo-1.0 from {}; system-defined profile verified; Chat Completions probe follows the account checks",
+                    audit.region
+                )
+            } else {
+                format!(
+                    "global.amazon.ergo-1.0 from {}; system-defined profile verified; Chat Completions probe skipped until account checks pass",
+                    audit.region
+                )
+            },
+        ));
+    } else {
+        for finding in c8_findings {
+            checks.push(bedrock_finding_check(binding_label, finding));
+        }
+        for error in c8_transients {
+            checks.push(bedrock_transient_check(binding_label, error));
+        }
+    }
+    checks
+}
+
+fn bedrock_model_probe_check(region: &str, result: anyhow::Result<String>) -> Check {
+    let label = "Bedrock binding amazon/ergo-1.0";
+    match result {
+        Ok(model) if model == BEDROCK_RUNTIME_RESPONSE_MODEL => Check::pass(
+            label,
+            format!(
+                "global.amazon.ergo-1.0 from {region}; system-defined profile verified; echoed {}; expected response_model {BEDROCK_RUNTIME_RESPONSE_MODEL}",
+                model.escape_debug()
+            ),
+        ),
+        Ok(model) => Check::fail(
+            label,
+            format!(
+                "one-token Chat Completions probe echoed {}; expected response_model {BEDROCK_RUNTIME_RESPONSE_MODEL}; fix: check the selected profile and its raw response model",
+                model.escape_debug()
+            ),
+        ),
+        Err(error) => {
+            let advice = match classify_verification_error(&error) {
+                VerificationFailureKind::Transient => {
+                    "retry when AWS is available and inspect the request's AWS Region"
+                }
+                VerificationFailureKind::Definitive => {
+                    "check bedrock:InvokeModel permission, profile availability, and request shape"
+                }
+            };
+            Check::fail(
+                label,
+                format!("one-token Chat Completions probe could not be verified: {error}; fix: {advice}"),
+            )
+        }
+    }
+}
+
+fn bedrock_finding_check(label: &str, finding: &BedrockFinding) -> Check {
+    Check::fail(
+        label,
+        format!(
+            "{}: {}\nfix: {}",
+            finding.check, finding.message, finding.fix
+        ),
+    )
+}
+
+fn bedrock_transient_check(label: &str, error: &BedrockTransient) -> Check {
+    Check::fail(
+        label,
+        format!(
+            "{} could not be verified: {}; retry when AWS is available and check the IAM read policy",
+            error.check, error.message
+        ),
+    )
+}
+
+fn account_id_suffix(account_id: &str) -> &str {
+    account_id
+        .get(account_id.len().saturating_sub(4)..)
+        .unwrap_or("????")
+}
+
+fn principal_label(principal_arn: &str) -> String {
+    if let Some(user) = principal_arn.split(":user/").nth(1) {
+        return format!("user {}", user.rsplit('/').next().unwrap_or(user));
+    }
+    format!(
+        "principal {}",
+        principal_arn.rsplit('/').next().unwrap_or("unknown")
+    )
 }
 
 fn unqualified_checks(keys: Option<&ProviderKeys>) -> Vec<Check> {
@@ -641,8 +877,89 @@ mod tests {
     use gm_azure_verify::{AzureProvider, AzureVerifier, AzureVerifyConfig};
     use gm_miner_cli::config::{Config, ProviderKeys};
     use serde_json::json;
-    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn bedrock_doctor_renders_clean_and_dirty_account_states() {
+        let clean = super::BedrockAudit {
+            account_id: Some("123456789012".to_owned()),
+            principal_arn: Some("arn:aws:iam::123456789012:user/service/gm-miner-serve".to_owned()),
+            region: "us-east-2".to_owned(),
+            findings: Vec::new(),
+            transient_errors: Vec::new(),
+            swept_completely: true,
+        };
+        let mut clean_checks = super::bedrock_audit_checks(&clean);
+        let binding_check = clean_checks
+            .iter_mut()
+            .find(|check| check.label == "Bedrock binding amazon/ergo-1.0")
+            .expect("the clean profile renders its binding line");
+        *binding_check =
+            super::bedrock_model_probe_check("us-east-2", Ok("global.amazon.ergo-1.0".to_owned()));
+        let clean_rendered = clean_checks
+            .iter()
+            .map(super::Check::render_text)
+            .collect::<String>();
+        assert!(clean_rendered.contains("Bedrock runtime account"));
+        assert!(clean_rendered.contains("account ...9012, user gm-miner-serve"));
+        assert!(clean_rendered.contains("no enforced guardrail (account, organization)"));
+        assert!(clean_rendered.contains(
+            "echoed global.amazon.ergo-1.0; expected response_model global.amazon.ergo-1.0"
+        ));
+        assert!(!clean_rendered.contains("pending L5"));
+        assert!(!clean_rendered.contains("123456789012"));
+        assert_eq!(
+            super::bedrock_model_probe_check("us-east-2", Ok("us.amazon.ergo-1.0".to_owned()))
+                .status,
+            super::Status::Fail
+        );
+
+        let dirty = super::BedrockAudit {
+            account_id: Some("123456789012".to_owned()),
+            principal_arn: Some("arn:aws:iam::123456789012:user/gm-miner-serve".to_owned()),
+            region: "us-east-2".to_owned(),
+            findings: vec![
+                super::BedrockFinding {
+                    check: "C1",
+                    message: "invocation logging destination cloudWatchConfig is configured"
+                        .to_owned(),
+                    fix: "aws bedrock delete-model-invocation-logging-configuration --region us-east-2".to_owned(),
+                    selector: None,
+                },
+                super::BedrockFinding {
+                    check: "C2",
+                    message: "the account data-retention mode is inherit; it must be none"
+                        .to_owned(),
+                    fix: "aws bedrock put-account-data-retention --mode none --region us-east-2"
+                        .to_owned(),
+                    selector: None,
+                },
+            ],
+            transient_errors: Vec::new(),
+            swept_completely: true,
+        };
+        let dirty_checks = super::bedrock_audit_checks(&dirty);
+        let dirty_rendered = dirty_checks
+            .iter()
+            .map(super::Check::render_text)
+            .collect::<String>();
+        assert!(dirty_rendered.contains("[!!] Bedrock runtime us-east-2"));
+        assert_eq!(
+            dirty_checks
+                .iter()
+                .filter(|check| check.label == "Bedrock runtime us-east-2")
+                .count(),
+            1
+        );
+        assert!(dirty_rendered
+            .contains("C1: invocation logging destination cloudWatchConfig is configured"));
+        assert!(dirty_rendered.contains("C2: the account data-retention mode is inherit"));
+        assert!(dirty_rendered.contains(
+            "fix: aws bedrock put-account-data-retention --mode none --region us-east-2"
+        ));
+        assert!(!dirty_rendered.contains("123456789012"));
+    }
 
     fn cfg(keys: ProviderKeys) -> Config {
         Config {
@@ -1143,6 +1460,94 @@ mod tests {
         )
         .await;
         server
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_rejected_rai_policy_with_portal_and_arm_fixes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/tenant/oauth2/v2.0/token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"access_token": "arm-token"})),
+            )
+            .mount(&server)
+            .await;
+        mount_get(
+            &server,
+            ACCOUNT_PATH,
+            json!({
+                "id": ACCOUNT_PATH,
+                "kind": "OpenAI",
+                "properties": {
+                    "customSubDomainName": "acct",
+                    "endpoint": "https://acct.openai.azure.com/"
+                }
+            }),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            json!({"value": []}),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/deployments"),
+            json!({"value": [{
+                "name": "gpt-5.5",
+                "properties": {
+                    "model": {"format": "OpenAI", "name": "gpt-5.5"},
+                    "raiPolicyName": "policy"
+                }
+            }]}),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{ACCOUNT_PATH}/raiPolicies/policy")))
+            .and(query_param("api-version", "2026-11-01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "policy",
+                "properties": {
+                    "mode": "Asynchronous_filter",
+                    "contentFilters": [{
+                        "name": "PII",
+                        "enabled": true,
+                        "blocking": true,
+                        "source": "Completion"
+                    }]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let target = AzureVerifyConfig {
+            provider: AzureProvider::OpenAi,
+            endpoint: "https://acct.openai.azure.com".to_owned(),
+            tenant_id: "tenant".to_owned(),
+            subscription_id: "sub".to_owned(),
+            resource_group: "rg".to_owned(),
+            client_id: "client".to_owned(),
+            client_secret: "secret".to_owned(),
+        };
+        let checks = azure_check(
+            &verifier_for(&server),
+            &target,
+            &reqwest::Client::new(),
+            None,
+        )
+        .await;
+
+        assert_eq!(checks[0].status, Status::Fail);
+        assert!(
+            checks[0].note.contains("PII filtering"),
+            "{}",
+            checks[0].note
+        );
+        assert!(checks[0]
+            .note
+            .contains("Azure AI Foundry > Content filters"));
+        assert!(checks[0].note.contains("properties.contentFilters"));
     }
 
     fn verifier_for(server: &MockServer) -> AzureVerifier {

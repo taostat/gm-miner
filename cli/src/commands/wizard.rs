@@ -456,6 +456,8 @@ fn prompt_provider_keys(assume_yes: bool) -> Result<ProviderKeys> {
         anthropic_upstream: None,
         bedrock_region: None,
         bedrock_api_key: None,
+        bedrock_runtime_access_key_id: None,
+        bedrock_runtime_secret_access_key: None,
         azure_foundry_endpoint: None,
         azure_foundry_api_key: None,
         azure_foundry_tenant_id: None,

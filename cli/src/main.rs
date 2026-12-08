@@ -227,17 +227,17 @@ enum Command {
         app_id: String,
     },
 
-    /// Compute a released image's compose/OS hashes offline and publish them
-    /// to the target network's registry allow-list.
+    /// Compute a released image's compose/OS hashes and publish them to the
+    /// target network's registry allow-list.
     ///
     /// Run by the release pipeline, not operators. dstack's `compose_hash` is
     /// re-derivable offline (sha256 over the canonical `app_compose`
     /// serialization) and `os_image_hash` is the pinned OS image's published
     /// measurement, so this needs no Phala Cloud deploy: it renders the
-    /// compose for the target network, computes both hashes from source, and
-    /// POSTs them to that network's `POST /admin/image-versions` (idempotent
-    /// upsert). Authenticates with the registry admin key
-    /// (`REGISTRY_ADMIN_KEY`), not the operator OAuth token or a Phala key.
+    /// compose for the target network and computes both hashes from source.
+    /// `--output` writes request JSON without publishing; otherwise the
+    /// command POSTs requests to `/admin/image-versions` using
+    /// `REGISTRY_ADMIN_KEY`.
     #[command(hide = true)]
     PublishImageVersion {
         #[command(flatten)]
@@ -718,9 +718,7 @@ pub(crate) struct DeployFlags {
     pub(crate) accept_terms: bool,
 }
 
-/// Flags for `gmcli publish-image-version`. The release pipeline supplies
-/// the digest-pinned image ref, the registry admin key, and the git
-/// provenance; both hashes are computed offline from source.
+/// Flags for `gmcli publish-image-version`.
 #[derive(clap::Args)]
 pub(crate) struct PublishImageVersionFlags {
     /// Digest-pinned released image reference (registry/repo@sha256:...).
@@ -728,13 +726,17 @@ pub(crate) struct PublishImageVersionFlags {
     #[arg(long, env = "GM_IMAGE_REF")]
     pub(crate) image_ref: String,
 
-    /// Registry admin API key (the `X-API-Key` for `/admin/image-versions`).
+    /// Registry admin API key (required unless `--output` is set).
     #[arg(
         long = "registry-admin-key",
         env = "REGISTRY_ADMIN_KEY",
         value_name = "KEY"
     )]
-    pub(crate) registry_admin_key: String,
+    pub(crate) registry_admin_key: Option<String>,
+
+    /// Write computed request bodies as a JSON array without publishing them.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) output: Option<PathBuf>,
 
     /// Release tag recorded on the published row (e.g. `v0.1.2`).
     #[arg(long)]
