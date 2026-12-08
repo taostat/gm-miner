@@ -33,6 +33,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY cli/Cargo.toml ./cli/
 COPY attestd/Cargo.toml ./attestd/
 COPY azure-verify/Cargo.toml ./azure-verify/
+COPY bedrock-verify/Cargo.toml ./bedrock-verify/
 
 ## Copy dstack assets required by include_str! at compile time.
 COPY dstack/ ./dstack/
@@ -41,7 +42,7 @@ COPY dstack/ ./dstack/
 ## ships a lib and six bins (gm-miner-attestd, gm-miner-ratls, and the
 ## NEAR, Chutes, KubeTEE and Bedrock Mantle proxies), so the dummy tree
 ## needs an entry file for each declared target.
-RUN mkdir -p cli/src attestd/src/bin azure-verify/src \
+RUN mkdir -p cli/src attestd/src/bin azure-verify/src bedrock-verify/src \
   && echo "fn main() {}" > cli/src/main.rs \
   && echo "fn main() {}" > attestd/src/main.rs \
   && echo "fn main() {}" > attestd/src/bin/ratls.rs \
@@ -51,13 +52,15 @@ RUN mkdir -p cli/src attestd/src/bin azure-verify/src \
   && echo "fn main() {}" > attestd/src/bin/bedrock_mantle_proxy.rs \
   && echo "" > attestd/src/lib.rs \
   && echo "" > azure-verify/src/lib.rs \
+  && echo "" > bedrock-verify/src/lib.rs \
   && cargo build --release --workspace 2>/dev/null || true \
-  && rm -rf cli/src attestd/src azure-verify/src
+  && rm -rf cli/src attestd/src azure-verify/src bedrock-verify/src
 
 ## Copy real sources.
 COPY cli/ ./cli/
 COPY attestd/ ./attestd/
 COPY azure-verify/ ./azure-verify/
+COPY bedrock-verify/ ./bedrock-verify/
 
 ## Build the workspace. Touch the entry points to invalidate the dummy
 ## build cache so the real sources compile.
@@ -65,7 +68,7 @@ RUN touch cli/src/main.rs attestd/src/main.rs attestd/src/lib.rs \
     attestd/src/bin/ratls.rs attestd/src/bin/near_verify_proxy.rs \
     attestd/src/bin/chutes_verify_proxy.rs attestd/src/bin/kubetee_verify_proxy.rs \
     attestd/src/bin/bedrock_mantle_proxy.rs \
-    azure-verify/src/lib.rs \
+    azure-verify/src/lib.rs bedrock-verify/src/lib.rs \
   && cargo build --release --workspace \
   && strip target/release/gmcli target/release/gm-miner-attestd \
     target/release/gm-miner-ratls target/release/gm-near-verify-proxy \
