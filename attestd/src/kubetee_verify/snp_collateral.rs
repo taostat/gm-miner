@@ -1,13 +1,17 @@
 //! ARK-issued ASK intermediate revocation collateral for authenticated SNP chains.
 //! This is not an ASK-issued VCEK revocation decision.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt as _;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::oid_registry::{
     OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER, OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
@@ -20,6 +24,8 @@ use crate::kubetee_verify::evidence_snp::VerifiedIntermediate;
 
 const MAX_CRL_BYTES: usize = 1024 * 1024;
 const CRL_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// The only host the CRL client may connect to.
+const AMD_KDS_HOST: &str = "kdsintf.amd.com";
 
 #[derive(Clone, Debug)]
 pub(crate) struct RetrievedCrl {
@@ -49,10 +55,17 @@ impl HttpsIntermediateCrlFetch {
     pub(crate) fn new() -> Result<Self> {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut tls = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // TLS 1.2 exception, for this client only. kdsintf.amd.com serves only
+        // TLS 1.2 (a TLS 1.3-only ClientHello gets alert 70, protocol_version),
+        // so a TLS 1.3-only client can never fetch the CRL and every SNP
+        // appraisal would fail closed. The transport is not what the CRL's
+        // trust rests on: `appraise_retrieved` accepts it only with the ARK's
+        // signature, the ARK as issuer, the ARK's key id as AKI, and a current
+        // this/next_update window. The relaxation is held to that one host:
+        // `KdsOnlyVerifier` refuses every other server name, and the request
+        // stays https-only, without redirects or proxies, under webpki roots.
+        // The gateway and signed-document clients stay TLS 1.3 only.
+        let tls = kds_tls_config(roots)?;
         let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -61,15 +74,95 @@ impl HttpsIntermediateCrlFetch {
             .connect_timeout(CRL_FETCH_TIMEOUT)
             .timeout(CRL_FETCH_TIMEOUT)
             .build()
-            .context("build TLS 1.3 AMD intermediate CRL client")?;
+            .context("build AMD KDS intermediate CRL client")?;
         Ok(Self { client })
+    }
+}
+
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// TLS 1.2 or 1.3, HTTP/1.1, and only `AMD_KDS_HOST` under `roots`.
+fn kds_tls_config(roots: RootCertStore) -> Result<ClientConfig> {
+    let verifier = KdsOnlyVerifier::new(roots)?;
+    let mut tls = ClientConfig::builder_with_provider(ring_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .context("select TLS 1.2 and 1.3 for the AMD KDS CRL client")?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tls)
+}
+
+/// Standard webpki server verification, restricted to `AMD_KDS_HOST`.
+///
+/// The CRL client accepts TLS 1.2, so it must not be usable for any other
+/// host: a certificate that is valid for its own name is still refused
+/// unless that name is the AMD KDS.
+#[derive(Debug)]
+struct KdsOnlyVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+}
+
+impl KdsOnlyVerifier {
+    fn new(roots: RootCertStore) -> Result<Self> {
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), ring_provider())
+            .build()
+            .context("build AMD KDS certificate verifier")?;
+        Ok(Self { inner })
+    }
+}
+
+impl ServerCertVerifier for KdsOnlyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let is_kds =
+            matches!(server_name, ServerName::DnsName(name) if name.as_ref() == AMD_KDS_HOST);
+        if !is_kds {
+            return Err(rustls::Error::General(format!(
+                "the TLS 1.2 CRL client connects only to {AMD_KDS_HOST}, not {}",
+                server_name.to_str()
+            )));
+        }
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
     }
 }
 
 fn intermediate_url(generation: Generation) -> String {
     // Only the verified generation selects the fixed AMD KDS family path.
     // AIA/CDP text, env URLs, and caller redirects are never fetch inputs.
-    format!("https://kdsintf.amd.com/vcek/v1/{generation}/crl")
+    format!("https://{AMD_KDS_HOST}/vcek/v1/{generation}/crl")
 }
 
 #[async_trait]
@@ -258,6 +351,96 @@ mod tests {
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap()
+    }
+
+    const TEST_CA: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_ca.der");
+    /// CN/SAN llm.kubetee.ai, issued by `TEST_CA`.
+    const TEST_LEAF: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_leaf.der");
+    const TEST_KEY: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_leaf_key.pk8");
+
+    fn test_roots() -> RootCertStore {
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(TEST_CA)).unwrap();
+        roots
+    }
+
+    #[test]
+    fn every_crl_url_is_https_on_the_amd_kds() {
+        for generation in [Generation::Milan, Generation::Genoa, Generation::Turin] {
+            let url = reqwest::Url::parse(&intermediate_url(generation)).unwrap();
+            assert_eq!(url.scheme(), "https");
+            assert_eq!(url.host_str(), Some(AMD_KDS_HOST));
+            assert_eq!(url.port(), None);
+        }
+    }
+
+    #[test]
+    fn the_tls_1_2_crl_verifier_refuses_every_host_but_the_amd_kds() {
+        let leaf = CertificateDer::from(TEST_LEAF);
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
+        let guarded = KdsOnlyVerifier::new(test_roots()).unwrap();
+        let llm = ServerName::try_from("llm.kubetee.ai").unwrap();
+        // Control: plain webpki accepts this leaf for its own name, so a
+        // refusal below comes from the host guard, not from the chain.
+        assert!(guarded
+            .inner
+            .verify_server_cert(&leaf, &[], &llm, &[], now)
+            .is_ok());
+        for name in [
+            "llm.kubetee.ai",
+            "kdsintf.amd.com.example",
+            "kds.amd.com",
+            "KDSINTF.AMD.COM.",
+            "127.0.0.1",
+        ] {
+            let server_name = ServerName::try_from(name).unwrap();
+            let error = guarded
+                .verify_server_cert(&leaf, &[], &server_name, &[], now)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("connects only to kdsintf.amd.com"),
+                "{name}: {error}"
+            );
+        }
+        // The guard narrows webpki, it does not replace it: the KDS name
+        // still needs a certificate valid for it.
+        let kds = ServerName::try_from(AMD_KDS_HOST).unwrap();
+        let error = guarded
+            .verify_server_cert(&leaf, &[], &kds, &[], now)
+            .unwrap_err();
+        assert!(!error.to_string().contains("connects only to"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_tls_1_2_crl_client_cannot_reach_another_tls_1_2_host() {
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let server = rustls::ServerConfig::builder_with_provider(ring_provider())
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(TEST_LEAF.to_vec())],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(TEST_KEY.to_vec().into()),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let accept = tokio::spawn(async move { acceptor.accept(server_io).await.is_ok() });
+        let connector = TlsConnector::from(Arc::new(kds_tls_config(test_roots()).unwrap()));
+        let error = connector
+            .connect(ServerName::try_from("llm.kubetee.ai").unwrap(), client_io)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("connects only to kdsintf.amd.com"),
+            "{error}"
+        );
+        assert!(!accept.await.unwrap());
     }
 
     fn retrieved(der: &[u8]) -> RetrievedCrl {

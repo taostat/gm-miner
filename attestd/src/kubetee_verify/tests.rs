@@ -1892,9 +1892,9 @@ async fn a_genuine_snp_capture_served_under_a_released_tls_key_makes_no_inferenc
 
 #[tokio::test]
 async fn a_signed_reference_cannot_bypass_a_required_amd_intermediate_crl() {
-    // This is deliberately not a full healthy proxy control: AMD's required
-    // genuine CRL could not be fetched under the mandated TLS 1.3 transport
-    // in the capture environment. Both real entry paths still MUST refuse
-    // rather than skip CRL or use the synthetic CA's collateral for AMD.
+    // This is deliberately not a full healthy proxy control: these tests do
+    // not reach AMD, so the CRL fetcher is offline (`OfflineCrl`). Both real
+    // entry paths still MUST refuse rather than skip CRL or use the synthetic
+    // CA's collateral for AMD.
     assert_snp_inference_refused(SnpReference::Healthy, Evidence::Snp, "revocation").await;
 }

@@ -376,8 +376,17 @@ that connection and requires
   the report's processor generation and was issued for the report's chip and
   firmware level, that level at or above the AMD-SB-3059 floor, the ASK not
   revoked by AMD's intermediate CRL, debugging and migration disallowed, VMPL
-  0, and the report's `(measurement, host_data)` pair listed in the signed
-  release document at `https://kubetee.ai/.well-known/tee-measurements.json`.
+  0, and, in the signed release document at
+  `https://kubetee.ai/.well-known/tee-measurements.json`: the chip listed as
+  active, the report's `(measurement, host_data)` pair listed, its guest
+  policy equal to the signed one, and its current TCB at or above the signed
+  minimum.
+
+The verifier's connections to `llm.kubetee.ai` and `kubetee.ai` use TLS 1.3
+only. AMD's intermediate CRL is fetched from `kdsintf.amd.com`, which serves
+only TLS 1.2, so that one client also accepts TLS 1.2. It connects to no other host, follows no
+redirect and uses no proxy. The CRL's trust comes from its ARK signature,
+issuer, authority key id and update window, not from the transport.
 
 An attested connection carries one request at a time and is renewed after ten
 minutes from the start of attestation or 100 requests, or when its quote-bound
