@@ -1,16 +1,6 @@
 {
-  "etag": "\"00000000-0000-0000-0000-000000000001\"",
-  "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/resourceGroupName/providers/Microsoft.CognitiveServices/accounts/accountName/raiPolicies/streaming-default-v2",
-  "name": "streaming-default-v2",
+  "name": "constructed-policy",
   "type": "Microsoft.CognitiveServices/accounts/raiPolicies",
-  "systemData": {
-    "createdAt": "2026-12-01T00:00:00Z",
-    "createdBy": "00000000-0000-0000-0000-000000000002",
-    "createdByType": "Application",
-    "lastModifiedAt": "2026-12-01T00:00:00Z",
-    "lastModifiedBy": "00000000-0000-0000-0000-000000000002",
-    "lastModifiedByType": "Application"
-  },
   "properties": {
     "mode": "Asynchronous_filter",
     "type": "UserManaged",

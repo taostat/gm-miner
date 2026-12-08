@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{bail, Result};
 use serde_json::{Map, Value};
 
-use crate::arm::{ArmDeploymentList, ANTHROPIC_MODEL_FORMAT};
+use crate::arm::{ArmDeploymentList, ANTHROPIC_MODEL_FORMAT, RAI_POLICY_API_VERSION};
 
 pub(crate) fn is_canonical_rai_policy_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name
@@ -240,6 +240,7 @@ fn validate_policy_properties(properties: &Map<String, Value>, issues: &mut Vec<
             "contentFilters",
             "customBlocklists",
             "customTopics",
+            "format",
             "mode",
             "safetyProviders",
             "type",
@@ -247,6 +248,15 @@ fn validate_policy_properties(properties: &Map<String, Value>, issues: &mut Vec<
         "properties",
         issues,
     );
+    if properties
+        .get("format")
+        .is_some_and(|value| value.as_str() != Some("ContentFilters"))
+    {
+        issues.push(
+            "ARM field `properties.format` must be `ContentFilters` for Azure OpenAI content filters"
+                .to_owned(),
+        );
+    }
     for field in ["basePolicyName", "mode"] {
         if properties
             .get(field)
@@ -295,10 +305,10 @@ fn validate_empty_feature_list(
 
 const CONTENT_FILTER_ALLOWLIST_GUIDANCE: &str = concat!(
     "use only the four standard harm categories (`Hate`, `Sexual`, `Violence`, `Selfharm`) with `Prompt` or `Completion` source, `Low`, `Medium`, or `High` `severityThreshold`, and boolean `enabled` and `blocking` fields; ",
-    "`Jailbreak` is supported only when enabled on `Prompt` in annotate-only mode (`blocking: false`) with no `severityThreshold`; ",
+    "`Jailbreak` is supported only when enabled on `Prompt`, with either blocking value and no `severityThreshold`; ",
     "`Protected Material Text` is supported only when enabled on `Completion` with `blocking: true` and no `severityThreshold`; ",
     "and `Protected Material Code` is supported only when enabled on `Completion` in annotate-only mode (`blocking: false`) with no `severityThreshold`. ",
-    "If `action` is present, it must be `BLOCKING` with `blocking: true` or `ANNOTATING` with `blocking: false`. ",
+    "If `action` is `BLOCKING` or `ANNOTATING`, it must agree with `blocking`; `NONE` is interpreted using `blocking`. ",
     "Edit the policy in Azure AI Foundry > Content filters or through ARM.",
 );
 
@@ -401,7 +411,7 @@ fn validate_content_filter(
             validate_harm_category_filter(filter, &prefix, issues);
         }
         AllowedContentFilter::Jailbreak => {
-            validate_jailbreak_filter(&prefix, filter, enabled, blocking, source, issues);
+            validate_jailbreak_filter(&prefix, filter, enabled, source, issues);
         }
         AllowedContentFilter::ProtectedMaterialText => {
             validate_protected_material_filter(
@@ -500,7 +510,6 @@ fn validate_jailbreak_filter(
     prefix: &str,
     filter: &Map<String, Value>,
     enabled: Option<bool>,
-    blocking: Option<bool>,
     source: Option<&str>,
     issues: &mut Vec<String>,
 ) {
@@ -509,9 +518,9 @@ fn validate_jailbreak_filter(
             "Jailbreak detection must use `Prompt`; edit ARM `{prefix}.source` or Azure AI Foundry > Content filters"
         ));
     }
-    if enabled != Some(true) || blocking != Some(false) {
+    if enabled != Some(true) {
         issues.push(format!(
-            "Jailbreak detection is allowed only in annotate-only mode; set enabled=true and blocking=false in Azure AI Foundry > Content filters or ARM `{prefix}`"
+            "Jailbreak detection is allowed only when enabled; set enabled=true in Azure AI Foundry > Content filters or ARM `{prefix}`"
         ));
     }
     if filter.contains_key("severityThreshold") {
@@ -567,13 +576,15 @@ fn validate_filter_action(
     let Some(action) = filter.get("action") else {
         return;
     };
-    let allowed_action = matches!(
-        (action.as_str(), blocking),
-        (Some("BLOCKING"), Some(true)) | (Some("ANNOTATING"), Some(false))
-    );
+    let allowed_action = match action.as_str() {
+        Some("NONE" | "None") => true,
+        Some("BLOCKING") => blocking == Some(true),
+        Some("ANNOTATING") => blocking == Some(false),
+        _ => false,
+    };
     if !allowed_action {
         issues.push(format!(
-            "ARM field `{prefix}.action` must be `BLOCKING` with blocking=true or `ANNOTATING` with blocking=false; edit the action in Azure AI Foundry > Content filters or remove ARM `{prefix}.action`"
+            "ARM field `{prefix}.action` must be `NONE` or `None`, `BLOCKING` with blocking=true, or `ANNOTATING` with blocking=false; edit the action in Azure AI Foundry > Content filters or remove ARM `{prefix}.action`"
         ));
     }
 }
@@ -653,7 +664,7 @@ impl StreamingConfigViolation {
                 issue,
                 deployments,
             } => format!(
-                "deployment(s) '{}' reference RAI policy '{policy}' with an unsupported policy shape: {issue}",
+                "deployment(s) '{}' reference RAI policy '{policy}' from its ARM GET at api-version `{RAI_POLICY_API_VERSION}` with an unsupported policy shape: {issue}",
                 deployments.join(", ")
             ),
         }
@@ -1007,6 +1018,94 @@ mod tests {
     }
 
     #[test]
+    fn live_async_policy_capture_passes_streaming_assessment() {
+        let policy =
+            rai_policy_from_json(include_str!("../../fixtures/rai-live-async-policy.json"));
+        let assessment = policy_assessment(policy);
+
+        assert!(assessment.violations.is_empty(), "{assessment:?}");
+    }
+
+    #[test]
+    fn none_action_uses_the_blocking_field() {
+        let policy = policy_json(&serde_json::json!({
+            "mode": "Asynchronous_filter",
+            "contentFilters": [
+                {"name":"Hate","enabled":true,"blocking":true,"severityThreshold":"Medium","source":"Prompt","action":"NONE"},
+                {"name":"Sexual","enabled":true,"blocking":false,"severityThreshold":"Medium","source":"Completion","action":"NONE"}
+            ]
+        }));
+
+        let assessment = policy_assessment(policy);
+        assert!(assessment.violations.is_empty(), "{assessment:?}");
+    }
+
+    #[test]
+    fn actions_that_contradict_blocking_are_rejected() {
+        for (action, blocking) in [("BLOCKING", false), ("ANNOTATING", true)] {
+            let policy = policy_json(&serde_json::json!({
+                "mode": "Asynchronous_filter",
+                "contentFilters": [{
+                    "name":"Hate",
+                    "enabled":true,
+                    "blocking":blocking,
+                    "severityThreshold":"Medium",
+                    "source":"Prompt",
+                    "action":action
+                }]
+            }));
+
+            let assessment = policy_assessment(policy);
+            assert!(
+                assessment.violations.iter().any(|violation| {
+                    violation
+                        .message()
+                        .contains("properties.contentFilters[0].action")
+                }),
+                "{action} with blocking={blocking} must fail: {assessment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_filters_policy_format_is_accepted() {
+        let policy = policy_json(&serde_json::json!({
+            "format": "ContentFilters",
+            "mode": "Asynchronous_filter",
+            "contentFilters": []
+        }));
+
+        let assessment = policy_assessment(policy);
+        assert!(assessment.violations.is_empty(), "{assessment:?}");
+    }
+
+    #[test]
+    fn unsupported_policy_format_is_rejected() {
+        for format in ["ACS", "FuturePolicy"] {
+            let policy = policy_json(&serde_json::json!({
+                "format": format,
+                "mode": "Asynchronous_filter",
+                "contentFilters": []
+            }));
+
+            let assessment = policy_assessment(policy);
+            let messages = assessment
+                .violations
+                .iter()
+                .map(StreamingConfigViolation::message)
+                .collect::<Vec<_>>();
+            assert!(
+                messages.iter().any(|message| {
+                    message.contains("policy 'policy'")
+                        && message.contains("api-version `2026-11-01`")
+                        && message.contains("properties.format")
+                }),
+                "{format} policy format must be reported for the referenced ARM response: {messages:?}"
+            );
+        }
+    }
+
+    #[test]
     fn constructed_default_v2_variant_is_rejected_for_its_synchronous_mode() {
         let policy = rai_policy_from_json(include_str!(
             "../../fixtures/rai-default-v2-constructed-variant.json"
@@ -1092,10 +1191,6 @@ mod tests {
             (
                 include_str!("../../fixtures/rai-reject-egress-policy.json"),
                 "properties.egressPolicy",
-            ),
-            (
-                include_str!("../../fixtures/rai-reject-blocking-jailbreak.json"),
-                "annotate-only mode",
             ),
         ];
 
@@ -1222,18 +1317,23 @@ mod tests {
     }
 
     #[test]
-    fn prompt_shield_blocking_mode_produces_a_finding() {
+    fn blocking_jailbreak_on_prompt_passes() {
         let policy = policy_json(&serde_json::json!({
             "mode": "Asynchronous_filter",
             "contentFilters": [{"name":"Jailbreak","enabled":true,"blocking":true,"source":"Prompt"}]
         }));
 
         let assessment = policy_assessment(policy);
-        assert!(assessment.violations.iter().any(|violation| {
-            violation
-                .message()
-                .contains("Jailbreak detection is allowed only in annotate-only mode")
-        }));
+        assert!(assessment.violations.is_empty(), "{assessment:?}");
+    }
+
+    #[test]
+    fn blocking_jailbreak_fixture_passes() {
+        let policy =
+            rai_policy_from_json(include_str!("../../fixtures/rai-blocking-jailbreak.json"));
+        let assessment = policy_assessment(policy);
+
+        assert!(assessment.violations.is_empty(), "{assessment:?}");
     }
 
     #[test]

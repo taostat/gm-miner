@@ -31,7 +31,7 @@ const MANAGEMENT_SCOPE: &str = "https://management.azure.com/.default";
 pub(crate) const ARM_API_VERSION: &str = "2026-05-01";
 /// Latest stable API version for RAI policy reads, kept separate from the
 /// account, deployment, and project request version.
-const RAI_POLICY_API_VERSION: &str = "2026-11-01";
+pub(crate) const RAI_POLICY_API_VERSION: &str = "2026-11-01";
 /// `Microsoft.Insights/diagnosticSettings` has only ever shipped as this
 /// preview version; there is no stable one.
 const DIAGNOSTIC_SETTINGS_API_VERSION: &str = "2021-05-01-preview";
