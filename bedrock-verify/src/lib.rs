@@ -2,10 +2,11 @@
 //! and the future runtime gate.
 
 mod error;
+mod history;
 mod signing;
 mod sts;
 
-use std::{sync::Mutex, time::Duration};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use anyhow::{Context as _, Result};
 use error::{classify, VerificationError};
@@ -15,6 +16,10 @@ use serde_json::Value;
 use sts::parse_identity as parse_sts_identity;
 
 pub use error::{classify_verification_error, VerificationFailureKind};
+pub use history::{
+    BedrockHistoryAudit, BedrockHistoryAuditReport, BedrockHistoryEvent, BedrockHistoryPoll,
+    BedrockHistoryReadError,
+};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_PAGES: usize = 100;
@@ -130,14 +135,17 @@ struct Endpoints {
     bedrock_runtime: Option<String>,
     sts: Option<String>,
     organizations: Option<String>,
+    cloudtrail: Option<String>,
+    account: Option<String>,
 }
 
-/// Read-only Bedrock verifier. A verifier instance pins the first account
-/// returned by STS so later sweeps cannot silently switch identities.
+/// Read-only Bedrock verifier. A verifier instance caches the STS account
+/// observed for each access key so later sweeps cannot silently switch that
+/// credential to another account.
 pub struct BedrockVerifier {
     client: Client,
     endpoints: Endpoints,
-    account_id_pin: Mutex<Option<String>>,
+    account_id_pins: Mutex<HashMap<String, String>>,
 }
 
 impl BedrockVerifier {
@@ -159,6 +167,8 @@ impl BedrockVerifier {
                 bedrock_runtime: None,
                 sts: None,
                 organizations: None,
+                cloudtrail: None,
+                account: None,
             },
         ))
     }
@@ -167,7 +177,7 @@ impl BedrockVerifier {
         Self {
             client,
             endpoints,
-            account_id_pin: Mutex::new(None),
+            account_id_pins: Mutex::new(HashMap::new()),
         }
     }
 
@@ -331,13 +341,13 @@ impl BedrockVerifier {
             Ok((account_id, principal_arn)) => {
                 audit.account_id = Some(account_id.clone());
                 audit.principal_arn = Some(principal_arn);
-                match self.account_id_pin.lock() {
-                    Ok(mut pinned) => match pinned.as_ref() {
+                match self.account_id_pins.lock() {
+                    Ok(mut pinned) => match pinned.get(&credentials.access_key_id) {
                         Some(expected) if expected != &account_id => audit.findings.push(
                             BedrockFinding {
                                 check: "C0",
                                 message: format!(
-                                    "the verification credentials now identify account {}, but this verifier is pinned to {}",
+                                    "the verification access key now identifies account {}, but it was previously associated with {}",
                                     account_suffix(&account_id),
                                     account_suffix(expected)
                                 ),
@@ -346,11 +356,13 @@ impl BedrockVerifier {
                             },
                         ),
                         Some(_) => {}
-                        None => *pinned = Some(account_id),
+                        None => {
+                            pinned.insert(credentials.access_key_id.clone(), account_id);
+                        }
                     },
                     Err(_) => audit.transient_errors.push(BedrockTransient {
                         check: "C0",
-                        message: "the account identity pin is unavailable; retry verification".to_owned(),
+                        message: "the account identity cache is unavailable; retry verification".to_owned(),
                     }),
                 }
             }
@@ -570,7 +582,7 @@ impl BedrockVerifier {
                         audit,
                         "C4",
                         format!("trusted-access program {id} is enabled"),
-                        format!("aws bedrock put-trusted-access-program-account-enrollment --program-identifier {} --opt-in disabled --region {region}", shell_quote(id)),
+                        format!("disable trusted-access program {} at the scope that enabled it; if the member status is inherited from organization enrollment, ask the Organizations administrator to disable it", shell_quote(id)),
                         None,
                     ),
                     (Some(id), Some(value)) => add_finding(

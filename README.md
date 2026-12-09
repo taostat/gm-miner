@@ -483,6 +483,8 @@ persisting it.
 
 **`gmcli doctor` is the first diagnostic step.** It prints a green/red checklist of everything
 deploy needs and names the command that fixes each red item.
+For Bedrock runtime credentials, doctor also checks the account's change history for
+capture-setting changes; see [Bedrock verifier operator requirements](BEDROCK_VERIFY_NOTES.md).
 
 | Symptom | Fix |
 |---|---|

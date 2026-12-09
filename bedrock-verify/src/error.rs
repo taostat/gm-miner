@@ -31,6 +31,14 @@ pub enum VerificationError {
     },
     #[error("AWS response was not valid STS identity XML")]
     StsXml,
+    #[error("CloudTrail history response is malformed ({0})")]
+    CloudTrailMalformed(&'static str),
+    #[error("AWS Account Management ListRegions returned a malformed response")]
+    AccountRegionListMalformed,
+    #[error("the CloudTrail verification anchor is outside the supported event-history range")]
+    CloudTrailAnchorUnavailable,
+    #[error("the CloudTrail verification anchor is later than the current time")]
+    CloudTrailFutureAnchor,
     #[error("AWS Chat Completions response did not contain a model identifier")]
     MalformedChatCompletion,
     #[error("invalid region name")]
@@ -142,6 +150,10 @@ pub(crate) fn classify(error: &VerificationError) -> VerificationFailureKind {
         VerificationError::Signing(_)
         | VerificationError::InvalidRegion
         | VerificationError::InvalidSelector
+        | VerificationError::CloudTrailMalformed(_)
+        | VerificationError::AccountRegionListMalformed
+        | VerificationError::CloudTrailAnchorUnavailable
+        | VerificationError::CloudTrailFutureAnchor
         | VerificationError::Findings(_) => VerificationFailureKind::Definitive,
     }
 }

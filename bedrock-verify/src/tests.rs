@@ -4,9 +4,9 @@
 )]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::{Client, StatusCode};
@@ -20,45 +20,86 @@ use super::{
 
 const REGION: &str = "us-east-2";
 const SELECTOR: &str = "global.amazon.ergo-1.0";
+const CLOUDTRAIL_TARGET: &str =
+    "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.LookupEvents";
+const ACCOUNT_MANAGEMENT_REGION: &str = "us-east-1";
+const DESCRIBE_EFFECTIVE_POLICY_TARGET: &str = "AWSOrganizationsV20161128.DescribeEffectivePolicy";
 
 #[derive(Clone)]
 struct Fixture {
     account_id: String,
     overrides: HashMap<String, ResponseTemplate>,
+    history_responses: HashMap<String, Vec<ResponseTemplate>>,
+    history_calls: HashMap<String, usize>,
+    history_call_times: HashMap<String, Vec<Instant>>,
+    regions: Vec<(String, String)>,
+    unmatched_requests: Vec<String>,
 }
 
 struct FixtureResponder(Arc<Mutex<Fixture>>);
 
 impl Respond for FixtureResponder {
     fn respond(&self, request: &Request) -> ResponseTemplate {
+        let target = request_target(request);
+        if target == Some(CLOUDTRAIL_TARGET) {
+            let (region, event_name) = match cloudtrail_request_parts(request) {
+                Ok(parts) => parts,
+                Err(reason) => return unmatched_request(&self.0, request, reason),
+            };
+            let key = format!("{region}:{event_name}");
+            let mut stored = self.0.lock().expect("fixture lock");
+            stored
+                .history_call_times
+                .entry(key.clone())
+                .or_default()
+                .push(Instant::now());
+            let current = {
+                let index = stored.history_calls.entry(key.clone()).or_default();
+                let current = *index;
+                *index += 1;
+                current
+            };
+            return stored
+                .history_responses
+                .get(&key)
+                .and_then(|responses| responses.get(current).or_else(|| responses.last()))
+                .cloned()
+                .unwrap_or_else(|| json_response(200, json!({"Events":[]})));
+        }
+
         let fixture = self.0.lock().expect("fixture lock").clone();
-        let path = request.url.path();
-        let route_key = if request.headers.contains_key("x-amz-target") {
-            format!("{} {path} organizations", request.method)
-        } else {
-            format!("{} {path}", request.method)
+        let route_key = match fixture_route_key(request, &fixture) {
+            Ok(route_key) => route_key,
+            Err(reason) => return unmatched_request(&self.0, request, reason),
         };
         let query_key = request
             .url
             .query()
             .map_or_else(|| route_key.clone(), |query| format!("{route_key}?{query}"));
-        if let Some(response) = fixture
-            .overrides
-            .get(&query_key)
-            .or_else(|| fixture.overrides.get(&route_key))
-        {
+        let response = if request.url.query().is_some() {
+            fixture.overrides.get(&query_key)
+        } else {
+            fixture.overrides.get(&route_key)
+        };
+        if let Some(response) = response {
             return response.clone();
         }
+        if request.url.query().is_some() {
+            return unmatched_request(
+                &self.0,
+                request,
+                "no response is configured for this exact query",
+            );
+        }
         match route_key.as_str() {
-            "POST /" if request.body == b"Action=GetCallerIdentity&Version=2011-06-15" => {
-                ResponseTemplate::new(200).set_body_raw(
-                    format!(
-                        "<GetCallerIdentityResponse><GetCallerIdentityResult><Account>{}</Account><Arn>arn:aws:iam::{}:user/gm-miner</Arn><UserId>AIDAEXAMPLE</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>",
-                        fixture.account_id, fixture.account_id
-                    ),
-                    "application/xml",
-                )
-            }
+            "POST /listRegions" => list_regions_response(&fixture.regions),
+            "POST /" => ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    "<GetCallerIdentityResponse><GetCallerIdentityResult><Account>{}</Account><Arn>arn:aws:iam::{}:user/gm-miner</Arn><UserId>AIDAEXAMPLE</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>",
+                    fixture.account_id, fixture.account_id
+                ),
+                "application/xml",
+            ),
             "GET /logging/modelinvocations" => json_response(200, json!({"loggingConfig": {}})),
             "GET /data-retention" => json_response(200, json!({"mode":"none"})),
             "GET /v1/data_retention/storage/anthropic"
@@ -74,15 +115,13 @@ impl Respond for FixtureResponder {
                 200,
                 json!({"projectSummaries":[{"id":"default"}]}),
             ),
-            "GET /projects/default" => json_response(
-                200,
-                json!({"id":"default","dataRetention":{"mode":"inherit"}}),
-            ),
+            "GET /projects/default" => {
+                json_response(200, json!({"id":"default","dataRetention":{"mode":"inherit"}}))
+            }
             "GET /enforcedGuardrailsConfiguration" => {
                 json_response(200, json!({"guardrailsConfig":[]}))
             }
-            "POST / organizations"
-                if request.body == br#"{"PolicyType":"BEDROCK_POLICY","TargetId":"123456789012"}"# => json_response(
+            "POST / organizations" => json_response(
                 400,
                 json!({"__type":"EffectivePolicyNotFoundException","message":"not found"}),
             ),
@@ -93,22 +132,398 @@ impl Respond for FixtureResponder {
             "POST /openai/v1/chat/completions" => {
                 json_response(200, json!({"model":"us.amazon.ergo-1.0"}))
             }
-            _ => json_response(500, json!({"message":"unhandled test route"})),
+            _ => unmatched_request(
+                &self.0,
+                request,
+                "no response is configured for this valid route",
+            ),
         }
     }
+}
+
+fn request_target(request: &Request) -> Option<&str> {
+    request
+        .headers
+        .get("x-amz-target")
+        .and_then(|value| value.to_str().ok())
+}
+
+fn signature_scope(request: &Request) -> Option<(String, String)> {
+    let authorization = request
+        .headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())?;
+    let credential = authorization
+        .split_once("Credential=")?
+        .1
+        .split(',')
+        .next()?;
+    let scope = credential.split('/').collect::<Vec<_>>();
+    if scope.len() != 5
+        || scope[0].is_empty()
+        || scope[1].len() != 8
+        || scope[2].is_empty()
+        || scope[3].is_empty()
+        || scope[4] != "aws4_request"
+    {
+        return None;
+    }
+    Some((scope[2].to_owned(), scope[3].to_owned()))
+}
+
+fn validate_targeted_json_request(
+    request: &Request,
+    expected_target: &str,
+    expected_service: &str,
+    expected_region: &str,
+    expected_body: &Value,
+) -> Result<(), &'static str> {
+    if request.method.as_str() != "POST"
+        || request.url.path() != "/"
+        || request.url.query().is_some()
+    {
+        return Err("expected POST / for an AWS JSON target");
+    }
+    if request_target(request) != Some(expected_target) {
+        return Err("AWS JSON target did not match");
+    }
+    if request
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        != Some("application/x-amz-json-1.1")
+    {
+        return Err("AWS JSON content type did not match");
+    }
+    let body: Value = serde_json::from_slice(&request.body)
+        .map_err(|_| "AWS JSON request body was not valid JSON")?;
+    if &body != expected_body {
+        return Err("AWS JSON request body did not match");
+    }
+    let (region, service) = signature_scope(request).ok_or("AWS signature scope was missing")?;
+    if service != expected_service || region != expected_region {
+        return Err("AWS signature service or region did not match");
+    }
+    Ok(())
+}
+
+fn validate_sts_request(request: &Request) -> Result<(), &'static str> {
+    if request.method.as_str() != "POST"
+        || request.url.path() != "/"
+        || request.url.query().is_some()
+        || request_target(request).is_some()
+        || request.body != b"Action=GetCallerIdentity&Version=2011-06-15"
+    {
+        return Err("STS request method, path, target, or body did not match");
+    }
+    if request
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        != Some("application/x-www-form-urlencoded; charset=utf-8")
+    {
+        return Err("STS content type did not match");
+    }
+    let (region, service) = signature_scope(request).ok_or("STS signature scope was missing")?;
+    if service != "sts" || !matches!(region.as_str(), REGION | "us-east-1") {
+        return Err("STS signing service or region did not match");
+    }
+    Ok(())
+}
+
+fn validate_list_regions_request(request: &Request) -> Result<(), &'static str> {
+    if request.method.as_str() != "POST"
+        || request.url.path() != "/listRegions"
+        || request.url.query().is_some()
+        || request_target(request).is_some()
+    {
+        return Err("Account Management ListRegions request method, path, or target did not match");
+    }
+    if request
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        != Some("application/json")
+    {
+        return Err("Account Management ListRegions content type did not match");
+    }
+    let body: Value = serde_json::from_slice(&request.body)
+        .map_err(|_| "Account Management ListRegions body was not valid JSON")?;
+    let body = body
+        .as_object()
+        .ok_or("Account Management ListRegions body was not an object")?;
+    if body.get("MaxResults") != Some(&json!(50))
+        || body
+            .keys()
+            .any(|key| !matches!(key.as_str(), "MaxResults" | "NextToken"))
+        || body
+            .get("NextToken")
+            .is_some_and(|token| token.as_str().is_none_or(str::is_empty))
+    {
+        return Err("Account Management ListRegions body did not match");
+    }
+    let (region, service) =
+        signature_scope(request).ok_or("Account signature scope was missing")?;
+    if service != "account" || region != ACCOUNT_MANAGEMENT_REGION {
+        return Err("Account Management ListRegions signing service or region did not match");
+    }
+    Ok(())
+}
+
+fn list_regions_response(regions: &[(String, String)]) -> ResponseTemplate {
+    json_response(
+        200,
+        json!({
+            "Regions":regions.iter().map(|(name, status)| json!({
+                "RegionName":name,
+                "RegionOptStatus":status,
+            })).collect::<Vec<_>>()
+        }),
+    )
+}
+
+fn validate_bedrock_rest_request(
+    request: &Request,
+    method: &str,
+    body: Option<&Value>,
+) -> Result<(), &'static str> {
+    if request.method.as_str() != method || request_target(request).is_some() {
+        return Err("Bedrock REST method or target did not match");
+    }
+    if body.is_some() && request.url.query().is_some() {
+        return Err("Bedrock REST request did not expect a query");
+    }
+    match body {
+        Some(expected_body) => {
+            let actual_body: Value = serde_json::from_slice(&request.body)
+                .map_err(|_| "Bedrock REST request body was not valid JSON")?;
+            if &actual_body != expected_body {
+                return Err("Bedrock REST request body did not match");
+            }
+            if request
+                .headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                != Some("application/json")
+            {
+                return Err("Bedrock REST content type did not match");
+            }
+        }
+        None if !request.body.is_empty() => return Err("Bedrock REST body must be empty"),
+        None => {}
+    }
+    let (region, service) =
+        signature_scope(request).ok_or("Bedrock signature scope was missing")?;
+    if service != "bedrock" || region != REGION {
+        return Err("Bedrock signing service or region did not match");
+    }
+    Ok(())
+}
+
+fn fixture_route_key(request: &Request, fixture: &Fixture) -> Result<String, &'static str> {
+    let target = request_target(request);
+    if target == Some(DESCRIBE_EFFECTIVE_POLICY_TARGET) {
+        validate_targeted_json_request(
+            request,
+            DESCRIBE_EFFECTIVE_POLICY_TARGET,
+            "organizations",
+            "us-east-1",
+            &json!({
+                "PolicyType":"BEDROCK_POLICY",
+                "TargetId":fixture.account_id.clone()
+            }),
+        )?;
+        return Ok("POST / organizations".to_owned());
+    }
+    if target.is_some() {
+        return Err("unexpected AWS JSON target");
+    }
+    let path = request.url.path();
+    match (request.method.as_str(), path) {
+        ("POST", "/listRegions") => {
+            validate_list_regions_request(request)?;
+            return Ok("POST /listRegions".to_owned());
+        }
+        ("POST", "/") => validate_sts_request(request)?,
+        ("POST", "/openai/v1/chat/completions") => {
+            validate_bedrock_rest_request(
+                request,
+                "POST",
+                Some(&json!({
+                    "model": SELECTOR,
+                    "messages": [{"role":"user","content":"Reply with OK."}],
+                    "max_completion_tokens":1,
+                    "stream":false
+                })),
+            )?;
+        }
+        ("GET", _) => validate_bedrock_rest_request(request, "GET", None)?,
+        _ => return Err("unexpected request method or path"),
+    }
+    let route_key = format!("{} {path}", request.method);
+    Ok(route_key)
+}
+
+fn cloudtrail_request_parts(request: &Request) -> Result<(String, String), &'static str> {
+    if request.method.as_str() != "POST"
+        || request.url.path() != "/"
+        || request.url.query().is_some()
+    {
+        return Err("CloudTrail LookupEvents must use POST /");
+    }
+    if request_target(request) != Some(CLOUDTRAIL_TARGET) {
+        return Err("CloudTrail LookupEvents target did not match");
+    }
+    if request
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        != Some("application/x-amz-json-1.1")
+    {
+        return Err("CloudTrail LookupEvents content type did not match");
+    }
+    let (region, service) =
+        signature_scope(request).ok_or("CloudTrail signature scope was missing")?;
+    if service != "cloudtrail" {
+        return Err("CloudTrail LookupEvents signing service did not match");
+    }
+    let body: Value = serde_json::from_slice(&request.body)
+        .map_err(|_| "CloudTrail LookupEvents body was not valid JSON")?;
+    let body_object = body
+        .as_object()
+        .ok_or("CloudTrail LookupEvents body must be an object")?;
+    let expected_keys = if body_object.contains_key("NextToken") {
+        [
+            "LookupAttributes",
+            "StartTime",
+            "EndTime",
+            "MaxResults",
+            "NextToken",
+        ]
+        .as_slice()
+    } else {
+        ["LookupAttributes", "StartTime", "EndTime", "MaxResults"].as_slice()
+    };
+    if body_object.len() != expected_keys.len()
+        || expected_keys
+            .iter()
+            .any(|key| !body_object.contains_key(*key))
+    {
+        return Err("CloudTrail LookupEvents body fields did not match");
+    }
+    if let Some(token) = body_object.get("NextToken") {
+        if token.as_str().is_none_or(str::is_empty) {
+            return Err("CloudTrail LookupEvents NextToken did not match");
+        }
+    }
+    let start = body_object
+        .get("StartTime")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .ok_or("CloudTrail LookupEvents StartTime did not match")?;
+    body_object
+        .get("EndTime")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= start)
+        .ok_or("CloudTrail LookupEvents EndTime did not match")?;
+    if body_object.get("MaxResults") != Some(&json!(50)) {
+        return Err("CloudTrail LookupEvents MaxResults did not match");
+    }
+    let attributes = body_object
+        .get("LookupAttributes")
+        .and_then(Value::as_array)
+        .filter(|attributes| attributes.len() == 1)
+        .ok_or("CloudTrail LookupEvents LookupAttributes did not match")?;
+    let attribute = attributes[0]
+        .as_object()
+        .ok_or("CloudTrail LookupEvents lookup attribute must be an object")?;
+    if attribute.len() != 2 || attribute.get("AttributeKey") != Some(&json!("EventName")) {
+        return Err("CloudTrail LookupEvents lookup attribute fields did not match");
+    }
+    let event_name = attribute
+        .get("AttributeValue")
+        .and_then(Value::as_str)
+        .filter(|event_name| super::history::event_source_for_name(event_name).is_some())
+        .ok_or("CloudTrail LookupEvents event name did not match the closed table")?;
+    let event_source = super::history::event_source_for_name(event_name)
+        .ok_or("CloudTrail LookupEvents event source did not match")?;
+    if matches!(
+        event_source,
+        "organizations.amazonaws.com" | "account.amazonaws.com"
+    ) && region != ACCOUNT_MANAGEMENT_REGION
+    {
+        return Err("Organizations and Account Management history must be signed for us-east-1");
+    }
+    Ok((region, event_name.to_owned()))
+}
+
+fn unmatched_request(
+    fixture: &Arc<Mutex<Fixture>>,
+    request: &Request,
+    reason: &str,
+) -> ResponseTemplate {
+    let target = request_target(request).unwrap_or("<none>");
+    let path = request.url.path();
+    let query = request.url.query().unwrap_or("");
+    let body = String::from_utf8_lossy(&request.body);
+    let message = format!(
+        "unmatched test AWS request: {reason}; method={} path={} query={} target={} body={}",
+        request.method, path, query, target, body
+    );
+    fixture
+        .lock()
+        .expect("fixture lock")
+        .unmatched_requests
+        .push(message.clone());
+    json_response(500, json!({"message":message}))
 }
 
 fn json_response(status: u16, body: Value) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_json(body)
 }
 
+struct FixtureServer {
+    inner: MockServer,
+    fixture: Arc<Mutex<Fixture>>,
+}
+
+impl std::ops::Deref for FixtureServer {
+    type Target = MockServer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Drop for FixtureServer {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let unmatched = self
+                .fixture
+                .lock()
+                .expect("fixture lock")
+                .unmatched_requests
+                .clone();
+            assert!(unmatched.is_empty(), "unmatched requests: {unmatched:#?}");
+        }
+    }
+}
+
 async fn verifier_with_fixture(
     timeout: Duration,
-) -> (BedrockVerifier, Arc<Mutex<Fixture>>, MockServer) {
+) -> (BedrockVerifier, Arc<Mutex<Fixture>>, FixtureServer) {
     let server = MockServer::start().await;
     let fixture = Arc::new(Mutex::new(Fixture {
         account_id: "123456789012".to_owned(),
         overrides: HashMap::new(),
+        history_responses: HashMap::new(),
+        history_calls: HashMap::new(),
+        history_call_times: HashMap::new(),
+        regions: vec![
+            (REGION.to_owned(), "ENABLED".to_owned()),
+            ("us-east-1".to_owned(), "ENABLED_BY_DEFAULT".to_owned()),
+        ],
+        unmatched_requests: Vec::new(),
     }));
     Mock::given(any())
         .respond_with(FixtureResponder(Arc::clone(&fixture)))
@@ -125,10 +540,19 @@ async fn verifier_with_fixture(
             bedrock: Some(base.clone()),
             bedrock_runtime: Some(base.clone()),
             sts: Some(base.clone()),
-            organizations: Some(base),
+            organizations: Some(base.clone()),
+            cloudtrail: Some(base.clone()),
+            account: Some(server.uri()),
         },
     );
-    (verifier, fixture, server)
+    (
+        verifier,
+        Arc::clone(&fixture),
+        FixtureServer {
+            inner: server,
+            fixture,
+        },
+    )
 }
 
 fn credentials() -> BedrockCredentials {
@@ -152,6 +576,111 @@ fn put_override(fixture: &Arc<Mutex<Fixture>>, key: &str, response: ResponseTemp
         .expect("fixture lock")
         .overrides
         .insert(key.to_owned(), response);
+}
+
+fn set_regions(fixture: &Arc<Mutex<Fixture>>, regions: &[(&str, &str)]) {
+    fixture.lock().expect("fixture lock").regions = regions
+        .iter()
+        .map(|(region, status)| {
+            let status = match *status {
+                "opted-in" => "ENABLED",
+                "opt-in-not-required" => "ENABLED_BY_DEFAULT",
+                "not-opted-in" => "DISABLED",
+                status => status,
+            };
+            ((*region).to_owned(), status.to_owned())
+        })
+        .collect();
+}
+
+fn history_request_key(request: &Request) -> String {
+    cloudtrail_request_parts(request).map_or_else(
+        |_| "unknown".to_owned(),
+        |(region, event_name)| format!("{region}:{event_name}"),
+    )
+}
+
+fn history_lookup_event_name(request: &Request) -> Option<String> {
+    cloudtrail_request_parts(request)
+        .ok()
+        .map(|(_, event_name)| event_name)
+}
+
+fn put_history_responses(
+    fixture: &Arc<Mutex<Fixture>>,
+    region: &str,
+    event_name: &str,
+    responses: Vec<ResponseTemplate>,
+) {
+    fixture
+        .lock()
+        .expect("fixture lock")
+        .history_responses
+        .insert(format!("{region}:{event_name}"), responses);
+}
+
+fn put_history_events(
+    fixture: &Arc<Mutex<Fixture>>,
+    region: &str,
+    events: impl IntoIterator<Item = Value>,
+) {
+    let mut grouped = HashMap::<String, Vec<Value>>::new();
+    for event in events {
+        let event_name = event
+            .get("EventName")
+            .and_then(Value::as_str)
+            .expect("test event has an EventName")
+            .to_owned();
+        grouped.entry(event_name).or_default().push(event);
+    }
+    for (event_name, events) in grouped {
+        put_history_responses(
+            fixture,
+            region,
+            &event_name,
+            vec![cloudtrail_response(events, None)],
+        );
+    }
+}
+
+fn cloudtrail_response(
+    events: impl IntoIterator<Item = Value>,
+    next_token: Option<&str>,
+) -> ResponseTemplate {
+    let events = events.into_iter().collect::<Vec<_>>();
+    let mut body = json!({"Events":events});
+    if let Some(next_token) = next_token {
+        body["NextToken"] = json!(next_token);
+    }
+    json_response(200, body)
+}
+
+fn cloudtrail_event(
+    source: &str,
+    event_name: &str,
+    region: &str,
+    request_parameters: Option<Value>,
+    error_code: Option<&str>,
+) -> Value {
+    let mut detail = json!({
+        "eventSource":source,
+        "eventName":event_name,
+        "awsRegion":region,
+        "errorCode":null,
+        "userIdentity":{"type":"IAMUser","arn":"arn:aws:iam::123456789012:user/operator"},
+    });
+    if let Some(parameters) = request_parameters {
+        detail["requestParameters"] = parameters;
+    }
+    if let Some(error_code) = error_code {
+        detail["errorCode"] = json!(error_code);
+    }
+    json!({
+        "EventSource":source,
+        "EventName":event_name,
+        "EventTime":1_796_724_000.125,
+        "CloudTrailEvent":detail.to_string(),
+    })
 }
 
 async fn audit_with_http_error(
@@ -386,6 +915,14 @@ async fn project_pagination_rejects_a_repeated_token_even_after_default_is_seen(
     put_override(
         &fixture,
         "GET /projects",
+        json_response(
+            200,
+            json!({"projectSummaries":[{"id":"default"}],"nextToken":"page-1"}),
+        ),
+    );
+    put_override(
+        &fixture,
+        "GET /projects?nextToken=page-1",
         json_response(
             200,
             json!({"projectSummaries":[{"id":"default"}],"nextToken":"page-1"}),
@@ -1090,4 +1627,1921 @@ fn region_and_selector_inputs_fail_closed() {
         "arn:aws:bedrock:us-east-2:123:inference-profile/x"
     ));
     assert!(super::valid_selector(SELECTOR));
+}
+
+#[tokio::test]
+async fn cloudtrail_history_uses_sigv4_and_reads_every_page() {
+    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let source = "bedrock.amazonaws.com";
+    let event_name = "PutModelInvocationLoggingConfiguration";
+    put_history_responses(
+        &fixture,
+        REGION,
+        event_name,
+        vec![
+            cloudtrail_response(
+                vec![cloudtrail_event(
+                    source,
+                    event_name,
+                    REGION,
+                    Some(json!({"loggingConfig":{"s3Config":{"bucketName":"private"}}})),
+                    None,
+                )],
+                Some("page+/2"),
+            ),
+            cloudtrail_response(
+                vec![cloudtrail_event(
+                    source,
+                    event_name,
+                    REGION,
+                    Some(json!({"loggingConfig":{"cloudWatchConfig":{}}})),
+                    None,
+                )],
+                None,
+            ),
+        ],
+    );
+
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].findings.len(), 2);
+    assert_eq!(audits[0].informational.len(), 0);
+
+    let requests = server.received_requests().await.expect("recorded requests");
+    let lookups = requests
+        .iter()
+        .filter(|request| {
+            request
+                .headers
+                .get("x-amz-target")
+                .and_then(|value| value.to_str().ok())
+                == Some("com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.LookupEvents")
+        })
+        .collect::<Vec<_>>();
+    let bedrock_lookups = lookups
+        .iter()
+        .filter(|request| history_request_key(request) == format!("{REGION}:{event_name}"))
+        .collect::<Vec<_>>();
+    assert_eq!(bedrock_lookups.len(), 2);
+    for request in &bedrock_lookups {
+        assert_eq!(request.method.as_str(), "POST");
+        assert_eq!(request.url.path(), "/");
+        assert_eq!(
+            request
+                .headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/x-amz-json-1.1")
+        );
+        assert!(request
+            .headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("/us-east-2/cloudtrail/aws4_request")));
+        let body: Value = serde_json::from_slice(&request.body).expect("LookupEvents JSON");
+        assert_eq!(body["LookupAttributes"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["LookupAttributes"][0]["AttributeKey"], "EventName");
+        assert_eq!(body["LookupAttributes"][0]["AttributeValue"], event_name);
+        assert_eq!(body["MaxResults"], 50);
+    }
+    let second_body: Value =
+        serde_json::from_slice(&bedrock_lookups[1].body).expect("second LookupEvents JSON");
+    assert_eq!(second_body["NextToken"], "page+/2");
+}
+
+#[tokio::test]
+async fn redacted_live_cloudtrail_samples_use_the_observed_event_shapes() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let samples = include_str!("../tests/fixtures/cloudtrail-live-samples.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("valid live sample JSON"))
+        .collect::<Vec<_>>();
+    put_history_events(&fixture, REGION, samples);
+
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    assert_eq!(audits[0].findings.len(), 3);
+    assert_eq!(audits[0].informational.len(), 2);
+    assert!(audits[0].findings.iter().any(|event| {
+        event.event_name == "PutEnforcedGuardrailConfiguration"
+            && event.timestamp == "1796666931.125"
+    }));
+    assert!(audits[0].informational.iter().any(|event| {
+        event.event_name == "DeleteEnforcedGuardrailConfiguration"
+            && event.timestamp == "1796666936.875"
+    }));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the closed event-name table is verified as one complete fixture"
+)]
+async fn capture_write_history_is_classified_by_scope_and_behavior() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let bedrock = "bedrock.amazonaws.com";
+    let organizations = "organizations.amazonaws.com";
+    let bedrock_events = vec![
+        cloudtrail_event(
+            bedrock,
+            "PutModelInvocationLoggingConfiguration",
+            REGION,
+            Some(json!({"loggingConfig":{"cloudWatchConfig":{"logGroupName":"private"}}})),
+            None,
+        ),
+        cloudtrail_event(
+            bedrock,
+            "PutAccountDataRetention",
+            REGION,
+            Some(json!({"mode":"aws_review"})),
+            None,
+        ),
+        cloudtrail_event(
+            bedrock,
+            "PutAccountDataRetentionStorage",
+            REGION,
+            Some(json!({"modelProvider":"openai"})),
+            None,
+        ),
+        cloudtrail_event(
+            bedrock,
+            "PutOrganizationDataRetentionStorage",
+            REGION,
+            Some(json!({"modelProvider":"openai"})),
+            None,
+        ),
+        cloudtrail_event(
+            bedrock,
+            "PutTrustedAccessProgramAccountEnrollment",
+            REGION,
+            Some(json!({"optIn":"enabled"})),
+            None,
+        ),
+        cloudtrail_event(
+            bedrock,
+            "PutTrustedAccessProgramOrganizationEnrollment",
+            REGION,
+            Some(json!({"optIn":"enabled"})),
+            None,
+        ),
+        cloudtrail_event(
+            bedrock,
+            "UpdateProject",
+            REGION,
+            Some(
+                json!({"projectIdentifier":"default","dataRetention":{"mode":"provider_data_share"}}),
+            ),
+            None,
+        ),
+        cloudtrail_event(
+            bedrock,
+            "PutEnforcedGuardrailConfiguration",
+            REGION,
+            Some(
+                json!({"guardrailInferenceConfig":{"guardrailIdentifier":"g-example","guardrailVersion":"1"}}),
+            ),
+            None,
+        ),
+    ];
+    let organization_events = vec![
+        cloudtrail_event(
+            organizations,
+            "CreatePolicy",
+            "us-east-1",
+            Some(json!({"type":"BEDROCK_POLICY"})),
+            None,
+        ),
+        cloudtrail_event(
+            organizations,
+            "UpdatePolicy",
+            "us-east-1",
+            Some(json!({"policyId":"p-example"})),
+            None,
+        ),
+        cloudtrail_event(
+            organizations,
+            "AttachPolicy",
+            "us-east-1",
+            Some(json!({"policyId":"p-example","targetId":"123456789012"})),
+            None,
+        ),
+        cloudtrail_event(
+            organizations,
+            "MoveAccount",
+            "us-east-1",
+            Some(json!({"accountId":"123456789012","destinationParentId":"ou-example"})),
+            None,
+        ),
+        cloudtrail_event(
+            organizations,
+            "EnablePolicyType",
+            "us-east-1",
+            Some(json!({"policyType":"BEDROCK_POLICY","rootId":"r-example"})),
+            None,
+        ),
+    ];
+    put_history_events(&fixture, REGION, bedrock_events);
+    put_history_events(&fixture, "us-east-1", organization_events);
+
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    let finding_names = audits[0]
+        .findings
+        .iter()
+        .map(|finding| finding.event_name.as_str())
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        finding_names,
+        HashSet::from([
+            "PutModelInvocationLoggingConfiguration",
+            "PutAccountDataRetention",
+            "PutAccountDataRetentionStorage",
+            "PutOrganizationDataRetentionStorage",
+            "PutTrustedAccessProgramAccountEnrollment",
+            "UpdateProject",
+            "PutEnforcedGuardrailConfiguration",
+        ])
+    );
+    assert_eq!(audits[0].findings.len(), 7);
+    assert_eq!(audits[0].informational.len(), 1);
+    assert_eq!(
+        audits[0].informational[0].event_name,
+        "PutTrustedAccessProgramOrganizationEnrollment"
+    );
+
+    let organization_names = audits
+        .organization_events
+        .iter()
+        .map(|event| event.event_name.as_str())
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        organization_names,
+        HashSet::from([
+            "CreatePolicy",
+            "UpdatePolicy",
+            "AttachPolicy",
+            "MoveAccount",
+            "EnablePolicyType",
+        ])
+    );
+    assert_eq!(audits.organization_events.len(), 5);
+    assert!(audits
+        .organization_events
+        .iter()
+        .all(|event| event.check == "C7"));
+    assert!(audits.informational.iter().any(|message| {
+        message.contains("C7 Organizations history") && message.contains("not a complete record")
+    }));
+}
+
+#[tokio::test]
+async fn organization_enrollment_history_is_informational_and_not_polled() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutTrustedAccessProgramOrganizationEnrollment",
+        vec![ResponseTemplate::new(403)
+            .insert_header("x-amzn-errortype", "AccessDeniedException")
+            .set_body_json(json!({"__type":"AccessDeniedException","message":"denied"}))],
+    );
+
+    let report = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("organization enrollment history is informational");
+    assert!(report.audits[0].passed());
+    assert!(report.informational.iter().any(|message| {
+        message.contains("C4 organization-enrollment history")
+            && message.contains("could not be read")
+    }));
+    let before_poll = fixture
+        .lock()
+        .expect("fixture lock")
+        .history_calls
+        .get(&format!(
+            "{REGION}:PutTrustedAccessProgramOrganizationEnrollment"
+        ))
+        .copied()
+        .expect("doctor queried organization enrollment history");
+
+    verifier
+        .verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_secs(60),
+        )
+        .await
+        .expect("current C4 status remains the gate, not organization history");
+    assert_eq!(
+        fixture
+            .lock()
+            .expect("fixture lock")
+            .history_calls
+            .get(&format!(
+                "{REGION}:PutTrustedAccessProgramOrganizationEnrollment"
+            )),
+        Some(&before_poll)
+    );
+}
+
+#[tokio::test]
+async fn failed_cloudtrail_events_are_ignored() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let source = "bedrock.amazonaws.com";
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutModelInvocationLoggingConfiguration",
+        vec![cloudtrail_response(
+            vec![cloudtrail_event(
+                source,
+                "PutModelInvocationLoggingConfiguration",
+                REGION,
+                Some(json!({"loggingConfig":{"s3Config":{}}})),
+                Some("AccessDeniedException"),
+            )],
+            None,
+        )],
+    );
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    assert!(audits[0].passed());
+    assert_eq!(audits[0].findings.len(), 0);
+    assert_eq!(audits[0].informational.len(), 0);
+}
+
+#[tokio::test]
+async fn delete_only_history_is_informational_and_passes() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let bedrock = "bedrock.amazonaws.com";
+    let organizations = "organizations.amazonaws.com";
+    let bedrock_events: Vec<_> = [
+        "DeleteModelInvocationLoggingConfiguration",
+        "DeleteAccountDataRetentionStorage",
+        "DeleteEnforcedGuardrailConfiguration",
+    ]
+    .into_iter()
+    .map(|name| cloudtrail_event(bedrock, name, REGION, None, None))
+    .collect();
+    let organization_events: Vec<_> = ["DetachPolicy", "DeletePolicy", "DisablePolicyType"]
+        .into_iter()
+        .map(|name| cloudtrail_event(organizations, name, "us-east-1", None, None))
+        .collect();
+    put_history_events(&fixture, REGION, bedrock_events);
+    put_history_events(&fixture, "us-east-1", organization_events);
+
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    assert!(audits[0].passed());
+    assert_eq!(audits[0].findings.len(), 0);
+    let informational_names = audits[0]
+        .informational
+        .iter()
+        .map(|event| event.event_name.as_str())
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        informational_names,
+        HashSet::from([
+            "DeleteModelInvocationLoggingConfiguration",
+            "DeleteAccountDataRetentionStorage",
+            "DeleteEnforcedGuardrailConfiguration",
+        ])
+    );
+    assert_eq!(audits[0].informational.len(), 3);
+    let organization_names = audits
+        .organization_events
+        .iter()
+        .map(|event| event.event_name.as_str())
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        organization_names,
+        HashSet::from(["DetachPolicy", "DeletePolicy", "DisablePolicyType"])
+    );
+    assert_eq!(audits.organization_events.len(), 3);
+    assert!(audits
+        .organization_events
+        .iter()
+        .all(|event| event.check == "C7"));
+}
+
+#[tokio::test]
+async fn recognized_disable_parameters_are_informational() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let source = "bedrock.amazonaws.com";
+    let events = vec![
+        cloudtrail_event(
+            source,
+            "PutModelInvocationLoggingConfiguration",
+            REGION,
+            Some(json!({"loggingConfig":{"s3Config":null,"cloudWatchConfig":null}})),
+            None,
+        ),
+        cloudtrail_event(
+            source,
+            "PutAccountDataRetention",
+            REGION,
+            Some(json!({"mode":"none"})),
+            None,
+        ),
+        cloudtrail_event(
+            source,
+            "PutTrustedAccessProgramAccountEnrollment",
+            REGION,
+            Some(json!({"optIn":"disabled"})),
+            None,
+        ),
+        cloudtrail_event(
+            source,
+            "UpdateProject",
+            REGION,
+            Some(json!({"projectIdentifier":"default","dataRetention":{"mode":"inherit"}})),
+            None,
+        ),
+        cloudtrail_event(
+            source,
+            "DeleteEnforcedGuardrailConfiguration",
+            REGION,
+            Some(json!({"configId":"configured"})),
+            None,
+        ),
+    ];
+    put_history_events(&fixture, REGION, events);
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    assert!(audits[0].passed());
+    assert_eq!(audits[0].informational.len(), 5);
+}
+
+#[tokio::test]
+async fn unknown_logging_destination_fields_fail_closed() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_history_events(
+        &fixture,
+        REGION,
+        [cloudtrail_event(
+            "bedrock.amazonaws.com",
+            "PutModelInvocationLoggingConfiguration",
+            REGION,
+            Some(json!({"loggingConfig":{"futureDestination":{"name":"sink"}}})),
+            None,
+        )],
+    );
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    assert_eq!(audits[0].findings.len(), 1);
+    assert_eq!(audits[0].findings[0].check, "C1");
+    assert_eq!(
+        audits[0].findings[0].event_name,
+        "PutModelInvocationLoggingConfiguration"
+    );
+    assert_eq!(audits[0].findings[0].region, REGION);
+    assert_eq!(audits[0].informational.len(), 0);
+}
+
+#[tokio::test]
+async fn project_identifier_handles_ids_arns_and_malformed_default_updates() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_history_events(
+        &fixture,
+        REGION,
+        [
+            cloudtrail_event(
+                "bedrock.amazonaws.com",
+                "UpdateProject",
+                REGION,
+                Some(json!({
+                    "projectIdentifier":"named-project",
+                    "dataRetention":{"mode":"provider_data_share"}
+                })),
+                None,
+            ),
+            cloudtrail_event(
+                "bedrock.amazonaws.com",
+                "UpdateProject",
+                REGION,
+                Some(json!({
+                    "projectIdentifier":"arn:aws:bedrock:us-east-2:123456789012:project/other",
+                    "dataRetention":{"mode":"provider_data_share"}
+                })),
+                None,
+            ),
+            cloudtrail_event(
+                "bedrock.amazonaws.com",
+                "UpdateProject",
+                REGION,
+                Some(json!({
+                    "projectIdentifier":"arn:aws:bedrock:us-east-2:123456789012:project/default",
+                    "dataRetention":{"mode":"provider_data_share"}
+                })),
+                None,
+            ),
+            cloudtrail_event(
+                "bedrock.amazonaws.com",
+                "UpdateProject",
+                REGION,
+                Some(json!({"projectIdentifier":"default"})),
+                None,
+            ),
+            cloudtrail_event(
+                "bedrock.amazonaws.com",
+                "UpdateProject",
+                REGION,
+                Some(json!({"dataRetention":{"mode":"inherit"}})),
+                None,
+            ),
+        ],
+    );
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    assert_eq!(audits[0].findings.len(), 3);
+    assert!(audits[0]
+        .findings
+        .iter()
+        .all(|event| event.event_name == "UpdateProject"));
+    assert_eq!(audits[0].informational.len(), 0);
+}
+
+#[tokio::test]
+async fn organizations_policy_events_are_informational_for_any_policy_type() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_history_events(
+        &fixture,
+        "us-east-1",
+        [
+            cloudtrail_event(
+                "organizations.amazonaws.com",
+                "CreatePolicy",
+                "us-east-1",
+                Some(json!({"type":"SERVICE_CONTROL_POLICY"})),
+                None,
+            ),
+            cloudtrail_event(
+                "organizations.amazonaws.com",
+                "CreatePolicy",
+                "us-east-1",
+                Some(json!({"type":"FUTURE_POLICY_TYPE"})),
+                None,
+            ),
+            cloudtrail_event(
+                "organizations.amazonaws.com",
+                "CreatePolicy",
+                "us-east-1",
+                Some(json!({"Type":"BEDROCK_POLICY"})),
+                None,
+            ),
+            cloudtrail_event(
+                "organizations.amazonaws.com",
+                "CreatePolicy",
+                "us-east-1",
+                Some(json!({"name":"missing-type"})),
+                None,
+            ),
+        ],
+    );
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    assert_eq!(audits[0].findings, Vec::new());
+    assert_eq!(audits.organization_events.len(), 4);
+    assert!(audits
+        .organization_events
+        .iter()
+        .all(|event| event.check == "C7" && event.event_name == "CreatePolicy"));
+    assert!(audits.informational.iter().any(|message| {
+        message.contains("C7 Organizations history") && message.contains("not a complete record")
+    }));
+    assert!(audits[0].passed());
+}
+
+#[tokio::test]
+async fn malformed_error_code_and_string_lookup_time_fail_closed() {
+    for malformed_lookup_time in [false, true] {
+        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        let mut event = cloudtrail_event(
+            "bedrock.amazonaws.com",
+            "PutModelInvocationLoggingConfiguration",
+            REGION,
+            Some(json!({"loggingConfig":{"s3Config":{}}})),
+            None,
+        );
+        if malformed_lookup_time {
+            event["EventTime"] = json!("2026-12-07T15:05:05Z");
+        } else {
+            let mut detail: Value = serde_json::from_str(
+                event["CloudTrailEvent"]
+                    .as_str()
+                    .expect("CloudTrailEvent is JSON text"),
+            )
+            .expect("CloudTrailEvent JSON");
+            detail["errorCode"] = json!(42);
+            event["CloudTrailEvent"] = json!(detail.to_string());
+        }
+        put_history_responses(
+            &fixture,
+            REGION,
+            "PutModelInvocationLoggingConfiguration",
+            vec![cloudtrail_response(vec![event], None)],
+        );
+        let audits = verifier
+            .audit_history(&credentials(), &[REGION.to_owned()])
+            .await
+            .expect("history errors are represented in the audit");
+        assert_eq!(audits[0].read_errors.len(), 1);
+        assert_eq!(
+            audits[0].read_errors[0].kind,
+            VerificationFailureKind::Definitive
+        );
+    }
+}
+
+#[tokio::test]
+async fn cloudtrail_queries_use_only_closed_event_names() {
+    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    assert!(audits[0].passed());
+    let requests = server.received_requests().await.expect("recorded requests");
+    let lookups = requests.iter().filter(|request| {
+        request
+            .headers
+            .get("x-amz-target")
+            .and_then(|value| value.to_str().ok())
+            == Some("com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.LookupEvents")
+    });
+    let event_names = lookups
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("lookup request JSON");
+            assert_eq!(body["LookupAttributes"].as_array().map(Vec::len), Some(1));
+            assert_eq!(body["LookupAttributes"][0]["AttributeKey"], "EventName");
+            body["LookupAttributes"][0]["AttributeValue"]
+                .as_str()
+                .expect("event name lookup")
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(event_names.len(), audits.lookup_count);
+    assert_eq!(event_names.len(), 9 + 2 * 2 + 2 + 8);
+    let distinct_event_names = event_names
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    assert_eq!(distinct_event_names.len(), 21);
+    assert!(distinct_event_names.contains("MoveAccount"));
+    assert!(distinct_event_names.contains("PutOrganizationDataRetentionStorage"));
+    assert!(event_names
+        .iter()
+        .all(|name| !name.starts_with("Get") && !name.starts_with("List")));
+    assert!(requests
+        .iter()
+        .any(|request| { history_request_key(request) == "us-east-1:CreatePolicy" }));
+    assert!(!requests
+        .iter()
+        .any(|request| { history_request_key(request) == "eu-west-1:CreatePolicy" }));
+    for bedrock_region in [REGION, "us-east-1"] {
+        for event_name in [
+            "PutTrustedAccessProgramAccountEnrollment",
+            "PutTrustedAccessProgramOrganizationEnrollment",
+        ] {
+            assert!(requests.iter().any(|request| {
+                history_request_key(request) == format!("{bedrock_region}:{event_name}")
+            }));
+        }
+    }
+    for event_name in [
+        "PutModelInvocationLoggingConfiguration",
+        "PutAccountDataRetention",
+        "PutAccountDataRetentionStorage",
+        "DeleteAccountDataRetentionStorage",
+        "PutOrganizationDataRetentionStorage",
+        "UpdateProject",
+        "PutEnforcedGuardrailConfiguration",
+        "DeleteEnforcedGuardrailConfiguration",
+    ] {
+        assert!(!requests
+            .iter()
+            .any(|request| { history_request_key(request) == format!("eu-west-1:{event_name}") }));
+    }
+}
+
+#[tokio::test]
+async fn history_audit_uses_the_accounts_listed_regions() {
+    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    set_regions(
+        &fixture,
+        &[
+            (REGION, "opted-in"),
+            ("ap-east-2", "opted-in"),
+            ("eu-west-1", "opted-in"),
+        ],
+    );
+
+    let _report = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("region discovery and history reads complete");
+    let requests = server.received_requests().await.expect("recorded requests");
+    let list_regions = requests
+        .iter()
+        .find(|request| request.url.path() == "/listRegions")
+        .expect("account region list request");
+    assert_eq!(list_regions.method.as_str(), "POST");
+    assert_eq!(
+        list_regions
+            .headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    assert!(list_regions
+        .headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("/us-east-1/account/aws4_request")));
+
+    for region in [REGION, "ap-east-2", "eu-west-1"] {
+        for event_name in [
+            "PutTrustedAccessProgramAccountEnrollment",
+            "PutTrustedAccessProgramOrganizationEnrollment",
+        ] {
+            assert!(requests.iter().any(|request| {
+                history_request_key(request) == format!("{region}:{event_name}")
+            }));
+        }
+    }
+    for event_name in ["EnableRegion", "DisableRegion"] {
+        assert!(requests
+            .iter()
+            .any(|request| { history_request_key(request) == format!("us-east-1:{event_name}") }));
+    }
+}
+
+#[tokio::test]
+async fn region_discovery_access_denial_names_account_permission() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_override(
+        &fixture,
+        "POST /listRegions",
+        ResponseTemplate::new(403)
+            .insert_header("x-amzn-errortype", "AccessDeniedException")
+            .set_body_json(json!({"message":"denied"})),
+    );
+
+    let report = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("region discovery access denial is reported");
+    assert!(report.audits[0].read_errors.iter().any(|error| {
+        error.kind == VerificationFailureKind::Definitive
+            && error.fix.contains("account:ListRegions")
+    }));
+}
+
+#[tokio::test]
+async fn organization_retention_storage_is_scoped_to_its_event_region() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    set_regions(
+        &fixture,
+        &[
+            (REGION, "opted-in"),
+            ("us-east-1", "opt-in-not-required"),
+            ("eu-west-1", "opted-in"),
+        ],
+    );
+    put_history_events(
+        &fixture,
+        "eu-west-1",
+        [cloudtrail_event(
+            "bedrock.amazonaws.com",
+            "PutOrganizationDataRetentionStorage",
+            "eu-west-1",
+            Some(json!({"modelProvider":"openai"})),
+            None,
+        )],
+    );
+
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned(), "eu-west-1".to_owned()])
+        .await
+        .expect("regional history reads complete");
+    assert!(audits[0]
+        .findings
+        .iter()
+        .all(|event| event.event_name != "PutOrganizationDataRetentionStorage"));
+    assert!(audits[1]
+        .findings
+        .iter()
+        .any(|event| event.event_name == "PutOrganizationDataRetentionStorage"));
+}
+
+#[tokio::test]
+async fn history_request_budget_returns_incomplete_and_preserves_findings() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_history_events(
+        &fixture,
+        REGION,
+        [cloudtrail_event(
+            "bedrock.amazonaws.com",
+            "PutModelInvocationLoggingConfiguration",
+            REGION,
+            Some(json!({"loggingConfig":{"s3Config":{}}})),
+            None,
+        )],
+    );
+    let limits = super::history::HistoryBudgetLimits {
+        deadline: Duration::from_secs(5),
+        max_requests: 4,
+    };
+
+    let report = verifier
+        .audit_history_with_limits(&credentials(), &[REGION.to_owned()], limits)
+        .await
+        .expect("an exhausted audit returns collected results");
+    assert!(report.audits[0]
+        .findings
+        .iter()
+        .any(|event| event.event_name == "PutModelInvocationLoggingConfiguration"));
+    assert!(report.audits[0].read_errors.iter().any(|error| {
+        error.kind == VerificationFailureKind::Transient && error.message.contains("budget")
+    }));
+
+    let poll_limits = super::history::HistoryBudgetLimits {
+        deadline: Duration::from_secs(5),
+        max_requests: 4,
+    };
+    let now = UNIX_EPOCH + Duration::from_hours(500_000);
+    let error = verifier
+        .verify_since_at_with_limits(
+            &credentials(),
+            REGION,
+            now - Duration::from_hours(1),
+            now,
+            poll_limits,
+        )
+        .await
+        .expect_err("a finding remains definitive when the poll budget is also exhausted");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    assert!(error
+        .to_string()
+        .contains("PutModelInvocationLoggingConfiguration"));
+    assert!(error.to_string().contains("budget"));
+}
+
+#[tokio::test]
+async fn clean_history_poll_budget_exhaustion_is_transient() {
+    let (verifier, _fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let limits = super::history::HistoryBudgetLimits {
+        deadline: Duration::from_secs(5),
+        max_requests: 2,
+    };
+    let now = UNIX_EPOCH + Duration::from_hours(500_000);
+    let error = verifier
+        .verify_since_at_with_limits(
+            &credentials(),
+            REGION,
+            now - Duration::from_hours(1),
+            now,
+            limits,
+        )
+        .await
+        .expect_err("a clean poll that cannot finish is incomplete");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Transient
+    );
+}
+
+#[test]
+fn per_event_page_cap_is_bounded() {
+    assert_eq!(super::history::MAX_PAGES, 20);
+}
+
+#[tokio::test]
+async fn unrelated_event_source_is_skipped_and_pagination_continues() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let unrelated = json!({
+        "EventName":"PutModelInvocationLoggingConfiguration",
+        "EventSource":"iam.amazonaws.com"
+    });
+    let finding = cloudtrail_event(
+        "bedrock.amazonaws.com",
+        "PutModelInvocationLoggingConfiguration",
+        REGION,
+        Some(json!({"loggingConfig":{"s3Config":{}}})),
+        None,
+    );
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutModelInvocationLoggingConfiguration",
+        vec![
+            cloudtrail_response(vec![unrelated], Some("page-2")),
+            cloudtrail_response(vec![finding], None),
+        ],
+    );
+
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("an unrelated service event is skipped");
+    assert!(audits[0]
+        .findings
+        .iter()
+        .any(|event| event.event_name == "PutModelInvocationLoggingConfiguration"));
+    assert_eq!(audits[0].read_errors, Vec::new());
+    assert_eq!(
+        fixture
+            .lock()
+            .expect("fixture lock")
+            .history_calls
+            .get(&format!("{REGION}:PutModelInvocationLoggingConfiguration")),
+        Some(&2)
+    );
+}
+
+#[tokio::test]
+async fn disabled_region_without_opt_in_history_change_is_covered() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    set_regions(
+        &fixture,
+        &[
+            (REGION, "opted-in"),
+            ("us-east-1", "opt-in-not-required"),
+            ("ap-east-2", "not-opted-in"),
+        ],
+    );
+
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("a disabled region with no opt-in event is covered");
+    assert!(audits[0].passed(), "{:?}", audits[0].read_errors);
+
+    let poll = verifier
+        .verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_secs(60),
+        )
+        .await
+        .expect("disabled regions with no opt-in event are covered by the account history");
+    assert!(poll.lookup_count >= 2);
+}
+
+#[tokio::test]
+async fn disabled_region_changes_are_not_covered_and_poll_is_transient() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    set_regions(
+        &fixture,
+        &[(REGION, "opted-in"), ("ap-east-2", "not-opted-in")],
+    );
+    put_history_events(
+        &fixture,
+        ACCOUNT_MANAGEMENT_REGION,
+        [
+            cloudtrail_event(
+                "account.amazonaws.com",
+                "EnableRegion",
+                ACCOUNT_MANAGEMENT_REGION,
+                Some(json!({"regionName":"ap-east-2"})),
+                None,
+            ),
+            cloudtrail_event(
+                "account.amazonaws.com",
+                "DisableRegion",
+                ACCOUNT_MANAGEMENT_REGION,
+                Some(json!({"RegionName":"ap-east-2"})),
+                Some("ConflictException"),
+            ),
+        ],
+    );
+
+    let report = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("a region transition is reportable");
+    assert!(!report.audits[0].passed());
+    assert!(report.audits[0].read_errors.iter().any(|error| {
+        error.kind == VerificationFailureKind::Definitive && error.message.contains("ap-east-2")
+    }));
+
+    let now = UNIX_EPOCH + Duration::from_millis(1_796_724_000_125);
+    let error = verifier
+        .verify_since_at_with_limits(
+            &credentials(),
+            REGION,
+            now - Duration::from_secs(60),
+            now,
+            super::history::HistoryBudgetLimits {
+                deadline: Duration::from_secs(15),
+                max_requests: 64,
+            },
+        )
+        .await
+        .expect_err("a region transition within the read range remains transient");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Transient
+    );
+    let calls = fixture.lock().expect("fixture lock").history_calls.clone();
+    assert!(calls.contains_key(&format!("{ACCOUNT_MANAGEMENT_REGION}:EnableRegion")));
+    assert!(calls.contains_key(&format!("{ACCOUNT_MANAGEMENT_REGION}:DisableRegion")));
+}
+
+#[tokio::test]
+async fn in_progress_region_status_is_transient_for_verify_since() {
+    for status in ["ENABLING", "DISABLING"] {
+        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        set_regions(&fixture, &[(REGION, "opted-in"), ("ap-east-2", status)]);
+        let now = UNIX_EPOCH + Duration::from_millis(1_796_724_000_125);
+        let error = verifier
+            .verify_since_at_with_limits(
+                &credentials(),
+                REGION,
+                now - Duration::from_secs(60),
+                now,
+                super::history::HistoryBudgetLimits {
+                    deadline: Duration::from_secs(15),
+                    max_requests: 64,
+                },
+            )
+            .await
+            .expect_err("an in-progress region opt-in cannot pass history coverage");
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Transient,
+            "{status} status classification"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_event_lookup_denial_is_reported_as_missing_coverage() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    set_regions(
+        &fixture,
+        &[(REGION, "opted-in"), ("ap-east-2", "not-opted-in")],
+    );
+    put_history_responses(
+        &fixture,
+        ACCOUNT_MANAGEMENT_REGION,
+        "EnableRegion",
+        vec![ResponseTemplate::new(403)
+            .insert_header("x-amzn-errortype", "AccessDeniedException")
+            .set_body_json(json!({"message":"denied"}))],
+    );
+    let report = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("history lookup denial is a reportable read error");
+
+    assert!(report.audits[0]
+        .read_errors
+        .iter()
+        .any(|error| error.message.contains("AccessDeniedException")));
+    assert!(report.audits[0]
+        .read_errors
+        .iter()
+        .any(|error| error.message.contains("ap-east-2")));
+}
+
+#[tokio::test]
+async fn account_wide_access_denial_is_transient_during_poll() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    set_regions(
+        &fixture,
+        &[
+            (REGION, "opted-in"),
+            ("us-east-1", "opt-in-not-required"),
+            ("ap-east-2", "opted-in"),
+        ],
+    );
+    put_history_responses(
+        &fixture,
+        "ap-east-2",
+        "PutTrustedAccessProgramAccountEnrollment",
+        vec![ResponseTemplate::new(403)
+            .insert_header("x-amzn-errortype", "AccessDeniedException")
+            .set_body_json(json!({"__type":"AccessDeniedException","message":"denied"}))],
+    );
+
+    let error = verifier
+        .verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_secs(60),
+        )
+        .await
+        .expect_err("account-wide history read errors remain retryable");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Transient
+    );
+}
+
+#[tokio::test]
+async fn cloudtrail_access_denial_is_definitive_and_names_the_permission() {
+    for code in ["AccessDeniedException", "UnrecognizedClientException"] {
+        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        let response = ResponseTemplate::new(400)
+            .insert_header("x-amzn-errortype", code)
+            .set_body_json(json!({"__type":code,"message":"denied"}));
+        put_history_responses(
+            &fixture,
+            REGION,
+            "PutModelInvocationLoggingConfiguration",
+            vec![response],
+        );
+        let audits = verifier
+            .audit_history(&credentials(), &[REGION.to_owned()])
+            .await
+            .expect("history API errors are returned in the audit");
+        let read_error = &audits[0].read_errors[0];
+        assert_eq!(read_error.kind, VerificationFailureKind::Definitive);
+        assert!(read_error.fix.contains("cloudtrail:LookupEvents"));
+        let verify_error = verifier
+            .verify_since(
+                &credentials(),
+                REGION,
+                SystemTime::now() - Duration::from_secs(60),
+            )
+            .await
+            .expect_err("the gate cannot pass a denied history read");
+        assert_eq!(
+            classify_verification_error(&verify_error),
+            VerificationFailureKind::Definitive
+        );
+        assert!(verify_error.to_string().contains("cloudtrail:LookupEvents"));
+    }
+}
+
+#[tokio::test]
+async fn unavailable_organizations_history_is_informational() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_history_responses(
+        &fixture,
+        "us-east-1",
+        "AttachPolicy",
+        vec![ResponseTemplate::new(400)
+            .insert_header("x-amzn-errortype", "AccessDeniedException")
+            .set_body_json(json!({"__type":"AccessDeniedException","message":"denied"}))],
+    );
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("C7 history read failures are informational");
+
+    assert!(audits[0].passed());
+    assert_eq!(audits[0].read_errors, Vec::new());
+    assert!(audits.informational.iter().any(|message| {
+        message.contains("C7 Organizations history lookup was unavailable")
+            && message.contains("incomplete")
+    }));
+}
+
+#[tokio::test]
+async fn cloudtrail_throttling_retries_after_backoff_then_succeeds() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let event_name = "PutModelInvocationLoggingConfiguration";
+    let throttled = ResponseTemplate::new(400)
+        .insert_header("x-amzn-errortype", "ThrottlingException")
+        .set_body_json(json!({"__type":"ThrottlingException"}));
+    put_history_responses(
+        &fixture,
+        REGION,
+        event_name,
+        vec![throttled, cloudtrail_response(Vec::new(), None)],
+    );
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    assert!(audits[0].passed(), "history audit failed: {:?}", audits[0]);
+    let fixture = fixture.lock().expect("fixture lock");
+    let key = format!("{REGION}:{event_name}");
+    assert_eq!(fixture.history_calls.get(&key), Some(&2));
+    let calls = fixture
+        .history_call_times
+        .get(&key)
+        .expect("recorded CloudTrail retry attempts");
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1].duration_since(calls[0]) >= Duration::from_secs(1),
+        "the CloudTrail retry must wait at least one second after throttling"
+    );
+}
+
+#[tokio::test]
+async fn cloudtrail_server_errors_are_transient() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutModelInvocationLoggingConfiguration",
+        vec![json_response(503, json!({"message":"service unavailable"}))],
+    );
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("history API errors are returned in the audit");
+    assert_eq!(
+        audits[0].read_errors[0].kind,
+        VerificationFailureKind::Transient
+    );
+    let error = verifier
+        .verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_secs(60),
+        )
+        .await
+        .expect_err("a server error cannot pass verification");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Transient
+    );
+}
+
+#[tokio::test]
+async fn malformed_cloudtrail_event_fails_closed() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let source = "bedrock.amazonaws.com";
+    let mut malformed = cloudtrail_event(
+        source,
+        "PutModelInvocationLoggingConfiguration",
+        REGION,
+        None,
+        None,
+    );
+    malformed["CloudTrailEvent"] = json!("not-json");
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutModelInvocationLoggingConfiguration",
+        vec![cloudtrail_response(vec![malformed], None)],
+    );
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("history API errors are returned in the audit");
+    assert!(
+        !audits[0].read_errors.is_empty(),
+        "a malformed recognized event must not be ignored"
+    );
+    assert_eq!(
+        audits[0].read_errors[0].kind,
+        VerificationFailureKind::Definitive
+    );
+    let error = verifier
+        .verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_secs(60),
+        )
+        .await
+        .expect_err("a malformed event cannot pass verification");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+}
+
+#[tokio::test]
+async fn history_events_follow_regional_and_account_wide_scopes() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    set_regions(
+        &fixture,
+        &[
+            (REGION, "opted-in"),
+            ("us-east-1", "opt-in-not-required"),
+            ("eu-west-1", "opted-in"),
+        ],
+    );
+    let bedrock = "bedrock.amazonaws.com";
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutAccountDataRetention",
+        vec![cloudtrail_response(
+            vec![cloudtrail_event(
+                bedrock,
+                "PutAccountDataRetention",
+                REGION,
+                Some(json!({"mode":"aws_review"})),
+                None,
+            )],
+            None,
+        )],
+    );
+    put_history_responses(
+        &fixture,
+        "eu-west-1",
+        "PutModelInvocationLoggingConfiguration",
+        vec![cloudtrail_response(
+            vec![cloudtrail_event(
+                bedrock,
+                "PutModelInvocationLoggingConfiguration",
+                "eu-west-1",
+                Some(json!({"loggingConfig":{"s3Config":{}}})),
+                None,
+            )],
+            None,
+        )],
+    );
+    put_history_events(
+        &fixture,
+        "eu-west-1",
+        [cloudtrail_event(
+            bedrock,
+            "PutTrustedAccessProgramOrganizationEnrollment",
+            "eu-west-1",
+            Some(json!({"optIn":"enabled"})),
+            None,
+        )],
+    );
+    put_history_events(
+        &fixture,
+        "us-east-1",
+        [cloudtrail_event(
+            "organizations.amazonaws.com",
+            "AttachPolicy",
+            "us-east-1",
+            Some(json!({"policyId":"p-example"})),
+            None,
+        )],
+    );
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned(), "eu-west-1".to_owned()])
+        .await
+        .expect("valid history regions");
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0].region, REGION);
+    assert_eq!(audits[1].region, "eu-west-1");
+    assert_eq!(audits[0].findings.len(), 1);
+    assert_eq!(audits[1].findings.len(), 1);
+    let first_finding_names = audits[0]
+        .findings
+        .iter()
+        .map(|finding| finding.event_name.as_str())
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        first_finding_names,
+        HashSet::from(["PutAccountDataRetention"])
+    );
+    let second_finding_names = audits[1]
+        .findings
+        .iter()
+        .map(|finding| finding.event_name.as_str())
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        second_finding_names,
+        HashSet::from(["PutModelInvocationLoggingConfiguration"])
+    );
+    assert!(audits.iter().all(|audit| audit
+        .informational
+        .iter()
+        .any(|event| event.event_name == "PutTrustedAccessProgramOrganizationEnrollment")));
+    assert_eq!(audits.organization_events.len(), 1);
+    assert_eq!(audits.organization_events[0].event_name, "AttachPolicy");
+    assert!(!audits[0].passed());
+    assert!(!audits[1].passed());
+}
+
+#[tokio::test]
+async fn verify_since_reads_from_its_anchor() {
+    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let anchor = SystemTime::now() - Duration::from_hours(2);
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutAccountDataRetention",
+        vec![cloudtrail_response(
+            vec![cloudtrail_event(
+                "bedrock.amazonaws.com",
+                "PutAccountDataRetention",
+                REGION,
+                Some(json!({"mode":"provider_data_share"})),
+                None,
+            )],
+            None,
+        )],
+    );
+    let error = verifier
+        .verify_since(&credentials(), REGION, anchor)
+        .await
+        .expect_err("a change in the queried history fails verification");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    let requests = server.received_requests().await.expect("recorded requests");
+    let bedrock_lookup = requests
+        .iter()
+        .find(|request| history_request_key(request) == format!("{REGION}:PutAccountDataRetention"))
+        .expect("Bedrock LookupEvents request");
+    let request: Value = serde_json::from_slice(&bedrock_lookup.body).expect("request JSON");
+    let expected_start = anchor
+        .checked_sub(Duration::from_mins(15))
+        .expect("anchor start is representable")
+        .duration_since(UNIX_EPOCH)
+        .expect("anchor after epoch")
+        .as_secs_f64();
+    assert_eq!(request["StartTime"].as_f64(), Some(expected_start));
+    assert_eq!(request["MaxResults"], 50);
+}
+
+#[tokio::test]
+async fn history_audit_checks_cloudtrail_events_for_the_account() {
+    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let before = SystemTime::now();
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    let after = SystemTime::now();
+    assert!(audits[0].passed());
+
+    let requests = server.received_requests().await.expect("recorded requests");
+    let lookup = requests
+        .iter()
+        .find(|request| {
+            history_request_key(request)
+                == format!("{REGION}:PutModelInvocationLoggingConfiguration")
+        })
+        .expect("regional Bedrock LookupEvents request");
+    let body: Value = serde_json::from_slice(&lookup.body).expect("LookupEvents request JSON");
+    let start = body["StartTime"]
+        .as_f64()
+        .expect("LookupEvents StartTime is numeric");
+    let history_range = Duration::from_hours(1_992);
+    let lower_bound = before
+        .checked_sub(history_range)
+        .expect("history start is representable")
+        .duration_since(UNIX_EPOCH)
+        .expect("history start is after the epoch")
+        .as_secs_f64()
+        - 1.0;
+    let upper_bound = after
+        .checked_sub(history_range)
+        .expect("history start is representable")
+        .duration_since(UNIX_EPOCH)
+        .expect("history start is after the epoch")
+        .as_secs_f64()
+        + 1.0;
+    assert!(
+        (lower_bound..=upper_bound).contains(&start),
+        "expected a bounded history start, got {start}"
+    );
+}
+
+#[tokio::test]
+async fn verify_since_at_now_sends_the_anchor_start_and_end() {
+    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let now = UNIX_EPOCH + Duration::from_hours(500_000);
+    let anchor = now;
+    let poll = verifier
+        .verify_since_at(&credentials(), REGION, anchor, now)
+        .await
+        .expect("clean history passes without C7 history");
+    assert_eq!(poll.lookup_count, 10);
+
+    let requests = server.received_requests().await.expect("recorded requests");
+    let lookup = requests
+        .iter()
+        .find(|request| {
+            history_request_key(request)
+                == format!("{REGION}:PutModelInvocationLoggingConfiguration")
+        })
+        .expect("regional Bedrock LookupEvents request");
+    let body: Value = serde_json::from_slice(&lookup.body).expect("LookupEvents request JSON");
+    let expected_start = (anchor - Duration::from_mins(15))
+        .duration_since(UNIX_EPOCH)
+        .expect("anchor is after the epoch")
+        .as_secs_f64();
+    let expected_end = now
+        .duration_since(UNIX_EPOCH)
+        .expect("end is after the epoch")
+        .as_secs_f64();
+    assert_eq!(body["StartTime"].as_f64(), Some(expected_start));
+    assert_eq!(body["EndTime"].as_f64(), Some(expected_end));
+
+    let lifecycle_lookup = requests
+        .iter()
+        .find(|request| history_request_key(request) == "us-east-1:EnableRegion")
+        .expect("region lifecycle LookupEvents request");
+    let lifecycle_body: Value =
+        serde_json::from_slice(&lifecycle_lookup.body).expect("lifecycle request JSON");
+    assert_eq!(
+        lifecycle_body["StartTime"].as_f64(),
+        Some(expected_start - Duration::from_hours(168).as_secs_f64())
+    );
+}
+
+#[test]
+fn cloudtrail_anchor_limits_are_enforced() {
+    let now = UNIX_EPOCH + Duration::from_hours(500_000);
+    let oldest_supported = now - Duration::from_hours(1_992);
+    let anchor_at_boundary = oldest_supported + Duration::from_mins(15);
+    let range = super::history::verify_range(anchor_at_boundary, now)
+        .expect("anchor is at the supported boundary");
+    assert_eq!(range.start, oldest_supported);
+    assert_eq!(range.end, now);
+    let equal_anchor =
+        super::history::verify_range(now, now).expect("an anchor equal to now is valid");
+    assert_eq!(equal_anchor.start, now - Duration::from_mins(15));
+    assert_eq!(equal_anchor.end, now);
+    assert!(
+        super::history::verify_range(anchor_at_boundary - Duration::from_secs(1), now).is_err()
+    );
+    assert!(super::history::verify_range(now + Duration::from_secs(1), now).is_err());
+}
+
+#[tokio::test]
+async fn verify_since_rejects_a_future_anchor_without_reading_history() {
+    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let error = verifier
+        .verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect_err("a future anchor is invalid");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    assert!(error.to_string().contains("later than the current time"));
+    assert!(server
+        .received_requests()
+        .await
+        .expect("recorded requests")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn organizations_history_is_informational_and_not_complete() {
+    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_history_events(
+        &fixture,
+        "us-east-1",
+        [cloudtrail_event(
+            "organizations.amazonaws.com",
+            "AttachPolicy",
+            "us-east-1",
+            Some(json!({"policyId":"p-bedrock"})),
+            None,
+        )],
+    );
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("C7 history remains informational");
+
+    assert!(audits[0].passed());
+    assert_eq!(audits[0].findings, Vec::new());
+    assert_eq!(audits.organization_events.len(), 1);
+    assert_eq!(audits.organization_events[0].event_name, "AttachPolicy");
+    assert!(audits.informational.iter().any(|message| {
+        message.contains("C7 Organizations history") && message.contains("not a complete record")
+    }));
+    assert!(server
+        .received_requests()
+        .await
+        .expect("recorded requests")
+        .iter()
+        .any(|request| history_request_key(request) == "us-east-1:AttachPolicy"));
+}
+
+#[tokio::test]
+async fn verify_since_skips_informational_history() {
+    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let now = UNIX_EPOCH + Duration::from_hours(500_000);
+    let poll = verifier
+        .verify_since_at(&credentials(), REGION, now - Duration::from_hours(1), now)
+        .await
+        .expect("regional and account-wide history completed");
+
+    assert_eq!(poll.lookup_count, 10);
+    assert_eq!(poll.informational, Vec::<String>::new());
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert!(!requests.iter().any(|request| {
+        request
+            .headers
+            .get("x-amz-target")
+            .and_then(|value| value.to_str().ok())
+            == Some(CLOUDTRAIL_TARGET)
+            && history_lookup_event_name(request).is_some_and(|name| {
+                super::history::event_source_for_name(&name) == Some("organizations.amazonaws.com")
+            })
+    }));
+    assert!(!requests.iter().any(|request| {
+        request
+            .headers
+            .get("x-amz-target")
+            .and_then(|value| value.to_str().ok())
+            == Some(CLOUDTRAIL_TARGET)
+            && history_lookup_event_name(request).as_deref()
+                == Some("PutTrustedAccessProgramOrganizationEnrollment")
+    }));
+    assert!(!requests.iter().any(|request| {
+        request
+            .headers
+            .get("x-amz-target")
+            .and_then(|value| value.to_str().ok())
+            == Some(CLOUDTRAIL_TARGET)
+            && history_lookup_event_name(request).is_some_and(|name| {
+                matches!(
+                    name.as_str(),
+                    "DeleteModelInvocationLoggingConfiguration"
+                        | "DeleteAccountDataRetentionStorage"
+                        | "DeleteEnforcedGuardrailConfiguration"
+                )
+            })
+    }));
+}
+
+#[tokio::test]
+async fn account_identity_cache_is_bound_to_the_access_key() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let selectors = vec![SELECTOR.to_owned()];
+    verifier
+        .audit_region(&credentials(), REGION, &selectors)
+        .await
+        .expect("first account audit");
+
+    fixture.lock().expect("fixture lock").account_id = "210987654321".to_owned();
+    let other_credentials = BedrockCredentials::new("AKIAOTHER", "other-secret");
+    let other_account = verifier
+        .audit_region(&other_credentials, REGION, &selectors)
+        .await
+        .expect("another access key can audit its account");
+    assert!(!other_account
+        .findings
+        .iter()
+        .any(|finding| finding.check == "C0"));
+
+    fixture.lock().expect("fixture lock").account_id = "345678901234".to_owned();
+    let changed_same_key = verifier
+        .audit_region(&other_credentials, REGION, &selectors)
+        .await
+        .expect("identity changes are reported in the audit");
+    assert!(changed_same_key
+        .findings
+        .iter()
+        .any(|finding| finding.check == "C0"));
+}
+
+#[tokio::test]
+async fn disabled_region_transition_is_detected_from_lifecycle_history() {
+    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(20)).await;
+    set_regions(
+        &fixture,
+        &[
+            (REGION, "opted-in"),
+            ("us-east-1", "opt-in-not-required"),
+            ("ap-east-2", "not-opted-in"),
+        ],
+    );
+    let requested_at = SystemTime::now() - Duration::from_hours(2_064);
+    let event_time = requested_at
+        .duration_since(UNIX_EPOCH)
+        .expect("event time is after epoch")
+        .as_secs_f64();
+    let mut disable_event = cloudtrail_event(
+        "account.amazonaws.com",
+        "DisableRegion",
+        ACCOUNT_MANAGEMENT_REGION,
+        Some(json!({"regionName":"ap-east-2"})),
+        None,
+    );
+    disable_event["EventTime"] = json!(event_time);
+    put_history_events(&fixture, ACCOUNT_MANAGEMENT_REGION, [disable_event]);
+
+    let report = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("history audit returns coverage findings");
+    let requests = server.received_requests().await.expect("recorded requests");
+    let bedrock_lookup = requests
+        .iter()
+        .find(|request| {
+            history_request_key(request)
+                == format!("{REGION}:PutModelInvocationLoggingConfiguration")
+        })
+        .expect("regional history lookup");
+    let bedrock_body: Value =
+        serde_json::from_slice(&bedrock_lookup.body).expect("Bedrock lookup JSON");
+    let bedrock_start = bedrock_body["StartTime"].as_f64().expect("Bedrock start");
+    let lifecycle_lookup = requests
+        .iter()
+        .find(|request| history_request_key(request) == "us-east-1:DisableRegion")
+        .expect("region lifecycle lookup");
+    let lifecycle_body: Value =
+        serde_json::from_slice(&lifecycle_lookup.body).expect("lifecycle lookup JSON");
+    let lifecycle_start = lifecycle_body["StartTime"]
+        .as_f64()
+        .expect("lifecycle start");
+
+    assert!(
+        event_time < bedrock_start,
+        "request predates Bedrock history range"
+    );
+    assert!(
+        lifecycle_start <= event_time,
+        "lifecycle lookup includes request"
+    );
+    assert!(!report.audits[0].passed());
+}
+
+#[tokio::test]
+async fn doctor_history_report_labels_the_requested_range() {
+    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(10)).await;
+    let report = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("history reads complete");
+    let requests = server.received_requests().await.expect("recorded requests");
+    let lookup = requests
+        .iter()
+        .find(|request| {
+            history_request_key(request)
+                == format!("{REGION}:PutModelInvocationLoggingConfiguration")
+        })
+        .expect("regional Bedrock LookupEvents request");
+    let body: Value = serde_json::from_slice(&lookup.body).expect("LookupEvents request JSON");
+    let start = body["StartTime"].as_f64().expect("LookupEvents start");
+    let end = body["EndTime"].as_f64().expect("LookupEvents end");
+    let expected =
+        format!("CloudTrail history range requested: {start:.3} through {end:.3} Unix seconds UTC");
+    assert!(report.informational.iter().any(|note| note == &expected));
+}
+
+#[tokio::test]
+async fn regional_informational_page_cap_is_non_blocking() {
+    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(20)).await;
+    let responses = (0..super::history::MAX_PAGES)
+        .map(|page| {
+            let next_token = format!("page-{page}");
+            cloudtrail_response(Vec::<Value>::new(), Some(&next_token))
+        })
+        .collect();
+    put_history_responses(
+        &fixture,
+        REGION,
+        "DeleteModelInvocationLoggingConfiguration",
+        responses,
+    );
+
+    let report = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("audit returns when optional regional history reaches its page cap");
+
+    assert!(
+        report.audits[0].passed(),
+        "{:?}",
+        report.audits[0].read_errors
+    );
+    assert!(report.informational.iter().any(|note| {
+        note.contains("DeleteModelInvocationLoggingConfiguration") && note.contains("page limit")
+    }));
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| {
+                history_request_key(request)
+                    == format!("{REGION}:DeleteModelInvocationLoggingConfiguration")
+            })
+            .count(),
+        super::history::MAX_PAGES
+    );
+}
+
+#[tokio::test]
+async fn regional_informational_deadline_is_non_blocking() {
+    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(20)).await;
+    set_regions(
+        &fixture,
+        &[(ACCOUNT_MANAGEMENT_REGION, "opt-in-not-required")],
+    );
+    put_history_responses(
+        &fixture,
+        ACCOUNT_MANAGEMENT_REGION,
+        "DeleteModelInvocationLoggingConfiguration",
+        vec![ResponseTemplate::new(200)
+            .set_delay(Duration::from_secs(10))
+            .set_body_json(json!({"Events":[]}))],
+    );
+
+    let report = verifier
+        .audit_history_with_limits(
+            &credentials(),
+            &[ACCOUNT_MANAGEMENT_REGION.to_owned()],
+            super::history::HistoryBudgetLimits {
+                deadline: Duration::from_secs(5),
+                max_requests: 256,
+            },
+        )
+        .await
+        .expect("audit returns when optional regional history reaches its deadline");
+
+    assert!(
+        report.audits[0].passed(),
+        "{:?}",
+        report.audits[0].read_errors
+    );
+    assert!(report.informational.iter().any(|note| {
+        note.contains("DeleteModelInvocationLoggingConfiguration") && note.contains("budget")
+    }));
+    assert!(report.lookup_count >= 8, "{:?}", report.lookup_count);
+    assert!(server
+        .received_requests()
+        .await
+        .expect("recorded requests")
+        .iter()
+        .any(|request| {
+            history_request_key(request)
+                == format!("{ACCOUNT_MANAGEMENT_REGION}:DeleteModelInvocationLoggingConfiguration")
+        }));
+}
+
+#[tokio::test]
+async fn c4_informational_budget_exhaustion_does_not_fail_audit() {
+    let (verifier, _fixture, _server) = verifier_with_fixture(Duration::from_secs(20)).await;
+    let report = verifier
+        .audit_history_with_limits(
+            &credentials(),
+            &[REGION.to_owned()],
+            super::history::HistoryBudgetLimits {
+                deadline: Duration::from_secs(20),
+                max_requests: 14,
+            },
+        )
+        .await
+        .expect("audit returns required results when optional history stops");
+
+    assert!(
+        report.audits[0].passed(),
+        "{:?}",
+        report.audits[0].read_errors
+    );
+    assert!(
+        report.informational.iter().any(|note| {
+            note.contains("C4 organization-enrollment history") && note.contains("budget")
+        }),
+        "{:?}; lookup_count={}",
+        report.informational,
+        report.lookup_count
+    );
+}
+
+#[tokio::test]
+async fn c7_informational_budget_exhaustion_does_not_fail_audit() {
+    let (verifier, _fixture, _server) = verifier_with_fixture(Duration::from_secs(20)).await;
+    let report = verifier
+        .audit_history_with_limits(
+            &credentials(),
+            &[REGION.to_owned()],
+            super::history::HistoryBudgetLimits {
+                deadline: Duration::from_secs(20),
+                max_requests: 16,
+            },
+        )
+        .await
+        .expect("audit returns required results when optional history stops");
+
+    assert!(
+        report.audits[0].passed(),
+        "{:?}",
+        report.audits[0].read_errors
+    );
+    assert!(report
+        .informational
+        .iter()
+        .any(|note| { note.contains("C7 Organizations history") && note.contains("budget") }));
 }
