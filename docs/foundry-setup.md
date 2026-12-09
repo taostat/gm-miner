@@ -24,7 +24,8 @@ comes back as native Anthropic SSE events.
 Before serving, `attestd` verifies from ARM that the Foundry account carries no
 owner-capture controls, and it repeats that check while the miner runs. If a
 startup check fails, the container does not serve. During operation, a definitive
-violation stops serving; transient errors have a bounded tolerance window.
+violation stops serving; transient errors are retried under the verifier's
+configured policy.
 What those checks are, and what they deliberately do not cover, is in
 [`AZURE_VERIFY_NOTES.md`](../AZURE_VERIFY_NOTES.md). This guide is the operator
 procedure for satisfying them.
@@ -144,10 +145,9 @@ az monitor diagnostic-settings list --resource "<ACCOUNT_ID>/projects/<PROJECT>"
 ```
 
 Capability hosts redirect Agent-Service storage to stores you own, which is why
-they must be absent. Diagnostic settings must be absent as a list, not merely
-disabled or scoped to harmless categories: a disabled setting can be enabled
-between two of `attestd`'s polls, so presence is the failure. Delete any you
-find:
+they must be absent. Diagnostic settings must be absent as a list, regardless of
+enabled state or category: each setting is an export path for request data.
+Delete any you find:
 
 ```sh
 az monitor diagnostic-settings delete --name '<NAME>' --resource "<ACCOUNT_ID>"

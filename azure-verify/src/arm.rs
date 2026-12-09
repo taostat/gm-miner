@@ -246,6 +246,7 @@ impl fmt::Debug for CachedEntraToken {
 pub(crate) enum ArmRequestClass {
     Binding,
     Capture,
+    CaptureSettings,
     CaptureDeployment,
     ChangeHistory,
     StreamingPolicy,
@@ -766,7 +767,7 @@ impl AzureVerifier {
             endpoint,
             &url,
             "Azure diagnostic settings",
-            ArmRequestClass::Capture,
+            ArmRequestClass::CaptureSettings,
         )
         .await
     }

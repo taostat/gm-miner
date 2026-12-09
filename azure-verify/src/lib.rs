@@ -98,6 +98,17 @@ pub struct AzureAudit {
     /// checked. The full audit may perform slower policy reads afterwards, so
     /// this must be captured at the binding check rather than at audit return.
     binding_verified_at: Option<Instant>,
+    /// When the account resource and its diagnostic settings were both read
+    /// successfully. Later collection, history, deployment, and policy reads do
+    /// not make this direct observation newer.
+    capture_settings_verified_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VerificationTimestamps {
+    pub(crate) binding: Instant,
+    pub(crate) capture: Instant,
+    pub(crate) direct_capture: Instant,
 }
 
 /// A target that passed the boot gate, including the binding timestamp that
@@ -106,20 +117,54 @@ pub struct AzureAudit {
 pub struct AzureVerifiedTarget {
     config: AzureVerifyConfig,
     binding_verified_at: watch::Sender<Instant>,
+    /// Last direct account capture settings check, or a full sweep that includes it.
+    fast_capture_verified_at: watch::Sender<Instant>,
+    /// Last completed full owner-capture sweep.
     capture_verified_at: watch::Sender<Instant>,
 }
 
 impl AzureVerifiedTarget {
+    #[cfg(test)]
     fn new(
         config: AzureVerifyConfig,
         binding_verified_at: Instant,
         capture_verified_at: Instant,
     ) -> Self {
+        Self::new_with_fast_capture(
+            config,
+            binding_verified_at,
+            capture_verified_at,
+            capture_verified_at,
+        )
+    }
+
+    fn new_with_fast_capture(
+        config: AzureVerifyConfig,
+        binding_verified_at: Instant,
+        fast_capture_verified_at: Instant,
+        capture_verified_at: Instant,
+    ) -> Self {
         Self {
             config,
             binding_verified_at: watch::channel(binding_verified_at).0,
+            fast_capture_verified_at: watch::channel(fast_capture_verified_at).0,
             capture_verified_at: watch::channel(capture_verified_at).0,
         }
+    }
+}
+
+/// Publish newer fast evidence without replacing a later direct observation
+/// with an older full-sweep observation.
+pub(crate) fn publish_fast_capture_observation(
+    fast_capture_verified_at: &watch::Sender<Instant>,
+    observed_at: Instant,
+) -> Instant {
+    let current = *fast_capture_verified_at.borrow();
+    if observed_at > current {
+        fast_capture_verified_at.send_replace(observed_at);
+        observed_at
+    } else {
+        current
     }
 }
 
@@ -128,6 +173,7 @@ impl AzureVerifiedTarget {
 pub struct AzureBindingReadiness {
     targets: Vec<AzureVerifiedTarget>,
     binding_window: std::time::Duration,
+    fast_capture_window: std::time::Duration,
     capture_window: std::time::Duration,
 }
 
@@ -138,6 +184,7 @@ impl AzureBindingReadiness {
         self.targets.iter().all(|target| {
             let now = Instant::now();
             now < *target.binding_verified_at.borrow() + self.binding_window
+                && now < *target.fast_capture_verified_at.borrow() + self.fast_capture_window
                 && now < *target.capture_verified_at.borrow() + self.capture_window
         })
     }
@@ -156,6 +203,7 @@ impl AzureAudit {
             change_history_read: false,
             deployments: Vec::new(),
             binding_verified_at: None,
+            capture_settings_verified_at: None,
         }
     }
 
@@ -220,12 +268,14 @@ pub async fn verify_azure_config_from_env() -> Result<Vec<AzureVerifiedTarget>> 
         AzureVerifier::new()?.with_change_history_window(settings.change_history_window());
     let mut verified_targets = Vec::with_capacity(targets.len());
     for target in &targets {
-        let (binding_verified_at, capture_verified_at) =
-            verifier.verify_target_with_timestamps(target).await?;
-        verified_targets.push(AzureVerifiedTarget::new(
+        let timestamps = verifier
+            .verify_target_with_evidence_timestamps(target)
+            .await?;
+        verified_targets.push(AzureVerifiedTarget::new_with_fast_capture(
             target.clone(),
-            binding_verified_at,
-            capture_verified_at,
+            timestamps.binding,
+            timestamps.direct_capture,
+            timestamps.capture,
         ));
     }
     Ok(verified_targets)
@@ -250,6 +300,7 @@ pub async fn spawn_periodic_azure_verification_from_env(
             AzureBindingReadiness {
                 targets: Vec::new(),
                 binding_window: std::time::Duration::ZERO,
+                fast_capture_window: std::time::Duration::ZERO,
                 capture_window: std::time::Duration::ZERO,
             },
         ));
@@ -259,10 +310,12 @@ pub async fn spawn_periodic_azure_verification_from_env(
     let readiness = AzureBindingReadiness {
         targets: verified_targets.clone(),
         binding_window: settings.deployment_interval.saturating_mul(2),
+        fast_capture_window: settings.fast_capture_freshness_window(),
         capture_window: settings.capture_freshness_window(),
     };
     tracing::info!(
         interval_secs = settings.interval.as_secs(),
+        fast_capture_interval_secs = settings.fast_capture_interval.as_secs(),
         transient_failure_warning_threshold = settings.transient_failure_limit,
         targets = verified_targets.len(),
         "starting periodic Azure owner-capture verification",
@@ -293,6 +346,9 @@ async fn refresh_expired_bindings(
         let Some(target) = targets.iter_mut().find(|target| {
             let now = Instant::now();
             now >= *target.binding_verified_at.borrow() + binding_window
+                || now
+                    >= *target.fast_capture_verified_at.borrow()
+                        + settings.fast_capture_freshness_window()
                 || now >= *target.capture_verified_at.borrow() + settings.capture_freshness_window()
         }) else {
             return Ok(());
@@ -300,15 +356,27 @@ async fn refresh_expired_bindings(
         let now = Instant::now();
         let capture_expired =
             now >= *target.capture_verified_at.borrow() + settings.capture_freshness_window();
+        let fast_capture_expired = now
+            >= *target.fast_capture_verified_at.borrow() + settings.fast_capture_freshness_window();
         if capture_expired {
-            let (binding_verified_at, capture_verified_at) = tokio::time::timeout_at(
+            let timestamps = tokio::time::timeout_at(
                 deadline,
-                verifier.verify_target_with_timestamps(&target.config),
+                verifier.verify_target_with_evidence_timestamps(&target.config),
             )
             .await
             .map_err(|_| anyhow::anyhow!("boot owner-capture refresh timed out"))??;
-            target.binding_verified_at.send_replace(binding_verified_at);
-            target.capture_verified_at.send_replace(capture_verified_at);
+            target.binding_verified_at.send_replace(timestamps.binding);
+            publish_fast_capture_observation(
+                &target.fast_capture_verified_at,
+                timestamps.direct_capture,
+            );
+            target.capture_verified_at.send_replace(timestamps.capture);
+        } else if fast_capture_expired {
+            let verified_at =
+                tokio::time::timeout_at(deadline, verifier.verify_capture_settings(&target.config))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("boot capture settings refresh timed out"))??;
+            publish_fast_capture_observation(&target.fast_capture_verified_at, verified_at);
         } else {
             tokio::time::timeout_at(
                 deadline,
@@ -354,6 +422,15 @@ impl AzureVerifier {
         &self,
         config: &AzureVerifyConfig,
     ) -> Result<(Instant, Instant)> {
+        self.verify_target_with_evidence_timestamps(config)
+            .await
+            .map(|timestamps| (timestamps.binding, timestamps.capture))
+    }
+
+    pub(crate) async fn verify_target_with_evidence_timestamps(
+        &self,
+        config: &AzureVerifyConfig,
+    ) -> Result<VerificationTimestamps> {
         // The worker only needs the first definitive finding. `audit_target`
         // remains the complete collect-everything path used by doctor.
         let audit = self.audit_target_with_mode(config, true).await?;
@@ -361,10 +438,16 @@ impl AzureVerifier {
         let host = audit.host.clone();
         let resource_id = audit.resource_id.clone().unwrap_or_default();
         let binding_verified_at = audit.binding_verified_at;
+        let capture_settings_verified_at = audit.capture_settings_verified_at;
         audit.into_result()?;
         let binding_verified_at = binding_verified_at.ok_or_else(|| {
             anyhow::anyhow!(
                 "Azure owner-capture verification passed without a deployment binding timestamp"
+            )
+        })?;
+        let capture_settings_verified_at = capture_settings_verified_at.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Azure owner-capture verification passed without a direct capture-settings timestamp"
             )
         })?;
         tracing::info!(
@@ -373,15 +456,46 @@ impl AzureVerifier {
             resource_id = %resource_id,
             "Azure owner-capture verification passed",
         );
-        Ok((binding_verified_at, Instant::now()))
+        Ok(VerificationTimestamps {
+            binding: binding_verified_at,
+            capture: Instant::now(),
+            direct_capture: capture_settings_verified_at,
+        })
     }
 
-    /// Poll only the deployment binding between full owner-capture sweeps.
+    /// Check the direct account settings used for owner-capture verification.
     ///
-    /// Deployment evidence must remain bound to its account, so each poll also
-    /// checks the account binding. Child capture settings stay on the full sweep.
-    /// The deployment list may span several ARM pages. A catalog-named
-    /// deployment serving another model stops the data plane when observed.
+    /// This reads the bound account resource and its diagnostic-settings list.
+    /// The account resource check includes the `raiMonitorConfig` and
+    /// `userOwnedStorage` properties. Collection, deployment, policy, and
+    /// Activity Log reads remain part of the full owner-capture sweep.
+    ///
+    /// # Errors
+    /// Returns an error when the account cannot be bound, either ARM read fails,
+    /// or an account capture setting is present.
+    pub(crate) async fn verify_capture_settings(
+        &self,
+        config: &AzureVerifyConfig,
+    ) -> Result<Instant> {
+        let endpoint = parse_azure_endpoint(config.provider, &config.endpoint)?;
+        let account = self
+            .fetch_arm_account(config, &endpoint, ArmRequestClass::CaptureSettings)
+            .await?;
+        let resource_id = assert_account_binding(config.provider, &endpoint, &account)?;
+        let diagnostics = self
+            .fetch_diagnostic_settings(config, &endpoint, resource_id)
+            .await?;
+        assert_no_diagnostic_capture(config.provider, "account", resource_id, &diagnostics)?;
+        Ok(Instant::now())
+    }
+
+    /// Poll only the deployment binding on its configured cadence.
+    ///
+    /// Deployment evidence remains bound to its account, so each poll also checks
+    /// the account binding. Foundry child capture collections stay on the full
+    /// owner-capture sweep.
+    /// The deployment list may span several ARM pages. A catalog-named deployment
+    /// serving another model is a definitive binding violation.
     ///
     /// # Errors
     /// Returns a definitive binding error or the transport error that prevented
@@ -448,7 +562,7 @@ impl AzureVerifier {
         // TODO: add the client-certificate assertion auth variant for
         // deployments that do not want a client secret in the encrypted CVM env.
         let account = self
-            .fetch_arm_account(config, endpoint, ArmRequestClass::Capture)
+            .fetch_arm_account(config, endpoint, ArmRequestClass::CaptureSettings)
             .await?;
         let resource_id = match assert_account_binding(config.provider, endpoint, &account) {
             Ok(resource_id) => resource_id.to_owned(),
@@ -701,12 +815,12 @@ impl AzureVerifier {
         let diagnostics = self
             .fetch_diagnostic_settings(sweep.config, sweep.endpoint, &swept.resource_id)
             .await?;
-        audit.record(assert_no_diagnostic_capture(
-            provider,
-            &label,
-            &swept.resource_id,
-            &diagnostics,
-        ));
+        let diagnostic_check =
+            assert_no_diagnostic_capture(provider, &label, &swept.resource_id, &diagnostics);
+        if matches!(swept.scope, ArmScope::Account) && diagnostic_check.is_ok() {
+            audit.capture_settings_verified_at = Some(Instant::now());
+        }
+        audit.record(diagnostic_check);
         Self::stop_on_finding(audit, fail_fast)?;
         if !swept.has_child_collections {
             return Ok(());
@@ -1145,12 +1259,14 @@ mod tests {
         )];
         let settings = PeriodicAzureVerifySettings {
             interval: std::time::Duration::from_secs(30),
+            fast_capture_interval: std::time::Duration::from_secs(30),
             deployment_interval: std::time::Duration::from_millis(40),
             transient_failure_limit: 3,
         };
         let readiness = AzureBindingReadiness {
             targets: targets.clone(),
             binding_window: settings.deployment_interval * 2,
+            fast_capture_window: settings.fast_capture_freshness_window(),
             capture_window: settings.capture_freshness_window(),
         };
         assert!(!readiness.is_fresh());
@@ -1847,6 +1963,7 @@ mod tests {
         let target = AzureVerifiedTarget::new(foundry_target(), boot, boot);
         let settings = PeriodicAzureVerifySettings {
             interval: std::time::Duration::from_millis(20),
+            fast_capture_interval: std::time::Duration::from_millis(20),
             deployment_interval: std::time::Duration::from_secs(60),
             transient_failure_limit: 3,
         };
@@ -1854,6 +1971,7 @@ mod tests {
         let readiness = AzureBindingReadiness {
             targets: vec![target.clone()],
             binding_window: std::time::Duration::from_secs(600),
+            fast_capture_window: settings.fast_capture_freshness_window(),
             capture_window: settings.capture_freshness_window(),
         };
         let (failure_tx, mut failure_rx) = mpsc::unbounded_channel();
@@ -1861,6 +1979,7 @@ mod tests {
             verifier_for(&server),
             target.config.clone(),
             target.capture_verified_at.clone(),
+            target.fast_capture_verified_at.clone(),
             settings,
             failure_tx,
         ));
@@ -1901,6 +2020,26 @@ mod tests {
 
         task.abort();
         let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_success_does_not_make_an_old_full_sweep_fresh() {
+        let boot = Instant::now();
+        let target = AzureVerifiedTarget::new(foundry_target(), boot, boot);
+        let readiness = AzureBindingReadiness {
+            targets: vec![target.clone()],
+            binding_window: std::time::Duration::from_secs(600),
+            capture_window: std::time::Duration::from_secs(120),
+            fast_capture_window: std::time::Duration::from_secs(90),
+        };
+
+        tokio::time::advance(std::time::Duration::from_secs(120)).await;
+        target.fast_capture_verified_at.send_replace(Instant::now());
+
+        assert!(
+            !readiness.is_fresh(),
+            "a fast-tier success must not refresh the last complete full sweep"
+        );
     }
 
     fn throttled() -> ResponseTemplate {
@@ -2765,6 +2904,7 @@ mod tests {
         let server = foundry_arm(empty.clone(), ok_json(empty)).await;
         let settings = PeriodicAzureVerifySettings {
             interval: std::time::Duration::from_secs(4 * 60),
+            fast_capture_interval: std::time::Duration::from_secs(4 * 60),
             deployment_interval: std::time::Duration::from_secs(60),
             transient_failure_limit: 3,
         };
