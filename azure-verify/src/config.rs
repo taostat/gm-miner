@@ -3,9 +3,12 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-const DEFAULT_VERIFY_INTERVAL_SECS: u64 = 15 * 60;
+const DEFAULT_VERIFY_INTERVAL_SECS: u64 = 4 * 60;
 const MIN_VERIFY_INTERVAL_SECS: u64 = 60;
 const DEPLOYMENT_VERIFY_INTERVAL_SECS: u64 = 60;
+const CAPTURE_FRESHNESS_SLACK_SECS: u64 = 60;
+// Retained for environment compatibility; staleness deadlines, not this
+// threshold, determine when a worker must stop after transient failures.
 const DEFAULT_TRANSIENT_FAILURE_LIMIT: u32 = 3;
 const MIN_TRANSIENT_FAILURE_LIMIT: u32 = 1;
 const VERIFY_INTERVAL_ENV: &str = "GM_AZURE_VERIFY_INTERVAL_SECS";
@@ -126,6 +129,12 @@ impl PeriodicAzureVerifySettings {
             deployment_interval: Duration::from_secs(DEPLOYMENT_VERIFY_INTERVAL_SECS),
             transient_failure_limit,
         })
+    }
+
+    pub(crate) fn capture_freshness_window(self) -> Duration {
+        self.interval
+            .saturating_mul(2)
+            .saturating_add(Duration::from_secs(CAPTURE_FRESHNESS_SLACK_SECS))
     }
 }
 

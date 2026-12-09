@@ -22,13 +22,14 @@ mod periodic;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Result};
+use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use crate::arm::{ArmDeploymentList, ArmScope, PagedRead};
+use crate::arm::{ArmDeploymentList, ArmRequestClass, ArmScope, AzureHttpStatusError, PagedRead};
 use crate::checks::{
     assert_account_binding, assert_no_capture_children, assert_no_diagnostic_capture,
-    assess_streaming_configuration, log_streaming_assessment, retain_observable_deployments,
+    assess_streaming_configuration, is_canonical_rai_policy_name, log_streaming_assessment,
     split_azure_governed_deployments, AI_SERVICES_KIND,
 };
 use crate::config::{configured_targets_from_env, PeriodicAzureVerifySettings};
@@ -43,12 +44,11 @@ pub use crate::config::{AzureProvider, AzureVerifyConfig};
 /// must be empty on the account and on every project.
 const CAPTURE_COLLECTIONS: [&str; 2] = ["connections", "capabilityHosts"];
 
-/// What every read in one target's sweep needs: the ARM coordinates, the parsed
-/// data-plane endpoint, and the bearer token they are all made with.
+/// What every read in one target's sweep needs: the ARM coordinates and parsed
+/// data-plane endpoint. Tokens are resolved for each individual request.
 struct Sweep<'a> {
     config: &'a AzureVerifyConfig,
     endpoint: &'a AzureEndpoint,
-    token: &'a str,
 }
 
 /// One ARM scope inside that sweep: the account, or one of its projects.
@@ -98,13 +98,19 @@ pub struct AzureAudit {
 pub struct AzureVerifiedTarget {
     config: AzureVerifyConfig,
     binding_verified_at: watch::Sender<Instant>,
+    capture_verified_at: watch::Sender<Instant>,
 }
 
 impl AzureVerifiedTarget {
-    fn new(config: AzureVerifyConfig, verified_at: Instant) -> Self {
+    fn new(
+        config: AzureVerifyConfig,
+        binding_verified_at: Instant,
+        capture_verified_at: Instant,
+    ) -> Self {
         Self {
             config,
-            binding_verified_at: watch::channel(verified_at).0,
+            binding_verified_at: watch::channel(binding_verified_at).0,
+            capture_verified_at: watch::channel(capture_verified_at).0,
         }
     }
 }
@@ -113,16 +119,19 @@ impl AzureVerifiedTarget {
 #[derive(Clone)]
 pub struct AzureBindingReadiness {
     targets: Vec<AzureVerifiedTarget>,
-    window: std::time::Duration,
+    binding_window: std::time::Duration,
+    capture_window: std::time::Duration,
 }
 
 impl AzureBindingReadiness {
     /// True only while every target's last successful binding is fresh.
     #[must_use]
     pub fn is_fresh(&self) -> bool {
-        self.targets
-            .iter()
-            .all(|target| Instant::now() < *target.binding_verified_at.borrow() + self.window)
+        self.targets.iter().all(|target| {
+            let now = Instant::now();
+            now < *target.binding_verified_at.borrow() + self.binding_window
+                && now < *target.capture_verified_at.borrow() + self.capture_window
+        })
     }
 }
 
@@ -164,22 +173,11 @@ impl AzureAudit {
         bail!("{}", self.findings.join("\n"));
     }
 
-    /// A finding ALWAYS outranks a transport error — the asymmetry is the whole
-    /// safety property, so it lives in one place.
-    ///
-    /// The sweep keeps reading ARM after it records a violation (doctor wants
-    /// every finding, not just the first). That hands an operator a lever if a
-    /// later read's failure were allowed to replace what we already found:
-    /// attach a capture sink, then induce a 429 on the *next* read, and the
-    /// error the gate sees is a throttle — which `classify_verification_error`
-    /// rates `Transient` and the periodic loop tolerates, leaving envoy serving
-    /// prompts into the sink for the whole tolerance window. So once anything is
-    /// in `findings`, the transport error cannot win: the findings are returned
-    /// and become a plain (therefore `Definitive`) error at `into_result`.
-    ///
-    /// The converse must stay true — a genuine Azure blip on a CLEAN account is
-    /// still just a transport error, still `Transient`, and does not kill a
-    /// miner. Transport errors are never turned into findings.
+    /// Confirmed findings remain definitive if a later ARM read fails. The audit
+    /// records the incomplete sweep alongside those findings so operators can
+    /// distinguish a complete result from one that stopped early. When no
+    /// finding was observed, the read error remains a transient verification
+    /// failure and does not become a policy finding.
     fn findings_outrank(mut self, transport: anyhow::Error) -> Result<Self> {
         if self.findings.is_empty() {
             return Err(transport);
@@ -210,9 +208,12 @@ pub async fn verify_azure_config_from_env() -> Result<Vec<AzureVerifiedTarget>> 
     let verifier = AzureVerifier::new()?;
     let mut verified_targets = Vec::with_capacity(targets.len());
     for target in &targets {
+        let (binding_verified_at, capture_verified_at) =
+            verifier.verify_target_with_timestamps(target).await?;
         verified_targets.push(AzureVerifiedTarget::new(
             target.clone(),
-            verifier.verify_target_with_timestamp(target).await?,
+            binding_verified_at,
+            capture_verified_at,
         ));
     }
     Ok(verified_targets)
@@ -236,7 +237,8 @@ pub async fn spawn_periodic_azure_verification_from_env(
             None,
             AzureBindingReadiness {
                 targets: Vec::new(),
-                window: std::time::Duration::ZERO,
+                binding_window: std::time::Duration::ZERO,
+                capture_window: std::time::Duration::ZERO,
             },
         ));
     }
@@ -244,11 +246,12 @@ pub async fn spawn_periodic_azure_verification_from_env(
     refresh_expired_bindings(&AzureVerifier::new()?, &mut verified_targets, settings).await?;
     let readiness = AzureBindingReadiness {
         targets: verified_targets.clone(),
-        window: settings.deployment_interval.saturating_mul(2),
+        binding_window: settings.deployment_interval.saturating_mul(2),
+        capture_window: settings.capture_freshness_window(),
     };
     tracing::info!(
         interval_secs = settings.interval.as_secs(),
-        transient_failure_limit = settings.transient_failure_limit,
+        transient_failure_warning_threshold = settings.transient_failure_limit,
         targets = verified_targets.len(),
         "starting periodic Azure owner-capture verification",
     );
@@ -269,22 +272,37 @@ async fn refresh_expired_bindings(
     targets: &mut [AzureVerifiedTarget],
     settings: PeriodicAzureVerifySettings,
 ) -> Result<()> {
-    let window = settings.deployment_interval.saturating_mul(2);
-    let deadline = Instant::now() + window;
+    let binding_window = settings.deployment_interval.saturating_mul(2);
+    let deadline = Instant::now() + binding_window;
     loop {
-        let Some(target) = targets
-            .iter_mut()
-            .find(|target| Instant::now() >= *target.binding_verified_at.borrow() + window)
-        else {
+        let Some(target) = targets.iter_mut().find(|target| {
+            let now = Instant::now();
+            now >= *target.binding_verified_at.borrow() + binding_window
+                || now >= *target.capture_verified_at.borrow() + settings.capture_freshness_window()
+        }) else {
             return Ok(());
         };
-        tokio::time::timeout_at(
-            deadline,
-            verifier.verify_deployment_bindings(&target.config),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("boot deployment binding refresh timed out"))??;
-        target.binding_verified_at.send_replace(Instant::now());
+        let now = Instant::now();
+        let capture_expired =
+            now >= *target.capture_verified_at.borrow() + settings.capture_freshness_window();
+        if capture_expired {
+            let (binding_verified_at, capture_verified_at) = tokio::time::timeout_at(
+                deadline,
+                verifier.verify_target_with_timestamps(&target.config),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("boot owner-capture refresh timed out"))??;
+            target.binding_verified_at.send_replace(binding_verified_at);
+            target.capture_verified_at.send_replace(capture_verified_at);
+        } else {
+            tokio::time::timeout_at(
+                deadline,
+                verifier.verify_deployment_bindings(&target.config),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("boot deployment binding refresh timed out"))??;
+            target.binding_verified_at.send_replace(Instant::now());
+        }
     }
 }
 
@@ -295,7 +313,7 @@ impl AzureVerifier {
     /// Returns an error when ARM cannot be reached or read, or when the account
     /// is not bound to its endpoint with every capture surface off.
     pub async fn verify_target(&self, config: &AzureVerifyConfig) -> Result<()> {
-        self.verify_target_with_timestamp(config).await.map(|_| ())
+        self.verify_target_with_timestamps(config).await.map(|_| ())
     }
 
     /// Run the boot gate and return the instant at which its deployment binding
@@ -307,7 +325,23 @@ impl AzureVerifier {
         &self,
         config: &AzureVerifyConfig,
     ) -> Result<Instant> {
-        let audit = self.audit_target(config).await?;
+        self.verify_target_with_timestamps(config)
+            .await
+            .map(|(binding_verified_at, _)| binding_verified_at)
+    }
+
+    /// Run the full boot gate and return separate timestamps for the deployment
+    /// binding read and the completed owner-capture sweep.
+    ///
+    /// # Errors
+    /// Returns an error when ARM cannot be read or the target has a finding.
+    pub async fn verify_target_with_timestamps(
+        &self,
+        config: &AzureVerifyConfig,
+    ) -> Result<(Instant, Instant)> {
+        // The worker only needs the first definitive finding. `audit_target`
+        // remains the complete collect-everything path used by doctor.
+        let audit = self.audit_target_with_mode(config, true).await?;
         let provider = audit.provider.label();
         let host = audit.host.clone();
         let resource_id = audit.resource_id.clone().unwrap_or_default();
@@ -324,7 +358,7 @@ impl AzureVerifier {
             resource_id = %resource_id,
             "Azure owner-capture verification passed",
         );
-        Ok(binding_verified_at)
+        Ok((binding_verified_at, Instant::now()))
     }
 
     /// Poll only the deployment binding between full owner-capture sweeps.
@@ -339,11 +373,11 @@ impl AzureVerifier {
     /// the deployment list from being read.
     pub async fn verify_deployment_bindings(&self, config: &AzureVerifyConfig) -> Result<()> {
         let endpoint = parse_azure_endpoint(config.provider, &config.endpoint)?;
-        let token = self.fetch_entra_token(config).await?;
-        let account = self.fetch_arm_account(config, &endpoint, &token).await?;
-        assert_account_binding(config.provider, &endpoint, &account)?;
-        self.verify_arm_deployment_pages(config, &endpoint, &token)
+        let account = self
+            .fetch_arm_account(config, &endpoint, ArmRequestClass::Binding)
             .await?;
+        assert_account_binding(config.provider, &endpoint, &account)?;
+        self.verify_arm_deployment_pages(config, &endpoint).await?;
         tracing::debug!(
             provider = config.provider.label(),
             "periodic Azure deployment binding verification passed",
@@ -360,17 +394,28 @@ impl AzureVerifier {
     /// violations land in `findings` and always outrank a transport error — see
     /// `AzureAudit::findings_outrank`. Every fallible ARM read in the sweep is
     /// funnelled through that one gate, which is why `sweep` is a separate
-    /// function: a `?` inside it cannot bypass the rule.
+    /// function: read errors are always assessed alongside recorded findings.
     ///
     /// # Errors
     /// Returns an error when the endpoint is not an allowed Azure host, Entra
     /// refuses the client credentials, or ARM cannot be queried — and no
     /// violation had already been found.
     pub async fn audit_target(&self, config: &AzureVerifyConfig) -> Result<AzureAudit> {
+        self.audit_target_with_mode(config, false).await
+    }
+
+    async fn audit_target_with_mode(
+        &self,
+        config: &AzureVerifyConfig,
+        fail_fast: bool,
+    ) -> Result<AzureAudit> {
         let endpoint = parse_azure_endpoint(config.provider, &config.endpoint)?;
         let mut audit = AzureAudit::new(config.provider, endpoint.host.clone());
-        match self.sweep(config, &endpoint, &mut audit).await {
+        match self.sweep(config, &endpoint, &mut audit, fail_fast).await {
             Ok(()) => Ok(audit),
+            Err(_error) if fail_fast && !audit.findings.is_empty() => {
+                bail!("{}", audit.findings[0])
+            }
             Err(transport) => audit.findings_outrank(transport),
         }
     }
@@ -383,11 +428,13 @@ impl AzureVerifier {
         config: &AzureVerifyConfig,
         endpoint: &AzureEndpoint,
         audit: &mut AzureAudit,
+        fail_fast: bool,
     ) -> Result<()> {
         // TODO: add the client-certificate assertion auth variant for
         // deployments that do not want a client secret in the encrypted CVM env.
-        let token = self.fetch_entra_token(config).await?;
-        let account = self.fetch_arm_account(config, endpoint, &token).await?;
+        let account = self
+            .fetch_arm_account(config, endpoint, ArmRequestClass::Capture)
+            .await?;
         let resource_id = match assert_account_binding(config.provider, endpoint, &account) {
             Ok(resource_id) => resource_id.to_owned(),
             Err(err) => {
@@ -399,11 +446,7 @@ impl AzureVerifier {
             }
         };
         audit.resource_id = Some(resource_id.clone());
-        let sweep = Sweep {
-            config,
-            endpoint,
-            token: &token,
-        };
+        let sweep = Sweep { config, endpoint };
 
         // The capture sweep is a property of the ACCOUNT, not of the provider: an
         // Azure OpenAI account exporting request logs to an operator-owned
@@ -415,23 +458,68 @@ impl AzureVerifier {
         // account that has nothing to hide — so its sweep is the diagnostic
         // settings alone.
         let has_child_collections = account.kind == AI_SERVICES_KIND;
-        self.audit_capture_surfaces(&sweep, &resource_id, has_child_collections, audit)
-            .await?;
+        self.audit_capture_surfaces(
+            &sweep,
+            &resource_id,
+            has_child_collections,
+            audit,
+            fail_fast,
+        )
+        .await?;
 
-        let deployment_read = self.fetch_arm_deployments(config, endpoint, &token).await;
         let findings_before = audit.findings.len();
-        audit.deployments = deployment_read
-            .items
-            .iter()
-            .map(AzureDeployment::from)
-            .collect();
-        for deployment in &audit.deployments {
-            if let Err(error) = deployment.verify_binding(config.provider) {
-                audit.findings.push(error.to_string());
+        let deployment_read = if fail_fast {
+            let mut cursor = self.arm_deployment_page_cursor(
+                config,
+                endpoint,
+                ArmRequestClass::CaptureDeployment,
+            );
+            let mut items = Vec::new();
+            let mut failure = None;
+            loop {
+                let page = match cursor.next_page().await {
+                    Ok(Some(page)) => page,
+                    Ok(None) => break,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                };
+                for item in &page {
+                    let deployment = AzureDeployment::from(item);
+                    if let Err(error) = deployment.verify_binding(config.provider) {
+                        audit.findings.push(error.to_string());
+                        Self::stop_on_finding(audit, true)?;
+                    }
+                    audit.deployments.push(deployment);
+                }
+                if cursor.is_complete() && audit.findings.len() == findings_before {
+                    audit.binding_verified_at = Some(Instant::now());
+                }
+                if config.provider == AzureProvider::OpenAi {
+                    self.audit_async_filter_page(&sweep, &page, audit).await?;
+                }
+                items.extend(page);
             }
-        }
-        if deployment_read.failure.is_none() && audit.findings.len() == findings_before {
-            audit.binding_verified_at = Some(Instant::now());
+            PagedRead { items, failure }
+        } else {
+            self.fetch_arm_deployments(config, endpoint).await
+        };
+
+        if !fail_fast {
+            audit.deployments = deployment_read
+                .items
+                .iter()
+                .map(AzureDeployment::from)
+                .collect();
+            for deployment in &audit.deployments {
+                if let Err(error) = deployment.verify_binding(config.provider) {
+                    audit.findings.push(error.to_string());
+                }
+            }
+            if deployment_read.failure.is_none() && audit.findings.len() == findings_before {
+                audit.binding_verified_at = Some(Instant::now());
+            }
         }
 
         // Only Azure OpenAI has an ARM-observable streaming control. Azure's RAI
@@ -440,8 +528,12 @@ impl AzureVerifier {
         // (Microsoft's own Claude templates do set `raiPolicyName`, and it is inert
         // — reading it would prove nothing either way).
         if config.provider == AzureProvider::OpenAi {
-            self.audit_async_filter_configuration(&sweep, deployment_read, audit)
-                .await?;
+            if !fail_fast {
+                self.audit_async_filter_configuration(&sweep, deployment_read, audit)
+                    .await?;
+            } else if let Some(failure) = deployment_read.failure {
+                return Err(failure);
+            }
         } else if let Some(failure) = deployment_read.failure {
             return Err(failure);
         }
@@ -454,19 +546,55 @@ impl AzureVerifier {
         resource_id: &str,
         has_child_collections: bool,
         audit: &mut AzureAudit,
+        fail_fast: bool,
     ) -> Result<()> {
-        // A truncated project list still names projects we can sweep, and one of
-        // them may hold the sink. Sweep what we saw; the failure is released to
-        // the gate at the end, by which point any finding outranks it.
-        let projects = if has_child_collections {
-            self.fetch_children(
+        let account_scope = SweptScope {
+            scope: ArmScope::Account,
+            resource_id: resource_id.to_owned(),
+            has_child_collections,
+        };
+
+        if fail_fast {
+            self.audit_scope(sweep, &account_scope, audit, true).await?;
+            if !has_child_collections {
+                return Ok(());
+            }
+            let mut projects = self.child_page_cursor(
                 sweep.config,
                 sweep.endpoint,
                 ArmScope::Account,
                 "projects",
-                sweep.token,
-            )
-            .await
+                ArmRequestClass::Capture,
+            );
+            loop {
+                let Some(page) = projects.next_page().await? else {
+                    return Ok(());
+                };
+                audit.projects_swept += page.len();
+                tracing::info!(
+                    project_count = audit.projects_swept,
+                    "sweeping projects for capture surfaces",
+                );
+                for project in &page {
+                    let project_name = project.leaf_name();
+                    self.audit_scope(
+                        sweep,
+                        &SweptScope {
+                            scope: ArmScope::Project(project_name),
+                            resource_id: format!("{resource_id}/projects/{project_name}"),
+                            has_child_collections: true,
+                        },
+                        audit,
+                        true,
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        let projects = if has_child_collections {
+            self.fetch_children(sweep.config, sweep.endpoint, ArmScope::Account, "projects")
+                .await
         } else {
             PagedRead::none()
         };
@@ -475,24 +603,11 @@ impl AzureVerifier {
             project_count = projects.items.len(),
             "sweeping projects for capture surfaces",
         );
+        self.audit_scope(sweep, &account_scope, audit, false)
+            .await?;
 
-        self.audit_scope(
-            sweep,
-            &SweptScope {
-                scope: ArmScope::Account,
-                resource_id: resource_id.to_owned(),
-                has_child_collections,
-            },
-            audit,
-        )
-        .await?;
-
-        // A project is an ARM resource in its own right and carries its OWN
-        // diagnostic settings, so sweeping only the account would miss an export
-        // attached to the project the data plane actually routes through.
-        //
-        // `leaf_name`, not `name`: ARM qualifies a project's name with its
-        // account (`acct/proj`), and interpolating that whole addresses nothing.
+        // ARM qualifies a project's name with its account, so address the
+        // project by its leaf name beneath the account resource.
         for project in &projects.items {
             let project_name = project.leaf_name();
             self.audit_scope(
@@ -503,6 +618,7 @@ impl AzureVerifier {
                     has_child_collections: true,
                 },
                 audit,
+                false,
             )
             .await?;
         }
@@ -519,11 +635,12 @@ impl AzureVerifier {
         sweep: &Sweep<'_>,
         swept: &SweptScope<'_>,
         audit: &mut AzureAudit,
+        fail_fast: bool,
     ) -> Result<()> {
         let provider = sweep.config.provider;
         let label = swept.scope.label();
         let diagnostics = self
-            .fetch_diagnostic_settings(&swept.resource_id, sweep.token)
+            .fetch_diagnostic_settings(sweep.config, sweep.endpoint, &swept.resource_id)
             .await?;
         audit.record(assert_no_diagnostic_capture(
             provider,
@@ -531,32 +648,30 @@ impl AzureVerifier {
             &swept.resource_id,
             &diagnostics,
         ));
+        Self::stop_on_finding(audit, fail_fast)?;
         if !swept.has_child_collections {
             return Ok(());
         }
         for collection in CAPTURE_COLLECTIONS {
-            // Assert over the children we DID read before letting a truncating
-            // failure through: a sink on page 1 is a violation whether or not
-            // page 2 answered. Recording it first is what gives the gate
-            // something to prefer over the transport error.
-            let children = self
-                .fetch_children(
-                    sweep.config,
-                    sweep.endpoint,
-                    swept.scope,
-                    collection,
-                    sweep.token,
-                )
-                .await;
-            audit.record(assert_no_capture_children(
-                provider,
-                &label,
-                &swept.resource_id,
+            let mut pages = self.child_page_cursor(
+                sweep.config,
+                sweep.endpoint,
+                swept.scope,
                 collection,
-                &children.items,
-            ));
-            if let Some(failure) = children.failure {
-                return Err(failure);
+                ArmRequestClass::Capture,
+            );
+            loop {
+                let Some(children) = pages.next_page().await? else {
+                    break;
+                };
+                audit.record(assert_no_capture_children(
+                    provider,
+                    &label,
+                    &swept.resource_id,
+                    collection,
+                    &children,
+                ));
+                Self::stop_on_finding(audit, fail_fast)?;
             }
         }
         Ok(())
@@ -570,13 +685,8 @@ impl AzureVerifier {
     ) -> Result<()> {
         let config = sweep.config;
         let endpoint = sweep.endpoint;
-        let token = sweep.token;
-
-        // Whatever page of deployments we got is still evidence: a deployment
-        // with no `raiPolicyName` is a violation on sight, and it does not stop
-        // being one because a later page throttled.
         let mut failure = read.failure;
-        let (mut deployments, skipped) = split_azure_governed_deployments(ArmDeploymentList {
+        let (deployments, skipped) = split_azure_governed_deployments(ArmDeploymentList {
             value: read.items,
             next_link: None,
         });
@@ -587,6 +697,7 @@ impl AzureVerifier {
                  Azure's RAI filter does not govern them",
             );
         }
+
         tracing::info!(
             deployment_count = deployments.value.len(),
             "checking Azure OpenAI deployment streaming configuration",
@@ -594,56 +705,176 @@ impl AzureVerifier {
 
         let mut referenced_policy_names = BTreeSet::new();
         for deployment in &deployments.value {
-            let rai_policy_name = deployment
-                .properties
-                .rai_policy_name
-                .as_deref()
-                .filter(|name| !name.trim().is_empty());
+            let rai_policy_name = deployment.properties.rai_policy_name.as_deref();
             tracing::debug!(
                 deployment = %deployment.name,
                 rai_policy_name = rai_policy_name.unwrap_or("<missing>"),
                 "Azure OpenAI deployment RAI policy mapping",
             );
-            if let Some(rai_policy_name) = rai_policy_name {
+            if let Some(rai_policy_name) =
+                rai_policy_name.filter(|name| is_canonical_rai_policy_name(name))
+            {
                 referenced_policy_names.insert(rai_policy_name.to_owned());
             }
         }
 
-        let mut policy_modes = BTreeMap::new();
+        let mut policies = BTreeMap::new();
+        let mut unresolved_policy_names = BTreeSet::new();
         for policy_name in referenced_policy_names {
             match self
-                .fetch_arm_rai_policy(config, endpoint, &policy_name, token)
+                .fetch_arm_rai_policy(config, endpoint, &policy_name)
                 .await
             {
                 Ok(policy) => {
+                    let mode = policy
+                        .get("properties")
+                        .and_then(|properties| properties.get("mode"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("<missing>");
                     tracing::debug!(
                         rai_policy_name = %policy_name,
-                        mode = policy.properties.mode.as_deref().unwrap_or("<missing>"),
+                        mode,
                         "Azure OpenAI RAI policy mode resolved",
                     );
-                    policy_modes.insert(policy_name, policy.properties.mode);
+                    policies.insert(policy_name, policy);
                 }
-                // Stop reading policies, but do NOT discard the ones already
-                // resolved: a synchronous mode among them is a violation we can
-                // prove, as is any deployment with no policy at all.
+                Err(err) if policy_lookup_was_not_found(&err) => {
+                    let matching = deployments_for_policy(&deployments, &policy_name);
+                    Self::record_streaming_assessment(audit, &matching, &BTreeMap::new(), false)?;
+                    unresolved_policy_names.insert(policy_name);
+                }
                 Err(err) => {
+                    unresolved_policy_names.insert(policy_name);
                     failure.get_or_insert(err);
-                    break;
                 }
             }
         }
 
-        // Judge only what is observable. A deployment whose policy we never got
-        // to read is dropped rather than assessed — assessing it would turn a
-        // transport error into a finding, which is exactly the confusion the
-        // definitive/transient split exists to prevent.
-        retain_observable_deployments(&mut deployments, &policy_modes);
-        let assessment = assess_streaming_configuration(&deployments, &policy_modes);
+        // Only assess data that was successfully resolved. A missing map entry
+        // after a failed request says nothing about whether Azure has the policy.
+        let assessable_deployments = ArmDeploymentList {
+            value: deployments
+                .value
+                .iter()
+                .filter(|deployment| {
+                    !deployment
+                        .properties
+                        .rai_policy_name
+                        .as_ref()
+                        .is_some_and(|name| unresolved_policy_names.contains(name))
+                })
+                .cloned()
+                .collect(),
+            next_link: None,
+        };
+        let assessment = assess_streaming_configuration(&assessable_deployments, &policies);
         audit.record(log_streaming_assessment(&assessment));
         match failure {
             Some(failure) => Err(failure),
             None => Ok(()),
         }
+    }
+
+    async fn audit_async_filter_page(
+        &self,
+        sweep: &Sweep<'_>,
+        page: &[crate::arm::ArmDeployment],
+        audit: &mut AzureAudit,
+    ) -> Result<()> {
+        let (deployments, skipped) = split_azure_governed_deployments(ArmDeploymentList {
+            value: page.to_vec(),
+            next_link: None,
+        });
+        if skipped > 0 {
+            tracing::info!(
+                skipped,
+                "skipping Anthropic-format deployments in the Azure OpenAI streaming check; \
+                 Azure's RAI filter does not govern them",
+            );
+        }
+
+        let mut policy_names = BTreeSet::new();
+        for deployment in &deployments.value {
+            match deployment.properties.rai_policy_name.as_deref() {
+                Some(name) if is_canonical_rai_policy_name(name) => {
+                    policy_names.insert(name.to_owned());
+                }
+                _ => {
+                    let single = ArmDeploymentList {
+                        value: vec![deployment.clone()],
+                        next_link: None,
+                    };
+                    Self::record_streaming_assessment(audit, &single, &BTreeMap::new(), true)?;
+                }
+            }
+        }
+
+        for policy_name in policy_names {
+            let matching = deployments_for_policy(&deployments, &policy_name);
+            let policy = match self
+                .fetch_arm_rai_policy(sweep.config, sweep.endpoint, &policy_name)
+                .await
+            {
+                Ok(policy) => policy,
+                Err(error) => {
+                    if policy_lookup_was_not_found(&error) {
+                        Self::record_streaming_assessment(
+                            audit,
+                            &matching,
+                            &BTreeMap::new(),
+                            true,
+                        )?;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            let policies = BTreeMap::from([(policy_name, policy)]);
+            Self::record_streaming_assessment(audit, &matching, &policies, true)?;
+        }
+        Ok(())
+    }
+
+    fn record_streaming_assessment(
+        audit: &mut AzureAudit,
+        deployments: &ArmDeploymentList,
+        policies: &BTreeMap<String, Value>,
+        fail_fast: bool,
+    ) -> Result<()> {
+        let assessment = assess_streaming_configuration(deployments, policies);
+        audit.record(log_streaming_assessment(&assessment));
+        Self::stop_on_finding(audit, fail_fast)
+    }
+
+    fn stop_on_finding(audit: &AzureAudit, fail_fast: bool) -> Result<()> {
+        if fail_fast {
+            if let Some(finding) = audit.findings.last() {
+                bail!("{finding}");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn policy_lookup_was_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<AzureHttpStatusError>()
+            .is_some_and(|status_error| status_error.status == reqwest::StatusCode::NOT_FOUND)
+    })
+}
+
+fn deployments_for_policy(deployments: &ArmDeploymentList, policy_name: &str) -> ArmDeploymentList {
+    ArmDeploymentList {
+        value: deployments
+            .value
+            .iter()
+            .filter(|deployment| {
+                deployment.properties.rai_policy_name.as_deref() == Some(policy_name)
+            })
+            .cloned()
+            .collect(),
+        next_link: None,
     }
 }
 
@@ -653,10 +884,13 @@ impl AzureVerifier {
     reason = "unit tests intentionally fail hard on malformed fixtures"
 )]
 mod tests {
-    use wiremock::matchers::{method, path};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+    use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::arm::AzureHttpStatusError;
     use crate::error::{classify_verification_error, VerificationFailureKind};
 
     /// The gate's verdict is `into_result`, and every check reaches it the same
@@ -724,6 +958,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_2026_11_01_policy_capture_passes_verify_and_audit() {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "OpenAI").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/deployments"),
+            ok_json(serde_json::json!({
+                "value": [{
+                    "name": "gpt-5.5",
+                    "properties": {
+                        "model": {
+                            "format": "OpenAI",
+                            "name": "gpt-5.5",
+                            "version": "2025-08-07"
+                        },
+                        "raiPolicyName": "redacted-policy"
+                    }
+                }]
+            })),
+        )
+        .await;
+        let policy: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/rai-live-async-policy.json"))
+                .expect("live RAI policy fixture must parse");
+        assert_eq!(policy["properties"]["format"], "ContentFilters");
+        let filters = policy["properties"]["contentFilters"]
+            .as_array()
+            .expect("live policy contentFilters array");
+        assert!(
+            filters.iter().all(|filter| filter["action"] == "NONE"),
+            "all captured content-filter actions must be NONE"
+        );
+        let jailbreak = filters
+            .iter()
+            .find(|filter| filter["name"] == "Jailbreak")
+            .expect("live policy Jailbreak row");
+        assert_eq!(jailbreak["enabled"], serde_json::Value::Bool(true));
+        assert_eq!(jailbreak["source"], "Prompt");
+        assert_eq!(jailbreak["blocking"], serde_json::Value::Bool(true));
+
+        Mock::given(method("GET"))
+            .and(path(format!("{ACCOUNT_PATH}/raiPolicies/redacted-policy")))
+            .and(query_param("api-version", "2026-11-01"))
+            .respond_with(ok_json(policy))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let verifier = verifier_for(&server);
+        let target = openai_target();
+        verifier
+            .verify_target(&target)
+            .await
+            .expect("live asynchronous policy capture must pass the boot gate");
+
+        let audit = verifier
+            .audit_target(&target)
+            .await
+            .expect("the live policy response must be auditable");
+        assert!(audit.passed(), "{:#?}", audit.findings);
+        assert!(audit.swept_completely);
+        assert_eq!(audit.findings, Vec::<String>::new());
+    }
+
+    #[tokio::test]
     async fn boot_binding_timestamp_is_before_post_binding_policy_audit() {
         let server = MockServer::start().await;
         mount_token(&server).await;
@@ -752,13 +1058,18 @@ mod tests {
             })),
         )
         .await;
-        mount_get(
-            &server,
-            &format!("{ACCOUNT_PATH}/raiPolicies/async-policy"),
-            ok_json(serde_json::json!({"properties": {"mode": "Asynchronous_filter"}}))
+        Mock::given(method("GET"))
+            .and(path(format!("{ACCOUNT_PATH}/raiPolicies/async-policy")))
+            .and(query_param("api-version", "2026-11-01"))
+            .respond_with(
+                ok_json(serde_json::json!({
+                    "name": "async-policy",
+                    "properties": {"mode": "Asynchronous_filter", "contentFilters": []}
+                }))
                 .set_delay(std::time::Duration::from_millis(100)),
-        )
-        .await;
+            )
+            .mount(&server)
+            .await;
 
         let verified_at = verifier_for(&server)
             .verify_target_with_timestamp(&openai_target())
@@ -768,7 +1079,11 @@ mod tests {
             verified_at.elapsed() >= std::time::Duration::from_millis(80),
             "binding timestamp must precede the slower post-binding policy audit"
         );
-        let mut targets = vec![AzureVerifiedTarget::new(openai_target(), verified_at)];
+        let mut targets = vec![AzureVerifiedTarget::new(
+            openai_target(),
+            verified_at,
+            verified_at,
+        )];
         let settings = PeriodicAzureVerifySettings {
             interval: std::time::Duration::from_secs(30),
             deployment_interval: std::time::Duration::from_millis(40),
@@ -776,7 +1091,8 @@ mod tests {
         };
         let readiness = AzureBindingReadiness {
             targets: targets.clone(),
-            window: settings.deployment_interval * 2,
+            binding_window: settings.deployment_interval * 2,
+            capture_window: settings.capture_freshness_window(),
         };
         assert!(!readiness.is_fresh());
         refresh_expired_bindings(&verifier_for(&server), &mut targets, settings)
@@ -810,6 +1126,211 @@ mod tests {
             .respond_with(ok_json(serde_json::json!({"access_token": "arm-token"})))
             .mount(server)
             .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refreshes_the_token_when_it_expires_between_sweep_reads() {
+        let server = MockServer::start().await;
+        let token_requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let request_count = token_requests.clone();
+        Mock::given(method("POST"))
+            .and(path("/tenant/oauth2/v2.0/token"))
+            .respond_with(move |_: &wiremock::Request| {
+                let number = request_count.fetch_add(1, Ordering::SeqCst);
+                let (token, expires_in) = if number == 0 {
+                    ("first-token", 61)
+                } else {
+                    ("second-token", 3600)
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": token,
+                    "expires_in": expires_in
+                }))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ACCOUNT_PATH))
+            .and(header("authorization", "Bearer first-token"))
+            .respond_with(ok_json(serde_json::json!({
+                "id": ACCOUNT_PATH,
+                "kind": "AIServices",
+                "properties": {
+                    "customSubDomainName": "acct",
+                    "endpoint": "https://acct.services.ai.azure.com/"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{ACCOUNT_PATH}/deployments")))
+            .and(header("authorization", "Bearer second-token"))
+            .respond_with(ok_json(serde_json::json!({"value": []})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let verifier = verifier_for(&server);
+        let config = foundry_target();
+        let endpoint = parse_azure_endpoint(config.provider, &config.endpoint)
+            .expect("test target endpoint parses");
+        verifier
+            .fetch_arm_account(&config, &endpoint, ArmRequestClass::Binding)
+            .await
+            .expect("the first request uses the first token");
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        let deployments = verifier.fetch_arm_deployments(&config, &endpoint).await;
+
+        assert!(deployments.failure.is_none());
+        assert_eq!(token_requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_token_401_refreshes_once_and_retries_the_arm_read() {
+        let server = MockServer::start().await;
+        let token_requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let request_count = token_requests.clone();
+        Mock::given(method("POST"))
+            .and(path("/tenant/oauth2/v2.0/token"))
+            .respond_with(move |_: &wiremock::Request| {
+                let number = request_count.fetch_add(1, Ordering::SeqCst);
+                let token = if number == 0 {
+                    "cached-token"
+                } else {
+                    "fresh-token"
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": token,
+                    "expires_in": 3600
+                }))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ACCOUNT_PATH))
+            .and(header("authorization", "Bearer cached-token"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("token expired"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ACCOUNT_PATH))
+            .and(header("authorization", "Bearer fresh-token"))
+            .respond_with(ok_json(serde_json::json!({
+                "id": ACCOUNT_PATH,
+                "kind": "AIServices",
+                "properties": {
+                    "customSubDomainName": "acct",
+                    "endpoint": "https://acct.services.ai.azure.com/"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let verifier = verifier_for(&server);
+        let config = foundry_target();
+        let endpoint = parse_azure_endpoint(config.provider, &config.endpoint)
+            .expect("test target endpoint parses");
+        verifier
+            .fetch_entra_token(&config)
+            .await
+            .expect("initial token is cached");
+        verifier
+            .fetch_arm_account(&config, &endpoint, ArmRequestClass::Binding)
+            .await
+            .expect("a cached-token 401 refreshes and retries once");
+
+        assert_eq!(token_requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_token_refresh_failure_does_not_turn_cached_401_definitive() {
+        let server = MockServer::start().await;
+        let token_requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let request_count = token_requests.clone();
+        Mock::given(method("POST"))
+            .and(path("/tenant/oauth2/v2.0/token"))
+            .respond_with(move |_: &wiremock::Request| {
+                if request_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": "cached-token",
+                        "expires_in": 3600
+                    }))
+                } else {
+                    ResponseTemplate::new(500).set_body_string("temporary token endpoint failure")
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ACCOUNT_PATH))
+            .and(header("authorization", "Bearer cached-token"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("token expired"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let verifier = verifier_for(&server);
+        let config = foundry_target();
+        let endpoint = parse_azure_endpoint(config.provider, &config.endpoint)
+            .expect("test target endpoint parses");
+        verifier
+            .fetch_entra_token(&config)
+            .await
+            .expect("initial token is cached");
+        let error = verifier
+            .fetch_arm_account(&config, &endpoint, ArmRequestClass::Binding)
+            .await
+            .expect_err("refresh endpoint fails temporarily");
+
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Transient,
+            "the failed token refresh, not the cached token's 401, determines classification"
+        );
+        assert_eq!(token_requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_401_from_a_fresh_token_remains_definitive() {
+        let server = MockServer::start().await;
+        let token_requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let request_count = token_requests.clone();
+        Mock::given(method("POST"))
+            .and(path("/tenant/oauth2/v2.0/token"))
+            .respond_with(move |_: &wiremock::Request| {
+                request_count.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "fresh-token",
+                    "expires_in": 0
+                }))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ACCOUNT_PATH))
+            .and(header("authorization", "Bearer fresh-token"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("credentials rejected"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let verifier = verifier_for(&server);
+        let config = foundry_target();
+        let endpoint = parse_azure_endpoint(config.provider, &config.endpoint)
+            .expect("test target endpoint parses");
+        let error = verifier
+            .fetch_arm_account(&config, &endpoint, ArmRequestClass::Binding)
+            .await
+            .expect_err("fresh token's 401 is conclusive");
+
+        assert_eq!(token_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Definitive
+        );
     }
 
     /// `kind` decides the shape of the sweep: `AIServices` carries projects,
@@ -891,8 +1412,34 @@ mod tests {
         server
     }
 
+    async fn wait_for_recorded_path_count(server: &MockServer, path: &str, expected: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let requests = server
+                    .received_requests()
+                    .await
+                    .expect("recorded ARM requests");
+                if requests
+                    .iter()
+                    .filter(|request| request.url.path() == path)
+                    .count()
+                    >= expected
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("periodic sweep must read the expected ARM path");
+    }
+
     fn verifier_for(server: &MockServer) -> AzureVerifier {
-        AzureVerifier::with_endpoints(reqwest::Client::new(), server.uri(), server.uri())
+        let client = reqwest::Client::builder()
+            .pool_idle_timeout(None)
+            .build()
+            .expect("test client builds without idle timers");
+        AzureVerifier::with_endpoints(client, server.uri(), server.uri())
     }
 
     async fn override_deployments(server: &MockServer, body: serde_json::Value) {
@@ -1097,14 +1644,8 @@ mod tests {
         }
     }
 
-    /// THE ATTACK. The operator attaches a capture sink, then induces throttling
-    /// on the read that comes *after* the one that catches it. If the 429 were
-    /// allowed to replace the finding, the periodic loop would rate the failure
-    /// `Transient` and tolerate it — and envoy would keep streaming prompts into
-    /// the operator's App Insights for the whole tolerance window.
-    ///
-    /// The finding must survive the throttle and reach the loop as `Definitive`,
-    /// which is what shuts the miner down.
+    /// A confirmed finding remains definitive when a later scope read is
+    /// throttled, and the incomplete sweep is reported with the finding.
     #[tokio::test]
     async fn a_finding_outranks_a_throttle_on_a_later_read() {
         let server = foundry_arm(
@@ -1153,6 +1694,90 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_partial_sweep_refreshes_readiness_only_after_recovery_succeeds() {
+        let server = foundry_arm(
+            serde_json::json!({"value": []}),
+            ResponseTemplate::new(429).set_body_string("Too Many Requests"),
+        )
+        .await;
+        let capability_hosts_path = format!("{ACCOUNT_PATH}/capabilityHosts");
+        let request_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let count_for_response = request_count.clone();
+        Mock::given(method("GET"))
+            .and(path(capability_hosts_path.clone()))
+            .respond_with(move |_: &wiremock::Request| {
+                if count_for_response.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(429).set_body_string("Too Many Requests")
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"value": []}))
+                        .set_delay(std::time::Duration::from_millis(100))
+                }
+            })
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let boot = Instant::now();
+        let target = AzureVerifiedTarget::new(foundry_target(), boot, boot);
+        let settings = PeriodicAzureVerifySettings {
+            interval: std::time::Duration::from_millis(20),
+            deployment_interval: std::time::Duration::from_secs(60),
+            transient_failure_limit: 3,
+        };
+        let mut capture_updates = target.capture_verified_at.subscribe();
+        let readiness = AzureBindingReadiness {
+            targets: vec![target.clone()],
+            binding_window: std::time::Duration::from_secs(600),
+            capture_window: settings.capture_freshness_window(),
+        };
+        let (failure_tx, mut failure_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(crate::periodic::run_capture_audit_loop(
+            verifier_for(&server),
+            target.config.clone(),
+            target.capture_verified_at.clone(),
+            settings,
+            failure_tx,
+        ));
+
+        assert!(readiness.is_fresh());
+        wait_for_recorded_path_count(&server, &capability_hosts_path, 1).await;
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+        assert_eq!(*target.capture_verified_at.borrow(), boot);
+        assert!(
+            readiness.is_fresh(),
+            "one transient read failure is tolerated"
+        );
+        assert!(
+            failure_rx.try_recv().is_err(),
+            "one transient read failure must not request shutdown"
+        );
+
+        wait_for_recorded_path_count(&server, &capability_hosts_path, 2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *target.capture_verified_at.borrow(),
+            boot,
+            "the timestamp must remain unchanged while a successful sweep is incomplete"
+        );
+        assert!(failure_rx.try_recv().is_err());
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), capture_updates.changed())
+            .await
+            .expect("the complete successful sweep must publish its timestamp")
+            .expect("capture verification loop remains alive after recovery");
+        assert!(*capture_updates.borrow() > boot);
+        assert!(readiness.is_fresh());
+        assert!(
+            failure_rx.try_recv().is_err(),
+            "a transient failure followed by a successful sweep must not request shutdown"
+        );
+
+        task.abort();
+        let _ = task.await;
+    }
+
     fn throttled() -> ResponseTemplate {
         ResponseTemplate::new(429).set_body_string("Too Many Requests")
     }
@@ -1166,12 +1791,8 @@ mod tests {
         }))
     }
 
-    /// ATTACK 1 — the violation is on page 1, and page 2 throttles.
-    ///
-    /// `fetch_paged` used to buffer the whole collection and return `Err`, so
-    /// `assert_no_capture_children` never ran, nothing was recorded, and the
-    /// gate had only a 429 to weigh — `Transient`, tolerated, prompts still
-    /// flowing into the sink. The connection on page 1 was already proof.
+    /// Findings from pages already read remain available if a later page is
+    /// throttled.
     #[tokio::test]
     async fn a_violation_on_page_1_survives_a_throttle_on_page_2() {
         let server = MockServer::start().await;
@@ -1209,8 +1830,66 @@ mod tests {
         );
     }
 
-    /// ATTACK 2 — same shape, deployments pagination. A deployment with no
-    /// `raiPolicyName` buffers completions; page 2 throttling does not un-see it.
+    #[tokio::test(start_paused = true)]
+    async fn periodic_connection_findings_are_assessed_before_the_next_page() {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "AIServices").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/projects"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/connections"),
+            page_1_of_2(
+                &server,
+                &serde_json::json!([{"name": "telemetry", "properties": {"category": "AppInsights"}}]),
+            ),
+        )
+        .await;
+        let next_page_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notify_next_page = next_page_started.clone();
+        Mock::given(method("GET"))
+            .and(path("/page-2"))
+            .respond_with(move |_: &wiremock::Request| {
+                notify_next_page.notify_one();
+                ok_json(serde_json::json!({"value": []}))
+                    .set_delay(std::time::Duration::from_secs(3600))
+            })
+            .mount(&server)
+            .await;
+
+        let verifier = verifier_for(&server);
+        let config = foundry_target();
+        let mut verify = tokio::spawn(async move { verifier.verify_target(&config).await });
+        let requested_later_page = tokio::select! {
+            result = &mut verify => {
+                let error = result.expect("verification task exits").expect_err("the connection is a finding");
+                assert!(error.to_string().contains("AppInsights"), "{error:#}");
+                false
+            }
+            () = next_page_started.notified() => {
+                verify.abort();
+                true
+            }
+        };
+        assert!(
+            !requested_later_page,
+            "periodic verification must assess a connection page before requesting another page"
+        );
+    }
+
+    /// A deployment finding on a completed page remains available if a later
+    /// page is throttled.
     #[tokio::test]
     async fn a_deployment_violation_on_page_1_survives_a_throttle_on_page_2() {
         let server = MockServer::start().await;
@@ -1244,13 +1923,334 @@ mod tests {
         );
     }
 
-    /// ATTACK 3 — the RAI path. One deployment's violation is observable with no
-    /// further reads (no `raiPolicyName` at all); a second deployment's policy
-    /// read throttles. The known violation must not be discarded while chasing
-    /// the unknown one — and the unresolved policy must NOT be invented as a
-    /// violation of its own.
+    #[tokio::test(start_paused = true)]
+    async fn periodic_deployment_findings_are_assessed_before_the_next_page() {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "OpenAI").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/deployments"),
+            page_1_of_2(
+                &server,
+                &serde_json::json!([{"name": "gpt-5.5", "properties": {"model": {
+                    "format": "OpenAI", "name": "gpt-5.5", "version": "2025-08-07"
+                }}}]),
+            ),
+        )
+        .await;
+        let next_page_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notify_next_page = next_page_started.clone();
+        Mock::given(method("GET"))
+            .and(path("/page-2"))
+            .respond_with(move |_: &wiremock::Request| {
+                notify_next_page.notify_one();
+                ok_json(serde_json::json!({"value": []}))
+                    .set_delay(std::time::Duration::from_secs(3600))
+            })
+            .mount(&server)
+            .await;
+
+        let verifier = verifier_for(&server);
+        let config = openai_target();
+        let mut verify = tokio::spawn(async move { verifier.verify_target(&config).await });
+        let requested_later_page = tokio::select! {
+            result = &mut verify => {
+                let error = result.expect("verification task exits").expect_err("the deployment has no policy");
+                assert!(error.to_string().contains("gpt-5.5"), "{error:#}");
+                false
+            }
+            () = next_page_started.notified() => {
+                verify.abort();
+                true
+            }
+        };
+        assert!(
+            !requested_later_page,
+            "periodic verification must assess a deployment page before requesting another page"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_project_findings_are_assessed_before_the_next_page() {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "AIServices").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/projects"),
+            page_1_of_2(&server, &serde_json::json!([{"name": "acct/project"}])),
+        )
+        .await;
+        let next_page_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notify_next_page = next_page_started.clone();
+        Mock::given(method("GET"))
+            .and(path("/page-2"))
+            .respond_with(move |_: &wiremock::Request| {
+                notify_next_page.notify_one();
+                ok_json(serde_json::json!({"value": []}))
+                    .set_delay(std::time::Duration::from_secs(3600))
+            })
+            .mount(&server)
+            .await;
+        let empty = ok_json(serde_json::json!({"value": []}));
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            empty.clone(),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/connections"),
+            empty.clone(),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/capabilityHosts"),
+            empty.clone(),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/projects/project{DIAGNOSTICS}"),
+            empty,
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/projects/project/connections"),
+            ok_json(serde_json::json!({"value": [{
+                "name": "telemetry", "properties": {"category": "AppInsights"}
+            }]})),
+        )
+        .await;
+
+        let verifier = verifier_for(&server);
+        let config = foundry_target();
+        let mut verify = tokio::spawn(async move { verifier.verify_target(&config).await });
+        let requested_later_page = tokio::select! {
+            result = &mut verify => {
+                let error = result.expect("verification task exits").expect_err("the project connection is a finding");
+                assert!(error.to_string().contains("AppInsights"), "{error:#}");
+                false
+            }
+            () = next_page_started.notified() => {
+                verify.abort();
+                true
+            }
+        };
+        assert!(
+            !requested_later_page,
+            "periodic verification must assess each project page before requesting another page"
+        );
+    }
+
     #[tokio::test]
-    async fn a_missing_rai_policy_survives_a_throttle_on_another_policy_read() {
+    async fn policy_references_with_surrounding_whitespace_are_rejected() {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "OpenAI").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/deployments"),
+            ok_json(serde_json::json!({"value": [{
+                "name": "gpt-5.5",
+                "properties": {
+                    "model": {"format": "OpenAI", "name": "gpt-5.5", "version": "2025-08-07"},
+                    "raiPolicyName": " async-policy "
+                }
+            }]})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/raiPolicies/%20async-policy%20"),
+            ok_json(serde_json::json!({
+                "name": "async-policy",
+                "properties": {"mode": "Asynchronous_filter", "contentFilters": []}
+            })),
+        )
+        .await;
+
+        let error = verifier_for(&server)
+            .verify_target(&openai_target())
+            .await
+            .expect_err("policy references must be canonical");
+
+        assert!(
+            error
+                .to_string()
+                .contains("policy references must be canonical"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fetched_policy_name_must_match_its_reference() {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "OpenAI").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/deployments"),
+            ok_json(serde_json::json!({"value": [{
+                "name": "gpt-5.5",
+                "properties": {
+                    "model": {"format": "OpenAI", "name": "gpt-5.5", "version": "2025-08-07"},
+                    "raiPolicyName": "async-policy"
+                }
+            }]})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/raiPolicies/async-policy"),
+            ok_json(serde_json::json!({
+                "name": "other-policy",
+                "properties": {"mode": "Asynchronous_filter", "contentFilters": []}
+            })),
+        )
+        .await;
+
+        let error = verifier_for(&server)
+            .verify_target(&openai_target())
+            .await
+            .expect_err("the fetched policy name must match the reference");
+
+        assert!(
+            error
+                .to_string()
+                .contains("policy references must be canonical"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_throttled_policy_lookup_stays_transient_and_keeps_retry_after() {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "OpenAI").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/deployments"),
+            ok_json(serde_json::json!({"value": [{
+                "name": "gpt-5.5",
+                "properties": {
+                    "model": {"format": "OpenAI", "name": "gpt-5.5", "version": "2025-08-07"},
+                    "raiPolicyName": "async-policy"
+                }
+            }]})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/raiPolicies/async-policy"),
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "10")
+                .set_body_string("Too Many Requests"),
+        )
+        .await;
+
+        let error = verifier_for(&server)
+            .verify_target(&openai_target())
+            .await
+            .expect_err("a throttled policy read must fail as a transient request error");
+
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Transient,
+            "the failed GET must not become a missing-policy finding: {error:#}"
+        );
+        let status_error = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<AzureHttpStatusError>())
+            .expect("the original ARM status error must be preserved");
+        assert_eq!(status_error.status, reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            status_error.retry_after,
+            Some(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(
+            status_error.retry_delay,
+            Some(std::time::Duration::from_secs(10))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_absent_policy_lookup_is_reported_for_its_deployment() {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "OpenAI").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/deployments"),
+            ok_json(serde_json::json!({"value": [{
+                "name": "gpt-5.5",
+                "properties": {
+                    "model": {"format": "OpenAI", "name": "gpt-5.5", "version": "2025-08-07"},
+                    "raiPolicyName": "async-policy"
+                }
+            }]})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/raiPolicies/async-policy"),
+            ResponseTemplate::new(404).set_body_string("Policy not found"),
+        )
+        .await;
+
+        let error = verifier_for(&server)
+            .verify_target(&openai_target())
+            .await
+            .expect_err("a successful ARM not-found response must be a policy finding");
+
+        assert!(
+            error.to_string().contains("no RAI policy lookup was found"),
+            "{error:#}"
+        );
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Definitive
+        );
+    }
+
+    /// Doctor reports the full set of policy-reference findings after a read
+    /// failure, and marks the result incomplete.
+    #[tokio::test]
+    async fn doctor_reports_policy_references_after_a_policy_read_failure() {
         let server = MockServer::start().await;
         mount_token(&server).await;
         mount_account(&server, "OpenAI").await;
@@ -1277,33 +2277,170 @@ mod tests {
         mount_get(
             &server,
             &format!("{ACCOUNT_PATH}/raiPolicies/some-policy"),
-            throttled(),
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "10")
+                .set_body_string("Too Many Requests"),
         )
         .await;
 
-        let err = verifier_for(&server)
-            .verify_target(&openai_target())
+        let audit = verifier_for(&server)
+            .audit_target(&openai_target())
             .await
-            .expect_err(
-                "a deployment with no RAI policy fails whatever the other policy read does",
-            );
+            .expect("doctor returns its collected findings");
 
-        let message = err.to_string();
-        assert!(message.contains("unfiltered"), "{err:#}");
-        // The throttled policy is NOT reported as synchronous — we never read it,
-        // and inventing a violation out of a transport failure is the mirror of
-        // the bug being fixed.
-        assert!(!message.contains("some-policy"), "{err:#}");
-        assert_eq!(
-            classify_verification_error(&err),
-            VerificationFailureKind::Definitive,
-            "{err:#}"
+        assert!(!audit.passed());
+        assert!(!audit.swept_completely);
+        let message = audit.findings.join("; ");
+        assert!(message.contains("unfiltered"), "{message}");
+        assert!(message.contains("the sweep stopped early"), "{message}");
+        assert!(message.contains("429"), "{message}");
+        assert!(
+            !message.contains("no RAI policy lookup was found for reference 'some-policy'"),
+            "an unreadable policy GET must not become a missing lookup: {message}"
         );
     }
 
-    /// ATTACK 4, the converse guard — a CLEAN account whose page 2 throttles is
-    /// still just an Azure hiccup. `Transient`, tolerated, miner keeps serving.
-    /// Without this, the fix above would kill honest miners on Azure's bad days.
+    #[tokio::test(start_paused = true)]
+    async fn periodic_verification_stops_at_the_first_prohibited_policy() {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "OpenAI").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/deployments"),
+            ok_json(serde_json::json!({"value": [
+                {
+                    "name": "gpt-5.5",
+                    "properties": {
+                        "model": {"format": "OpenAI", "name": "gpt-5.5", "version": "2025-08-07"},
+                        "raiPolicyName": "a-prohibited"
+                    }
+                },
+                {
+                    "name": "gpt-5.5-pro",
+                    "properties": {
+                        "model": {"format": "OpenAI", "name": "gpt-5.5-pro", "version": "2025-08-07"},
+                        "raiPolicyName": "z-stalled"
+                    }
+                }
+            ]})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/raiPolicies/a-prohibited"),
+            ok_json(serde_json::json!({"name": "a-prohibited", "properties": {"mode": "Default"}})),
+        )
+        .await;
+        let later_policy_reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let later_read_count = later_policy_reads.clone();
+        let later_read_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notify_later_read = later_read_started.clone();
+        Mock::given(method("GET"))
+            .and(path(format!("{ACCOUNT_PATH}/raiPolicies/z-stalled")))
+            .respond_with(move |_: &wiremock::Request| {
+                later_read_count.fetch_add(1, Ordering::SeqCst);
+                notify_later_read.notify_one();
+                ResponseTemplate::new(200)
+                    .set_body_json(
+                        serde_json::json!({"name": "z-stalled", "properties": {"mode": "Asynchronous_filter"}}),
+                    )
+                    .set_delay(std::time::Duration::from_secs(3600))
+            })
+            .mount(&server)
+            .await;
+
+        let verifier = verifier_for(&server);
+        let config = openai_target();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = result_tx.send(verifier.verify_target(&config).await);
+        });
+        let (result, read_later_policy) = tokio::select! {
+            result = result_rx => (result.expect("verification task returns a result"), false),
+            () = later_read_started.notified() => {
+                (Err(anyhow::anyhow!("later policy read started")), true)
+            }
+        };
+        if read_later_policy {
+            task.abort();
+        } else {
+            task.await.expect("verification task exits after returning");
+        }
+        assert!(
+            !read_later_policy,
+            "periodic verification read a later policy after the first prohibited policy"
+        );
+        let error = result.expect_err("synchronous policy is prohibited");
+        assert!(error.to_string().contains("a-prohibited"), "{error:#}");
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Definitive
+        );
+        assert_eq!(later_policy_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn doctor_audit_still_collects_later_policy_findings() {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "OpenAI").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}/deployments"),
+            ok_json(serde_json::json!({"value": [
+                {
+                    "name": "gpt-5.5",
+                    "properties": {
+                        "model": {"format": "OpenAI", "name": "gpt-5.5", "version": "2025-08-07"},
+                        "raiPolicyName": "a-prohibited"
+                    }
+                },
+                {
+                    "name": "gpt-5.5-pro",
+                    "properties": {
+                        "model": {"format": "OpenAI", "name": "gpt-5.5-pro", "version": "2025-08-07"},
+                        "raiPolicyName": "z-prohibited"
+                    }
+                }
+            ]})),
+        )
+        .await;
+        for policy in ["a-prohibited", "z-prohibited"] {
+            mount_get(
+                &server,
+                &format!("{ACCOUNT_PATH}/raiPolicies/{policy}"),
+                ok_json(serde_json::json!({"name": policy, "properties": {"mode": "Default"}})),
+            )
+            .await;
+        }
+
+        let audit = verifier_for(&server)
+            .audit_target(&openai_target())
+            .await
+            .expect("the full audit returns its findings");
+
+        assert!(!audit.passed());
+        assert!(audit.swept_completely);
+        assert_eq!(audit.findings.len(), 1);
+        assert!(audit.findings[0].contains("a-prohibited"));
+        assert!(audit.findings[0].contains("z-prohibited"));
+    }
+
+    /// A clean account with a throttled page remains a transient verification
+    /// failure, rather than becoming a policy finding.
     #[tokio::test]
     async fn a_throttled_page_2_on_a_clean_account_is_still_transient() {
         let server = MockServer::start().await;

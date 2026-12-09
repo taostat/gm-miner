@@ -60,6 +60,12 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --target ${{ matrix.target }} --all-targets
 
+      - name: Validate ImageVersion requests
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          GMCLI_BIN: target/${{ matrix.target }}/debug/gmcli
+        run: scripts/test-image-version-request.sh "${GMCLI_BIN}"
+
       - name: Test
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: cargo test --all-features

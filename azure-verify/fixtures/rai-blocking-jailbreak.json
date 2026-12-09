@@ -1,0 +1,85 @@
+{
+  "name": "constructed-policy",
+  "type": "Microsoft.CognitiveServices/accounts/raiPolicies",
+  "properties": {
+    "mode": "Asynchronous_filter",
+    "type": "UserManaged",
+    "contentFilters": [
+      {
+        "name": "Hate",
+        "blocking": true,
+        "enabled": true,
+        "severityThreshold": "Medium",
+        "source": "Prompt"
+      },
+      {
+        "name": "Hate",
+        "blocking": true,
+        "enabled": true,
+        "severityThreshold": "Medium",
+        "source": "Completion"
+      },
+      {
+        "name": "Violence",
+        "blocking": true,
+        "enabled": true,
+        "severityThreshold": "Medium",
+        "source": "Prompt"
+      },
+      {
+        "name": "Violence",
+        "blocking": true,
+        "enabled": true,
+        "severityThreshold": "Medium",
+        "source": "Completion"
+      },
+      {
+        "name": "Sexual",
+        "blocking": true,
+        "enabled": true,
+        "severityThreshold": "Medium",
+        "source": "Prompt"
+      },
+      {
+        "name": "Sexual",
+        "blocking": true,
+        "enabled": true,
+        "severityThreshold": "Medium",
+        "source": "Completion"
+      },
+      {
+        "name": "Selfharm",
+        "blocking": true,
+        "enabled": true,
+        "severityThreshold": "Medium",
+        "source": "Prompt"
+      },
+      {
+        "name": "Selfharm",
+        "blocking": true,
+        "enabled": true,
+        "severityThreshold": "Medium",
+        "source": "Completion"
+      },
+      {
+        "name": "Jailbreak",
+        "blocking": true,
+        "enabled": true,
+        "source": "Prompt"
+      },
+      {
+        "name": "Protected Material Text",
+        "blocking": true,
+        "enabled": true,
+        "source": "Completion"
+      },
+      {
+        "name": "Protected Material Code",
+        "blocking": false,
+        "enabled": true,
+        "source": "Completion"
+      }
+    ],
+    "basePolicyName": "Microsoft.DefaultV2"
+  }
+}
