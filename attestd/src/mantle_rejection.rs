@@ -1,11 +1,11 @@
-//! Bounded classification of a Bedrock Mantle `400` response.
+//! Bounded classification of an upstream `400` response.
 //!
-//! Mantle's error text is never relayed. A rejection is reduced to one of a
+//! Upstream error text is never relayed. A rejection is reduced to one of a
 //! few known shapes, and only tokens that pass a strict character set and
 //! length check are kept: a request field path, an `anthropic-beta` value that
 //! the adapter itself forwarded, or a tool type tag. The public message is
 //! then rebuilt by the adapter from those tokens. Anything else falls back to
-//! the generic message.
+//! a generic message.
 
 use serde_json::Value;
 
@@ -14,6 +14,7 @@ use crate::gateway_contract::{signals_context_window, signals_drain};
 const PROMPT_TOO_LONG: &str = "prompt is too long";
 const BETA_PREFIX: &str = "Unexpected value(s) ";
 const BETA_SUFFIX: &str = " for the `anthropic-beta` header";
+const BETA_OUTPUT_SUFFIX: &str = " for the beta header";
 const EXTRA_INPUT: &str = "Extra inputs are not permitted";
 const FIELD_REQUIRED: &str = "Field required";
 const TAG_PREFIX: &str = "Input tag '";
@@ -35,8 +36,14 @@ const ERROR_TYPES: &[&str] = &[
 ];
 const DEFAULT_ERROR_TYPE: &str = "invalid_request_error";
 
-const GENERIC_MESSAGE: &str = "Bedrock Mantle rejected the request as invalid";
-const PROMPT_TOO_LONG_MESSAGE: &str = "Bedrock Mantle rejected the request: prompt is too long";
+const GENERIC_MESSAGE: &str = "The upstream provider rejected the request as invalid";
+const PROMPT_TOO_LONG_MESSAGE: &str =
+    "The upstream provider rejected the request: prompt is too long";
+const CODE_BETA_REJECTED: &str = "upstream_beta_rejected";
+const CODE_EXTRA_INPUT: &str = "upstream_extra_input";
+const CODE_FIELD_REQUIRED: &str = "upstream_field_required";
+const CODE_UNKNOWN_TAG: &str = "upstream_unknown_tag";
+const CODE_FIELD_REJECTED: &str = "upstream_field_rejected";
 
 /// What a Mantle `400` said, reduced to safe tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,25 +170,22 @@ impl MantleRejection {
             Self::BetaValues(values) => {
                 let quoted: Vec<String> = values.iter().map(|value| format!("`{value}`")).collect();
                 public(
-                    format!("{BETA_PREFIX}{}{BETA_SUFFIX}.", quoted.join(", ")),
-                    "mantle_beta_rejected",
+                    format!("{BETA_PREFIX}{}{BETA_OUTPUT_SUFFIX}.", quoted.join(", ")),
+                    CODE_BETA_REJECTED,
                     Some(values.join(",")),
                 )
             }
-            Self::UnnamedBeta => {
-                public("invalid beta flag".to_owned(), "mantle_beta_rejected", None)
-            }
+            Self::UnnamedBeta => public("invalid beta flag".to_owned(), CODE_BETA_REJECTED, None),
             Self::Field { path, problem } => {
                 let (detail, code) = match problem {
-                    FieldProblem::ExtraInput => (EXTRA_INPUT.to_owned(), "mantle_extra_input"),
-                    FieldProblem::Required => (FIELD_REQUIRED.to_owned(), "mantle_field_required"),
-                    FieldProblem::UnknownTag(tag) => (
-                        format!("{TAG_PREFIX}{tag}{TAG_SUFFIX}"),
-                        "mantle_unknown_tag",
-                    ),
+                    FieldProblem::ExtraInput => (EXTRA_INPUT.to_owned(), CODE_EXTRA_INPUT),
+                    FieldProblem::Required => (FIELD_REQUIRED.to_owned(), CODE_FIELD_REQUIRED),
+                    FieldProblem::UnknownTag(tag) => {
+                        (format!("{TAG_PREFIX}{tag}{TAG_SUFFIX}"), CODE_UNKNOWN_TAG)
+                    }
                     FieldProblem::Other => (
-                        "Bedrock Mantle rejected this field".to_owned(),
-                        "mantle_field_rejected",
+                        "the upstream provider rejected this field".to_owned(),
+                        CODE_FIELD_REJECTED,
                     ),
                 };
                 public(
@@ -343,9 +347,9 @@ mod tests {
             PublicRejection {
                 error_type: "invalid_request_error",
                 message: "Unexpected value(s) `effort-2025-11-24`, \
-                          `interleaved-thinking-2025-05-14` for the `anthropic-beta` header."
+                          `interleaved-thinking-2025-05-14` for the beta header."
                     .to_owned(),
-                code: Some("mantle_beta_rejected"),
+                code: Some(CODE_BETA_REJECTED),
                 param: Some("effort-2025-11-24,interleaved-thinking-2025-05-14".to_owned()),
             }
         );
@@ -411,7 +415,7 @@ mod tests {
                 PublicRejection {
                     error_type: "invalid_request_error",
                     message: "invalid beta flag".to_owned(),
-                    code: Some("mantle_beta_rejected"),
+                    code: Some(CODE_BETA_REJECTED),
                     param: None,
                 },
                 "{message}"
@@ -426,19 +430,19 @@ mod tests {
             (
                 "context_management: Extra inputs are not permitted",
                 "context_management: Extra inputs are not permitted",
-                "mantle_extra_input",
+                CODE_EXTRA_INPUT,
                 "/context_management",
             ),
             (
                 "tools.3.custom.defer_loading: Extra inputs are not permitted.",
                 "tools.3.custom.defer_loading: Extra inputs are not permitted",
-                "mantle_extra_input",
+                CODE_EXTRA_INPUT,
                 "/tools/3/custom/defer_loading",
             ),
             (
                 "messages.0.content: Field required",
                 "messages.0.content: Field required",
-                "mantle_field_required",
+                CODE_FIELD_REQUIRED,
                 "/messages/0/content",
             ),
             (
@@ -446,13 +450,13 @@ mod tests {
                  of the expected tags: 'bash_20250124', 'custom'",
                 "tools.5: Input tag 'advisor_20260301' found using 'type' does not match any \
                  of the expected tags",
-                "mantle_unknown_tag",
+                CODE_UNKNOWN_TAG,
                 "/tools/5",
             ),
             (
                 "thinking.type: Input should be 'enabled' or 'disabled'",
-                "thinking.type: Bedrock Mantle rejected this field",
-                "mantle_field_rejected",
+                "thinking.type: the upstream provider rejected this field",
+                CODE_FIELD_REJECTED,
                 "/thinking/type",
             ),
         ];

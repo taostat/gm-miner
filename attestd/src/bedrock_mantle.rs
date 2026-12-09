@@ -846,67 +846,67 @@ impl Reject {
             Self::Method => (
                 StatusCode::METHOD_NOT_ALLOWED,
                 "invalid_request_error",
-                "Bedrock Messages requires POST",
+                "Messages requests require POST",
             ),
             Self::Path => (
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
-                "Bedrock Messages path or query is not allowed",
+                "Messages path or query is not allowed",
             ),
             Self::Header => (
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                "Bedrock Messages headers are invalid",
+                "Messages request headers are invalid",
             ),
             Self::BodyTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid_request_error",
-                "Bedrock Messages body exceeds the adapter limit",
+                "Messages request body exceeds the adapter limit",
             ),
             Self::InvalidBody => (
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                "Bedrock Messages body is invalid",
+                "Messages request body is invalid",
             ),
             Self::UnsupportedModel => (
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                "Bedrock model is not currently approved",
+                "Model is not currently approved for this upstream",
             ),
             Self::BindingRevision => (
                 StatusCode::CONFLICT,
                 "invalid_request_error",
-                "Bedrock model binding revision is stale or invalid",
+                "Upstream model binding revision is stale or invalid",
             ),
             Self::BindingsUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "api_error",
-                "Bedrock model bindings are unavailable or stale",
+                "Upstream model bindings are unavailable or stale",
             ),
             Self::UpstreamThrottled { .. } => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
-                "Bedrock Mantle throttled the request",
+                "The upstream provider throttled the request",
             ),
             Self::UpstreamUnauthorized => (
                 StatusCode::UNAUTHORIZED,
                 "authentication_error",
-                "Bedrock Mantle rejected the worker credential (invalid_api_key)",
+                "The upstream provider rejected the worker credential (invalid_api_key)",
             ),
             Self::UpstreamForbidden => (
                 StatusCode::FORBIDDEN,
                 "permission_error",
-                "Bedrock Mantle denied the worker credential access (invalid_api_key)",
+                "The upstream provider denied the worker credential access (invalid_api_key)",
             ),
             Self::UpstreamInvalidRequest(rejection) => (
                 StatusCode::BAD_REQUEST,
                 rejection.error_type,
-                "Bedrock Mantle rejected the request as invalid",
+                "The upstream provider rejected the request as invalid",
             ),
             Self::UpstreamTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request_too_large",
-                "Bedrock Mantle rejected the request size",
+                "The upstream provider rejected the request size",
             ),
             Self::Upstream
             | Self::UpstreamTransport
@@ -914,7 +914,7 @@ impl Reject {
             | Self::ModelIdentityMismatch => (
                 StatusCode::BAD_GATEWAY,
                 "api_error",
-                "Bedrock Mantle request failed",
+                "The upstream provider request failed",
             ),
         }
     }
@@ -1495,21 +1495,17 @@ impl StreamEnd {
     fn into_error(self) -> io::Error {
         tracing::warn!(reason = self.reason(), "Bedrock Mantle stream ended early");
         let (kind, message) = match self {
-            Self::ResponseBodyLimit | Self::InvalidEvent => (
-                io::ErrorKind::InvalidData,
-                "invalid Bedrock Mantle event stream",
-            ),
+            Self::ResponseBodyLimit | Self::InvalidEvent => {
+                (io::ErrorKind::InvalidData, "invalid upstream event stream")
+            }
             Self::DataAfterTerminal => (
                 io::ErrorKind::InvalidData,
-                "data follows terminal Bedrock Mantle event",
+                "data follows terminal upstream event",
             ),
-            Self::FrameLimit => (
-                io::ErrorKind::InvalidData,
-                "oversized Bedrock Mantle event frame",
-            ),
+            Self::FrameLimit => (io::ErrorKind::InvalidData, "oversized upstream event frame"),
             Self::MissingTerminal => (
                 io::ErrorKind::UnexpectedEof,
-                "Bedrock Mantle event stream ended without a terminal event",
+                "upstream event stream ended without a terminal event",
             ),
             Self::UpstreamInterrupted => (
                 io::ErrorKind::ConnectionReset,
@@ -1675,6 +1671,7 @@ fn upstream_url(test_override: Option<&str>) -> &str {
 mod tests {
     use super::*;
     use crate::gateway_contract::signals_drain;
+    use crate::mantle_rejection::FieldProblem;
     use axum::{
         body::to_bytes,
         routing::{get, post},
@@ -2031,7 +2028,7 @@ mod tests {
                 .expect("error body");
             assert_eq!(
                 body.as_ref(),
-                br#"{"error":{"type":"api_error","message":"Bedrock Mantle request failed"}}"#
+                br#"{"error":{"type":"api_error","message":"The upstream provider request failed"}}"#
             );
         }
         assert_eq!(Reject::InvalidBody.upstream_diagnostic(), None);
@@ -2042,7 +2039,7 @@ mod tests {
             .expect("invalid-body response");
         assert_eq!(
             invalid_body.as_ref(),
-            br#"{"error":{"type":"invalid_request_error","message":"Bedrock Messages body is invalid"}}"#
+            br#"{"error":{"type":"invalid_request_error","message":"Messages request body is invalid"}}"#
         );
         assert_eq!(
             canonicalize_response_identity(
@@ -2256,8 +2253,8 @@ mod tests {
                 value,
                 json!({"error": {
                     "type": "invalid_request_error",
-                    "message": "Unexpected value(s) `inline-tools-2026-09-15` for the `anthropic-beta` header.",
-                    "code": "mantle_beta_rejected",
+                    "message": "Unexpected value(s) `inline-tools-2026-09-15` for the beta header.",
+                    "code": "upstream_beta_rejected",
                     "param": "inline-tools-2026-09-15",
                 }})
             );
@@ -2267,7 +2264,7 @@ mod tests {
         assert!(!unsent.body.contains("inline-tools"), "{}", unsent.body);
         assert!(unsent
             .body
-            .contains("Bedrock Mantle rejected the request as invalid"));
+            .contains("The upstream provider rejected the request as invalid"));
 
         let echo = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content.0.text: Input should be shorter, got 'PRIVATE_PROMPT_7f3a'"}}"#;
         let relayed = relay_upstream_error(400, &[], echo, false).await;
@@ -2333,6 +2330,255 @@ mod tests {
             let text = body(failure.clone()).await;
             assert!(!signals_drain(&text), "{failure:?}");
             assert!(!text.contains("miner saturated"), "{failure:?}");
+        }
+    }
+
+    const SUPPLIER_MARKERS: [&str; 5] = ["bedrock", "mantle", "aws", "amazon", "anthropic"];
+
+    fn assert_supplier_neutral(text: &str) {
+        let lowercase = text.to_ascii_lowercase();
+        for marker in SUPPLIER_MARKERS {
+            assert!(
+                !lowercase.contains(marker),
+                "buyer-visible text contains {marker:?}: {text:?}"
+            );
+        }
+    }
+
+    fn assert_reject_variant_is_covered(reject: &Reject) {
+        match reject {
+            Reject::Method
+            | Reject::Path
+            | Reject::Header
+            | Reject::BodyTooLarge
+            | Reject::InvalidBody
+            | Reject::UnsupportedModel
+            | Reject::BindingRevision
+            | Reject::BindingsUnavailable
+            | Reject::Upstream
+            | Reject::UpstreamTransport
+            | Reject::UpstreamTooLarge
+            | Reject::ModelIdentityMismatch
+            | Reject::UpstreamHttp(_)
+            | Reject::UpstreamThrottled { .. }
+            | Reject::UpstreamUnauthorized
+            | Reject::UpstreamForbidden
+            | Reject::UpstreamInvalidRequest(_) => {}
+        }
+    }
+
+    fn assert_stream_end_variant_is_covered(end: StreamEnd) {
+        match end {
+            StreamEnd::ResponseBodyLimit
+            | StreamEnd::DataAfterTerminal
+            | StreamEnd::InvalidEvent
+            | StreamEnd::FrameLimit
+            | StreamEnd::MissingTerminal
+            | StreamEnd::UpstreamInterrupted => {}
+        }
+    }
+
+    fn assert_mantle_rejection_shape_is_covered(rejection: &MantleRejection) {
+        match rejection {
+            MantleRejection::PromptTooLong
+            | MantleRejection::BetaValues(_)
+            | MantleRejection::UnnamedBeta
+            | MantleRejection::Unclassified => {}
+            MantleRejection::Field { problem, .. } => match problem {
+                FieldProblem::ExtraInput
+                | FieldProblem::Required
+                | FieldProblem::UnknownTag(_)
+                | FieldProblem::Other => {}
+            },
+        }
+    }
+
+    fn classified_public_rejection(
+        upstream_message: &str,
+        forwarded_beta: Option<&str>,
+    ) -> (MantleRejection, PublicRejection) {
+        let body = json!({
+            "error": {
+                "type": "invalid_request_error",
+                "message": upstream_message,
+            }
+        })
+        .to_string();
+        let rejection = MantleRejection::classify(body.as_bytes(), forwarded_beta);
+        let upstream_type = mantle_rejection::error_type(body.as_bytes());
+        let public = rejection.public(upstream_type.as_deref());
+        (rejection, public)
+    }
+
+    fn expected_public_rejection(
+        message: &str,
+        code: Option<&'static str>,
+        param: Option<&str>,
+    ) -> PublicRejection {
+        PublicRejection {
+            error_type: "invalid_request_error",
+            message: message.to_owned(),
+            code,
+            param: param.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the exhaustive buyer-output audit is clearest as one table-driven test"
+    )]
+    async fn every_public_rejection_and_stream_end_is_supplier_neutral() {
+        let public_rejections = [
+            classified_public_rejection(
+                "insufficient_quota: Field required",
+                None,
+            ),
+            classified_public_rejection("prompt is too long: 500 tokens", None),
+            classified_public_rejection(
+                "Unexpected value(s) `beta-a`, `beta-b` for the `anthropic-beta` header.",
+                Some("beta-a,beta-b"),
+            ),
+            classified_public_rejection("invalid beta flag", None),
+            classified_public_rejection(
+                "context_management: Extra inputs are not permitted",
+                None,
+            ),
+            classified_public_rejection("messages.0.content: Field required", None),
+            classified_public_rejection(
+                "tools.0: Input tag 'safe_tag' found using 'type' does not match any of the expected tags",
+                None,
+            ),
+            classified_public_rejection(
+                "thinking.type: Input should be 'enabled' or 'disabled'",
+                None,
+            ),
+            classified_public_rejection("No recognized rejection shape", None),
+        ];
+        let expected = [
+            expected_public_rejection(
+                "The upstream provider rejected the request as invalid",
+                None,
+                None,
+            ),
+            expected_public_rejection(
+                "The upstream provider rejected the request: prompt is too long",
+                None,
+                None,
+            ),
+            expected_public_rejection(
+                "Unexpected value(s) `beta-a`, `beta-b` for the beta header.",
+                Some("upstream_beta_rejected"),
+                Some("beta-a,beta-b"),
+            ),
+            expected_public_rejection(
+                "invalid beta flag",
+                Some("upstream_beta_rejected"),
+                None,
+            ),
+            expected_public_rejection(
+                "context_management: Extra inputs are not permitted",
+                Some("upstream_extra_input"),
+                Some("/context_management"),
+            ),
+            expected_public_rejection(
+                "messages.0.content: Field required",
+                Some("upstream_field_required"),
+                Some("/messages/0/content"),
+            ),
+            expected_public_rejection(
+                "tools.0: Input tag 'safe_tag' found using 'type' does not match any of the expected tags",
+                Some("upstream_unknown_tag"),
+                Some("/tools/0"),
+            ),
+            expected_public_rejection(
+                "thinking.type: the upstream provider rejected this field",
+                Some("upstream_field_rejected"),
+                Some("/thinking/type"),
+            ),
+            expected_public_rejection(
+                "The upstream provider rejected the request as invalid",
+                None,
+                None,
+            ),
+        ];
+
+        let mut rejects = vec![
+            Reject::Method,
+            Reject::Path,
+            Reject::Header,
+            Reject::BodyTooLarge,
+            Reject::InvalidBody,
+            Reject::UnsupportedModel,
+            Reject::BindingRevision,
+            Reject::BindingsUnavailable,
+            Reject::Upstream,
+            Reject::UpstreamTransport,
+            Reject::UpstreamHttp(503),
+            Reject::UpstreamThrottled {
+                retry_after_secs: Some(7),
+            },
+            Reject::UpstreamUnauthorized,
+            Reject::UpstreamForbidden,
+            Reject::UpstreamTooLarge,
+            Reject::ModelIdentityMismatch,
+        ];
+
+        for ((classified, public), expected) in public_rejections.into_iter().zip(expected) {
+            assert_mantle_rejection_shape_is_covered(&classified);
+            assert_eq!(public, expected);
+            assert_supplier_neutral(&public.message);
+            if let Some(code) = public.code {
+                assert_supplier_neutral(code);
+            }
+            if let Some(param) = &public.param {
+                assert_supplier_neutral(param);
+            }
+            rejects.push(Reject::UpstreamInvalidRequest(Box::new(public)));
+        }
+
+        for reject in rejects {
+            assert_reject_variant_is_covered(&reject);
+            let response = reject.into_response();
+            let body = to_bytes(response.into_body(), 4096)
+                .await
+                .expect("error response body");
+            let value: Value = serde_json::from_slice(&body).expect("JSON error response");
+            let error = value.get("error").expect("error object");
+            let message = error["message"].as_str().expect("error message");
+            assert_supplier_neutral(message);
+            if let Some(code) = error.get("code").and_then(Value::as_str) {
+                assert_supplier_neutral(code);
+            }
+            if let Some(param) = error.get("param").and_then(Value::as_str) {
+                assert_supplier_neutral(param);
+            }
+        }
+
+        for (end, expected) in [
+            (
+                StreamEnd::ResponseBodyLimit,
+                "invalid upstream event stream",
+            ),
+            (
+                StreamEnd::DataAfterTerminal,
+                "data follows terminal upstream event",
+            ),
+            (StreamEnd::InvalidEvent, "invalid upstream event stream"),
+            (StreamEnd::FrameLimit, "oversized upstream event frame"),
+            (
+                StreamEnd::MissingTerminal,
+                "upstream event stream ended without a terminal event",
+            ),
+            (
+                StreamEnd::UpstreamInterrupted,
+                "upstream stream interrupted",
+            ),
+        ] {
+            assert_stream_end_variant_is_covered(end);
+            let error = end.into_error();
+            assert_eq!(error.to_string(), expected);
+            assert_supplier_neutral(&error.to_string());
         }
     }
 
@@ -2583,7 +2829,7 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{chunk_bytes}");
             assert_eq!(
                 error.to_string(),
-                "oversized Bedrock Mantle event frame",
+                "oversized upstream event frame",
                 "{chunk_bytes}"
             );
         }
