@@ -23,6 +23,7 @@ pub use history::{
 pub use signing::{sign_request, sign_request_with_payload_checksum, SigningRequest};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const DENIAL_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PAGES: usize = 100;
 const DEFAULT_BINDING: &str = "global.amazon.ergo-1.0";
 const KNOWN_LOGGING_FIELDS: &[&str] = &[
@@ -1138,6 +1139,15 @@ impl BedrockVerifier {
         credentials: &BedrockCredentials,
         request: AwsRequest<'_>,
     ) -> std::result::Result<Response, VerificationError> {
+        let response = self.request_headers(credentials, request).await?;
+        self.read_response(response).await
+    }
+
+    async fn request_headers(
+        &self,
+        credentials: &BedrockCredentials,
+        request: AwsRequest<'_>,
+    ) -> std::result::Result<PendingResponse, VerificationError> {
         let AwsRequest {
             method,
             url,
@@ -1180,39 +1190,70 @@ impl BedrockVerifier {
             .get("x-amzn-errortype")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let mut stream = response.bytes_stream();
-        let mut body = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(_error)
-                    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
-                {
-                    return Ok(Response {
-                        status,
-                        body: Vec::new(),
-                        error_type,
-                    });
-                }
-                Err(error) => return Err(VerificationError::Body(error)),
-            };
-            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                    return Ok(Response {
-                        status,
-                        body: Vec::new(),
-                        error_type,
-                    });
-                }
-                return Err(VerificationError::BodyTooLarge);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(Response {
+        Ok(PendingResponse {
+            response,
             status,
-            body,
             error_type,
         })
+    }
+
+    async fn read_response(
+        &self,
+        pending: PendingResponse,
+    ) -> std::result::Result<Response, VerificationError> {
+        let PendingResponse {
+            response,
+            status,
+            error_type,
+        } = pending;
+        let denial = is_definitive_denial(status);
+        let timeout_fallback = Response {
+            status,
+            body: Vec::new(),
+            error_type: error_type.clone(),
+        };
+        let read_body = async move {
+            let mut stream = response.bytes_stream();
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(_error) if denial => {
+                        return Ok(Response {
+                            status,
+                            body: Vec::new(),
+                            error_type,
+                        });
+                    }
+                    Err(error) => return Err(VerificationError::Body(error)),
+                };
+                if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                    if denial {
+                        return Ok(Response {
+                            status,
+                            body: Vec::new(),
+                            error_type,
+                        });
+                    }
+                    return Err(VerificationError::BodyTooLarge);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Response {
+                status,
+                body,
+                error_type,
+            })
+        };
+
+        if denial {
+            match tokio::time::timeout(DENIAL_BODY_TIMEOUT, read_body).await {
+                Ok(result) => result,
+                Err(_elapsed) => Ok(timeout_fallback),
+            }
+        } else {
+            read_body.await
+        }
     }
 
     fn bedrock_endpoint(
@@ -1274,6 +1315,22 @@ struct Response {
     status: StatusCode,
     body: Vec<u8>,
     error_type: Option<String>,
+}
+
+struct PendingResponse {
+    response: reqwest::Response,
+    status: StatusCode,
+    error_type: Option<String>,
+}
+
+impl PendingResponse {
+    fn is_definitive_denial(&self) -> bool {
+        is_definitive_denial(self.status)
+    }
+}
+
+fn is_definitive_denial(status: StatusCode) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
 }
 
 struct AwsRequest<'a> {

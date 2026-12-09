@@ -2029,6 +2029,74 @@ async fn regional_capture_write_history_is_classified_by_check() {
 }
 
 #[tokio::test]
+async fn cloudtrail_denial_headers_remain_definitive_when_body_exceeds_history_deadline() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local response server");
+    let address = listener.local_addr().expect("local response address");
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut stream, _) = listener.accept().await.expect("accept AWS request");
+        let mut request = [0_u8; 4096];
+        assert!(stream.read(&mut request).await.expect("read AWS request") > 0);
+
+        let body = br#"{"__type":"AccessDeniedException","message":"denied"}"#;
+        let headers = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(headers.as_bytes())
+            .await
+            .expect("write denial headers");
+        stream.flush().await.expect("flush denial headers");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _body_write = stream.write_all(body).await;
+    });
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .expect("test HTTP client");
+    let verifier = BedrockVerifier::with_client_and_endpoints(
+        client,
+        Endpoints {
+            bedrock: None,
+            bedrock_runtime: None,
+            sts: None,
+            organizations: None,
+            cloudtrail: Some(format!("http://{address}")),
+        },
+    );
+    let now = UNIX_EPOCH + Duration::from_hours(500_000);
+    let error = verifier
+        .verify_since_at_with_limits(
+            &credentials(),
+            REGION,
+            now - Duration::from_hours(1),
+            now,
+            super::history::HistoryBudgetLimits {
+                deadline: Duration::from_millis(250),
+                max_requests: 1,
+            },
+        )
+        .await
+        .expect_err("an HTTP 403 must remain definitive after its body stalls");
+    server.await.expect("raw response server task");
+
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive,
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("AccessDeniedException"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn failed_cloudtrail_events_are_ignored() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
     let source = "bedrock.amazonaws.com";

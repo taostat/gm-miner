@@ -753,8 +753,8 @@ impl BedrockVerifier {
         loop {
             pacer.wait(budget).await?;
             *lookup_count = lookup_count.saturating_add(1);
-            let response = budget
-                .run(self.request(
+            let pending_response = budget
+                .run(self.request_headers(
                     credentials,
                     super::AwsRequest {
                         method: Method::POST,
@@ -772,6 +772,11 @@ impl BedrockVerifier {
                     },
                 ))
                 .await??;
+            let response = if pending_response.is_definitive_denial() {
+                self.read_response(pending_response).await?
+            } else {
+                budget.run(self.read_response(pending_response)).await??
+            };
             if response.status.is_success() {
                 return Ok(response);
             }
