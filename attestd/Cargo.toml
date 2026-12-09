@@ -8,9 +8,6 @@ publish.workspace = true
 repository.workspace = true
 description = "gm miner attestation server — serves GET /attestation/info with a fresh TDX quote from the dstack guest agent. Runs alongside Envoy inside the miner's TEE container."
 
-[features]
-local-registry-override = []
-
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 unwrap_used = "deny"

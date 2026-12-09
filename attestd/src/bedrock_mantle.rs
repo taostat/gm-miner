@@ -328,20 +328,6 @@ fn production_http_client() -> Result<Client, &'static str> {
 pub(crate) fn production_http_client_with_user_agent(
     user_agent: &str,
 ) -> Result<Client, &'static str> {
-    production_http_client_with_user_agent_policy(user_agent, true)
-}
-
-#[cfg(feature = "local-registry-override")]
-pub(crate) fn production_http_client_with_user_agent_allow_http(
-    user_agent: &str,
-) -> Result<Client, &'static str> {
-    production_http_client_with_user_agent_policy(user_agent, false)
-}
-
-fn production_http_client_with_user_agent_policy(
-    user_agent: &str,
-    https_only: bool,
-) -> Result<Client, &'static str> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls =
@@ -356,7 +342,7 @@ fn production_http_client_with_user_agent_policy(
     // pooled-connection cancellation retries.
     Client::builder()
         .no_proxy()
-        .https_only(https_only)
+        .https_only(true)
         .http1_only()
         .pool_max_idle_per_host(0)
         .retry(reqwest::retry::never())

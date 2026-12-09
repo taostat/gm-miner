@@ -1,7 +1,5 @@
 //! Fixed `OpenAI` Chat Completions adapter for registry-authorized Bedrock Runtime models.
 
-#[cfg(feature = "local-registry-override")]
-use std::env::VarError;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -32,8 +30,6 @@ use tokio::{
 };
 use tracing::info;
 
-#[cfg(feature = "local-registry-override")]
-use crate::bedrock_mantle::production_http_client_with_user_agent_allow_http;
 use crate::bedrock_runtime_verify::BedrockVerificationSettings;
 use crate::{
     bedrock_bindings::{
@@ -227,41 +223,6 @@ fn is_fresh(verified_at: Option<TokioInstant>, now: TokioInstant, freshness: Dur
     })
 }
 
-#[cfg(feature = "local-registry-override")]
-fn local_registry_origin_from_env() -> Result<Option<String>, &'static str> {
-    match std::env::var("GM_BEDROCK_RUNTIME_LOCAL_REGISTRY_URL") {
-        Ok(value) => validate_local_registry_origin(&value).map(Some),
-        Err(VarError::NotPresent) => Ok(None),
-        Err(VarError::NotUnicode(_)) => Err("local registry URL must be valid Unicode"),
-    }
-}
-
-#[cfg(feature = "local-registry-override")]
-fn validate_local_registry_origin(value: &str) -> Result<String, &'static str> {
-    let port_text = value
-        .strip_prefix("http://127.0.0.1:")
-        .ok_or("local registry URL must use the 127.0.0.1 HTTP origin")?;
-    let port_text = port_text.strip_suffix('/').unwrap_or(port_text);
-    let port = port_text
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port > 0)
-        .ok_or("local registry URL must include a valid port")?;
-    let parsed = Url::parse(value).map_err(|_| "local registry URL is invalid")?;
-    if parsed.scheme() != "http"
-        || parsed.host_str() != Some("127.0.0.1")
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || parsed.username() != ""
-        || parsed.password().is_some()
-        || parsed.port_or_known_default() != Some(port)
-    {
-        return Err("local registry URL must be an HTTP 127.0.0.1 origin with a port");
-    }
-    Ok(format!("http://127.0.0.1:{port}"))
-}
-
 struct InferenceCredentials {
     access_key_id: String,
     secret_access_key: String,
@@ -289,15 +250,9 @@ impl BedrockRuntimeState {
     /// missing or empty, or the fixed TLS client cannot be initialized.
     pub fn from_environment() -> Result<Self, &'static str> {
         let network = std::env::var("GM_NETWORK").map_err(|_| "missing measured GM_NETWORK")?;
-        let fixed_registry_origin = registry_url_for_network(&network)
-            .ok_or("GM_NETWORK must be exactly mainnet or testnet")?;
-        #[cfg(feature = "local-registry-override")]
-        let (registry_origin, use_local_registry) = match local_registry_origin_from_env()? {
-            Some(origin) => (origin, true),
-            None => (fixed_registry_origin.to_owned(), false),
-        };
-        #[cfg(not(feature = "local-registry-override"))]
-        let registry_origin = fixed_registry_origin.to_owned();
+        let registry_origin = registry_url_for_network(&network)
+            .ok_or("GM_NETWORK must be exactly mainnet or testnet")?
+            .to_owned();
         let access_key_id = std::env::var("BEDROCK_RUNTIME_ACCESS_KEY_ID")
             .map_err(|_| "missing Bedrock Runtime access key ID")?;
         let secret_access_key = std::env::var("BEDROCK_RUNTIME_SECRET_ACCESS_KEY")
@@ -305,13 +260,6 @@ impl BedrockRuntimeState {
         if access_key_id.is_empty() || secret_access_key.is_empty() {
             return Err("Bedrock Runtime access key ID and secret must be non-empty");
         }
-        #[cfg(feature = "local-registry-override")]
-        let client = if use_local_registry {
-            production_http_client_with_user_agent_allow_http(BEDROCK_RUNTIME_USER_AGENT)?
-        } else {
-            production_http_client_with_user_agent(BEDROCK_RUNTIME_USER_AGENT)?
-        };
-        #[cfg(not(feature = "local-registry-override"))]
         let client = production_http_client_with_user_agent(BEDROCK_RUNTIME_USER_AGENT)?;
         let shared = Arc::new(RwLock::new(RuntimeSharedState::default()));
         let refresh = BindingRefreshControl::new(
@@ -1979,26 +1927,6 @@ mod tests {
             "https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1/chat/completions"
         );
         assert!(runtime_url_for_region("us.east-1").is_err());
-    }
-
-    #[cfg(feature = "local-registry-override")]
-    #[test]
-    fn local_registry_override_accepts_only_loopback_http_origins() {
-        assert_eq!(
-            validate_local_registry_origin("http://127.0.0.1:43127")
-                .expect("valid local registry origin"),
-            "http://127.0.0.1:43127"
-        );
-        for value in [
-            "http://example.com:43127",
-            "https://127.0.0.1:43127",
-            "http://localhost:43127",
-            "http://127.0.0.2:43127",
-            "http://127.0.0.1:43127/path",
-            "http://127.0.0.1",
-        ] {
-            assert!(validate_local_registry_origin(value).is_err(), "{value}");
-        }
     }
 
     #[test]
