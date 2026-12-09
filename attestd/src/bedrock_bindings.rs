@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     fmt::Debug,
+    marker::PhantomData,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -28,7 +29,7 @@ pub(crate) const BINDINGS_ON_DEMAND_MIN_INTERVAL: Duration = Duration::from_secs
 pub(crate) const BINDINGS_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const BINDINGS_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(3);
 pub(crate) const BINDINGS_RETRY_MAX_DELAY: Duration = Duration::from_secs(35);
-pub(crate) const BINDINGS_FRESHNESS_TTL: Duration = Duration::from_secs(15 * 60);
+pub(crate) const BINDINGS_FRESHNESS_TTL: Duration = Duration::from_mins(15);
 
 const _: () = assert!(
     BINDINGS_REFRESH_TIMEOUT.as_millis()
@@ -163,6 +164,28 @@ impl<R: BindingRow, E: From<BindingLookupFailure>> BindingCache<R, E> {
             );
         }
         BindingLookup::ready(binding.clone(), map_lookup_failure)
+    }
+}
+
+pub(crate) trait BindingStore<R: BindingRow>: Send + Sync + 'static {
+    fn apply_snapshot(
+        &mut self,
+        snapshot: BindingsSnapshot<R>,
+        now: Instant,
+    ) -> Result<(), &'static str>;
+}
+
+impl<R, E> BindingStore<R> for BindingCache<R, E>
+where
+    R: BindingRow,
+    E: From<BindingLookupFailure> + 'static,
+{
+    fn apply_snapshot(
+        &mut self,
+        snapshot: BindingsSnapshot<R>,
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        self.apply(snapshot, now)
     }
 }
 
@@ -367,15 +390,19 @@ impl BindingRefreshStatus {
 pub(crate) type BindingPayloadParser<R> =
     fn(&[u8], &str) -> Result<BindingsSnapshot<R>, &'static str>;
 
-struct BindingRefresher<R: BindingRow, E: From<BindingLookupFailure>> {
+struct BindingRefresher<R: BindingRow, S: BindingStore<R>> {
     client: Client,
     registry_network: String,
     registry_url: String,
     parse_payload: BindingPayloadParser<R>,
-    bindings: Arc<RwLock<BindingCache<R, E>>>,
+    bindings: Arc<RwLock<S>>,
 }
 
-impl<R: BindingRow, E: From<BindingLookupFailure>> Clone for BindingRefresher<R, E> {
+impl<R, S> Clone for BindingRefresher<R, S>
+where
+    R: BindingRow,
+    S: BindingStore<R>,
+{
     fn clone(&self) -> Self {
         Self {
             client: self.client.clone(),
@@ -387,7 +414,11 @@ impl<R: BindingRow, E: From<BindingLookupFailure>> Clone for BindingRefresher<R,
     }
 }
 
-impl<R: BindingRow, E: From<BindingLookupFailure>> BindingRefresher<R, E> {
+impl<R, S> BindingRefresher<R, S>
+where
+    R: BindingRow,
+    S: BindingStore<R>,
+{
     async fn refresh_bindings(&self) -> Result<(), &'static str> {
         let response = self
             .client
@@ -413,24 +444,35 @@ impl<R: BindingRow, E: From<BindingLookupFailure>> BindingRefresher<R, E> {
         }
         let body = read_bounded_registry_body(response).await?;
         let snapshot = (self.parse_payload)(&body, &self.registry_network)?;
-        self.bindings.write().await.apply(snapshot, Instant::now())
+        self.bindings
+            .write()
+            .await
+            .apply_snapshot(snapshot, Instant::now())
     }
 }
 
 pub(crate) struct BindingRefreshControl<
     R: BindingRow,
-    E: From<BindingLookupFailure> = BindingLookupFailure,
+    E: From<BindingLookupFailure> + 'static = BindingLookupFailure,
+    S: BindingStore<R> = BindingCache<R, E>,
 > {
-    refresher: BindingRefresher<R, E>,
+    refresher: BindingRefresher<R, S>,
+    error_type: PhantomData<fn() -> E>,
     refresh_task_started: Arc<OnceLock<()>>,
     pub(crate) refresh_nudge: watch::Sender<u64>,
     pub(crate) refresh_status: watch::Sender<BindingRefreshStatus>,
 }
 
-impl<R: BindingRow, E: From<BindingLookupFailure>> Clone for BindingRefreshControl<R, E> {
+impl<R, E, S> Clone for BindingRefreshControl<R, E, S>
+where
+    R: BindingRow,
+    E: From<BindingLookupFailure>,
+    S: BindingStore<R>,
+{
     fn clone(&self) -> Self {
         Self {
             refresher: self.refresher.clone(),
+            error_type: PhantomData,
             refresh_task_started: self.refresh_task_started.clone(),
             refresh_nudge: self.refresh_nudge.clone(),
             refresh_status: self.refresh_status.clone(),
@@ -438,13 +480,18 @@ impl<R: BindingRow, E: From<BindingLookupFailure>> Clone for BindingRefreshContr
     }
 }
 
-impl<R: BindingRow, E: From<BindingLookupFailure> + 'static> BindingRefreshControl<R, E> {
+impl<R, E, S> BindingRefreshControl<R, E, S>
+where
+    R: BindingRow,
+    E: From<BindingLookupFailure> + 'static,
+    S: BindingStore<R>,
+{
     pub(crate) fn new(
         client: Client,
         registry_network: String,
         registry_origin: &str,
         registry_path: &str,
-        bindings: Arc<RwLock<BindingCache<R, E>>>,
+        bindings: Arc<RwLock<S>>,
         parse_payload: BindingPayloadParser<R>,
     ) -> Self {
         let (refresh_nudge, _) = watch::channel(0);
@@ -460,6 +507,7 @@ impl<R: BindingRow, E: From<BindingLookupFailure> + 'static> BindingRefreshContr
                 parse_payload,
                 bindings,
             },
+            error_type: PhantomData,
             refresh_task_started: Arc::new(OnceLock::new()),
             refresh_nudge,
             refresh_status,
@@ -543,11 +591,14 @@ impl<R: BindingRow, E: From<BindingLookupFailure> + 'static> BindingRefreshContr
     }
 }
 
-async fn run_binding_refresher<R: BindingRow, E: From<BindingLookupFailure> + 'static>(
-    refresher: BindingRefresher<R, E>,
+async fn run_binding_refresher<R, S>(
+    refresher: BindingRefresher<R, S>,
     mut nudge: watch::Receiver<u64>,
     status: watch::Sender<BindingRefreshStatus>,
-) {
+) where
+    R: BindingRow,
+    S: BindingStore<R>,
+{
     let mut consecutive_failures = 0_u32;
     let mut last_completed_at = None;
     let mut next_attempt_at = None;

@@ -20,6 +20,7 @@ pub use history::{
     BedrockHistoryAudit, BedrockHistoryAuditReport, BedrockHistoryEvent, BedrockHistoryPoll,
     BedrockHistoryReadError,
 };
+pub use signing::{sign_request, sign_request_with_payload_checksum, SigningRequest};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_PAGES: usize = 100;
@@ -241,6 +242,37 @@ impl BedrockVerifier {
         self.audit_region(credentials, region, selectors)
             .await?
             .into_result()
+    }
+
+    /// Verify only invocation logging and account data-retention settings.
+    ///
+    /// This fast check applies the same C1 and C2 rules and result ordering as
+    /// [`Self::audit_region`].
+    ///
+    /// # Errors
+    /// Returns an error when either setting is unsafe or a check cannot be
+    /// completed. Findings remain definitive when a later read is transient.
+    pub async fn verify_capture_settings(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+    ) -> Result<()> {
+        if !valid_region(region) {
+            return Err(VerificationError::InvalidRegion.into());
+        }
+        let mut audit = BedrockAudit {
+            account_id: None,
+            principal_arn: None,
+            region: region.to_owned(),
+            findings: Vec::new(),
+            transient_errors: Vec::new(),
+            swept_completely: true,
+        };
+        self.check_logging(credentials, region, &mut audit).await;
+        self.check_account_retention(credentials, region, &mut audit)
+            .await;
+        audit.finish();
+        audit.into_result()
     }
 
     /// Send the one-token Chat Completions probe used by `gmcli doctor` and
@@ -1079,7 +1111,7 @@ impl BedrockVerifier {
             };
             headers.push(("host".to_owned(), host));
         }
-        let signed = signing::signed_headers(&signing::SigningRequest {
+        let signed = signing::sign_request(&signing::SigningRequest {
             access_key_id: &credentials.access_key_id,
             secret_access_key: &credentials.secret_access_key,
             method: method.as_str(),

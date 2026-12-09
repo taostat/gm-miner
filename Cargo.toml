@@ -7,8 +7,8 @@ version = "0.6.6"
 edition = "2021"
 # 1.88 is the workspace floor for the attestation crates: the dstack-sdk ->
 # alloy chain (pulled in by attestd) requires rustc 1.88+ transitively
-# (time, serde_with). gmcli and the Bedrock verifier set their own higher MSRV
-# for aws-sigv4 1.6.6; the image uses a newer toolchain (see image/Dockerfile).
+# (time, serde_with). gmcli, attestd, and the Bedrock verifier set their own
+# higher MSRV for aws-sigv4 1.6.6; the image uses a newer toolchain (see image/Dockerfile).
 rust-version = "1.88"
 license = "Apache-2.0"
 publish = false

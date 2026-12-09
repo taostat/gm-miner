@@ -3051,6 +3051,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "gm-azure-verify",
+ "gm-bedrock-verify",
  "hex",
  "http-body-util",
  "hyper",
@@ -3070,6 +3071,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
+ "wiremock",
  "x509-parser 0.18.1",
 ]
 

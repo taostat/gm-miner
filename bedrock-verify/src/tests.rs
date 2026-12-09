@@ -739,6 +739,127 @@ async fn clean_account_passes_every_check() {
 }
 
 #[tokio::test]
+async fn capture_settings_pass_when_logging_and_retention_are_clean() {
+    let (verifier, _, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    assert!(verifier
+        .verify_capture_settings(&credentials(), REGION)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn capture_settings_reject_configured_logging() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_override(
+        &fixture,
+        "GET /logging/modelinvocations",
+        json_response(200, json!({"loggingConfig":{"s3Config":{}}})),
+    );
+    let error = verifier
+        .verify_capture_settings(&credentials(), REGION)
+        .await
+        .expect_err("configured logging is a finding");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+}
+
+#[tokio::test]
+async fn capture_settings_reject_retention_inherit() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_override(
+        &fixture,
+        "GET /data-retention",
+        json_response(200, json!({"mode":"inherit"})),
+    );
+    let error = verifier
+        .verify_capture_settings(&credentials(), REGION)
+        .await
+        .expect_err("only mode none passes");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+}
+
+#[tokio::test]
+async fn capture_settings_classify_access_denied_as_definitive() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_override(
+        &fixture,
+        "GET /logging/modelinvocations",
+        json_response(403, json!({"message":"denied"})),
+    );
+    let error = verifier
+        .verify_capture_settings(&credentials(), REGION)
+        .await
+        .expect_err("access denied is a definitive failure");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+}
+
+#[tokio::test]
+async fn capture_settings_classify_throttle_server_and_timeout_as_transient() {
+    for status in [429, 500] {
+        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        put_override(
+            &fixture,
+            "GET /logging/modelinvocations",
+            json_response(status, json!({"message":"temporary"})),
+        );
+        let error = verifier
+            .verify_capture_settings(&credentials(), REGION)
+            .await
+            .expect_err("throttling and server failures are transient");
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Transient
+        );
+    }
+
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_millis(50)).await;
+    put_override(
+        &fixture,
+        "GET /logging/modelinvocations",
+        ResponseTemplate::new(200).set_delay(Duration::from_millis(200)),
+    );
+    let error = verifier
+        .verify_capture_settings(&credentials(), REGION)
+        .await
+        .expect_err("a timed out check is transient");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Transient
+    );
+}
+
+#[tokio::test]
+async fn capture_finding_survives_a_later_retention_throttle() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_override(
+        &fixture,
+        "GET /logging/modelinvocations",
+        json_response(200, json!({"loggingConfig":{"cloudWatchConfig":{}}})),
+    );
+    put_override(
+        &fixture,
+        "GET /data-retention",
+        json_response(429, json!({"message":"temporary"})),
+    );
+    let error = verifier
+        .verify_capture_settings(&credentials(), REGION)
+        .await
+        .expect_err("the C1 finding must remain definitive");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+}
+
+#[tokio::test]
 async fn chat_completion_probe_signs_the_documented_runtime_request() {
     let (verifier, _, server) = verifier_with_fixture(Duration::from_secs(5)).await;
     let echoed = verifier

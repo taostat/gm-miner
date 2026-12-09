@@ -58,15 +58,15 @@ pub const MODEL_BINDING_REVISION_HEADER: &str = "x-gm-model-binding-revision";
 
 const BEDROCK_MANTLE_URL: &str = "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages";
 const BEDROCK_BINDINGS_PATH: &str = "/model-bindings/bedrock";
-const MAX_REQUEST_BODY: usize = 20 * 1024 * 1024;
+pub(crate) const MAX_REQUEST_BODY: usize = 20 * 1024 * 1024;
 const MAX_ANTHROPIC_BETA_HEADER_BYTES: usize = 1024;
-const MAX_RESPONSE_BODY: usize = 32 * 1024 * 1024;
-const MAX_STREAM_PREAMBLE: usize = 64 * 1024;
+pub(crate) const MAX_RESPONSE_BODY: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_STREAM_PREAMBLE: usize = 64 * 1024;
 /// One in-body SSE frame. A thinking block's closing signature frame grows with
 /// the thinking (about 75 KB at 32k thinking tokens); 4 MiB leaves wide headroom.
-const MAX_STREAM_FRAME: usize = 4 * 1024 * 1024;
-const MAX_ERROR_BODY: usize = 64 * 1024;
-const ERROR_BODY_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_STREAM_FRAME: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
+pub(crate) const ERROR_BODY_WAIT: Duration = Duration::from_secs(5);
 const PROMPT_TOO_LONG: &[u8] = b"prompt is too long";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +322,12 @@ fn valid_bedrock_selector(value: &str) -> bool {
 /// Other workspace dependencies can enable multiple rustls providers, so
 /// relying on rustls process-wide auto-selection can panic at startup.
 fn production_http_client() -> Result<Client, &'static str> {
+    production_http_client_with_user_agent("gm-bedrock-mantle-adapter/1")
+}
+
+pub(crate) fn production_http_client_with_user_agent(
+    user_agent: &str,
+) -> Result<Client, &'static str> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls =
@@ -342,8 +348,8 @@ fn production_http_client() -> Result<Client, &'static str> {
         .retry(reqwest::retry::never())
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(30 * 60))
-        .user_agent("gm-bedrock-mantle-adapter/1")
+        .timeout(Duration::from_mins(30))
+        .user_agent(user_agent)
         .use_preconfigured_tls(tls)
         .build()
         .map_err(|_| "failed to initialize fixed Bedrock Mantle transport")
@@ -707,7 +713,7 @@ async fn upstream_rejection(upstream: reqwest::Response) -> Reject {
 
 /// Only the delay-seconds form is relayed; an HTTP-date or garbage value is
 /// dropped rather than replaced with a guess.
-fn retry_after_secs(headers: &HeaderMap) -> Option<u32> {
+pub(crate) fn retry_after_secs(headers: &HeaderMap) -> Option<u32> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -717,32 +723,14 @@ fn retry_after_secs(headers: &HeaderMap) -> Option<u32> {
 
 // Anthropic's context-window refusal; the gm gateway reroutes a 400 carrying
 // this phrase to a wider-window route when its capability retry is enabled.
-fn signals_prompt_too_long(body: &[u8]) -> bool {
+pub(crate) fn signals_prompt_too_long(body: &[u8]) -> bool {
     body.to_ascii_lowercase()
         .windows(PROMPT_TOO_LONG.len())
         .any(|window| window == PROMPT_TOO_LONG)
 }
 
 fn validate_inbound_headers(headers: &HeaderMap) -> Result<(u64, Option<HeaderValue>), Reject> {
-    let mut execution_policies = headers.get_all(EXECUTION_POLICY_HEADER).iter();
-    if execution_policies
-        .next()
-        .and_then(|value| value.to_str().ok())
-        != Some(EXACT_CANONICAL_NO_REPLAY_POLICY)
-        || execution_policies.next().is_some()
-    {
-        return Err(Reject::Header);
-    }
-
-    let content_types = headers.get_all(CONTENT_TYPE).iter().collect::<Vec<_>>();
-    if content_types.len() != 1
-        || content_types[0]
-            .to_str()
-            .ok()
-            .is_none_or(|value| !value.eq_ignore_ascii_case("application/json"))
-    {
-        return Err(Reject::Header);
-    }
+    let revision = validate_execution_headers(headers, Reject::Header)?;
     let versions = headers
         .get_all("anthropic-version")
         .iter()
@@ -755,24 +743,50 @@ fn validate_inbound_headers(headers: &HeaderMap) -> Result<(u64, Option<HeaderVa
     {
         return Err(Reject::Header);
     }
+    let anthropic_beta = validate_anthropic_beta_header(headers)?;
+    Ok((revision, anthropic_beta))
+}
+
+pub(crate) fn validate_execution_headers<E: Copy>(
+    headers: &HeaderMap,
+    invalid: E,
+) -> Result<u64, E> {
+    let mut execution_policies = headers.get_all(EXECUTION_POLICY_HEADER).iter();
+    if execution_policies
+        .next()
+        .and_then(|value| value.to_str().ok())
+        != Some(EXACT_CANONICAL_NO_REPLAY_POLICY)
+        || execution_policies.next().is_some()
+    {
+        return Err(invalid);
+    }
+
+    let content_types = headers.get_all(CONTENT_TYPE).iter().collect::<Vec<_>>();
+    if content_types.len() != 1
+        || content_types[0]
+            .to_str()
+            .ok()
+            .is_none_or(|value| !value.eq_ignore_ascii_case("application/json"))
+    {
+        return Err(invalid);
+    }
     let revisions = headers
         .get_all(MODEL_BINDING_REVISION_HEADER)
         .iter()
         .collect::<Vec<_>>();
     if revisions.len() != 1 {
-        return Err(Reject::Header);
+        return Err(invalid);
     }
     let revision = revisions[0]
         .to_str()
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|revision| *revision > 0)
-        .ok_or(Reject::Header)?;
+        .ok_or(invalid)?;
     if revisions[0].as_bytes() != revision.to_string().as_bytes() {
-        return Err(Reject::Header);
+        return Err(invalid);
     }
-    let anthropic_beta = validate_anthropic_beta_header(headers)?;
-    Ok((revision, anthropic_beta))
+    Ok(revision)
 }
 
 fn validate_anthropic_beta_header(headers: &HeaderMap) -> Result<Option<HeaderValue>, Reject> {
@@ -1209,7 +1223,7 @@ fn parse_sse_preamble_frame(
     ))
 }
 
-fn find_sse_frame(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn find_sse_frame(bytes: &[u8]) -> Option<(usize, usize)> {
     let lf = bytes.windows(2).position(|window| window == b"\n\n");
     let crlf = bytes.windows(4).position(|window| window == b"\r\n\r\n");
     match (lf, crlf) {
