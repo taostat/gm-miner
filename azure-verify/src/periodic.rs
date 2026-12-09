@@ -53,6 +53,10 @@ impl VerificationOperation {
 /// must stop rather than serving on an unverified deployment.
 const DEPLOYMENT_STALE_INTERVALS: u32 = 2;
 
+fn subscribe_to_direct_capture_updates(target: &AzureVerifiedTarget) -> watch::Receiver<Instant> {
+    target.fast_capture_verified_at.subscribe()
+}
+
 pub(crate) async fn run_periodic_azure_verification(
     targets: Vec<AzureVerifiedTarget>,
     settings: PeriodicAzureVerifySettings,
@@ -86,6 +90,7 @@ async fn run_periodic_azure_verification_with_verifier(
     let (failure_tx, mut failure_rx) = mpsc::unbounded_channel();
     let mut tasks = Vec::with_capacity(targets.len().saturating_mul(3));
     for target in targets {
+        let direct_capture_update_rx = subscribe_to_direct_capture_updates(&target);
         let config = target.config;
         let capture_tx = failure_tx.clone();
         let capture_verifier = verifier.clone();
@@ -98,7 +103,6 @@ async fn run_periodic_azure_verification_with_verifier(
         let fast_capture_tx = failure_tx.clone();
         let fast_capture_verifier = verifier.clone();
         let fast_capture_settings = settings;
-        let direct_capture_update_rx = fast_capture_verified_at.subscribe();
         tasks.push(tokio::spawn(async move {
             run_capture_audit_loop(
                 capture_verifier,
@@ -456,7 +460,15 @@ async fn run_capture_settings_loop_with<F, Fut>(
             let _ = failure_tx.send(reason);
             return;
         }
-        if Instant::now() >= stale_deadline {
+        if Instant::now() >= stale_deadline
+            && !adopt_published_fast_observation(
+                &fast_capture_verified_at,
+                settings,
+                freshness_window,
+                &mut stale_deadline,
+                &mut interval,
+            )
+        {
             let _ = failure_tx.send(fast_capture_stale_failure_message(settings));
             return;
         }
@@ -1126,6 +1138,126 @@ mod tests {
         capture_task.abort();
         fast_task.abort();
         result
+    }
+
+    #[test]
+    fn capture_settings_subscribes_to_direct_observations() {
+        let boot = Instant::now();
+        let target =
+            crate::AzureVerifiedTarget::new_with_fast_capture(state().config, boot, boot, boot);
+        let mut direct_updates = subscribe_to_direct_capture_updates(&target);
+
+        let full_sweep_completion = boot + Duration::from_secs(10);
+        target
+            .capture_verified_at
+            .send_replace(full_sweep_completion);
+        assert!(!direct_updates
+            .has_changed()
+            .expect("the direct-evidence sender remains open"));
+
+        let direct_observation = boot + Duration::from_secs(5);
+        target
+            .fast_capture_verified_at
+            .send_replace(direct_observation);
+        assert!(direct_updates
+            .has_changed()
+            .expect("the direct-evidence sender remains open"));
+        assert_eq!(*direct_updates.borrow_and_update(), direct_observation);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_request_completion_rechecks_a_full_sweep_update_after_the_old_deadline() {
+        let settings = PeriodicAzureVerifySettings {
+            interval: Duration::from_secs(64),
+            fast_capture_interval: Duration::from_secs(5),
+            deployment_interval: Duration::from_secs(60),
+            transient_failure_limit: 3,
+        };
+        let boot = Instant::now();
+        let old_stale_deadline = boot + settings.fast_capture_freshness_window();
+        let (fast_tx, _) = watch::channel(boot);
+        let mut fast_updates = fast_tx.subscribe();
+        let (failure_tx, mut failure_rx) = mpsc::unbounded_channel();
+        let (request_started_tx, request_started_rx) = oneshot::channel();
+        let mut request_started_tx = Some(request_started_tx);
+        let (finish_request_tx, finish_request_rx) = oneshot::channel();
+        let mut finish_request_rx = Some(finish_request_rx);
+        let full_sweep_fast_sender = fast_tx.clone();
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let poll_counter = poll_count.clone();
+        let verify = move |_config: AzureVerifyConfig| {
+            let poll = poll_counter.fetch_add(1, Ordering::SeqCst);
+            let first_request = (poll == 0).then(|| {
+                (
+                    request_started_tx
+                        .take()
+                        .expect("the first fast request starts once"),
+                    finish_request_rx
+                        .take()
+                        .expect("the first fast request is released once"),
+                )
+            });
+            let full_sweep_fast_sender = full_sweep_fast_sender.clone();
+            async move {
+                if let Some((started, finish)) = first_request {
+                    started
+                        .send(())
+                        .expect("the test is waiting for the first fast request");
+                    finish
+                        .await
+                        .expect("the test releases the in-flight fast request");
+                    // Model the full sweep publishing direct evidence in the
+                    // completion poll, after changed() was checked while the
+                    // fast request was still in flight.
+                    crate::publish_fast_capture_observation(
+                        &full_sweep_fast_sender,
+                        Instant::now(),
+                    );
+                    Err(throttled())
+                } else {
+                    Ok(Instant::now())
+                }
+            }
+        };
+        let task = tokio::spawn(run_capture_settings_loop_with(
+            state().config,
+            fast_tx.clone(),
+            fast_tx.subscribe(),
+            settings,
+            failure_tx,
+            verify,
+        ));
+
+        tokio::time::advance(settings.fast_capture_interval).await;
+        request_started_rx
+            .await
+            .expect("the first fast request starts before its stale deadline");
+        let until_before_stale_deadline = old_stale_deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(Duration::from_nanos(1));
+        tokio::time::advance(until_before_stale_deadline).await;
+        finish_request_tx
+            .send(())
+            .expect("the test releases the in-flight fast request");
+        tokio::time::advance(Duration::from_nanos(2)).await;
+        assert!(
+            Instant::now() > old_stale_deadline,
+            "the in-flight fast request completes after its original stale deadline"
+        );
+        fast_updates
+            .changed()
+            .await
+            .expect("the full sweep publishes a direct observation");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(
+            failure_rx.try_recv().is_err(),
+            "fresh full-sweep evidence must prevent shutdown when the in-flight request completes beyond its old deadline"
+        );
+        assert!(!task.is_finished(), "fresh evidence keeps the loop alive");
+        task.abort();
     }
 
     #[tokio::test(start_paused = true)]
