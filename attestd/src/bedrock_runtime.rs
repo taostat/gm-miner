@@ -206,6 +206,10 @@ impl VerificationGate {
         times.full_admitted = true;
     }
 
+    fn clear_region(&mut self, region: &str) {
+        self.regions.remove(region);
+    }
+
     #[cfg(test)]
     fn set_fast_verified_at(&mut self, region: &str, at: TokioInstant) {
         self.mark_fast_verified(region, at);
@@ -479,7 +483,8 @@ impl BedrockRuntimeState {
         region: &str,
         report: impl FnOnce(),
     ) {
-        let shared = self.shared.read().await;
+        let mut shared = self.shared.write().await;
+        shared.verification_gate.clear_region(region);
         let is_served = shared.bindings.current.as_ref().is_some_and(|cached| {
             cached
                 .snapshot
@@ -2084,6 +2089,56 @@ mod tests {
             .await
             .expect("upstream request count")
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn fast_definitive_fatal_closes_an_admitted_region_before_the_receiver_acts() {
+        let upstream = MockServer::start().await;
+        mount_response(
+            &upstream,
+            200,
+            "application/json",
+            &json!({"model":RESPONSE_MODEL}).to_string(),
+        )
+        .await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        assert!(state
+            .shared
+            .read()
+            .await
+            .verification_gate
+            .region_is_fresh(REGION, TokioInstant::now()));
+        let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        state
+            .report_fatal_if_region_is_served(REGION, || {
+                let _ = fatal_tx
+                    .send(crate::bedrock_runtime_verify::FatalVerificationReason::FastDefinitive);
+            })
+            .await;
+
+        let response = run_request(
+            state.clone(),
+            request(&json!({"model":MODEL}).to_string(), REVISION),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(upstream
+            .received_requests()
+            .await
+            .expect("upstream request count")
+            .is_empty());
+        assert_eq!(
+            fatal_rx.try_recv(),
+            Ok(crate::bedrock_runtime_verify::FatalVerificationReason::FastDefinitive)
+        );
+        assert!(!state
+            .shared
+            .read()
+            .await
+            .verification_gate
+            .region_is_fresh(REGION, TokioInstant::now()));
     }
 
     #[tokio::test(start_paused = true)]

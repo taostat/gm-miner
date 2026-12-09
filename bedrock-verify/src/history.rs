@@ -463,6 +463,7 @@ impl BedrockVerifier {
                         range,
                         pacer,
                         &budget,
+                        false,
                         &mut report.lookup_count,
                     )
                     .await;
@@ -515,6 +516,7 @@ impl BedrockVerifier {
                             range,
                             pacer,
                             &informational_budget,
+                            false,
                             &mut lookup_count,
                         )
                         .await;
@@ -545,6 +547,7 @@ impl BedrockVerifier {
                         range,
                         organization_pacer,
                         &informational_budget,
+                        false,
                         &mut lookup_count,
                     )
                     .await;
@@ -629,10 +632,14 @@ impl BedrockVerifier {
                     range,
                     &mut pacer,
                     &budget,
+                    true,
                     &mut poll.lookup_count,
                 )
                 .await;
             append_read(&mut audit, read);
+            if !audit.findings.is_empty() {
+                break;
+            }
         }
         if budget.was_exceeded()
             && !audit
@@ -658,6 +665,7 @@ impl BedrockVerifier {
         range: HistoryRange,
         pacer: &mut RequestPacer,
         budget: &HistoryBudget,
+        fail_fast: bool,
         lookup_count: &mut usize,
     ) -> HistoryRead {
         let mut result = HistoryRead::default();
@@ -693,9 +701,17 @@ impl BedrockVerifier {
                 next_token: page_next_token,
                 failure,
             } = page;
+            let page_has_finding = events
+                .iter()
+                .any(|event| matches!(&event.disposition, EventDisposition::Finding));
             result.events.extend(events);
             if let Some(error) = failure {
                 result.failure = Some(history_read_error(error, region));
+            }
+            if fail_fast && page_has_finding {
+                return result;
+            }
+            if result.failure.is_some() {
                 return result;
             }
             match page_next_token {

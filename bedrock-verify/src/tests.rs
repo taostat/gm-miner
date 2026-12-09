@@ -750,8 +750,8 @@ async fn capture_settings_classify_throttle_server_and_timeout_as_transient() {
 }
 
 #[tokio::test]
-async fn capture_finding_survives_a_later_retention_throttle() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+async fn capture_gate_returns_before_a_delayed_retention_read() {
+    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
     put_override(
         &fixture,
         "GET /logging/modelinvocations",
@@ -760,15 +760,28 @@ async fn capture_finding_survives_a_later_retention_throttle() {
     put_override(
         &fixture,
         "GET /data-retention",
-        json_response(429, json!({"message":"temporary"})),
+        ResponseTemplate::new(200)
+            .set_delay(Duration::from_secs(3))
+            .set_body_json(json!({"mode":"none"})),
     );
-    let error = verifier
-        .verify_capture_settings(&credentials(), REGION)
-        .await
-        .expect_err("the C1 finding must remain definitive");
+    let error = tokio::time::timeout(
+        Duration::from_millis(250),
+        verifier.verify_capture_settings(&credentials(), REGION),
+    )
+    .await
+    .expect("the C1 finding returns before the delayed C2 read")
+    .expect_err("configured logging is definitive");
     assert_eq!(
         classify_verification_error(&error),
         VerificationFailureKind::Definitive
+    );
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/data-retention")
+            .count(),
+        0
     );
 }
 
@@ -1564,8 +1577,8 @@ async fn timeout_and_undecodable_success_body_are_transient() {
 }
 
 #[tokio::test]
-async fn finding_is_never_replaced_by_a_later_transient_error() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+async fn region_gate_returns_before_a_delayed_retention_read() {
+    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
     put_override(
         &fixture,
         "GET /logging/modelinvocations",
@@ -1574,18 +1587,106 @@ async fn finding_is_never_replaced_by_a_later_transient_error() {
     put_override(
         &fixture,
         "GET /data-retention",
-        json_response(429, json!({"__type":"TooManyRequestsException"})),
+        ResponseTemplate::new(200)
+            .set_delay(Duration::from_secs(3))
+            .set_body_json(json!({"mode":"none"})),
     );
-    let error = verifier
-        .verify_region(&credentials(), REGION, &selectors())
-        .await
-        .expect_err("a dirty account must fail the gate");
+    let error = tokio::time::timeout(
+        Duration::from_millis(250),
+        verifier.verify_region(&credentials(), REGION, &selectors()),
+    )
+    .await
+    .expect("the C1 finding returns before the delayed C2 read")
+    .expect_err("a dirty account must fail the gate");
     assert_eq!(
         classify_verification_error(&error),
         VerificationFailureKind::Definitive
     );
     assert!(error.to_string().contains("C1"));
-    assert!(error.to_string().contains("C2"));
+    assert!(!error.to_string().contains("C2"));
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/data-retention")
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_later_finding_remains_definitive_after_an_earlier_transient_read() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_override(
+        &fixture,
+        "POST /",
+        ResponseTemplate::new(500).set_body_raw(
+            "<Error><Code>InternalFailure</Code></Error>",
+            "application/xml",
+        ),
+    );
+    put_override(
+        &fixture,
+        "GET /logging/modelinvocations",
+        json_response(200, json!({"loggingConfig":{"s3Config":{}}})),
+    );
+
+    let error = verifier
+        .verify_region(&credentials(), REGION, &selectors())
+        .await
+        .expect_err("the C1 finding is definitive after a transient C0 read");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    assert!(error.to_string().contains("C1"));
+    assert!(error.to_string().contains("C0"));
+}
+
+#[tokio::test]
+async fn region_gate_stops_paginated_reads_after_a_finding() {
+    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_override(
+        &fixture,
+        "GET /trusted-access-programs",
+        json_response(
+            200,
+            json!({
+                "programSummaries":[{"programId":"program-a","status":"enabled"}],
+                "nextToken":"page-2"
+            }),
+        ),
+    );
+    put_override(
+        &fixture,
+        "GET /trusted-access-programs?nextToken=page-2",
+        ResponseTemplate::new(200)
+            .set_delay(Duration::from_secs(3))
+            .set_body_json(json!({"programSummaries":[]})),
+    );
+
+    let error = tokio::time::timeout(
+        Duration::from_millis(250),
+        verifier.verify_region(&credentials(), REGION, &selectors()),
+    )
+    .await
+    .expect("the C4 finding returns before the next page")
+    .expect_err("an enabled trusted-access program is definitive");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    assert!(error.to_string().contains("C4"));
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| {
+                request.url.path() == "/trusted-access-programs" && request.url.query().is_some()
+            })
+            .count(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -1607,18 +1708,29 @@ async fn transient_error_on_clean_account_stays_retryable() {
 }
 
 #[tokio::test]
-async fn audit_attempts_later_reads_after_an_earlier_finding() {
+async fn doctor_audit_collects_later_findings_after_an_earlier_finding() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
     put_override(
         &fixture,
         "GET /logging/modelinvocations",
         json_response(200, json!({"loggingConfig":{"cloudWatchConfig":{}}})),
     );
+    put_override(
+        &fixture,
+        "GET /data-retention",
+        json_response(200, json!({"mode":"inherit"})),
+    );
+    put_override(
+        &fixture,
+        "GET /v1/data_retention/storage/anthropic",
+        json_response(200, json!({})),
+    );
     let audit = audit(&verifier).await;
     assert!(audit.findings.iter().any(|finding| finding.check == "C1"));
+    assert!(audit.findings.iter().any(|finding| finding.check == "C2"));
+    assert!(audit.findings.iter().any(|finding| finding.check == "C3"));
     assert!(audit.swept_completely);
     assert!(audit.account_id.is_some(), "C0 still ran before C1");
-    assert!(audit.findings.iter().any(|finding| finding.check == "C1"));
 }
 
 #[test]
@@ -2321,7 +2433,7 @@ async fn organization_retention_storage_is_scoped_to_its_event_region() {
 }
 
 #[tokio::test]
-async fn history_request_budget_returns_incomplete_and_preserves_findings() {
+async fn history_doctor_keeps_findings_and_gate_stops_after_a_finding() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
     put_history_events(
         &fixture,
@@ -2373,7 +2485,53 @@ async fn history_request_budget_returns_incomplete_and_preserves_findings() {
     assert!(error
         .to_string()
         .contains("PutModelInvocationLoggingConfiguration"));
-    assert!(error.to_string().contains("budget"));
+    assert!(!error.to_string().contains("budget"));
+}
+
+#[tokio::test]
+async fn verify_since_stops_after_a_finding_without_reading_the_next_page() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let anchor = SystemTime::now() - Duration::from_hours(2);
+    let finding = cloudtrail_event(
+        "bedrock.amazonaws.com",
+        "PutModelInvocationLoggingConfiguration",
+        REGION,
+        Some(json!({"loggingConfig":{"s3Config":{}}})),
+        None,
+    );
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutModelInvocationLoggingConfiguration",
+        vec![
+            cloudtrail_response(vec![finding], Some("page-2")),
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(3))
+                .set_body_json(json!({"Events":[]})),
+        ],
+    );
+
+    let error = tokio::time::timeout(
+        Duration::from_millis(250),
+        verifier.verify_since(&credentials(), REGION, anchor),
+    )
+    .await
+    .expect("the CloudTrail finding returns before the next page")
+    .expect_err("a logging change is definitive");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    let fixture = fixture.lock().expect("fixture lock");
+    assert_eq!(
+        fixture
+            .history_calls
+            .get(&format!("{REGION}:PutModelInvocationLoggingConfiguration")),
+        Some(&1)
+    );
+    assert!(!fixture
+        .history_calls
+        .contains_key(&format!("{REGION}:PutAccountDataRetention")));
 }
 
 #[tokio::test]
