@@ -45,6 +45,8 @@ const CODE_FIELD_REQUIRED: &str = "upstream_field_required";
 const CODE_UNKNOWN_TAG: &str = "upstream_unknown_tag";
 const CODE_FIELD_REJECTED: &str = "upstream_field_rejected";
 
+pub(crate) const SUPPLIER_NAMES: [&str; 5] = ["bedrock", "mantle", "aws", "amazon", "anthropic"];
+
 /// What a Mantle `400` said, reduced to safe tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MantleRejection {
@@ -149,7 +151,7 @@ impl MantleRejection {
             param: None,
         };
         match classified {
-            Some(public) if !misreads_at_gateway(&public) => public,
+            Some(public) if !unfit_for_buyer(&public) => public,
             Some(_) | None => generic(),
         }
     }
@@ -198,11 +200,20 @@ impl MantleRejection {
     }
 }
 
-/// Whether a classified body would read to the gateway as an account drain
-/// or a context-window refusal.
-fn misreads_at_gateway(public: &PublicRejection) -> bool {
+/// Whether a classified rejection could expose a supplier name from an echoed
+/// token or read to the gateway as an account drain or context-window refusal.
+fn unfit_for_buyer(public: &PublicRejection) -> bool {
     let misreads = |text: &str| signals_drain(text) || signals_context_window(text);
-    misreads(&public.message) || public.param.as_deref().is_some_and(misreads)
+    let contains_supplier_name = |text: &str| {
+        SUPPLIER_NAMES
+            .iter()
+            .any(|name| contains_ignore_ascii_case(text.as_bytes(), name.as_bytes()))
+    };
+    misreads(&public.message)
+        || public.param.as_deref().is_some_and(misreads)
+        || contains_supplier_name(&public.message)
+        || public.code.is_some_and(&contains_supplier_name)
+        || public.param.as_deref().is_some_and(contains_supplier_name)
 }
 
 fn error_message(body: &[u8]) -> Option<String> {
@@ -475,6 +486,63 @@ mod tests {
     }
 
     #[test]
+    fn supplier_names_in_classified_tokens_fall_back_to_the_generic_message() {
+        for message in [
+            "anthropic_version: Field required",
+            "aws: Extra inputs are not permitted",
+            "tools.0.bedrock: Input tag 'custom' found using 'type' does not match any of the expected tags",
+            "amazon: Input should be 'enabled' or 'disabled'",
+            "tools.0: Input tag 'Bedrock_x' found using 'type' does not match any of the expected tags",
+        ] {
+            assert_eq!(public_for(message), generic(), "{message}");
+        }
+        let beta_message = "Unexpected value(s) `aws-thing` for the `anthropic-beta` header.";
+        let beta_body = anthropic(beta_message);
+        assert_eq!(
+            MantleRejection::classify(&beta_body, Some("aws-thing"))
+                .public(error_type(&beta_body).as_deref()),
+            generic(),
+            "{beta_message}"
+        );
+    }
+
+    #[test]
+    fn supplier_names_in_any_public_field_make_the_rejection_unfit_for_buyers() {
+        let public = PublicRejection {
+            error_type: DEFAULT_ERROR_TYPE,
+            message: "buyer supplied value".to_owned(),
+            code: Some(CODE_BETA_REJECTED),
+            param: Some("buyer_value".to_owned()),
+        };
+        assert!(!unfit_for_buyer(&public));
+        for public in [
+            PublicRejection {
+                message: "BeDrOcK value".to_owned(),
+                ..public.clone()
+            },
+            PublicRejection {
+                code: Some("AMAZON"),
+                ..public.clone()
+            },
+            PublicRejection {
+                param: Some("AnThRoPiC".to_owned()),
+                ..public.clone()
+            },
+        ] {
+            assert!(unfit_for_buyer(&public), "{public:?}");
+        }
+        for name in SUPPLIER_NAMES {
+            assert!(
+                unfit_for_buyer(&PublicRejection {
+                    message: name.to_owned(),
+                    ..public.clone()
+                }),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn content_echoed_by_mantle_is_never_relayed() {
         let sentinel = "PRIVATE_PROMPT_7f3a";
         for message in [
@@ -653,10 +721,10 @@ mod tests {
             assert_eq!(public_for(message), generic(), "{message}");
         }
         let public = MantleRejection::BetaValues(vec!["x".to_owned()]).public(None);
-        assert!(!misreads_at_gateway(&public));
+        assert!(!unfit_for_buyer(&public));
         for param in ["invalid_api_key", "context_length_exceeded"] {
             assert!(
-                misreads_at_gateway(&PublicRejection {
+                unfit_for_buyer(&PublicRejection {
                     param: Some(param.to_owned()),
                     ..public.clone()
                 }),

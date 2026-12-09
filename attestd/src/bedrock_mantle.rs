@@ -1671,7 +1671,7 @@ fn upstream_url(test_override: Option<&str>) -> &str {
 mod tests {
     use super::*;
     use crate::gateway_contract::signals_drain;
-    use crate::mantle_rejection::FieldProblem;
+    use crate::mantle_rejection::{FieldProblem, SUPPLIER_NAMES};
     use axum::{
         body::to_bytes,
         routing::{get, post},
@@ -2333,11 +2333,9 @@ mod tests {
         }
     }
 
-    const SUPPLIER_MARKERS: [&str; 5] = ["bedrock", "mantle", "aws", "amazon", "anthropic"];
-
     fn assert_supplier_neutral(text: &str) {
         let lowercase = text.to_ascii_lowercase();
-        for marker in SUPPLIER_MARKERS {
+        for marker in SUPPLIER_NAMES {
             assert!(
                 !lowercase.contains(marker),
                 "buyer-visible text contains {marker:?}: {text:?}"
