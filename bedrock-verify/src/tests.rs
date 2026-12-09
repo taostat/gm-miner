@@ -3166,6 +3166,111 @@ async fn cloudtrail_page_preserves_events_before_a_malformed_event() {
 }
 
 #[tokio::test]
+async fn cloudtrail_page_preserves_events_after_a_malformed_event() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let source = "bedrock.amazonaws.com";
+    let event_name = "PutTrustedAccessProgramAccountEnrollment";
+    let mut malformed = cloudtrail_event(source, event_name, REGION, None, None);
+    malformed["CloudTrailEvent"] = json!("not-json");
+    let finding = cloudtrail_event(
+        source,
+        event_name,
+        REGION,
+        Some(json!({"optIn":"enabled"})),
+        None,
+    );
+    put_history_responses(
+        &fixture,
+        REGION,
+        event_name,
+        vec![cloudtrail_response(vec![malformed, finding], None)],
+    );
+
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("history API errors are returned in the audit");
+    assert!(audits[0]
+        .findings
+        .iter()
+        .any(|finding| finding.event_name == event_name));
+    assert!(audits[0]
+        .read_errors
+        .iter()
+        .any(|error| error.message.contains("malformed response")));
+
+    let error = verifier
+        .verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_secs(60),
+        )
+        .await
+        .expect_err("the finding remains definitive when an earlier event is malformed");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    assert!(error
+        .to_string()
+        .contains("C4 PutTrustedAccessProgramAccountEnrollment"));
+    assert!(error.to_string().contains("malformed response"));
+}
+
+#[tokio::test]
+async fn cloudtrail_page_preserves_findings_with_an_invalid_next_token() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let source = "bedrock.amazonaws.com";
+    let event_name = "PutTrustedAccessProgramAccountEnrollment";
+    let finding = cloudtrail_event(
+        source,
+        event_name,
+        REGION,
+        Some(json!({"optIn":"enabled"})),
+        None,
+    );
+    put_history_responses(
+        &fixture,
+        REGION,
+        event_name,
+        vec![ResponseTemplate::new(200).set_body_json(json!({
+            "Events":[finding],
+            "NextToken":17,
+        }))],
+    );
+
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("history API errors are returned in the audit");
+    assert!(audits[0]
+        .findings
+        .iter()
+        .any(|finding| finding.event_name == event_name));
+    assert!(audits[0]
+        .read_errors
+        .iter()
+        .any(|error| error.message.contains("malformed response")));
+
+    let error = verifier
+        .verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_secs(60),
+        )
+        .await
+        .expect_err("the finding remains definitive with an invalid NextToken");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    assert!(error
+        .to_string()
+        .contains("C4 PutTrustedAccessProgramAccountEnrollment"));
+    assert!(error.to_string().contains("malformed response"));
+}
+
+#[tokio::test]
 async fn history_events_follow_regional_and_account_wide_scopes() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
     set_regions(

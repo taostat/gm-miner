@@ -1451,20 +1451,24 @@ fn parse_lookup_page(
         .get("Events")
         .and_then(Value::as_array)
         .ok_or(VerificationError::CloudTrailMalformed("missing Events"))?;
+    let mut failure = None;
     let next_token = match response.get("NextToken") {
         None | Some(Value::Null) => None,
         Some(Value::String(token)) if !token.is_empty() => Some(token.clone()),
-        Some(_) => return Err(VerificationError::CloudTrailMalformed("invalid NextToken")),
+        Some(_) => {
+            failure = Some(VerificationError::CloudTrailMalformed("invalid NextToken"));
+            None
+        }
     };
     let mut parsed = Vec::new();
-    let mut failure = None;
     for event in events {
         match parse_cloudtrail_event(event, rule, query_region) {
             Ok(Some(event)) => parsed.push(event),
             Ok(None) => {}
             Err(error) => {
-                failure = Some(error);
-                break;
+                if failure.is_none() {
+                    failure = Some(error);
+                }
             }
         }
     }
