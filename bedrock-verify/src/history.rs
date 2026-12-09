@@ -224,6 +224,7 @@ struct ParsedEvent {
 struct LookupPage {
     events: Vec<ParsedEvent>,
     next_token: Option<String>,
+    failure: Option<VerificationError>,
 }
 
 #[derive(Default)]
@@ -1256,8 +1257,17 @@ impl BedrockVerifier {
                     return result;
                 }
             };
-            result.events.extend(page.events);
-            match page.next_token {
+            let LookupPage {
+                events,
+                next_token: page_next_token,
+                failure,
+            } = page;
+            result.events.extend(events);
+            if let Some(error) = failure {
+                result.failure = Some(history_read_error(error, region));
+                return result;
+            }
+            match page_next_token {
                 None => return result,
                 Some(token) if !seen_tokens.insert(token.clone()) => {
                     result.failure = Some(history_read_error(
@@ -1447,14 +1457,21 @@ fn parse_lookup_page(
         Some(_) => return Err(VerificationError::CloudTrailMalformed("invalid NextToken")),
     };
     let mut parsed = Vec::new();
+    let mut failure = None;
     for event in events {
-        if let Some(event) = parse_cloudtrail_event(event, rule, query_region)? {
-            parsed.push(event);
+        match parse_cloudtrail_event(event, rule, query_region) {
+            Ok(Some(event)) => parsed.push(event),
+            Ok(None) => {}
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
         }
     }
     Ok(LookupPage {
         events: parsed,
         next_token,
+        failure,
     })
 }
 
@@ -1463,10 +1480,8 @@ fn parse_cloudtrail_event(
     rule: EventRule,
     query_region: &str,
 ) -> Result<Option<ParsedEvent>, VerificationError> {
-    let Some(event_source) = event.get("EventSource").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    if !event_source.eq_ignore_ascii_case(rule.source) {
+    let event_source = event.get("EventSource").and_then(Value::as_str);
+    if event_source.is_some_and(|source| !source.eq_ignore_ascii_case(rule.source)) {
         return Ok(None);
     }
     let event_name = event
@@ -1499,6 +1514,11 @@ fn parse_cloudtrail_event(
         .ok_or(VerificationError::CloudTrailMalformed(
             "CloudTrailEvent object",
         ))?;
+    if event_source.is_none()
+        && !embedded_event_source_matches(detail.get("eventSource"), rule.source)?
+    {
+        return Ok(None);
+    }
     if rule.behavior != EventBehavior::RegionOptInHistory {
         if let Some(error_code) = detail.get("errorCode") {
             if let Value::String(error_code) = error_code {
@@ -1558,6 +1578,19 @@ fn parse_cloudtrail_event(
         },
         disposition,
     }))
+}
+
+fn embedded_event_source_matches(
+    event_source: Option<&Value>,
+    expected: &str,
+) -> Result<bool, VerificationError> {
+    let event_source =
+        event_source
+            .and_then(Value::as_str)
+            .ok_or(VerificationError::CloudTrailMalformed(
+                "CloudTrailEvent identity",
+            ))?;
+    Ok(event_source.eq_ignore_ascii_case(expected))
 }
 
 fn rules_for_scope(scope: EventScope) -> impl Iterator<Item = EventRule> + 'static {

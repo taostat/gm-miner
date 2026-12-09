@@ -3051,6 +3051,121 @@ async fn malformed_cloudtrail_event_fails_closed() {
 }
 
 #[tokio::test]
+async fn cloudtrail_event_source_falls_back_to_embedded_event_when_outer_source_is_missing() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let source = "bedrock.amazonaws.com";
+    let event_name = "PutModelInvocationLoggingConfiguration";
+    let mut event = cloudtrail_event(
+        source,
+        event_name,
+        REGION,
+        Some(json!({"loggingConfig":{"cloudWatchConfig":{}}})),
+        None,
+    );
+    event
+        .as_object_mut()
+        .expect("CloudTrail event object")
+        .remove("EventSource");
+    put_history_responses(
+        &fixture,
+        REGION,
+        event_name,
+        vec![cloudtrail_response(vec![event], None)],
+    );
+
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("history API errors are returned in the audit");
+    assert!(audits[0]
+        .findings
+        .iter()
+        .any(|finding| finding.event_name == event_name));
+}
+
+#[tokio::test]
+async fn cloudtrail_event_without_a_string_source_is_malformed() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let event_name = "PutModelInvocationLoggingConfiguration";
+    let mut event = cloudtrail_event("bedrock.amazonaws.com", event_name, REGION, None, None);
+    event
+        .as_object_mut()
+        .expect("CloudTrail event object")
+        .remove("EventSource");
+    let mut detail: Value = serde_json::from_str(
+        event["CloudTrailEvent"]
+            .as_str()
+            .expect("CloudTrailEvent is JSON text"),
+    )
+    .expect("CloudTrailEvent JSON");
+    detail
+        .as_object_mut()
+        .expect("CloudTrailEvent object")
+        .remove("eventSource");
+    event["CloudTrailEvent"] = json!(detail.to_string());
+    put_history_responses(
+        &fixture,
+        REGION,
+        event_name,
+        vec![cloudtrail_response(vec![event], None)],
+    );
+
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("history API errors are returned in the audit");
+    assert!(audits[0]
+        .read_errors
+        .iter()
+        .any(|error| error.kind == VerificationFailureKind::Definitive));
+}
+
+#[tokio::test]
+async fn cloudtrail_page_preserves_events_before_a_malformed_event() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let source = "bedrock.amazonaws.com";
+    let event_name = "PutTrustedAccessProgramAccountEnrollment";
+    let finding = cloudtrail_event(
+        source,
+        event_name,
+        REGION,
+        Some(json!({"optIn":"enabled"})),
+        None,
+    );
+    let mut malformed = cloudtrail_event(
+        source,
+        event_name,
+        REGION,
+        Some(json!({"optIn":"enabled"})),
+        None,
+    );
+    malformed["CloudTrailEvent"] = json!("not-json");
+    put_history_responses(
+        &fixture,
+        REGION,
+        event_name,
+        vec![cloudtrail_response(vec![finding, malformed], None)],
+    );
+
+    let error = verifier
+        .verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_secs(60),
+        )
+        .await
+        .expect_err("the finding remains definitive when a later event is malformed");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    assert!(error
+        .to_string()
+        .contains("C4 PutTrustedAccessProgramAccountEnrollment"));
+    assert!(error.to_string().contains("malformed response"));
+}
+
+#[tokio::test]
 async fn history_events_follow_regional_and_account_wide_scopes() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
     set_regions(
