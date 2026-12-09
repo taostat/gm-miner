@@ -94,9 +94,11 @@ number of verified Bedrock regions. A one-page, no-retry doctor audit makes
 `9V + 8` requests: nine regional Bedrock event names in each verified region
 and eight Organizations event names in `us-east-1`. A one-page, no-retry
 `verify_since` poll makes six regional requests. Pagination and throttling
-retries increase the count. The shared history request budget is 256 requests;
-each event-name query stops after 20 pages or the 30-second deadline. Budget
-exhaustion is reported as incomplete and preserves findings already collected.
+retries increase the count. Each event-name query stops after 20 pages. The
+256-request budget and 30-second deadline apply to the whole history call,
+including all regions, pacing, retries, and informational queries. The stated
+request counts describe a completed one-page, no-retry call. Budget exhaustion
+is reported as incomplete and preserves findings already collected.
 
 | Check | CloudTrail event source and event name | Doctor treatment |
 | --- | --- | --- |

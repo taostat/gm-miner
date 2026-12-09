@@ -273,6 +273,8 @@ pub struct BedrockRuntimeState {
     refresh: BindingRefreshControl<ModelBinding, Reject, RuntimeSharedState>,
     #[cfg(test)]
     test_upstream_url: Option<String>,
+    #[cfg(test)]
+    test_clear_verification_after_request_preparation: bool,
 }
 
 impl BedrockRuntimeState {
@@ -330,6 +332,8 @@ impl BedrockRuntimeState {
             refresh,
             #[cfg(test)]
             test_upstream_url: None,
+            #[cfg(test)]
+            test_clear_verification_after_request_preparation: false,
         })
     }
 
@@ -370,6 +374,7 @@ impl BedrockRuntimeState {
             shared,
             refresh,
             test_upstream_url: Some(upstream_url.to_owned()),
+            test_clear_verification_after_request_preparation: false,
         }
     }
 
@@ -964,6 +969,17 @@ fn valid_runtime_selector(value: &str) -> bool {
     namespace_valid && suffix_valid
 }
 
+fn binding_verification_is_current(
+    binding: &ModelBinding,
+    gate: &VerificationGate,
+    now: TokioInstant,
+) -> bool {
+    binding
+        .verify_regions
+        .iter()
+        .all(|region| gate.region_is_fresh_for_selector(region, &binding.upstream_model, now))
+}
+
 async fn forward_request(
     state: BedrockRuntimeState,
     request: Request<Body>,
@@ -1001,12 +1017,7 @@ async fn forward_request(
             .current_binding(&model, requested_revision, Instant::now());
     }
     let binding = lookup.into_result()?;
-    let now = TokioInstant::now();
-    if !binding.verify_regions.iter().all(|region| {
-        shared
-            .verification_gate
-            .region_is_fresh_for_selector(region, &binding.upstream_model, now)
-    }) {
+    if !binding_verification_is_current(&binding, &shared.verification_gate, TokioInstant::now()) {
         return Ok(Reject::VerificationNotCurrent.into_response(Some(binding.revision)));
     }
     fields.insert(
@@ -1025,6 +1036,26 @@ async fn forward_request(
         Ok(request) => request,
         Err(error) => return Ok(error.into_response(Some(binding.revision))),
     };
+    drop(shared);
+    #[cfg(test)]
+    if state.test_clear_verification_after_request_preparation {
+        state.shared.write().await.verification_gate = VerificationGate::default();
+    }
+    let shared = state.shared.read().await;
+    let current_binding = shared
+        .bindings
+        .current_binding(&model, requested_revision, Instant::now())
+        .into_result()?;
+    if current_binding != binding {
+        return Err(Reject::BindingRevision);
+    }
+    if !binding_verification_is_current(
+        &current_binding,
+        &shared.verification_gate,
+        TokioInstant::now(),
+    ) {
+        return Ok(Reject::VerificationNotCurrent.into_response(Some(binding.revision)));
+    }
     drop(shared);
     let Ok(upstream) = state.client.execute(upstream_request).await else {
         return Ok(Reject::UpstreamTransport.into_response(Some(binding.revision)));
@@ -2074,6 +2105,34 @@ mod tests {
             request(&json!({"model":MODEL}).to_string(), REVISION),
         )
         .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(upstream
+            .received_requests()
+            .await
+            .expect("upstream request count")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn gate_cleared_during_request_preparation_returns_503_without_upstream_request() {
+        let upstream = MockServer::start().await;
+        mount_response(
+            &upstream,
+            200,
+            "application/json",
+            &json!({"model":RESPONSE_MODEL}).to_string(),
+        )
+        .await;
+        let mut state = test_state(&upstream, vec![runtime_row()]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        state.test_clear_verification_after_request_preparation = true;
+
+        let response = run_request(
+            state,
+            request(&json!({"model":MODEL}).to_string(), REVISION),
+        )
+        .await;
+
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(upstream
             .received_requests()
