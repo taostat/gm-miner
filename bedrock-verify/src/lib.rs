@@ -9,13 +9,13 @@ mod sts;
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use anyhow::{Context as _, Result};
-use error::{classify, VerificationError};
+use error::classify;
 use futures_util::StreamExt as _;
 use reqwest::{header::HeaderValue, Client, Method, StatusCode, Url};
 use serde_json::Value;
 use sts::parse_identity as parse_sts_identity;
 
-pub use error::{classify_verification_error, VerificationFailureKind};
+pub use error::{classify_verification_error, VerificationError, VerificationFailureKind};
 pub use history::{
     BedrockHistoryAudit, BedrockHistoryAuditReport, BedrockHistoryEvent, BedrockHistoryPoll,
     BedrockHistoryReadError,

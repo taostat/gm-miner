@@ -1,5 +1,7 @@
 //! Fixed `OpenAI` Chat Completions adapter for registry-authorized Bedrock Runtime models.
 
+#[cfg(feature = "local-registry-override")]
+use std::env::VarError;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -18,14 +20,21 @@ use axum::{
     Router,
 };
 use futures_util::{stream, StreamExt};
-use gm_bedrock_verify::{sign_request_with_payload_checksum, SigningRequest};
+use gm_bedrock_verify::{sign_request_with_payload_checksum, BedrockCredentials, SigningRequest};
 #[cfg(test)]
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use serde_json::{Map, Value};
-use tokio::{net::TcpListener, sync::RwLock, time::Instant as TokioInstant};
+use tokio::{
+    net::TcpListener,
+    sync::{watch, RwLock},
+    time::Instant as TokioInstant,
+};
 use tracing::info;
 
+#[cfg(feature = "local-registry-override")]
+use crate::bedrock_mantle::production_http_client_with_user_agent_allow_http;
+use crate::bedrock_runtime_verify::BedrockVerificationSettings;
 use crate::{
     bedrock_bindings::{
         object_has_only_keys, parse_bindings_envelope, registry_url_for_network, valid_model_id,
@@ -48,9 +57,6 @@ const BEDROCK_RUNTIME_BINDINGS_PATH: &str = "/model-bindings/bedrock/v2";
 const BEDROCK_RUNTIME_PATH: &str = "/v1/chat/completions";
 const BEDROCK_RUNTIME_USER_AGENT: &str = "gm-bedrock-runtime-adapter/1";
 const BEDROCK_RUNTIME_UPSTREAM_PATH: &str = "/openai/v1/chat/completions";
-const FAST_FRESHNESS: Duration = Duration::from_secs(45);
-const FULL_FRESHNESS: Duration = Duration::from_mins(9);
-
 type BindingsSnapshot = GenericBindingsSnapshot<ModelBinding>;
 type BindingCache = GenericBindingCache<ModelBinding, Reject>;
 type BoxBodyStream = futures_util::stream::BoxStream<'static, Result<Bytes, io::Error>>;
@@ -71,10 +77,21 @@ impl BindingRow for ModelBinding {
     }
 }
 
-#[derive(Default)]
 struct RuntimeSharedState {
     bindings: BindingCache,
     verification_gate: VerificationGate,
+    snapshot_updates: watch::Sender<u64>,
+}
+
+impl Default for RuntimeSharedState {
+    fn default() -> Self {
+        let (snapshot_updates, _) = watch::channel(0);
+        Self {
+            bindings: BindingCache::default(),
+            verification_gate: VerificationGate::default(),
+            snapshot_updates,
+        }
+    }
 }
 
 impl BindingStore<ModelBinding> for RuntimeSharedState {
@@ -83,7 +100,10 @@ impl BindingStore<ModelBinding> for RuntimeSharedState {
         snapshot: BindingsSnapshot,
         now: Instant,
     ) -> Result<(), &'static str> {
-        self.bindings.apply(snapshot, now)
+        self.bindings.apply(snapshot, now)?;
+        self.snapshot_updates
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        Ok(())
     }
 }
 
@@ -91,12 +111,27 @@ impl BindingStore<ModelBinding> for RuntimeSharedState {
 struct RegionVerificationTimes {
     fast_verified_at: Option<TokioInstant>,
     full_verified_at: Option<TokioInstant>,
+    fast_admitted: bool,
+    full_admitted: bool,
 }
 
 /// Freshness state used to fail closed until both regional checks have passed.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct VerificationGate {
     regions: BTreeMap<String, RegionVerificationTimes>,
+    fast_freshness: Duration,
+    full_freshness: Duration,
+}
+
+impl Default for VerificationGate {
+    fn default() -> Self {
+        let settings = BedrockVerificationSettings::default();
+        Self {
+            regions: BTreeMap::new(),
+            fast_freshness: settings.fast_freshness(),
+            full_freshness: settings.full_freshness(),
+        }
+    }
 }
 
 impl VerificationGate {
@@ -104,37 +139,47 @@ impl VerificationGate {
     #[must_use]
     pub fn region_is_fresh(&self, region: &str, now: TokioInstant) -> bool {
         self.regions.get(region).is_some_and(|times| {
-            is_fresh(times.fast_verified_at, now, FAST_FRESHNESS)
-                && is_fresh(times.full_verified_at, now, FULL_FRESHNESS)
+            times.fast_admitted
+                && times.full_admitted
+                && is_fresh(times.fast_verified_at, now, self.fast_freshness)
+                && is_fresh(times.full_verified_at, now, self.full_freshness)
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the runtime verification loop records fast checks"
-        )
-    )]
-    pub(crate) fn mark_fast_verified(&mut self, region: &str, at: TokioInstant) {
-        self.regions
-            .entry(region.to_owned())
-            .or_default()
-            .fast_verified_at = Some(at);
+    fn configure_freshness(&mut self, settings: BedrockVerificationSettings) {
+        self.fast_freshness = settings.fast_freshness();
+        self.full_freshness = settings.full_freshness();
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the runtime verification loop records full checks"
-        )
-    )]
+    pub(crate) fn retain_regions<'a>(&mut self, regions: impl IntoIterator<Item = &'a String>) {
+        let regions = regions.into_iter().cloned().collect::<BTreeSet<_>>();
+        self.regions.retain(|region, _| regions.contains(region));
+        for region in regions {
+            self.regions.entry(region).or_default();
+        }
+    }
+
+    pub(crate) fn mark_fast_verified(&mut self, region: &str, at: TokioInstant) {
+        let times = self.regions.entry(region.to_owned()).or_default();
+        if times.fast_verified_at.is_none_or(|previous| at > previous) {
+            times.fast_verified_at = Some(at);
+        }
+        times.fast_admitted = true;
+    }
+
+    fn mark_fast_observed(&mut self, region: &str, at: TokioInstant) {
+        let times = self.regions.entry(region.to_owned()).or_default();
+        if times.fast_verified_at.is_none_or(|previous| at > previous) {
+            times.fast_verified_at = Some(at);
+        }
+    }
+
     pub(crate) fn mark_full_verified(&mut self, region: &str, at: TokioInstant) {
-        self.regions
-            .entry(region.to_owned())
-            .or_default()
-            .full_verified_at = Some(at);
+        let times = self.regions.entry(region.to_owned()).or_default();
+        if times.full_verified_at.is_none_or(|previous| at > previous) {
+            times.full_verified_at = Some(at);
+        }
+        times.full_admitted = true;
     }
 
     #[cfg(test)]
@@ -154,6 +199,41 @@ fn is_fresh(verified_at: Option<TokioInstant>, now: TokioInstant, freshness: Dur
     })
 }
 
+#[cfg(feature = "local-registry-override")]
+fn local_registry_origin_from_env() -> Result<Option<String>, &'static str> {
+    match std::env::var("GM_BEDROCK_RUNTIME_LOCAL_REGISTRY_URL") {
+        Ok(value) => validate_local_registry_origin(&value).map(Some),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => Err("local registry URL must be valid Unicode"),
+    }
+}
+
+#[cfg(feature = "local-registry-override")]
+fn validate_local_registry_origin(value: &str) -> Result<String, &'static str> {
+    let port_text = value
+        .strip_prefix("http://127.0.0.1:")
+        .ok_or("local registry URL must use the 127.0.0.1 HTTP origin")?;
+    let port_text = port_text.strip_suffix('/').unwrap_or(port_text);
+    let port = port_text
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port > 0)
+        .ok_or("local registry URL must include a valid port")?;
+    let parsed = Url::parse(value).map_err(|_| "local registry URL is invalid")?;
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.username() != ""
+        || parsed.password().is_some()
+        || parsed.port_or_known_default() != Some(port)
+    {
+        return Err("local registry URL must be an HTTP 127.0.0.1 origin with a port");
+    }
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
 struct InferenceCredentials {
     access_key_id: String,
     secret_access_key: String,
@@ -164,6 +244,7 @@ struct InferenceCredentials {
 pub struct BedrockRuntimeState {
     client: Client,
     credentials: Arc<InferenceCredentials>,
+    verification_credentials: Arc<BedrockCredentials>,
     shared: Arc<RwLock<RuntimeSharedState>>,
     refresh: BindingRefreshControl<ModelBinding, Reject, RuntimeSharedState>,
     #[cfg(test)]
@@ -178,8 +259,15 @@ impl BedrockRuntimeState {
     /// missing or empty, or the fixed TLS client cannot be initialized.
     pub fn from_environment() -> Result<Self, &'static str> {
         let network = std::env::var("GM_NETWORK").map_err(|_| "missing measured GM_NETWORK")?;
-        let registry_origin = registry_url_for_network(&network)
+        let fixed_registry_origin = registry_url_for_network(&network)
             .ok_or("GM_NETWORK must be exactly mainnet or testnet")?;
+        #[cfg(feature = "local-registry-override")]
+        let (registry_origin, use_local_registry) = match local_registry_origin_from_env()? {
+            Some(origin) => (origin, true),
+            None => (fixed_registry_origin.to_owned(), false),
+        };
+        #[cfg(not(feature = "local-registry-override"))]
+        let registry_origin = fixed_registry_origin.to_owned();
         let access_key_id = std::env::var("BEDROCK_RUNTIME_ACCESS_KEY_ID")
             .map_err(|_| "missing Bedrock Runtime access key ID")?;
         let secret_access_key = std::env::var("BEDROCK_RUNTIME_SECRET_ACCESS_KEY")
@@ -187,12 +275,19 @@ impl BedrockRuntimeState {
         if access_key_id.is_empty() || secret_access_key.is_empty() {
             return Err("Bedrock Runtime access key ID and secret must be non-empty");
         }
+        #[cfg(feature = "local-registry-override")]
+        let client = if use_local_registry {
+            production_http_client_with_user_agent_allow_http(BEDROCK_RUNTIME_USER_AGENT)?
+        } else {
+            production_http_client_with_user_agent(BEDROCK_RUNTIME_USER_AGENT)?
+        };
+        #[cfg(not(feature = "local-registry-override"))]
         let client = production_http_client_with_user_agent(BEDROCK_RUNTIME_USER_AGENT)?;
         let shared = Arc::new(RwLock::new(RuntimeSharedState::default()));
         let refresh = BindingRefreshControl::new(
             client.clone(),
             network,
-            registry_origin,
+            &registry_origin,
             BEDROCK_RUNTIME_BINDINGS_PATH,
             shared.clone(),
             parse_bindings_payload,
@@ -200,9 +295,13 @@ impl BedrockRuntimeState {
         Ok(Self {
             client,
             credentials: Arc::new(InferenceCredentials {
+                access_key_id: access_key_id.clone(),
+                secret_access_key: secret_access_key.clone(),
+            }),
+            verification_credentials: Arc::new(BedrockCredentials::new(
                 access_key_id,
                 secret_access_key,
-            }),
+            )),
             shared,
             refresh,
             #[cfg(test)]
@@ -227,7 +326,7 @@ impl BedrockRuntimeState {
             .expect("test HTTP client");
         let shared = Arc::new(RwLock::new(RuntimeSharedState {
             bindings: BindingCache::with_snapshot(snapshot, Instant::now()),
-            verification_gate: VerificationGate::default(),
+            ..RuntimeSharedState::default()
         }));
         let refresh = BindingRefreshControl::new(
             client.clone(),
@@ -243,6 +342,7 @@ impl BedrockRuntimeState {
                 access_key_id: "AKIDTEST".to_owned(),
                 secret_access_key: "test-secret".to_owned(),
             }),
+            verification_credentials: Arc::new(BedrockCredentials::new("AKIDTEST", "test-secret")),
             shared,
             refresh,
             test_upstream_url: Some(upstream_url.to_owned()),
@@ -267,7 +367,93 @@ impl BedrockRuntimeState {
         shared.verification_gate.set_full_verified_at(region, now);
     }
 
-    fn start_binding_refresher(&self) {
+    pub(crate) fn verification_credentials(&self) -> Arc<BedrockCredentials> {
+        Arc::clone(&self.verification_credentials)
+    }
+
+    pub(crate) async fn configure_verification_settings(
+        &self,
+        settings: BedrockVerificationSettings,
+    ) {
+        self.shared
+            .write()
+            .await
+            .verification_gate
+            .configure_freshness(settings);
+    }
+
+    pub(crate) async fn subscribe_to_binding_snapshots(&self) -> watch::Receiver<u64> {
+        self.shared.read().await.snapshot_updates.subscribe()
+    }
+
+    pub(crate) async fn verification_inputs(&self) -> BTreeMap<String, Vec<String>> {
+        let shared = self.shared.read().await;
+        let Some(snapshot) = shared.bindings.current.as_ref() else {
+            return BTreeMap::new();
+        };
+        let mut selectors = BTreeMap::<String, BTreeSet<String>>::new();
+        for binding in snapshot.snapshot.bindings.values() {
+            for region in &binding.verify_regions {
+                selectors
+                    .entry(region.clone())
+                    .or_default()
+                    .insert(binding.upstream_model.clone());
+            }
+        }
+        selectors
+            .into_iter()
+            .map(|(region, values)| (region, values.into_iter().collect()))
+            .collect()
+    }
+
+    pub(crate) async fn selectors_for_region(&self, region: &str) -> Vec<String> {
+        self.verification_inputs()
+            .await
+            .remove(region)
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn reconcile_verification_regions(&self, regions: &[String]) {
+        self.shared
+            .write()
+            .await
+            .verification_gate
+            .retain_regions(regions);
+    }
+
+    pub(crate) async fn mark_fast_verified(&self, region: &str, at: TokioInstant) {
+        self.shared
+            .write()
+            .await
+            .verification_gate
+            .mark_fast_verified(region, at);
+    }
+
+    pub(crate) async fn mark_full_verified(&self, region: &str, at: TokioInstant) {
+        let mut shared = self.shared.write().await;
+        shared.verification_gate.mark_fast_observed(region, at);
+        shared.verification_gate.mark_full_verified(region, at);
+    }
+
+    pub(crate) async fn report_fatal_if_region_is_served(
+        &self,
+        region: &str,
+        report: impl FnOnce(),
+    ) {
+        let shared = self.shared.read().await;
+        let is_served = shared.bindings.current.as_ref().is_some_and(|cached| {
+            cached
+                .snapshot
+                .bindings
+                .values()
+                .any(|binding| binding.verify_regions.iter().any(|value| value == region))
+        });
+        if is_served {
+            report();
+        }
+    }
+
+    pub(crate) fn start_binding_refresher(&self) {
         self.refresh.start_binding_refresher();
     }
 
@@ -1725,18 +1911,50 @@ mod tests {
         assert!(runtime_url_for_region("us.east-1").is_err());
     }
 
+    #[cfg(feature = "local-registry-override")]
+    #[test]
+    fn local_registry_override_accepts_only_loopback_http_origins() {
+        assert_eq!(
+            validate_local_registry_origin("http://127.0.0.1:43127")
+                .expect("valid local registry origin"),
+            "http://127.0.0.1:43127"
+        );
+        for value in [
+            "http://example.com:43127",
+            "https://127.0.0.1:43127",
+            "http://localhost:43127",
+            "http://127.0.0.2:43127",
+            "http://127.0.0.1:43127/path",
+            "http://127.0.0.1",
+        ] {
+            assert!(validate_local_registry_origin(value).is_err(), "{value}");
+        }
+    }
+
     #[test]
     fn verification_gate_starts_closed_and_requires_both_tiers() {
         let mut gate = VerificationGate::default();
+        let settings = BedrockVerificationSettings::default();
         let now = TokioInstant::now();
         assert!(!gate.region_is_fresh(REGION, now));
         gate.set_fast_verified_at(REGION, now);
         assert!(!gate.region_is_fresh(REGION, now));
         gate.set_full_verified_at(REGION, now);
         assert!(gate.region_is_fresh(REGION, now));
-        assert!(!gate.region_is_fresh(REGION, now + FAST_FRESHNESS));
+        assert!(!gate.region_is_fresh(REGION, now + settings.fast_freshness()));
         gate.set_fast_verified_at(REGION, now);
-        assert!(!gate.region_is_fresh(REGION, now + FULL_FRESHNESS));
+        assert!(!gate.region_is_fresh(REGION, now + settings.full_freshness()));
+    }
+
+    #[test]
+    fn full_observation_does_not_replace_initial_fast_admission() {
+        let mut gate = VerificationGate::default();
+        let now = TokioInstant::now();
+        gate.mark_fast_observed(REGION, now);
+        gate.mark_full_verified(REGION, now);
+        assert!(!gate.region_is_fresh(REGION, now));
+        gate.mark_fast_verified(REGION, now);
+        assert!(gate.region_is_fresh(REGION, now));
     }
 
     #[tokio::test]
@@ -1803,6 +2021,120 @@ mod tests {
             .is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn gate_returns_503_at_fast_freshness_deadline_without_upstream_request() {
+        let upstream = MockServer::start().await;
+        mount_response(
+            &upstream,
+            200,
+            "application/json",
+            &json!({"model":RESPONSE_MODEL}).to_string(),
+        )
+        .await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        let settings = BedrockVerificationSettings::default();
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        tokio::time::advance(settings.fast_freshness()).await;
+        let response = run_request(
+            state,
+            request(&json!({"model":MODEL}).to_string(), REVISION),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(upstream
+            .received_requests()
+            .await
+            .expect("upstream request count")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn applied_snapshot_closes_new_region_and_keeps_existing_region_serving() {
+        let upstream = MockServer::start().await;
+        mount_response(
+            &upstream,
+            200,
+            "application/json",
+            &json!({"model":RESPONSE_MODEL}).to_string(),
+        )
+        .await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        let now = TokioInstant::now();
+        state.set_region_fresh(REGION, now).await;
+        let mut updates = state.subscribe_to_binding_snapshots().await;
+        let updated = json!({
+            "schema_version": 2,
+            "network": "mainnet",
+            "revision": 42,
+            "bindings": [
+                row(
+                    MODEL,
+                    "runtime",
+                    "openai_chat",
+                    SELECTOR,
+                    RESPONSE_MODEL,
+                    REGION,
+                    &[REGION],
+                    42,
+                ),
+                row(
+                    "new-model",
+                    "runtime",
+                    "openai_chat",
+                    "us.amazon.new-model",
+                    RESPONSE_MODEL,
+                    "us-west-2",
+                    &["us-west-2"],
+                    42,
+                ),
+            ],
+        });
+        let snapshot = parse_bindings_payload(&updated.to_string().into_bytes(), "mainnet")
+            .expect("updated binding snapshot");
+        state
+            .shared
+            .write()
+            .await
+            .apply_snapshot(snapshot, Instant::now())
+            .expect("apply updated binding snapshot");
+        assert!(updates.changed().await.is_ok());
+
+        let inputs = state.verification_inputs().await;
+        assert_eq!(inputs.get(REGION), Some(&vec![SELECTOR.to_owned()]));
+        assert_eq!(
+            inputs.get("us-west-2"),
+            Some(&vec!["us.amazon.new-model".to_owned()])
+        );
+        let regions = inputs.keys().cloned().collect::<Vec<_>>();
+        state.reconcile_verification_regions(&regions).await;
+        assert!(state
+            .shared
+            .read()
+            .await
+            .verification_gate
+            .region_is_fresh(REGION, TokioInstant::now()));
+        assert!(!state
+            .shared
+            .read()
+            .await
+            .verification_gate
+            .region_is_fresh("us-west-2", TokioInstant::now()));
+
+        let blocked = run_request(
+            state.clone(),
+            request(&json!({"model":"new-model"}).to_string(), "42"),
+        )
+        .await;
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let served = run_request(state, request(&json!({"model":MODEL}).to_string(), "42")).await;
+        assert_eq!(served.status(), StatusCode::OK);
+        let requests = upstream
+            .received_requests()
+            .await
+            .expect("upstream request count");
+        assert_eq!(requests.len(), 1);
+    }
+
     #[tokio::test]
     async fn fresh_binding_is_served_while_another_regions_gate_is_stale() {
         let upstream = MockServer::start().await;
@@ -1828,9 +2160,10 @@ mod tests {
         state.set_region_fresh(REGION, now).await;
         {
             let mut shared = state.shared.write().await;
-            shared
-                .verification_gate
-                .set_fast_verified_at("us-west-2", now - FAST_FRESHNESS);
+            shared.verification_gate.set_fast_verified_at(
+                "us-west-2",
+                now - BedrockVerificationSettings::default().fast_freshness(),
+            );
             shared
                 .verification_gate
                 .set_full_verified_at("us-west-2", now);

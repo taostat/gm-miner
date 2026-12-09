@@ -13,6 +13,7 @@ mod attested_pool;
 mod bedrock_bindings;
 pub mod bedrock_mantle;
 pub mod bedrock_runtime;
+pub mod bedrock_runtime_verify;
 pub mod chutes_verify;
 pub mod eventlog;
 #[cfg(test)]
