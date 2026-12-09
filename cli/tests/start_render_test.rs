@@ -924,7 +924,7 @@ fn kubetee_chat_gate_admits_exactly_the_verifier_targets() {
         Some("mistralai/mistral-large-4"),
         Some("ornith/ornith-1.5-397b"),
         Some("black-forest-labs/flux.2-klein-4b"),
-        Some("z-ai/glm-5.3,z-ai/glm-5.2"),
+        Some("z-ai/glm-5.3-tee,z-ai/glm-5.3-flash-tee"),
         Some(""),
         None,
     ] {
@@ -939,8 +939,8 @@ fn kubetee_chat_gate_admits_exactly_the_verifier_targets() {
         );
     }
     for (path, selector) in [
-        ("/v1/images/generations", Some("z-ai/glm-5.3")),
-        ("/v1/models", Some("z-ai/glm-5.3")),
+        ("/v1/images/generations", Some("z-ai/glm-5.3-tee")),
+        ("/v1/models", Some("z-ai/glm-5.3-tee")),
         ("/v1/models", None),
     ] {
         let lua = kubetee_request(&rendered, path, selector);
@@ -953,6 +953,40 @@ fn kubetee_chat_gate_admits_exactly_the_verifier_targets() {
             None,
             "{path}"
         );
+    }
+}
+
+/// The gateway's model ids end in `-tee`. The ids it no longer serves, and
+/// gateway models gm does not source, are refused at the gate.
+#[test]
+fn kubetee_chat_gate_refuses_names_the_gateway_no_longer_serves() {
+    let (status, _, stderr, rendered) = render_envoy([("KUBETEE_API_KEY", "kt-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    for model in [
+        "z-ai/glm-5.2",
+        "z-ai/glm-5.3",
+        "z-ai/glm-5.3-flash",
+        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "moonshotai/kimi-k3",
+        "moonshotai/kimi-k3.1-pro",
+        "xiaomi/mimo-v2.6-pro",
+        "qwen/qwen3.8-27b-tee",
+        "sentence-transformers/all-minilm-l6-v2-tee",
+        "Z-AI/GLM-5.3-TEE",
+    ] {
+        let lua = kubetee_request(&rendered, "/v1/chat/completions", Some(model));
+        assert_eq!(
+            lua.globals()
+                .get::<Option<String>>("response_status")
+                .expect("status")
+                .as_deref(),
+            Some("400"),
+            "{model}"
+        );
+    }
+    for model in gm_miner_attestd::kubetee_verify::TARGETS {
+        assert!(model.ends_with("-tee"), "{model}");
     }
 }
 
@@ -979,7 +1013,7 @@ fn internal_headers_are_stripped_without_changing_provider_or_near_routing() {
         "benchmark",
     ] {
         let selector = if provider == "kubetee" {
-            "z-ai/glm-5.3"
+            "z-ai/glm-5.3-tee"
         } else {
             "Qwen/Qwen3.8-27B"
         };

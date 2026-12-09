@@ -238,12 +238,14 @@ await_listener() {
 }
 
 kubetee_runtime() {
-  local container port ok=0 target='x-gm-upstream-model: z-ai/glm-5.3'
+  local container port ok=0 target='x-gm-upstream-model: z-ai/glm-5.3-tee'
   container="$(serve kubetee-runtime KUBETEE_API_KEY k)"
   port="$(docker port "${container}" 8080/tcp | head -n 1 | sed 's/.*://')"
   await_listener "${port}"
   expect "off-list selector" 400 "missing or unsupported KubeTEE source model" \
     "$(request "${port}" POST /v1/chat/completions -H 'x-gm-upstream-model: mistralai/mistral-large-4')" || ok=1
+  expect "retired gateway name" 400 "missing or unsupported KubeTEE source model" \
+    "$(request "${port}" POST /v1/chat/completions -H 'x-gm-upstream-model: z-ai/glm-5.3')" || ok=1
   expect "missing selector" 400 "missing or unsupported KubeTEE source model" \
     "$(request "${port}" POST /v1/chat/completions)" || ok=1
   expect "unreachable verifier" 502 "envoy_upstream_error" \

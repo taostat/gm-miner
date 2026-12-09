@@ -876,26 +876,97 @@ fn an_rtmr3_extended_without_events_does_not_replay() {
 #[test]
 fn the_model_list_is_narrowed_to_the_chat_and_image_models() {
     let list = serde_json::json!({"object": "list", "data": [
+        {"id": "z-ai/glm-5.3-tee", "object": "model"},
         {"id": "z-ai/glm-5.3", "object": "model"},
         {"id": "minimax/h3", "object": "model"},
         {"id": "black-forest-labs/flux.2-klein-4b", "object": "model"},
         {"id": "all-proxy-models", "object": "model"},
-        {"id": "xiaomi/mimo-v2.6-pro", "object": "model"},
+        {"id": "qwen/qwen3.8-27b-tee", "object": "model"},
+        {"id": "xiaomi/mimo-v2.6-pro-tee", "object": "model"},
         {"object": "model"},
     ]});
     let served = served_targets(&list);
     assert_eq!(
         served["data"],
         serde_json::json!([
-            {"id": "z-ai/glm-5.3", "object": "model"},
+            {"id": "z-ai/glm-5.3-tee", "object": "model"},
             {"id": "black-forest-labs/flux.2-klein-4b", "object": "model"},
-            {"id": "xiaomi/mimo-v2.6-pro", "object": "model"},
+            {"id": "xiaomi/mimo-v2.6-pro-tee", "object": "model"},
         ])
     );
     assert_eq!(
         served_targets(&serde_json::json!({}))["data"],
         serde_json::json!([])
     );
+}
+
+/// The `KubeTEE` gateway's chat model ids, each ending in `-tee`.
+const GATEWAY_MODELS: [&str; 6] = [
+    "z-ai/glm-5.3-tee",
+    "z-ai/glm-5.3-flash-tee",
+    "deepseek/deepseek-v4.1-flash-1017-tee",
+    "moonshotai/kimi-k3-tee",
+    "moonshotai/kimi-k3.1-pro-tee",
+    "xiaomi/mimo-v2.6-pro-tee",
+];
+
+/// Ids the gateway no longer serves, and gateway models gm does not source.
+const NOT_TARGETS: [&str; 12] = [
+    "z-ai/glm-5.2",
+    "z-ai/glm-5.3",
+    "z-ai/glm-5.3-flash",
+    "deepseek/deepseek-v4.1-flash",
+    "deepseek/deepseek-v4.1-flash-1017",
+    "moonshotai/kimi-k3",
+    "moonshotai/kimi-k3.1-pro",
+    "xiaomi/mimo-v2.6-pro",
+    "z-ai/glm-5.2-tee",
+    "deepseek/deepseek-v4.1-flash-tee",
+    "qwen/qwen3.8-27b-tee",
+    "sentence-transformers/all-minilm-l6-v2-tee",
+];
+
+#[test]
+fn the_targets_are_exactly_the_gateway_chat_models() {
+    assert_eq!(TARGETS.as_slice(), GATEWAY_MODELS.as_slice());
+    for name in NOT_TARGETS {
+        assert!(!TARGETS.contains(&name), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_source_route_reaches_the_gateway_as_the_model_it_names() {
+    // A route `kubetee/<id>` selects `<id>`, and `<id>` is the gateway model
+    // the body carries upstream. Nothing maps one to the other.
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    for selector in GATEWAY_MODELS {
+        let (status, _) = round_trip(&verifier, selector).await;
+        assert_eq!(status, StatusCode::OK, "{selector}");
+    }
+    let sent: Vec<String> = upstream
+        .chat_bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|body| {
+            let body: Value = serde_json::from_slice(body).unwrap();
+            body["model"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(sent, GATEWAY_MODELS);
+}
+
+#[tokio::test]
+async fn a_name_the_gateway_no_longer_serves_is_refused_before_any_connection() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    for selector in NOT_TARGETS {
+        assert!(
+            verifier.forward(chat(selector)).await.is_err(),
+            "{selector}"
+        );
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(counts(&upstream), (0, 0, 0));
 }
 
 #[test]
@@ -968,6 +1039,8 @@ struct Upstream {
     chats: AtomicUsize,
     model_lists: AtomicUsize,
     chat_headers: Mutex<Vec<HeaderMap>>,
+    /// Every chat request body, as the gateway received it.
+    chat_bodies: Mutex<Vec<Bytes>>,
     /// Every attestation request's query, headers and body length.
     attestation_requests: Mutex<Vec<(String, HeaderMap, usize)>>,
 }
@@ -1204,7 +1277,7 @@ async fn handle(
             .map(HeaderValue::as_bytes)
             == Some(b"Bearer kt".as_slice());
         let list = serde_json::json!({"object": "list", "data": [
-            {"id": "z-ai/glm-5.3", "object": "model"},
+            {"id": "z-ai/glm-5.3-tee", "object": "model"},
             {"id": "minimax/h3", "object": "model"},
             {"id": "black-forest-labs/flux.2-klein-4b", "object": "model"},
         ]});
@@ -1219,7 +1292,8 @@ async fn handle(
     upstream.chats.fetch_add(1, Ordering::SeqCst);
     let (parts, body) = request.into_parts();
     upstream.chat_headers.lock().unwrap().push(parts.headers);
-    body.collect().await.unwrap();
+    let body = body.collect().await.unwrap().to_bytes();
+    upstream.chat_bodies.lock().unwrap().push(body);
     chat_reply(upstream.chat)
         .await
         .ok_or_else(|| std::io::Error::other("dropped"))
@@ -1239,6 +1313,7 @@ async fn serve(evidence: Evidence, chat: Chat, limits: Limits) -> (KubeteeVerifi
         chats: AtomicUsize::new(0),
         model_lists: AtomicUsize::new(0),
         chat_headers: Mutex::new(Vec::new()),
+        chat_bodies: Mutex::new(Vec::new()),
         attestation_requests: Mutex::new(Vec::new()),
     });
     let mut config =
@@ -1612,15 +1687,16 @@ async fn off_list_requests_are_refused_before_any_connection() {
     let mut no_selector = chat(TARGETS[0]);
     no_selector.headers_mut().remove(SELECTOR_HEADER);
     let mut two_selectors = chat(TARGETS[0]);
-    two_selectors
-        .headers_mut()
-        .append(SELECTOR_HEADER, HeaderValue::from_static("z-ai/glm-5.3"));
+    two_selectors.headers_mut().append(
+        SELECTOR_HEADER,
+        HeaderValue::from_static("z-ai/glm-5.3-tee"),
+    );
     let mut other_body_model = chat(TARGETS[1]);
     *other_body_model.body_mut() = Body::from(r#"{"model":"minimax/h3"}"#);
     let mut no_body_model = chat(TARGETS[1]);
     *no_body_model.body_mut() = Body::from(r#"{"messages":[]}"#);
     let mut not_json = chat(TARGETS[1]);
-    *not_json.body_mut() = Body::from("model=z-ai/glm-5.3");
+    *not_json.body_mut() = Body::from("model=z-ai/glm-5.3-tee");
     for request in [
         other_body_model,
         no_body_model,
@@ -1792,7 +1868,7 @@ async fn the_model_list_is_fetched_on_an_attested_connection_and_narrowed() {
     assert_eq!(
         list["data"],
         serde_json::json!([
-            {"id": "z-ai/glm-5.3", "object": "model"},
+            {"id": "z-ai/glm-5.3-tee", "object": "model"},
             {"id": "black-forest-labs/flux.2-klein-4b", "object": "model"},
         ])
     );

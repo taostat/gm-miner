@@ -1045,7 +1045,7 @@ fn fallback_model(provider: &Provider) -> &'static str {
         Provider::DeepInfra => "zai-org/GLM-5.2",
         // Last resort only when `/miners/me` has no kubetee offer. Prefer GLM
         // over kimi; flash is probed once declared (see #185 / sources).
-        Provider::Kubetee => "z-ai/glm-5.2",
+        Provider::Kubetee => "z-ai/glm-5.3-tee",
         Provider::Near => "Qwen/Qwen3.8-27B",
         Provider::Benchmark => "benchmark",
     }
@@ -1434,7 +1434,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(header("x-gm-provider", "kubetee"))
-            .and(header("x-gm-upstream-model", "z-ai/glm-5.3"))
+            .and(header("x-gm-upstream-model", "z-ai/glm-5.3-tee"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
@@ -1458,7 +1458,7 @@ mod tests {
             execution_policy: None,
             model_binding_revision: None,
             path: "/v1/chat/completions",
-            body: serde_json::json!({"model": "z-ai/glm-5.3", "stream": true}),
+            body: serde_json::json!({"model": "z-ai/glm-5.3-tee", "stream": true}),
         };
         run_provider_probe(&target, &probe)
             .await
@@ -1904,9 +1904,9 @@ mod tests {
         assert_eq!(probe.path, "/v1/chat/completions");
         assert_eq!(
             probe.body["model"],
-            Value::String("z-ai/glm-5.2".to_owned())
+            Value::String("z-ai/glm-5.3-tee".to_owned())
         );
-        assert_eq!(probe.model, "z-ai/glm-5.2");
+        assert_eq!(probe.model, "z-ai/glm-5.3-tee");
     }
 
     fn catalog_row(provider: &str, model: &str, capabilities: Value) -> Product {
@@ -2130,6 +2130,25 @@ mod tests {
     }
 
     #[test]
+    fn a_tee_kubetee_route_probes_the_gateway_model_it_names() {
+        // A route `kubetee/<name>-tee` reaches the gateway as `<name>-tee`.
+        let mut declared = std::collections::HashMap::new();
+        declared.insert(
+            (Provider::Kubetee, "z-ai/glm-5.3-tee".to_owned()),
+            DeclaredOffer {
+                upstream_model: None,
+                is_offered: true,
+            },
+        );
+        let models = declared_models_for_provider(&declared, &Provider::Kubetee);
+        assert_eq!(models.len(), 1);
+        let probe = build_probe(Provider::Kubetee, &models[0], None);
+        assert_eq!(probe.path, "/v1/chat/completions");
+        assert_eq!(probe.body["model"], "z-ai/glm-5.3-tee");
+        assert_eq!(probe.model, "z-ai/glm-5.3-tee");
+    }
+
+    #[test]
     fn withdrawn_kubetee_routes_degrade_to_the_fallback() {
         let mut declared = std::collections::HashMap::new();
         declared.insert(
@@ -2148,10 +2167,10 @@ mod tests {
         };
         let models = catalog.models_for(&Provider::Kubetee);
         assert_eq!(models.len(), 1);
-        assert_eq!(models[0].canonical, "z-ai/glm-5.2");
+        assert_eq!(models[0].canonical, "z-ai/glm-5.3-tee");
         assert!(models[0].fallback);
         let probe = build_probe(Provider::Kubetee, &models[0], None);
-        assert_eq!(probe.model_label(), "z-ai/glm-5.2 [fallback]");
+        assert_eq!(probe.model_label(), "z-ai/glm-5.3-tee [fallback]");
     }
 
     #[test]

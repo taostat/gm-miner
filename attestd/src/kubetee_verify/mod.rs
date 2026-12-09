@@ -68,15 +68,15 @@ pub const MODELS: &str = "/v1/models";
 
 /// Every `KubeTEE` chat model gm sources, by the upstream id its route
 /// names (`kubetee/<id>` in `docs/sourcing.md`).
-pub const TARGETS: [&str; 8] = [
-    "z-ai/glm-5.2",
-    "z-ai/glm-5.3",
-    "z-ai/glm-5.3-flash",
-    "deepseek/deepseek-v4.1-flash",
-    "deepseek/deepseek-v4.1-flash-1017",
-    "moonshotai/kimi-k3",
-    "moonshotai/kimi-k3.1-pro",
-    "xiaomi/mimo-v2.6-pro",
+/// The id is also the gateway model the request carries; `KubeTEE`'s chat
+/// model ids end in `-tee`.
+pub const TARGETS: [&str; 6] = [
+    "z-ai/glm-5.3-tee",
+    "z-ai/glm-5.3-flash-tee",
+    "deepseek/deepseek-v4.1-flash-1017-tee",
+    "moonshotai/kimi-k3-tee",
+    "moonshotai/kimi-k3.1-pro-tee",
+    "xiaomi/mimo-v2.6-pro-tee",
 ];
 
 /// Image models the direct `/v1/images/generations` route serves. They are
