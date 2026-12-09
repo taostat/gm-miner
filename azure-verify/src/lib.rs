@@ -3176,4 +3176,45 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn activity_log_403_shows_role_assignment_command_for_both_providers() {
+        for config in [openai_target(), foundry_target()] {
+            let empty = serde_json::json!({"value": []});
+            let server = match config.provider {
+                AzureProvider::OpenAi => openai_arm().await,
+                AzureProvider::Foundry => foundry_arm(empty.clone(), ok_json(empty)).await,
+            };
+            override_activity_log(
+                &server,
+                ResponseTemplate::new(reqwest::StatusCode::FORBIDDEN)
+                    .set_body_string("Activity Log unavailable"),
+            )
+            .await;
+
+            let error = verifier_for(&server)
+                .verify_target(&config)
+                .await
+                .expect_err("a forbidden Activity Log read must fail verification");
+            let message = error.to_string();
+            let command = "\n  az role assignment create --assignee 'client' --role Reader \
+                           --scope '/subscriptions/sub/resourceGroups/rg'";
+
+            assert!(message.ends_with(command), "{message}");
+            assert!(!message.contains("secret"), "{message}");
+        }
+    }
+
+    async fn openai_arm() -> MockServer {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "OpenAI").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        server
+    }
 }

@@ -151,7 +151,7 @@ pub(crate) async fn read_activity_log(
         )
         .await;
     if let Some(error) = read.failure.take() {
-        read.failure = Some(activity_log_error_context(error));
+        read.failure = Some(activity_log_error_context(error, config));
     }
     read
 }
@@ -181,7 +181,7 @@ fn activity_log_url(
     )
 }
 
-fn activity_log_error_context(error: anyhow::Error) -> anyhow::Error {
+fn activity_log_error_context(error: anyhow::Error, config: &AzureVerifyConfig) -> anyhow::Error {
     let forbidden = error.chain().any(|cause| {
         cause
             .downcast_ref::<AzureHttpStatusError>()
@@ -190,9 +190,14 @@ fn activity_log_error_context(error: anyhow::Error) -> anyhow::Error {
             })
     });
     if forbidden {
-        error.context(concat!(
-            "Activity Log access requires Microsoft.Insights/eventtypes/values/read; ",
-            "grant `Reader` (or `Monitoring Reader`) on the resource group",
+        error.context(format!(
+            concat!(
+                "Activity Log access requires Microsoft.Insights/eventtypes/values/read; ",
+                "grant `Reader` (or `Monitoring Reader`) on the resource group\n",
+                "  az role assignment create --assignee '{}' --role Reader --scope ",
+                "'/subscriptions/{}/resourceGroups/{}'",
+            ),
+            config.client_id, config.subscription_id, config.resource_group,
         ))
     } else {
         error
