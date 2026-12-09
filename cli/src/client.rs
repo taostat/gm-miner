@@ -21,7 +21,9 @@ fn advertise_capabilities(
     path: &str,
 ) -> reqwest::RequestBuilder {
     match (method, path) {
-        (&Method::GET, "/products") => request.header(VIDEO_JOBS_HEADER, "1"),
+        (&Method::GET, "/products") => request
+            .header(VIDEO_JOBS_HEADER, "1")
+            .query(&[("include_audio_output_only", "true")]),
         (&Method::POST, "/miners/products") => {
             request.header(PRICE_INCREASE_SCHEDULING_HEADER, "1")
         }

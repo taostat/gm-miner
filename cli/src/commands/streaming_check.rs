@@ -370,7 +370,8 @@ async fn check_provider_streaming(
             selected.model.canonical.clone(),
         )) {
             println!(
-                "  [--] {provider}/{}: generation product skipped by streaming self-test",
+                "  [--] {provider}/{}: product has no chat surface (image, video, or audio-only); \
+                 streaming self-test skipped",
                 selected.model.canonical
             );
             continue;
@@ -903,7 +904,13 @@ async fn fetch_catalog(cfg: &Config) -> Vec<Product> {
     let Ok(client) = build_http_client() else {
         return Vec::new();
     };
-    match client.get(&url).header(VIDEO_JOBS_HEADER, "1").send().await {
+    match client
+        .get(&url)
+        .header(VIDEO_JOBS_HEADER, "1")
+        .query(&[("include_audio_output_only", "true")])
+        .send()
+        .await
+    {
         Ok(resp) if resp.status().is_success() => resp
             .json::<ProductCatalogResponse>()
             .await
@@ -2043,6 +2050,55 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(excluded, expected);
+    }
+
+    #[tokio::test]
+    async fn audio_only_catalog_discovery_excludes_tts_from_streaming_probes() {
+        use gm_miner_cli::config::NetworkEntry;
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/products"))
+            .and(query_param("include_audio_output_only", "true"))
+            .and(header("x-gm-video-jobs", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "products": [{
+                    "provider": "gemini",
+                    "model": "gemini-3.8-flash-tts",
+                    "status": "active",
+                    "capabilities": {
+                        "api": "gemini_generate_content",
+                        "audio_output_only": true
+                    },
+                    "retail_price": {"dimensions": {
+                        "input_per_mtok_ndollars": 1_000_000_000_u64,
+                        "output_per_mtok_ndollars": 0,
+                        "audio_output_per_mtok_ndollars": 4_000_000_000_u64
+                    }}
+                }],
+                "generated_at": "2026-12-09T10:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        let cfg = Config {
+            active_network: Some("testnet".to_owned()),
+            networks: HashMap::from([(
+                "testnet".to_owned(),
+                NetworkEntry {
+                    api_url: Some(server.uri()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let catalog = fetch_catalog(&cfg).await;
+        assert_eq!(catalog.len(), 1, "the registry returned the TTS product");
+        assert!(catalog[0].has_no_chat_surface());
+        let excluded = non_chat_probe_exclusions(&catalog, &[]);
+        assert!(excluded.contains(&("gemini".to_owned(), "gemini-3.8-flash-tts".to_owned())));
     }
 
     #[tokio::test]
