@@ -754,6 +754,7 @@ impl AzureVerifier {
         config: &AzureVerifyConfig,
         endpoint: &AzureEndpoint,
         resource_id: &str,
+        request_class: ArmRequestClass,
     ) -> Result<DiagnosticSettingsList> {
         let resource_path = resource_id
             .strip_prefix('/')
@@ -767,7 +768,7 @@ impl AzureVerifier {
             endpoint,
             &url,
             "Azure diagnostic settings",
-            ArmRequestClass::CaptureSettings,
+            request_class,
         )
         .await
     }

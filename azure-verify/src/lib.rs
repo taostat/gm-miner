@@ -153,19 +153,24 @@ impl AzureVerifiedTarget {
     }
 }
 
-/// Publish newer fast evidence without replacing a later direct observation
-/// with an older full-sweep observation.
+/// Publish a newer direct capture observation atomically, preserving the
+/// latest timestamp when the fast poll and full sweep finish concurrently.
 pub(crate) fn publish_fast_capture_observation(
     fast_capture_verified_at: &watch::Sender<Instant>,
     observed_at: Instant,
 ) -> Instant {
-    let current = *fast_capture_verified_at.borrow();
-    if observed_at > current {
-        fast_capture_verified_at.send_replace(observed_at);
-        observed_at
-    } else {
-        current
-    }
+    let mut latest_observation = observed_at;
+    fast_capture_verified_at.send_if_modified(|current| {
+        if observed_at > *current {
+            *current = observed_at;
+            latest_observation = observed_at;
+            true
+        } else {
+            latest_observation = *current;
+            false
+        }
+    });
+    latest_observation
 }
 
 /// Live deployment freshness, including delays between boot and listener startup.
@@ -483,7 +488,12 @@ impl AzureVerifier {
             .await?;
         let resource_id = assert_account_binding(config.provider, &endpoint, &account)?;
         let diagnostics = self
-            .fetch_diagnostic_settings(config, &endpoint, resource_id)
+            .fetch_diagnostic_settings(
+                config,
+                &endpoint,
+                resource_id,
+                ArmRequestClass::CaptureSettings,
+            )
             .await?;
         assert_no_diagnostic_capture(config.provider, "account", resource_id, &diagnostics)?;
         Ok(Instant::now())
@@ -812,8 +822,17 @@ impl AzureVerifier {
     ) -> Result<()> {
         let provider = sweep.config.provider;
         let label = swept.scope.label();
+        let diagnostic_request_class = match swept.scope {
+            ArmScope::Account => ArmRequestClass::CaptureSettings,
+            ArmScope::Project(_) => ArmRequestClass::Capture,
+        };
         let diagnostics = self
-            .fetch_diagnostic_settings(sweep.config, sweep.endpoint, &swept.resource_id)
+            .fetch_diagnostic_settings(
+                sweep.config,
+                sweep.endpoint,
+                &swept.resource_id,
+                diagnostic_request_class,
+            )
             .await?;
         let diagnostic_check =
             assert_no_diagnostic_capture(provider, &label, &swept.resource_id, &diagnostics);
@@ -1090,6 +1109,47 @@ mod tests {
             .to_string();
         assert!(err.contains("a connection is attached"), "{err}");
         assert!(err.contains("a diagnostic setting is attached"), "{err}");
+    }
+
+    #[test]
+    fn concurrent_fast_capture_observations_keep_the_maximum_timestamp() {
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 256;
+
+        let baseline = Instant::now();
+        let (fast_capture_verified_at, _) = watch::channel(baseline);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS + 1));
+        let writers = (0..WRITERS)
+            .map(|writer| {
+                let fast_capture_verified_at = fast_capture_verified_at.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    for round in 0..ROUNDS {
+                        barrier.wait();
+                        let offset = (round * WRITERS + writer + 1) as u64;
+                        publish_fast_capture_observation(
+                            &fast_capture_verified_at,
+                            baseline + std::time::Duration::from_millis(offset),
+                        );
+                        barrier.wait();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for round in 0..ROUNDS {
+            barrier.wait();
+            barrier.wait();
+            let maximum_offset = (round * WRITERS + WRITERS) as u64;
+            assert_eq!(
+                *fast_capture_verified_at.borrow(),
+                baseline + std::time::Duration::from_millis(maximum_offset),
+                "concurrent writers must preserve the latest direct observation in round {round}"
+            );
+        }
+        for writer in writers {
+            writer.join().expect("timestamp writer thread completes");
+        }
     }
 
     /// A check that PASSED must not leave a finding behind — otherwise the gate

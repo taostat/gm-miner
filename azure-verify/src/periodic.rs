@@ -98,7 +98,7 @@ async fn run_periodic_azure_verification_with_verifier(
         let fast_capture_tx = failure_tx.clone();
         let fast_capture_verifier = verifier.clone();
         let fast_capture_settings = settings;
-        let fast_capture_slow_rx = capture_verified_at.subscribe();
+        let direct_capture_update_rx = fast_capture_verified_at.subscribe();
         tasks.push(tokio::spawn(async move {
             run_capture_audit_loop(
                 capture_verifier,
@@ -116,7 +116,7 @@ async fn run_periodic_azure_verification_with_verifier(
                 fast_capture_verifier,
                 capture_config,
                 fast_capture_verified_at,
-                fast_capture_slow_rx,
+                direct_capture_update_rx,
                 fast_capture_settings,
                 fast_capture_tx,
             )
@@ -246,18 +246,15 @@ async fn run_capture_audit_loop_with<F, Fut>(
     }
 }
 
-fn adopt_full_capture_refresh(
+fn adopt_direct_capture_observation(
     state: &mut TargetState,
-    full_capture_verified_at: &mut watch::Receiver<Instant>,
-    fast_capture_verified_at: &watch::Sender<Instant>,
+    direct_capture_updates: &mut watch::Receiver<Instant>,
     settings: PeriodicAzureVerifySettings,
     freshness_window: Duration,
     stale_deadline: &mut Instant,
     interval: &mut tokio::time::Interval,
 ) {
-    let observed_at = *full_capture_verified_at.borrow_and_update();
-    let latest_observation =
-        crate::publish_fast_capture_observation(fast_capture_verified_at, observed_at);
+    let latest_observation = *direct_capture_updates.borrow_and_update();
     let _ = record_result(
         state,
         Ok(()),
@@ -289,7 +286,7 @@ pub(super) async fn run_capture_settings_loop(
     verifier: AzureVerifier,
     config: AzureVerifyConfig,
     fast_capture_verified_at: watch::Sender<Instant>,
-    full_capture_verified_at: watch::Receiver<Instant>,
+    direct_capture_updates: watch::Receiver<Instant>,
     settings: PeriodicAzureVerifySettings,
     failure_tx: mpsc::UnboundedSender<String>,
 ) {
@@ -300,7 +297,7 @@ pub(super) async fn run_capture_settings_loop(
     run_capture_settings_loop_with(
         config,
         fast_capture_verified_at,
-        full_capture_verified_at,
+        direct_capture_updates,
         settings,
         failure_tx,
         verify,
@@ -315,7 +312,7 @@ pub(super) async fn run_capture_settings_loop(
 async fn run_capture_settings_loop_with<F, Fut>(
     config: AzureVerifyConfig,
     fast_capture_verified_at: watch::Sender<Instant>,
-    mut full_capture_verified_at: watch::Receiver<Instant>,
+    mut direct_capture_updates: watch::Receiver<Instant>,
     settings: PeriodicAzureVerifySettings,
     failure_tx: mpsc::UnboundedSender<String>,
     mut verify: F,
@@ -333,21 +330,20 @@ async fn run_capture_settings_loop_with<F, Fut>(
     );
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut retry_after_transient_failure = None;
-    let mut full_receiver_open = true;
+    let mut direct_updates_open = true;
 
     loop {
         let scheduled_poll = if let Some(delay) = retry_after_transient_failure {
-            if full_receiver_open {
+            if direct_updates_open {
                 tokio::select! {
                     biased;
-                    changed = full_capture_verified_at.changed() => {
+                    changed = direct_capture_updates.changed() => {
                         if changed.is_err() {
-                            full_receiver_open = false;
+                            direct_updates_open = false;
                         } else {
-                            adopt_full_capture_refresh(
+                            adopt_direct_capture_observation(
                                 &mut state,
-                                &mut full_capture_verified_at,
-                                &fast_capture_verified_at,
+                                &mut direct_capture_updates,
                                 settings,
                                 freshness_window,
                                 &mut stale_deadline,
@@ -362,17 +358,16 @@ async fn run_capture_settings_loop_with<F, Fut>(
             } else {
                 tokio::time::timeout_at(stale_deadline, tokio::time::sleep(delay)).await
             }
-        } else if full_receiver_open {
+        } else if direct_updates_open {
             tokio::select! {
                 biased;
-                changed = full_capture_verified_at.changed() => {
+                changed = direct_capture_updates.changed() => {
                     if changed.is_err() {
-                        full_receiver_open = false;
+                        direct_updates_open = false;
                     } else {
-                        adopt_full_capture_refresh(
+                        adopt_direct_capture_observation(
                             &mut state,
-                            &mut full_capture_verified_at,
-                            &fast_capture_verified_at,
+                            &mut direct_capture_updates,
                             settings,
                             freshness_window,
                             &mut stale_deadline,
@@ -413,14 +408,13 @@ async fn run_capture_settings_loop_with<F, Fut>(
         let result = 'verification: loop {
             tokio::select! {
                 biased;
-                changed = full_capture_verified_at.changed(), if full_receiver_open => {
+                changed = direct_capture_updates.changed(), if direct_updates_open => {
                     if changed.is_err() {
-                        full_receiver_open = false;
+                        direct_updates_open = false;
                     } else {
-                        adopt_full_capture_refresh(
+                        adopt_direct_capture_observation(
                             &mut state,
-                            &mut full_capture_verified_at,
-                            &fast_capture_verified_at,
+                            &mut direct_capture_updates,
                             settings,
                             freshness_window,
                             &mut stale_deadline,
@@ -969,10 +963,13 @@ mod tests {
             transient_failure_limit: 3,
         };
         let boot = Instant::now();
-        let stale_deadline = boot + settings.fast_capture_freshness_window();
-        let (capture_tx, capture_rx) = watch::channel(boot);
+        // The twelfth fast poll succeeds at t=60, so its actual old deadline
+        // is t=130 rather than the boot-anchored t=70 deadline.
+        let stale_deadline =
+            boot + Duration::from_secs(60) + settings.fast_capture_freshness_window();
+        let (capture_tx, _) = watch::channel(boot);
         let (fast_tx, mut fast_updates) = watch::channel(boot);
-        let mut capture_updates = capture_rx.clone();
+        let mut capture_updates = capture_tx.subscribe();
         let (failure_tx, mut failure_rx) = mpsc::unbounded_channel();
 
         let full_sweeps = Arc::new(AtomicUsize::new(0));
@@ -1049,14 +1046,14 @@ mod tests {
         let fast_task = tokio::spawn(run_capture_settings_loop_with(
             state().config,
             fast_tx.clone(),
-            capture_rx,
+            fast_tx.subscribe(),
             settings,
             failure_tx,
             verify_fast_poll,
         ));
 
         // Keep each fast poll distinct: at t=64 the full sweep begins, then
-        // at t=65 its next poll is held until after the old t=610 deadline.
+        // at t=65 its next poll is held beyond its old t=130 deadline.
         for expected in 1..=12 {
             tokio::time::advance(Duration::from_secs(5)).await;
             wait_for_fast_observation(&mut fast_updates).await;
@@ -1081,6 +1078,7 @@ mod tests {
             .await
             .expect("the full-sweep evidence sender remains open");
         wait_for_fast_observation(&mut fast_updates).await;
+        capture_task.abort();
         assert!(
             Instant::now() < stale_deadline,
             "the full-sweep refresh must arrive before the original fast deadline"
@@ -1098,7 +1096,20 @@ mod tests {
             "a refreshed full sweep must extend freshness while the direct request is in flight"
         );
 
-        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            Instant::now() > stale_deadline,
+            "the held request must outlast the pending request's original t=130 deadline"
+        );
+        assert!(
+            Instant::now() < project_started_at + settings.fast_capture_freshness_window(),
+            "the held request must finish before the direct observation's t=134 deadline"
+        );
+        assert_eq!(
+            *fast_tx.borrow(),
+            project_started_at,
+            "the fast consumer must use the direct observation, not full-sweep completion"
+        );
         finish_fast_poll_tx
             .send(())
             .expect("the test releases the in-flight fast poll");
@@ -1424,6 +1435,175 @@ mod tests {
         task.abort();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise project diagnostic throttling against the real fast capture loop"
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn a_project_diagnostics_429_does_not_delay_direct_capture_settings() {
+        let server = MockServer::start().await;
+        let base = "/subscriptions/subscription/resourceGroups/resource-group/providers/Microsoft.CognitiveServices/accounts/acct";
+        let project_base = format!("{base}/projects/project");
+        let account_requests = Arc::new(AtomicUsize::new(0));
+        let account_request_count = account_requests.clone();
+        Mock::given(method("GET"))
+            .and(path(base))
+            .respond_with(move |_: &wiremock::Request| {
+                account_request_count.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": base,
+                    "kind": "AIServices",
+                    "properties": {
+                        "customSubDomainName": "acct",
+                        "endpoint": "https://acct.services.ai.azure.com/",
+                        "raiMonitorConfig": null,
+                        "userOwnedStorage": []
+                    }
+                }))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/tenant/oauth2/v2.0/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "token",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+
+        let account_diagnostics = Arc::new(AtomicUsize::new(0));
+        let account_diagnostic_count = account_diagnostics.clone();
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "{base}/providers/Microsoft.Insights/diagnosticSettings"
+            )))
+            .respond_with(move |_: &wiremock::Request| {
+                account_diagnostic_count.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"value": []}))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{base}/projects")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [{"name": "project"}]
+            })))
+            .mount(&server)
+            .await;
+        for collection in ["connections", "capabilityHosts"] {
+            Mock::given(method("GET"))
+                .and(path(format!("{base}/{collection}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "value": []
+                })))
+                .mount(&server)
+                .await;
+        }
+
+        let project_diagnostic_requests = Arc::new(AtomicUsize::new(0));
+        let project_diagnostic_count = project_diagnostic_requests.clone();
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "{project_base}/providers/Microsoft.Insights/diagnosticSettings"
+            )))
+            .respond_with(move |_: &wiremock::Request| {
+                project_diagnostic_count.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "60")
+                    .set_body_string("Too Many Requests")
+            })
+            .mount(&server)
+            .await;
+
+        let verifier = AzureVerifier::with_endpoints(
+            test_client_without_idle_timeout(),
+            server.uri(),
+            server.uri(),
+        );
+        let config = state().config;
+        let endpoint = parse_azure_endpoint(config.provider, &config.endpoint)
+            .expect("test target endpoint parses");
+        let settings = PeriodicAzureVerifySettings {
+            interval: Duration::from_secs(5),
+            fast_capture_interval: Duration::from_secs(15),
+            deployment_interval: Duration::from_secs(60),
+            transient_failure_limit: 3,
+        };
+        let boot = Instant::now();
+        let (capture_tx, _) = watch::channel(boot);
+        let (fast_tx, _) = watch::channel(boot);
+        let (failure_tx, mut failure_rx) = mpsc::unbounded_channel();
+        let full_task = tokio::spawn(run_capture_audit_loop(
+            verifier.clone(),
+            config.clone(),
+            capture_tx,
+            fast_tx.clone(),
+            settings,
+            failure_tx.clone(),
+        ));
+        let fast_task = tokio::spawn(run_capture_settings_loop(
+            verifier.clone(),
+            config.clone(),
+            fast_tx.clone(),
+            fast_tx.subscribe(),
+            settings,
+            failure_tx,
+        ));
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        yield_until_count(&project_diagnostic_requests, 1).await;
+        let mut diagnostic_request_class = None;
+        for _ in 0..1000 {
+            if verifier
+                .arm_retry_deadline(&config, &endpoint, ArmRequestClass::Capture)
+                .await
+                .is_some()
+            {
+                diagnostic_request_class = Some(ArmRequestClass::Capture);
+                break;
+            }
+            if verifier
+                .arm_retry_deadline(&config, &endpoint, ArmRequestClass::CaptureSettings)
+                .await
+                .is_some()
+            {
+                diagnostic_request_class = Some(ArmRequestClass::CaptureSettings);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let diagnostic_request_class = diagnostic_request_class
+            .expect("the throttled project diagnostic read records a cooldown");
+        tokio::time::advance(Duration::from_secs(10)).await;
+        yield_until_count(&account_requests, 2).await;
+        yield_until_count(&account_diagnostics, 2).await;
+        assert!(
+            verifier
+                .arm_retry_deadline(&config, &endpoint, ArmRequestClass::Capture)
+                .await
+                .is_some(),
+            "the project diagnostics request keeps its slow capture cooldown"
+        );
+        assert_eq!(
+            diagnostic_request_class,
+            ArmRequestClass::Capture,
+            "project diagnostics must use the slow capture request class"
+        );
+        assert!(
+            verifier
+                .arm_retry_deadline(&config, &endpoint, ArmRequestClass::CaptureSettings)
+                .await
+                .is_none(),
+            "the project diagnostics cooldown must not occupy direct capture settings"
+        );
+        assert!(Instant::now() < boot + Duration::from_secs(60));
+        assert!(failure_rx.try_recv().is_err());
+
+        full_task.abort();
+        fast_task.abort();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn fast_capture_settings_poll_at_fifteen_seconds_while_full_sweep_waits() {
         let server = MockServer::start().await;
@@ -1440,7 +1620,7 @@ mod tests {
             transient_failure_limit: 3,
         };
         let boot = Instant::now();
-        let (slow_tx, slow_rx) = watch::channel(boot);
+        let (slow_tx, _) = watch::channel(boot);
         let (fast_tx, _) = watch::channel(boot);
         let (failure_tx, mut failure_rx) = mpsc::unbounded_channel();
         let slow_task = tokio::spawn(run_capture_audit_loop(
@@ -1454,8 +1634,8 @@ mod tests {
         let fast_task = tokio::spawn(run_capture_settings_loop(
             verifier,
             state().config,
-            fast_tx,
-            slow_rx,
+            fast_tx.clone(),
+            fast_tx.subscribe(),
             settings,
             failure_tx,
         ));
@@ -1491,7 +1671,7 @@ mod tests {
             transient_failure_limit: 3,
         };
         let boot = Instant::now();
-        let (slow_tx, slow_rx) = watch::channel(boot);
+        let (slow_tx, _) = watch::channel(boot);
         let (fast_tx, _) = watch::channel(boot);
         let (failure_tx, mut failure_rx) = mpsc::unbounded_channel();
         let slow_task = tokio::spawn(run_capture_audit_loop(
@@ -1505,8 +1685,8 @@ mod tests {
         let fast_task = tokio::spawn(run_capture_settings_loop(
             verifier,
             state().config,
-            fast_tx,
-            slow_rx,
+            fast_tx.clone(),
+            fast_tx.subscribe(),
             settings,
             failure_tx,
         ));
@@ -1535,7 +1715,7 @@ mod tests {
             transient_failure_limit: 1,
         };
         let boot = Instant::now();
-        let (slow_tx, slow_rx) = watch::channel(boot);
+        let (slow_tx, _) = watch::channel(boot);
         let (fast_tx, _) = watch::channel(boot);
         let mut fast_updates = fast_tx.subscribe();
         let config = state().config;
@@ -1560,7 +1740,7 @@ mod tests {
         let fast_task = tokio::spawn(run_capture_settings_loop_with(
             config.clone(),
             fast_tx.clone(),
-            slow_rx,
+            fast_tx.subscribe(),
             settings,
             failure_tx,
             verify,
@@ -1625,7 +1805,7 @@ mod tests {
         };
         let boot = Instant::now();
         let stale_deadline = boot + settings.fast_capture_freshness_window();
-        let (slow_tx, slow_rx) = watch::channel(boot);
+        let (slow_tx, _) = watch::channel(boot);
         let (fast_tx, _) = watch::channel(boot);
         let (failure_tx, mut failure_rx) = mpsc::unbounded_channel();
         let retry_verifier = verifier.clone();
@@ -1633,7 +1813,7 @@ mod tests {
             verifier,
             config.clone(),
             fast_tx.clone(),
-            slow_rx,
+            fast_tx.subscribe(),
             settings,
             failure_tx,
         ));
