@@ -365,18 +365,24 @@ where
                     interval_duration,
                 ));
             }
-            CheckOutcome::Result(Err(error)) => {
-                if classify_verification_error(&error) == VerificationFailureKind::Definitive {
+            CheckOutcome::Result(Err(err)) => {
+                if classify_verification_error(&err) == VerificationFailureKind::Definitive {
                     let reason = if tier_passed {
                         tier.definitive_reason()
                     } else {
                         FatalVerificationReason::AdmissionDefinitive
                     };
+                    tracing::error!(
+                        region,
+                        tier = tier.label(),
+                        error = %format!("{err:#}"),
+                        "Bedrock Runtime verification failed definitively"
+                    );
                     send_fatal(reason).await;
                     return reason;
                 }
                 let failures = counters.increment(tier);
-                log_transient_failure(region.as_str(), tier, failures, settings);
+                log_transient_failure(region.as_str(), tier, failures, settings, &err);
                 retry_after = Some(retry_backoff(failures));
             }
         }
@@ -411,19 +417,22 @@ fn log_transient_failure(
     tier: VerificationTier,
     failures: u32,
     settings: BedrockVerificationSettings,
+    err: &anyhow::Error,
 ) {
     if failures >= settings.transient_failure_limit {
         tracing::warn!(
             region,
             tier = tier.label(),
+            error = %format!("{err:#}"),
             failures,
             warning_threshold = settings.transient_failure_limit,
             "Bedrock Runtime verification reached its transient warning threshold"
         );
     } else {
-        tracing::debug!(
+        tracing::warn!(
             region,
             tier = tier.label(),
+            error = %format!("{err:#}"),
             failures,
             "Bedrock Runtime verification encountered a transient failure"
         );
