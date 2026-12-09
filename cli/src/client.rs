@@ -475,8 +475,8 @@ fn payout_address_error(operation: &str, status: StatusCode, body: &str) -> anyh
         }
         Some("invalid_address") => {
             concat!(
-                "Use a 0x-prefixed 40-hex-digit address, then run ",
-                "`gmcli payout-address set <0x…>` again."
+                "Use a 0x-prefixed 40-hex-digit address that is not the zero address ",
+                "or the USDC token contract, then run `gmcli payout-address set <0x…>` again."
             )
         }
         Some("hotkey_not_on_chain") => {
