@@ -7,10 +7,11 @@
 //! The raw AWS response identity is checked before its model field is rewritten
 //! to the canonical registry model and before any response bytes are released.
 
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::{
-    collections::BTreeMap,
     io,
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -25,18 +26,25 @@ use axum::{
     Router,
 };
 use futures_util::{stream, StreamExt};
-use rand::RngExt as _;
 use reqwest::{redirect::Policy, Client};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Map, Value};
 
-use tokio::{
-    net::TcpListener,
-    sync::{watch, RwLock},
-    time::Instant as TokioInstant,
-};
+#[cfg(test)]
+use tokio::sync::watch;
+use tokio::{net::TcpListener, sync::RwLock};
 use tracing::info;
 
+#[cfg(test)]
+use crate::bedrock_bindings::{
+    next_delay, BindingRefreshStatus, BINDINGS_FRESHNESS_TTL, BINDINGS_ON_DEMAND_MIN_INTERVAL,
+    MAX_MODEL_BINDINGS,
+};
+use crate::bedrock_bindings::{
+    object_has_only_keys, registry_url_for_network, valid_model_id,
+    BindingCache as GenericBindingCache, BindingLookupFailure, BindingRefreshControl, BindingRow,
+    BindingsSnapshot as GenericBindingsSnapshot, MAX_MODEL_ID_BYTES, MAX_SAFE_INTEGER,
+};
 use crate::strict_json::parse_unique_json;
 
 pub const BEDROCK_MANTLE_FEATURE: &str = "bedrock-mantle-model-bindings-v1";
@@ -57,39 +65,9 @@ const MAX_STREAM_PREAMBLE: usize = 64 * 1024;
 /// One in-body SSE frame. A thinking block's closing signature frame grows with
 /// the thinking (about 75 KB at 32k thinking tokens); 4 MiB leaves wide headroom.
 const MAX_STREAM_FRAME: usize = 4 * 1024 * 1024;
-const MAX_BINDINGS_BODY: usize = 1024 * 1024;
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const ERROR_BODY_WAIT: Duration = Duration::from_secs(5);
 const PROMPT_TOO_LONG: &[u8] = b"prompt is too long";
-const MAX_MODEL_BINDINGS: usize = 1024;
-const MAX_MODEL_ID_BYTES: usize = 256;
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-const BINDINGS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const BINDINGS_ON_DEMAND_MIN_INTERVAL: Duration = Duration::from_secs(3);
-const BINDINGS_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
-const BINDINGS_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(3);
-const BINDINGS_RETRY_MAX_DELAY: Duration = Duration::from_secs(35);
-const BINDINGS_FRESHNESS_TTL: Duration = Duration::from_secs(15 * 60);
-
-const _: () = assert!(
-    BINDINGS_REFRESH_TIMEOUT.as_millis()
-        + BINDINGS_RETRY_MAX_DELAY.as_millis()
-        + BINDINGS_RETRY_MAX_DELAY.as_millis() / 4
-        < BINDINGS_REFRESH_INTERVAL.as_millis()
-);
-
-fn next_delay(failures: u32, jitter_fraction: f64) -> Duration {
-    debug_assert!((0.0..=1.0).contains(&jitter_fraction));
-
-    let shift = failures.saturating_sub(1);
-    let base_seconds = BINDINGS_RETRY_INITIAL_DELAY
-        .as_secs()
-        .checked_shl(shift)
-        .unwrap_or(u64::MAX)
-        .min(BINDINGS_RETRY_MAX_DELAY.as_secs());
-    let base = Duration::from_secs(base_seconds);
-    base.saturating_add(base.mul_f64(jitter_fraction / 4.0))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModelBinding {
@@ -100,134 +78,22 @@ struct ModelBinding {
     revision: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BindingsSnapshot {
-    network: String,
-    revision: u64,
-    bindings: BTreeMap<String, ModelBinding>,
-}
-
-#[derive(Debug, Clone)]
-struct CachedBindings {
-    snapshot: BindingsSnapshot,
-    fetched_at: Instant,
-}
-
-#[derive(Debug, Default)]
-struct BindingCache {
-    current: Option<CachedBindings>,
-    /// Retained across removals so a model cannot be re-added with an old or
-    /// reused row revision during this runtime's lifetime.
-    highest_binding: BTreeMap<String, ModelBinding>,
-}
-
-impl BindingCache {
-    #[cfg(test)]
-    fn with_snapshot(snapshot: BindingsSnapshot, fetched_at: Instant) -> Self {
-        let highest_binding = snapshot.bindings.clone();
-        Self {
-            current: Some(CachedBindings {
-                snapshot,
-                fetched_at,
-            }),
-            highest_binding,
-        }
-    }
-
-    fn apply(&mut self, snapshot: BindingsSnapshot, now: Instant) -> Result<(), &'static str> {
-        if let Some(current) = &self.current {
-            if snapshot.revision < current.snapshot.revision {
-                return Err("registry binding snapshot revision moved backwards");
-            }
-            if snapshot.revision == current.snapshot.revision {
-                if snapshot != current.snapshot {
-                    return Err("registry changed binding payload without advancing revision");
-                }
-                self.current = Some(CachedBindings {
-                    snapshot,
-                    fetched_at: now,
-                });
-                return Ok(());
-            }
-
-            for (model, previous) in &self.highest_binding {
-                let Some(next) = snapshot.bindings.get(model) else {
-                    continue;
-                };
-                if next.revision < previous.revision {
-                    return Err("model binding revision moved backwards");
-                }
-                if next.revision == previous.revision && next != previous {
-                    return Err("model binding changed without advancing its revision");
-                }
-                if !current.snapshot.bindings.contains_key(model)
-                    && next.revision <= previous.revision
-                {
-                    return Err("removed model binding was re-added without a new revision");
-                }
-            }
-        }
-
-        for (model, binding) in &snapshot.bindings {
-            self.highest_binding.insert(model.clone(), binding.clone());
-        }
-        self.current = Some(CachedBindings {
-            snapshot,
-            fetched_at: now,
-        });
-        Ok(())
-    }
-
-    fn current_binding(&self, model: &str, expected_revision: u64, now: Instant) -> BindingLookup {
-        let Some(cached) = self.current.as_ref() else {
-            return BindingLookup::Refresh(Reject::BindingsUnavailable);
-        };
-        let binding = cached.snapshot.bindings.get(model);
-        if binding.is_some_and(|binding| expected_revision < binding.revision) {
-            return BindingLookup::Behind;
-        }
-        if now.saturating_duration_since(cached.fetched_at) > BINDINGS_FRESHNESS_TTL {
-            return BindingLookup::Refresh(Reject::BindingsUnavailable);
-        }
-        let Some(binding) = binding else {
-            return BindingLookup::Refresh(Reject::UnsupportedModel);
-        };
-        if binding.revision != expected_revision {
-            return BindingLookup::Refresh(Reject::BindingRevision);
-        }
-        BindingLookup::Ready(binding.clone())
+impl BindingRow for ModelBinding {
+    fn revision(&self) -> u64 {
+        self.revision
     }
 }
 
-enum BindingLookup {
-    Ready(ModelBinding),
-    Behind,
-    Refresh(Reject),
-}
-
-impl BindingLookup {
-    fn needs_refresh(&self) -> bool {
-        matches!(self, Self::Refresh(_))
-    }
-
-    fn into_result(self) -> Result<ModelBinding, Reject> {
-        match self {
-            Self::Ready(binding) => Ok(binding),
-            Self::Behind => Err(Reject::BindingRevision),
-            Self::Refresh(reject) => Err(reject),
-        }
-    }
-}
+type BindingsSnapshot = GenericBindingsSnapshot<ModelBinding>;
+type BindingCache = GenericBindingCache<ModelBinding, Reject>;
 
 #[derive(Clone)]
 pub struct BedrockMantleState {
     client: Client,
     authorization: HeaderValue,
-    registry_network: String,
-    registry_url: String,
     bindings: Arc<RwLock<BindingCache>>,
-    refresh_task_started: Arc<OnceLock<()>>,
-    refresh_nudge: watch::Sender<u64>,
+    refresh: BindingRefreshControl<ModelBinding, Reject>,
+    #[cfg(test)]
     refresh_status: watch::Sender<BindingRefreshStatus>,
     #[cfg(test)]
     test_upstream_url: Option<String>,
@@ -258,20 +124,24 @@ impl BedrockMantleState {
             .map_err(|_| "Bedrock API key is not a valid HTTP credential")?;
 
         let client = production_http_client()?;
-        let (refresh_nudge, _) = watch::channel(0);
-        let (refresh_status, _) = watch::channel(BindingRefreshStatus::OnDemandGap {
-            generation: 0,
-            until: TokioInstant::now(),
-        });
+        let bindings = Arc::new(RwLock::new(BindingCache::default()));
+        let refresh = BindingRefreshControl::new(
+            client.clone(),
+            network,
+            registry_url,
+            BEDROCK_BINDINGS_PATH,
+            bindings.clone(),
+            parse_bindings_payload,
+        );
+        #[cfg(test)]
+        let refresh_status = refresh.refresh_status.clone();
 
         Ok(Self {
             client,
             authorization,
-            registry_network: network,
-            registry_url: format!("{registry_url}{BEDROCK_BINDINGS_PATH}"),
-            bindings: Arc::new(RwLock::new(BindingCache::default())),
-            refresh_task_started: Arc::new(OnceLock::new()),
-            refresh_nudge,
+            bindings,
+            refresh,
+            #[cfg(test)]
             refresh_status,
             #[cfg(test)]
             test_upstream_url: None,
@@ -293,22 +163,26 @@ impl BedrockMantleState {
             .timeout(Duration::from_secs(2))
             .build()
             .expect("test HTTP client");
-        let (refresh_nudge, _) = watch::channel(0);
-        let (refresh_status, _) = watch::channel(BindingRefreshStatus::OnDemandGap {
-            generation: 0,
-            until: TokioInstant::now(),
-        });
+        let bindings = Arc::new(RwLock::new(BindingCache::with_snapshot(
+            test_bindings_payload(),
+            Instant::now(),
+        )));
+        let refresh = BindingRefreshControl::new(
+            client.clone(),
+            "mainnet".to_owned(),
+            "https://registry.saygm.com",
+            BEDROCK_BINDINGS_PATH,
+            bindings.clone(),
+            parse_bindings_payload,
+        );
+        #[cfg(test)]
+        let refresh_status = refresh.refresh_status.clone();
         Self {
             client,
             authorization: HeaderValue::from_str(authorization).expect("test credential"),
-            registry_network: "mainnet".to_owned(),
-            registry_url: format!("https://registry.saygm.com{BEDROCK_BINDINGS_PATH}"),
-            bindings: Arc::new(RwLock::new(BindingCache::with_snapshot(
-                test_bindings_payload(),
-                Instant::now(),
-            ))),
-            refresh_task_started: Arc::new(OnceLock::new()),
-            refresh_nudge,
+            bindings,
+            refresh,
+            #[cfg(test)]
             refresh_status,
             test_upstream_url: Some(url.to_owned()),
         }
@@ -316,250 +190,21 @@ impl BedrockMantleState {
 
     #[cfg(test)]
     fn with_test_registry_url(mut self, url: &str) -> Self {
-        self.registry_url = url.to_owned();
+        self.refresh.set_registry_url(url);
         self
     }
 
     #[cfg(test)]
     async fn refresh_bindings(&self) -> Result<(), &'static str> {
-        self.binding_refresher().refresh_bindings().await
-    }
-
-    fn binding_refresher(&self) -> BindingRefresher {
-        BindingRefresher {
-            client: self.client.clone(),
-            registry_network: self.registry_network.clone(),
-            registry_url: self.registry_url.clone(),
-            bindings: self.bindings.clone(),
-        }
+        self.refresh.refresh_bindings().await
     }
 
     fn start_binding_refresher(&self) {
-        self.refresh_task_started.get_or_init(|| {
-            let refresher = self.binding_refresher();
-            let nudge = self.refresh_nudge.subscribe();
-            let status = self.refresh_status.clone();
-            tokio::spawn(run_binding_refresher(refresher, nudge, status));
-        });
+        self.refresh.start_binding_refresher();
     }
 
     async fn wait_for_binding_refresh(&self) {
-        let mut status = self.refresh_status.subscribe();
-        self.start_binding_refresher();
-        let initial = *status.borrow_and_update();
-        let generation = initial.generation();
-        let now = TokioInstant::now();
-        let deadline = match initial {
-            BindingRefreshStatus::InFlight { deadline, .. } => deadline,
-            BindingRefreshStatus::FailureBackoff { until, .. } if now < until => {
-                return;
-            }
-            BindingRefreshStatus::OnDemandGap { until, .. } => {
-                until.max(now) + BINDINGS_REFRESH_TIMEOUT
-            }
-            BindingRefreshStatus::FailureBackoff { .. } => now + BINDINGS_REFRESH_TIMEOUT,
-        };
-        let _ = tokio::time::timeout_at(deadline, async {
-            loop {
-                let current = *status.borrow_and_update();
-                if current.generation() != generation {
-                    return;
-                }
-                let should_nudge = match current {
-                    BindingRefreshStatus::InFlight { .. } => false,
-                    BindingRefreshStatus::FailureBackoff { until, .. }
-                        if TokioInstant::now() < until =>
-                    {
-                        return;
-                    }
-                    BindingRefreshStatus::OnDemandGap { until, .. }
-                        if TokioInstant::now() < until =>
-                    {
-                        tokio::select! {
-                            () = tokio::time::sleep_until(until) => {}
-                            changed = status.changed() => {
-                                if changed.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    BindingRefreshStatus::FailureBackoff { .. }
-                    | BindingRefreshStatus::OnDemandGap { .. } => true,
-                };
-                if should_nudge {
-                    self.refresh_nudge
-                        .send_modify(|requested| *requested = (*requested).max(generation));
-                }
-                if status.changed().await.is_err() {
-                    return;
-                }
-            }
-        })
-        .await;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum BindingRefreshStatus {
-    InFlight {
-        generation: u64,
-        deadline: TokioInstant,
-    },
-    FailureBackoff {
-        generation: u64,
-        until: TokioInstant,
-    },
-    OnDemandGap {
-        generation: u64,
-        until: TokioInstant,
-    },
-}
-
-impl BindingRefreshStatus {
-    fn generation(self) -> u64 {
-        match self {
-            Self::InFlight { generation, .. }
-            | Self::FailureBackoff { generation, .. }
-            | Self::OnDemandGap { generation, .. } => generation,
-        }
-    }
-}
-
-struct BindingRefresher {
-    client: Client,
-    registry_network: String,
-    registry_url: String,
-    bindings: Arc<RwLock<BindingCache>>,
-}
-
-impl BindingRefresher {
-    async fn refresh_bindings(&self) -> Result<(), &'static str> {
-        let response = self
-            .client
-            .get(&self.registry_url)
-            .timeout(BINDINGS_REFRESH_TIMEOUT)
-            .send()
-            .await
-            .map_err(|_| "fixed registry binding fetch failed")?;
-        if response.status() != StatusCode::OK {
-            return Err("fixed registry binding fetch returned a non-200 status");
-        }
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        if !content_type
-            .split(';')
-            .next()
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-        {
-            return Err("fixed registry binding response is not JSON");
-        }
-        let body = read_bounded_registry_body(response).await?;
-        let snapshot = parse_bindings_payload(&body, &self.registry_network)?;
-        self.bindings.write().await.apply(snapshot, Instant::now())
-    }
-}
-
-async fn run_binding_refresher(
-    refresher: BindingRefresher,
-    mut nudge: watch::Receiver<u64>,
-    status: watch::Sender<BindingRefreshStatus>,
-) {
-    let mut consecutive_failures = 0_u32;
-    let mut last_completed_at = None;
-    let mut next_attempt_at = None;
-    let mut current_generation = status.borrow().generation();
-    let mut nudge_pending = false;
-
-    loop {
-        if nudge.has_changed().unwrap_or(false) {
-            let requested_generation = *nudge.borrow_and_update();
-            nudge_pending = requested_generation >= current_generation;
-        }
-
-        let now = TokioInstant::now();
-        let periodic_at = next_attempt_at.unwrap_or(now);
-        let demand_at = nudge_pending.then(|| {
-            let min_interval_at = last_completed_at.map_or(now, |last_completed_at| {
-                last_completed_at + BINDINGS_ON_DEMAND_MIN_INTERVAL
-            });
-            let backoff_at = if consecutive_failures > 0 {
-                next_attempt_at.unwrap_or(now)
-            } else {
-                now
-            };
-            min_interval_at.max(backoff_at)
-        });
-        let wake_at = demand_at.map_or(periodic_at, |demand_at| periodic_at.min(demand_at));
-
-        if now < wake_at {
-            tokio::select! {
-                () = tokio::time::sleep_until(wake_at) => {}
-                changed = nudge.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    let requested_generation = *nudge.borrow_and_update();
-                    nudge_pending = requested_generation >= current_generation;
-                    continue;
-                }
-            }
-        }
-
-        let now = TokioInstant::now();
-        let periodic_due = next_attempt_at.is_none_or(|next_attempt_at| now >= next_attempt_at);
-        let demand_due = demand_at.is_some_and(|demand_at| now >= demand_at);
-        if !periodic_due && !demand_due {
-            continue;
-        }
-
-        let _ = nudge.borrow_and_update();
-        status.send_replace(BindingRefreshStatus::InFlight {
-            generation: current_generation,
-            deadline: now + BINDINGS_REFRESH_TIMEOUT,
-        });
-        let result = refresher.refresh_bindings().await;
-        let completed_at = TokioInstant::now();
-        last_completed_at = Some(completed_at);
-        let delay = if result.is_ok() {
-            consecutive_failures = 0;
-            BINDINGS_REFRESH_INTERVAL
-        } else {
-            consecutive_failures = consecutive_failures.saturating_add(1);
-            next_delay(consecutive_failures, rand::rng().random::<f64>())
-        };
-        let next_attempt = completed_at + delay;
-        next_attempt_at = Some(next_attempt);
-        current_generation = current_generation.wrapping_add(1);
-        let next_status = if result.is_ok() {
-            BindingRefreshStatus::OnDemandGap {
-                generation: current_generation,
-                until: completed_at + BINDINGS_ON_DEMAND_MIN_INTERVAL,
-            }
-        } else {
-            BindingRefreshStatus::FailureBackoff {
-                generation: current_generation,
-                until: next_attempt,
-            }
-        };
-        status.send_replace(next_status);
-        nudge_pending = *nudge.borrow_and_update() >= current_generation;
-        if let Err(error) = result {
-            tracing::warn!(error, "Bedrock model bindings refresh was rejected");
-        }
-    }
-}
-
-/// Return the only registry origins permitted by the measured network literal.
-fn registry_url_for_network(network: &str) -> Option<&'static str> {
-    match network {
-        "mainnet" => Some("https://registry.saygm.com"),
-        "testnet" => Some("https://test-registry.saygm.com"),
-        _ => None,
+        self.refresh.wait_for_binding_refresh().await;
     }
 }
 
@@ -588,138 +233,74 @@ fn test_bindings_payload() -> BindingsSnapshot {
     }
 }
 
-async fn read_bounded_registry_body(response: reqwest::Response) -> Result<Vec<u8>, &'static str> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_BINDINGS_BODY as u64)
-    {
-        return Err("registry binding response exceeds the size limit");
-    }
-    let mut body = Vec::new();
-    let mut source = response.bytes_stream();
-    while let Some(chunk) = source.next().await {
-        let chunk = chunk.map_err(|_| "registry binding response body failed")?;
-        if body.len().saturating_add(chunk.len()) > MAX_BINDINGS_BODY {
-            return Err("registry binding response exceeds the size limit");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
 fn parse_bindings_payload(
     bytes: &[u8],
     expected_network: &str,
 ) -> Result<BindingsSnapshot, &'static str> {
-    let value =
-        parse_unique_json(bytes).map_err(|_| "registry binding response is invalid JSON")?;
-    let object = value
+    crate::bedrock_bindings::parse_bindings_envelope(
+        bytes,
+        expected_network,
+        1,
+        "registry model bindings contain a duplicate canonical model",
+        parse_mantle_binding_row,
+    )
+}
+
+fn parse_mantle_binding_row(
+    value: &Value,
+    snapshot_revision: u64,
+) -> Result<(String, ModelBinding), &'static str> {
+    let row = value
         .as_object()
-        .filter(|object| {
+        .filter(|row| {
             object_has_only_keys(
-                object,
-                &["schema_version", "network", "revision", "bindings"],
+                row,
+                &[
+                    "provider",
+                    "model",
+                    "upstream_model",
+                    "response_model",
+                    "revision",
+                ],
             )
         })
-        .ok_or("registry binding response has an invalid envelope")?;
-    if object.get("schema_version").and_then(Value::as_u64) != Some(1) {
-        return Err("registry binding schema version is unsupported");
-    }
-    let network = object
-        .get("network")
+        .ok_or("registry model binding has an invalid shape")?;
+    let provider = row
+        .get("provider")
         .and_then(Value::as_str)
-        .ok_or("registry binding response has no network")?;
-    if network != expected_network {
-        return Err("registry binding response is for a different network");
-    }
-    let revision = object
+        .filter(|provider| *provider == "anthropic")
+        .ok_or("registry model binding has an invalid provider")?;
+    let model = row
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| valid_model_id(model))
+        .ok_or("registry model binding has an invalid canonical model")?;
+    let upstream_model = row
+        .get("upstream_model")
+        .and_then(Value::as_str)
+        .filter(|selector| valid_bedrock_selector(selector))
+        .ok_or("registry model binding has an invalid Bedrock selector")?;
+    let response_model = row
+        .get("response_model")
+        .and_then(Value::as_str)
+        .filter(|model| valid_model_id(model))
+        .ok_or("registry model binding has an invalid response identity")?;
+    let revision = row
         .get("revision")
         .and_then(Value::as_u64)
-        .filter(|revision| *revision <= MAX_SAFE_INTEGER)
-        .ok_or("registry binding response has an invalid revision")?;
-    let rows = object
-        .get("bindings")
-        .and_then(Value::as_array)
-        .filter(|rows| rows.len() <= MAX_MODEL_BINDINGS)
-        .ok_or("registry binding response has an invalid binding list")?;
+        .filter(|value| *value > 0 && *value <= MAX_SAFE_INTEGER && *value <= snapshot_revision)
+        .ok_or("registry model binding has an invalid revision")?;
 
-    let mut bindings = BTreeMap::new();
-    for row in rows {
-        let row = row
-            .as_object()
-            .filter(|row| {
-                object_has_only_keys(
-                    row,
-                    &[
-                        "provider",
-                        "model",
-                        "upstream_model",
-                        "response_model",
-                        "revision",
-                    ],
-                )
-            })
-            .ok_or("registry model binding has an invalid shape")?;
-        let provider = row
-            .get("provider")
-            .and_then(Value::as_str)
-            .filter(|provider| *provider == "anthropic")
-            .ok_or("registry model binding has an invalid provider")?;
-        let model = row
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|model| valid_model_id(model))
-            .ok_or("registry model binding has an invalid canonical model")?;
-        let upstream_model = row
-            .get("upstream_model")
-            .and_then(Value::as_str)
-            .filter(|selector| valid_bedrock_selector(selector))
-            .ok_or("registry model binding has an invalid Bedrock selector")?;
-        let response_model = row
-            .get("response_model")
-            .and_then(Value::as_str)
-            .filter(|model| valid_model_id(model))
-            .ok_or("registry model binding has an invalid response identity")?;
-        let binding_revision = row
-            .get("revision")
-            .and_then(Value::as_u64)
-            .filter(|value| *value > 0 && *value <= MAX_SAFE_INTEGER && *value <= revision)
-            .ok_or("registry model binding has an invalid revision")?;
-
-        let binding = ModelBinding {
+    Ok((
+        model.to_owned(),
+        ModelBinding {
             provider: provider.to_owned(),
             model: model.to_owned(),
             upstream_model: upstream_model.to_owned(),
             response_model: response_model.to_owned(),
-            revision: binding_revision,
-        };
-        if bindings.insert(model.to_owned(), binding).is_some() {
-            return Err("registry model bindings contain a duplicate canonical model");
-        }
-    }
-
-    Ok(BindingsSnapshot {
-        network: network.to_owned(),
-        revision,
-        bindings,
-    })
-}
-
-fn object_has_only_keys(object: &Map<String, Value>, allowed: &[&str]) -> bool {
-    object.keys().all(|key| allowed.contains(&key.as_str()))
-        && allowed.iter().all(|key| object.contains_key(*key))
-}
-
-fn valid_model_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_MODEL_ID_BYTES
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
+            revision,
+        },
+    ))
 }
 
 fn valid_bedrock_selector(value: &str) -> bool {
@@ -816,6 +397,16 @@ enum Reject {
     UpstreamInvalidRequest { prompt_too_long: bool },
     UpstreamTooLarge,
     ModelIdentityMismatch,
+}
+
+impl From<BindingLookupFailure> for Reject {
+    fn from(failure: BindingLookupFailure) -> Self {
+        match failure {
+            BindingLookupFailure::Unavailable => Self::BindingsUnavailable,
+            BindingLookupFailure::UnsupportedModel => Self::UnsupportedModel,
+            BindingLookupFailure::RevisionMismatch => Self::BindingRevision,
+        }
+    }
 }
 
 impl Reject {

@@ -10,6 +10,7 @@
 //! registry's single attestation checker verifies both services.
 
 mod attested_pool;
+mod bedrock_bindings;
 pub mod bedrock_mantle;
 pub mod chutes_verify;
 pub mod eventlog;
