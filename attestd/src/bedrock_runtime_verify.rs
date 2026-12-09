@@ -17,7 +17,7 @@ use gm_bedrock_verify::{
     classify_verification_error, BedrockCredentials, BedrockVerifier, VerificationFailureKind,
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, Mutex, Notify},
     task::JoinHandle,
     time::{self, Instant, Interval, MissedTickBehavior},
 };
@@ -26,8 +26,10 @@ use crate::bedrock_runtime::BedrockRuntimeState;
 
 const DEFAULT_FAST_INTERVAL_SECS: u64 = 15;
 const MIN_FAST_INTERVAL_SECS: u64 = 5;
+const MAX_FAST_INTERVAL_SECS: u64 = 15;
 const DEFAULT_FULL_INTERVAL_SECS: u64 = 240;
 const MIN_FULL_INTERVAL_SECS: u64 = 60;
+const MAX_FULL_INTERVAL_SECS: u64 = 240;
 const DEFAULT_TRANSIENT_FAILURE_LIMIT: u32 = 3;
 const MIN_TRANSIENT_FAILURE_LIMIT: u32 = 1;
 const FULL_FRESHNESS_SLACK_SECS: u64 = 60;
@@ -58,7 +60,7 @@ impl Default for BedrockVerificationSettings {
 }
 
 impl BedrockVerificationSettings {
-    /// Read verification settings from the process environment and apply their floors.
+    /// Read verification settings from the process environment and enforce their bounds.
     ///
     /// # Errors
     /// Returns an error when a setting is not an integer or cannot be read from the environment.
@@ -93,12 +95,14 @@ impl BedrockVerificationSettings {
                 fast,
                 DEFAULT_FAST_INTERVAL_SECS,
                 MIN_FAST_INTERVAL_SECS,
+                MAX_FAST_INTERVAL_SECS,
             )?),
             full_interval: Duration::from_secs(parse_u64_setting(
                 FULL_INTERVAL_ENV,
                 full,
                 DEFAULT_FULL_INTERVAL_SECS,
                 MIN_FULL_INTERVAL_SECS,
+                MAX_FULL_INTERVAL_SECS,
             )?),
             transient_failure_limit: parse_u32_setting(
                 TRANSIENT_LIMIT_ENV,
@@ -120,7 +124,13 @@ fn environment_value(name: &str) -> Result<Option<String>> {
     }
 }
 
-fn parse_u64_setting(name: &str, value: Option<&str>, default: u64, floor: u64) -> Result<u64> {
+fn parse_u64_setting(
+    name: &str,
+    value: Option<&str>,
+    default: u64,
+    floor: u64,
+    ceiling: u64,
+) -> Result<u64> {
     let Some(value) = value else {
         return Ok(default);
     };
@@ -135,6 +145,8 @@ fn parse_u64_setting(name: &str, value: Option<&str>, default: u64, floor: u64) 
             "Bedrock verification setting is below its floor"
         );
         Ok(floor)
+    } else if parsed > ceiling {
+        anyhow::bail!("{name} must be within the allowed range [{floor}, {ceiling}] seconds")
     } else {
         Ok(parsed)
     }
@@ -269,8 +281,8 @@ impl FailureCounters {
     }
 }
 
-enum CheckOutcome {
-    Result(anyhow::Result<()>),
+enum CheckOutcome<Evidence> {
+    Result(anyhow::Result<Evidence>),
     Stale,
 }
 
@@ -284,21 +296,23 @@ enum PollWait {
     clippy::too_many_arguments,
     reason = "each tier owns independent verification, freshness, observation, and fatal callbacks"
 )]
-async fn run_verification_tier_with<F, Fut, S, SFut, R, RFut>(
+async fn run_verification_tier_with<Evidence, F, Fut, S, SFut, R, RFut>(
     tier: VerificationTier,
     region: String,
     settings: BedrockVerificationSettings,
     counters: Arc<FailureCounters>,
     fast_observation_tx: watch::Sender<Option<Instant>>,
     mut fast_observation_rx: watch::Receiver<Option<Instant>>,
+    refresh: Option<Arc<Notify>>,
     mut verify: F,
     mut on_success: S,
     mut send_fatal: R,
 ) -> FatalVerificationReason
 where
     F: FnMut() -> Fut + Send,
-    Fut: Future<Output = anyhow::Result<()>> + Send,
-    S: FnMut(Instant) -> SFut + Send,
+    Fut: Future<Output = anyhow::Result<Evidence>> + Send,
+    Evidence: Send,
+    S: FnMut(Instant, Evidence) -> SFut + Send,
     SFut: Future<Output = ()> + Send,
     R: FnMut(FatalVerificationReason) -> RFut + Send,
     RFut: Future<Output = ()> + Send,
@@ -322,6 +336,7 @@ where
             &mut interval,
             &mut last_success,
             &mut retry_after,
+            refresh.clone(),
         )
         .await
         .is_err()
@@ -353,8 +368,8 @@ where
                 send_fatal(reason).await;
                 return reason;
             }
-            CheckOutcome::Result(Ok(())) => {
-                on_success(started_at).await;
+            CheckOutcome::Result(Ok(evidence)) => {
+                on_success(started_at, evidence).await;
                 publish_fast_observation(&fast_observation_tx, started_at);
                 counters.record_success(tier);
                 tier_passed = true;
@@ -453,6 +468,7 @@ async fn wait_for_attempt(
     interval: &mut Option<Interval>,
     last_success: &mut Option<Instant>,
     retry_after: &mut Option<Duration>,
+    refresh: Option<Arc<Notify>>,
 ) -> Result<()> {
     loop {
         consume_pending_update(
@@ -482,6 +498,7 @@ async fn wait_for_attempt(
                 interval,
                 last_success,
                 retry_after,
+                refresh.clone(),
             )
             .await
             {
@@ -500,6 +517,7 @@ async fn wait_for_attempt(
                         PollWait::Stale
                     }
                     _ = &mut tick => PollWait::Tick,
+                    () = wait_for_refresh(refresh.clone()), if refresh.is_some() => PollWait::Tick,
                 }
             };
             match decision {
@@ -541,6 +559,7 @@ async fn wait_for_time(
     interval: &mut Option<Interval>,
     last_success: &mut Option<Instant>,
     retry_after: &mut Option<Duration>,
+    refresh: Option<Arc<Notify>>,
 ) -> bool {
     tokio::select! {
         biased;
@@ -561,6 +580,14 @@ async fn wait_for_time(
         }
         () = time::sleep_until(deadline.unwrap_or(wake_at)), if deadline.is_some() => false,
         () = time::sleep_until(wake_at) => true,
+        () = wait_for_refresh(refresh), if refresh.is_some() => true,
+    }
+}
+
+async fn wait_for_refresh(refresh: Option<Arc<Notify>>) {
+    match refresh {
+        Some(refresh) => refresh.notified().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -646,7 +673,7 @@ fn adopt_fast_observation(
     clippy::too_many_arguments,
     reason = "the verifier deadline and shared fast evidence must be checked together"
 )]
-async fn check_until_deadline<Fut>(
+async fn check_until_deadline<Evidence, Fut>(
     tier: VerificationTier,
     settings: BedrockVerificationSettings,
     freshness: Duration,
@@ -657,9 +684,9 @@ async fn check_until_deadline<Fut>(
     last_success: &mut Option<Instant>,
     retry_after: &mut Option<Duration>,
     verification: std::pin::Pin<&mut Fut>,
-) -> CheckOutcome
+) -> CheckOutcome<Evidence>
 where
-    Fut: Future<Output = anyhow::Result<()>>,
+    Fut: Future<Output = anyhow::Result<Evidence>>,
 {
     let mut verification = verification;
     loop {
@@ -734,16 +761,27 @@ pub async fn run_periodic_verification(
 ) {
     state.configure_verification_settings(settings).await;
     let mut updates = state.subscribe_to_binding_snapshots().await;
-    let mut active_tasks = BTreeMap::<String, JoinHandle<()>>::new();
+    let history_lock = Arc::new(Mutex::new(()));
+    let mut active_tasks = BTreeMap::<String, ActiveRegionTask>::new();
     loop {
         let inputs = state.verification_inputs().await;
         let changes =
-            reconcile_region_task_handles(&mut active_tasks, inputs, |region, _selectors| {
+            reconcile_region_task_handles(&mut active_tasks, inputs, |region, _, refresh| {
                 let state = state.clone();
                 let verifier = Arc::clone(&verifier);
+                let history_lock = Arc::clone(&history_lock);
                 let fatal_tx = fatal_tx.clone();
                 tokio::spawn(async move {
-                    run_region_verification(state, verifier, region, settings, fatal_tx).await;
+                    run_region_verification(
+                        state,
+                        verifier,
+                        region,
+                        settings,
+                        history_lock,
+                        refresh,
+                        fatal_tx,
+                    )
+                    .await;
                 })
             });
         state
@@ -759,13 +797,19 @@ struct RegionTaskChanges {
     current_regions: Vec<String>,
 }
 
+struct ActiveRegionTask {
+    selectors: Vec<String>,
+    full_refresh: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
 fn reconcile_region_task_handles<F>(
-    active: &mut BTreeMap<String, JoinHandle<()>>,
+    active: &mut BTreeMap<String, ActiveRegionTask>,
     desired: BTreeMap<String, Vec<String>>,
     mut start: F,
 ) -> RegionTaskChanges
 where
-    F: FnMut(String, Vec<String>) -> JoinHandle<()>,
+    F: FnMut(String, Vec<String>, Arc<Notify>) -> JoinHandle<()>,
 {
     let current_regions = desired.keys().cloned().collect::<Vec<_>>();
     let removed = active
@@ -775,22 +819,42 @@ where
         .collect::<Vec<_>>();
     for region in removed {
         if let Some(task) = active.remove(&region) {
-            task.abort();
+            task.task.abort();
         }
     }
     for (region, selectors) in desired {
-        if !active.contains_key(&region) {
-            active.insert(region.clone(), start(region, selectors));
+        if let Some(task) = active.get_mut(&region) {
+            if task.selectors != selectors {
+                task.selectors = selectors;
+                task.full_refresh.notify_one();
+            }
+        } else {
+            let full_refresh = Arc::new(Notify::new());
+            let handle = start(region.clone(), selectors.clone(), Arc::clone(&full_refresh));
+            active.insert(
+                region,
+                ActiveRegionTask {
+                    selectors,
+                    full_refresh,
+                    task: handle,
+                },
+            );
         }
     }
     RegionTaskChanges { current_regions }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the region task composes both verification tiers and their shared state"
+)]
 async fn run_region_verification(
     state: BedrockRuntimeState,
     verifier: Arc<BedrockVerifier>,
     region: String,
     settings: BedrockVerificationSettings,
+    history_lock: Arc<Mutex<()>>,
+    full_refresh: Arc<Notify>,
     fatal_tx: mpsc::UnboundedSender<FatalVerificationReason>,
 ) {
     let credentials = state.verification_credentials();
@@ -832,19 +896,31 @@ async fn run_region_verification(
     let full_region = region.clone();
     let full_verifier = Arc::clone(&verifier);
     let full_credentials = Arc::clone(&credentials);
+    let full_history_lock = Arc::clone(&history_lock);
     let full_check = move || {
         let state = full_state.clone();
         let verifier = Arc::clone(&full_verifier);
         let credentials = Arc::clone(&full_credentials);
+        let history_lock = Arc::clone(&full_history_lock);
         let region = full_region.clone();
-        async move { verify_full_region(&state, &verifier, &credentials, &region, settings).await }
+        async move {
+            verify_full_region(
+                &state,
+                &verifier,
+                &credentials,
+                &region,
+                settings,
+                &history_lock,
+            )
+            .await
+        }
     };
     let full_mark_state = state.clone();
     let full_mark_region = region.clone();
-    let full_mark = move |at| {
+    let full_mark = move |at, selectors: Vec<String>| {
         let state = full_mark_state.clone();
         let region = full_mark_region.clone();
-        async move { state.mark_full_verified(&region, at).await }
+        async move { state.mark_full_verified(&region, at, &selectors).await }
     };
     let full_report_state = state.clone();
     let full_report_region = region.clone();
@@ -863,8 +939,9 @@ async fn run_region_verification(
         Arc::clone(&counters),
         fast_observation_tx.clone(),
         fast_observation_rx,
+        None,
         fast_check,
-        fast_mark,
+        move |at, ()| fast_mark(at),
         fast_report,
     );
     let full_loop = run_verification_tier_with(
@@ -874,6 +951,7 @@ async fn run_region_verification(
         counters,
         fast_observation_tx,
         watch::channel(None).1,
+        Some(full_refresh),
         full_check,
         full_mark,
         full_report,
@@ -904,10 +982,16 @@ async fn verify_full_region(
     credentials: &BedrockCredentials,
     region: &str,
     settings: BedrockVerificationSettings,
-) -> anyhow::Result<()> {
-    let selectors = state.selectors_for_region(region).await;
-    verify_full_sweep_with(
-        || verifier.verify_region(credentials, region, &selectors),
+    history_lock: &Arc<Mutex<()>>,
+) -> anyhow::Result<Vec<String>> {
+    verify_full_sweep_with_selectors(
+        state.selectors_for_region(region),
+        Arc::clone(history_lock),
+        |selectors| async move {
+            verifier
+                .verify_region(credentials, region, &selectors)
+                .await
+        },
         || async {
             let anchor = SystemTime::now()
                 .checked_sub(settings.change_history_window())
@@ -921,7 +1005,20 @@ async fn verify_full_region(
     .await
 }
 
+async fn verify_history_serialized<F, Fut>(
+    history_lock: &Mutex<()>,
+    verify_history: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let _guard = history_lock.lock().await;
+    verify_history().await
+}
+
 async fn verify_full_sweep_with<RegionCheck, RegionFuture, HistoryCheck, HistoryFuture>(
+    history_lock: Arc<Mutex<()>>,
     verify_region: RegionCheck,
     verify_history: HistoryCheck,
 ) -> anyhow::Result<()>
@@ -932,8 +1029,33 @@ where
     HistoryFuture: Future<Output = anyhow::Result<()>>,
 {
     verify_region().await?;
-    verify_history().await?;
+    verify_history_serialized(&history_lock, verify_history).await?;
     Ok(())
+}
+
+async fn verify_full_sweep_with_selectors<
+    SelectorFuture,
+    RegionCheck,
+    RegionFuture,
+    HistoryCheck,
+    HistoryFuture,
+>(
+    selectors: SelectorFuture,
+    history_lock: Arc<Mutex<()>>,
+    verify_region: RegionCheck,
+    verify_history: HistoryCheck,
+) -> anyhow::Result<Vec<String>>
+where
+    SelectorFuture: Future<Output = Vec<String>>,
+    RegionCheck: FnOnce(Vec<String>) -> RegionFuture,
+    RegionFuture: Future<Output = anyhow::Result<()>>,
+    HistoryCheck: FnOnce() -> HistoryFuture,
+    HistoryFuture: Future<Output = anyhow::Result<()>>,
+{
+    let selectors = selectors.await;
+    let verified_selectors = selectors.clone();
+    verify_full_sweep_with(history_lock, || verify_region(selectors), verify_history).await?;
+    Ok(verified_selectors)
 }
 
 #[cfg(test)]
@@ -1006,8 +1128,9 @@ mod tests {
             Arc::clone(&counters),
             fast_observation_tx,
             fast_observation_rx,
+            None,
             scripted_check(results),
-            |_| async {},
+            |_, ()| async {},
             send_fatal,
         ));
         (task, counters, fatal_rx)
@@ -1029,10 +1152,11 @@ mod tests {
         assert_eq!(settings.full_freshness(), Duration::from_secs(540));
         assert_eq!(settings.change_history_window(), Duration::from_secs(3600));
 
-        let longer = BedrockVerificationSettings::from_values(None, Some("2400"), None)
-            .expect("long interval parses");
-        assert_eq!(longer.full_freshness(), Duration::from_mins(81));
-        assert_eq!(longer.change_history_window(), Duration::from_mins(111));
+        let maximums = BedrockVerificationSettings::from_values(Some("15"), Some("240"), None)
+            .expect("maximum intervals parse");
+        assert_eq!(maximums.fast_freshness(), Duration::from_secs(45));
+        assert_eq!(maximums.full_freshness(), Duration::from_secs(540));
+        assert_eq!(maximums.change_history_window(), Duration::from_secs(3600));
     }
 
     #[test]
@@ -1045,6 +1169,17 @@ mod tests {
         assert!(BedrockVerificationSettings::from_values(Some("bad"), None, None).is_err());
         assert!(BedrockVerificationSettings::from_values(None, Some("-1"), None).is_err());
         assert!(BedrockVerificationSettings::from_values(None, None, Some("bad")).is_err());
+
+        let fast_error = BedrockVerificationSettings::from_values(Some("16"), None, None)
+            .expect_err("fast interval above its ceiling is rejected")
+            .to_string();
+        assert!(fast_error.contains(FAST_INTERVAL_ENV));
+        assert!(fast_error.contains("[5, 15]"));
+        let full_error = BedrockVerificationSettings::from_values(None, Some("241"), None)
+            .expect_err("full interval above its ceiling is rejected")
+            .to_string();
+        assert!(full_error.contains(FULL_INTERVAL_ENV));
+        assert!(full_error.contains("[60, 240]"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1107,6 +1242,7 @@ mod tests {
             let ordinal = call_count.fetch_add(1, Ordering::Relaxed);
             async move {
                 verify_full_sweep_with(
+                    Arc::new(tokio::sync::Mutex::new(())),
                     || async { Ok(()) },
                     || async move {
                         if ordinal == 0 {
@@ -1133,8 +1269,9 @@ mod tests {
             counters,
             observations_tx,
             observations_rx,
+            None,
             verify,
-            |_| async {},
+            |_, ()| async {},
             send_fatal,
         ));
         tokio::task::yield_now().await;
@@ -1147,6 +1284,98 @@ mod tests {
             task.await.expect("history task"),
             FatalVerificationReason::FullDefinitive
         );
+    }
+
+    #[tokio::test]
+    async fn history_calls_for_different_regions_do_not_overlap() {
+        let history_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let active = Arc::new(AtomicU32::new(0));
+        let maximum = Arc::new(AtomicU32::new(0));
+
+        let first_lock = Arc::clone(&history_lock);
+        let first_active = Arc::clone(&active);
+        let first_maximum = Arc::clone(&maximum);
+        let first = tokio::spawn(async move {
+            verify_full_sweep_with(
+                Arc::clone(&first_lock),
+                || async { Ok(()) },
+                || async move {
+                    let count = first_active.fetch_add(1, Ordering::Relaxed) + 1;
+                    first_maximum.fetch_max(count, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                    first_active.fetch_sub(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .await
+        });
+
+        let second_lock = Arc::clone(&history_lock);
+        let second_active = Arc::clone(&active);
+        let second_maximum = Arc::clone(&maximum);
+        let second = tokio::spawn(async move {
+            verify_full_sweep_with(
+                Arc::clone(&second_lock),
+                || async { Ok(()) },
+                || async move {
+                    let count = second_active.fetch_add(1, Ordering::Relaxed) + 1;
+                    second_maximum.fetch_max(count, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                    second_active.fetch_sub(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .await
+        });
+
+        first
+            .await
+            .expect("first region verification")
+            .expect("first history");
+        second
+            .await
+            .expect("second region verification")
+            .expect("second history");
+        assert_eq!(maximum.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn full_sweep_publishes_only_selectors_captured_when_it_started() {
+        let selectors_at_start = vec!["selector-old".to_owned()];
+        let current_selectors = Arc::new(tokio::sync::Mutex::new(selectors_at_start.clone()));
+        let selector_source_state = Arc::clone(&current_selectors);
+        let selector_source = async move { selector_source_state.lock().await.clone() };
+        let history_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let sweep = tokio::spawn(verify_full_sweep_with_selectors(
+            selector_source,
+            history_lock,
+            move |selectors| async move {
+                assert_eq!(selectors, vec!["selector-old"]);
+                let _ = started_tx.send(());
+                resume_rx.await.map_err(anyhow::Error::msg)?;
+                Ok(())
+            },
+            || async { Ok(()) },
+        ));
+
+        started_rx.await.expect("region check started");
+        *current_selectors.lock().await =
+            vec!["selector-old".to_owned(), "selector-new".to_owned()];
+        resume_tx.send(()).expect("resume region check");
+        let verified_selectors = sweep
+            .await
+            .expect("full sweep task")
+            .expect("full sweep succeeded");
+        assert_eq!(verified_selectors, vec!["selector-old"]);
+
+        let mut gate = crate::bedrock_runtime::VerificationGate::default();
+        let verified_at = Instant::now();
+        gate.mark_fast_verified("us-east-1", verified_at);
+        gate.mark_full_verified("us-east-1", verified_at, &verified_selectors);
+        assert!(gate.region_is_fresh_for_selector("us-east-1", "selector-old", Instant::now()));
+        assert!(!gate.region_is_fresh_for_selector("us-east-1", "selector-new", Instant::now()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1210,7 +1439,7 @@ mod tests {
         let started_at = Instant::now();
         gate.write()
             .await
-            .mark_full_verified("us-east-1", started_at);
+            .mark_full_verified("us-east-1", started_at, &[]);
         let counters = Arc::new(FailureCounters::default());
         let (observations_tx, observations_rx) = watch::channel(None);
         let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
@@ -1230,8 +1459,9 @@ mod tests {
             Arc::clone(&counters),
             observations_tx,
             observations_rx,
+            None,
             scripted_check(vec![Ok(()), incomplete(), Ok(()), incomplete()]),
-            mark_success,
+            move |at, ()| mark_success(at),
             send_fatal,
         ));
         tokio::task::yield_now().await;
@@ -1293,8 +1523,9 @@ mod tests {
             Arc::clone(&counters),
             observations_tx.clone(),
             watch::channel(None).1,
+            None,
             scripted_check(vec![Ok(())]),
-            |_| async {},
+            |_, ()| async {},
             move |reason| {
                 let _ = full_fatal_tx.send(reason);
                 async {}
@@ -1308,8 +1539,9 @@ mod tests {
             counters,
             observations_tx,
             observations_rx.clone(),
+            None,
             scripted_check(Vec::new()),
-            |_| async {},
+            |_, ()| async {},
             move |reason| {
                 let _ = fast_fatal_tx.send(reason);
                 async {}
@@ -1351,6 +1583,43 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn full_tier_refresh_runs_before_its_interval_tick() {
+        let counters = Arc::new(FailureCounters::default());
+        let refresh = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicU32::new(0));
+        let verify_calls = Arc::clone(&calls);
+        let (observations_tx, observations_rx) = watch::channel(None);
+        let (fatal_tx, _fatal_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_verification_tier_with(
+            VerificationTier::Full,
+            "us-east-1".to_owned(),
+            short_settings(),
+            counters,
+            observations_tx,
+            observations_rx,
+            Some(Arc::clone(&refresh)),
+            move || {
+                verify_calls.fetch_add(1, Ordering::Relaxed);
+                async { Ok(()) }
+            },
+            |_, ()| async {},
+            move |reason| {
+                let _ = fatal_tx.send(reason);
+                async {}
+            },
+        ));
+
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        refresh.notify_one();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn removed_regions_abort_their_tasks_before_later_findings_are_reported() {
         struct AbortMarker(Arc<std::sync::atomic::AtomicBool>);
 
@@ -1367,7 +1636,7 @@ mod tests {
         let task_changes = reconcile_region_task_handles(
             &mut active,
             BTreeMap::from([("us-east-1".to_owned(), vec!["model-a".to_owned()])]),
-            move |_, _| {
+            move |_, _, _| {
                 let tx = fatal_tx.clone();
                 let marker = AbortMarker(Arc::clone(&task_aborted));
                 tokio::spawn(async move {
@@ -1379,11 +1648,47 @@ mod tests {
         );
         assert_eq!(task_changes.current_regions, vec!["us-east-1".to_owned()]);
         tokio::task::yield_now().await;
-        reconcile_region_task_handles(&mut active, BTreeMap::new(), |_, _| tokio::spawn(async {}));
+        reconcile_region_task_handles(&mut active, BTreeMap::new(), |_, _, _| {
+            tokio::spawn(async {})
+        });
         time::advance(Duration::from_secs(30)).await;
         tokio::task::yield_now().await;
         assert!(aborted.load(Ordering::Relaxed));
         assert!(active.is_empty());
         assert!(fatal_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn selector_change_notifies_the_region_full_tier() {
+        let mut active = BTreeMap::new();
+        reconcile_region_task_handles(
+            &mut active,
+            BTreeMap::from([("us-east-1".to_owned(), vec!["model-a".to_owned()])]),
+            |_, _, _| tokio::spawn(std::future::pending()),
+        );
+        let refresh = Arc::clone(
+            &active
+                .get("us-east-1")
+                .expect("active region task")
+                .full_refresh,
+        );
+
+        reconcile_region_task_handles(
+            &mut active,
+            BTreeMap::from([(
+                "us-east-1".to_owned(),
+                vec!["model-a".to_owned(), "model-b".to_owned()],
+            )]),
+            |_, _, _| tokio::spawn(std::future::pending()),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), refresh.notified())
+                .await
+                .is_ok(),
+            "the updated selector set wakes the full tier"
+        );
+        for task in active.into_values() {
+            task.task.abort();
+        }
     }
 }

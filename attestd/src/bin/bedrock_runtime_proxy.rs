@@ -1,7 +1,9 @@
 //! Fixed AWS Bedrock Runtime Chat Completions adapter.
 
-use std::process::ExitCode;
 use std::sync::Arc;
+#[cfg(test)]
+use std::time::Duration;
+use std::{future::Future, process::ExitCode};
 
 use anyhow::{Context, Result};
 use gm_bedrock_verify::BedrockVerifier;
@@ -9,22 +11,31 @@ use gm_miner_attestd::bedrock_runtime::{serve, BedrockRuntimeState, BEDROCK_RUNT
 use gm_miner_attestd::bedrock_runtime_verify::{
     run_periodic_verification, BedrockVerificationSettings, FatalVerificationReason,
 };
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::{net::TcpListener, runtime::Builder, sync::mpsc};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::new("info"))
         .init();
-    match run().await {
+    match run_with_runtime(run()) {
         Ok(code) => code,
         Err(error) => {
             tracing::error!(error = %format!("{error:#}"), "Bedrock Runtime adapter failed");
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_with_runtime(future: impl Future<Output = Result<ExitCode>>) -> Result<ExitCode> {
+    let runtime = Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build Bedrock Runtime Tokio runtime")?;
+    let result = runtime.block_on(future);
+    runtime.shutdown_background();
+    result
 }
 
 async fn run() -> Result<ExitCode> {
@@ -67,5 +78,38 @@ async fn run() -> Result<ExitCode> {
                 Err(_) => anyhow::bail!("Bedrock Runtime verification supervisor failed"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, thread};
+
+    use super::*;
+
+    #[test]
+    fn runtime_exit_does_not_wait_for_blocking_tasks() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::sync_channel(1);
+        let runner = thread::spawn(move || {
+            let result = run_with_runtime(async move {
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                });
+                started_rx.await.context("wait for blocking task")?;
+                Ok(ExitCode::FAILURE)
+            });
+            let _ = returned_tx.send(result.is_ok());
+        });
+
+        let returned_before_release = returned_rx.recv_timeout(Duration::from_millis(250));
+        let _ = release_tx.send(());
+        assert!(runner.join().is_ok(), "runtime runner thread panicked");
+        assert!(
+            returned_before_release.is_ok_and(|returned| returned),
+            "runtime returned only after its blocking task was released"
+        );
     }
 }

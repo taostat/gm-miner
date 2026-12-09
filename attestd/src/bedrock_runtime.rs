@@ -107,10 +107,11 @@ impl BindingStore<ModelBinding> for RuntimeSharedState {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct RegionVerificationTimes {
     fast_verified_at: Option<TokioInstant>,
     full_verified_at: Option<TokioInstant>,
+    full_verified_selectors: BTreeSet<String>,
     fast_admitted: bool,
     full_admitted: bool,
 }
@@ -146,6 +147,23 @@ impl VerificationGate {
         })
     }
 
+    /// Return whether both tiers are fresh and the full sweep verified this selector.
+    #[must_use]
+    pub(crate) fn region_is_fresh_for_selector(
+        &self,
+        region: &str,
+        selector: &str,
+        now: TokioInstant,
+    ) -> bool {
+        self.regions.get(region).is_some_and(|times| {
+            times.full_verified_selectors.contains(selector)
+                && times.fast_admitted
+                && times.full_admitted
+                && is_fresh(times.fast_verified_at, now, self.fast_freshness)
+                && is_fresh(times.full_verified_at, now, self.full_freshness)
+        })
+    }
+
     fn configure_freshness(&mut self, settings: BedrockVerificationSettings) {
         self.fast_freshness = settings.fast_freshness();
         self.full_freshness = settings.full_freshness();
@@ -174,10 +192,16 @@ impl VerificationGate {
         }
     }
 
-    pub(crate) fn mark_full_verified(&mut self, region: &str, at: TokioInstant) {
+    pub(crate) fn mark_full_verified(
+        &mut self,
+        region: &str,
+        at: TokioInstant,
+        selectors: &[String],
+    ) {
         let times = self.regions.entry(region.to_owned()).or_default();
         if times.full_verified_at.is_none_or(|previous| at > previous) {
             times.full_verified_at = Some(at);
+            times.full_verified_selectors = selectors.iter().cloned().collect();
         }
         times.full_admitted = true;
     }
@@ -189,7 +213,7 @@ impl VerificationGate {
 
     #[cfg(test)]
     fn set_full_verified_at(&mut self, region: &str, at: TokioInstant) {
-        self.mark_full_verified(region, at);
+        self.mark_full_verified(region, at, &[]);
     }
 }
 
@@ -362,9 +386,12 @@ impl BedrockRuntimeState {
 
     #[cfg(test)]
     async fn set_region_fresh(&self, region: &str, now: TokioInstant) {
+        let selectors = self.selectors_for_region(region).await;
         let mut shared = self.shared.write().await;
         shared.verification_gate.set_fast_verified_at(region, now);
-        shared.verification_gate.set_full_verified_at(region, now);
+        shared
+            .verification_gate
+            .mark_full_verified(region, now, &selectors);
     }
 
     pub(crate) fn verification_credentials(&self) -> Arc<BedrockCredentials> {
@@ -429,10 +456,17 @@ impl BedrockRuntimeState {
             .mark_fast_verified(region, at);
     }
 
-    pub(crate) async fn mark_full_verified(&self, region: &str, at: TokioInstant) {
+    pub(crate) async fn mark_full_verified(
+        &self,
+        region: &str,
+        at: TokioInstant,
+        selectors: &[String],
+    ) {
         let mut shared = self.shared.write().await;
         shared.verification_gate.mark_fast_observed(region, at);
-        shared.verification_gate.mark_full_verified(region, at);
+        shared
+            .verification_gate
+            .mark_full_verified(region, at, selectors);
     }
 
     pub(crate) async fn report_fatal_if_region_is_served(
@@ -968,11 +1002,11 @@ async fn forward_request(
     }
     let binding = lookup.into_result()?;
     let now = TokioInstant::now();
-    if !binding
-        .verify_regions
-        .iter()
-        .all(|region| shared.verification_gate.region_is_fresh(region, now))
-    {
+    if !binding.verify_regions.iter().all(|region| {
+        shared
+            .verification_gate
+            .region_is_fresh_for_selector(region, &binding.upstream_model, now)
+    }) {
         return Ok(Reject::VerificationNotCurrent.into_response(Some(binding.revision)));
     }
     fields.insert(
@@ -1951,7 +1985,7 @@ mod tests {
         let mut gate = VerificationGate::default();
         let now = TokioInstant::now();
         gate.mark_fast_observed(REGION, now);
-        gate.mark_full_verified(REGION, now);
+        gate.mark_full_verified(REGION, now, &[]);
         assert!(!gate.region_is_fresh(REGION, now));
         gate.mark_fast_verified(REGION, now);
         assert!(gate.region_is_fresh(REGION, now));
@@ -2133,6 +2167,88 @@ mod tests {
             .await
             .expect("upstream request count");
         assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn new_selector_in_an_admitted_region_waits_for_full_evidence() {
+        const NEW_MODEL: &str = "new-sample-model";
+        const NEW_SELECTOR: &str = "us.amazon.ergo-2.0";
+
+        let upstream = MockServer::start().await;
+        mount_response(
+            &upstream,
+            200,
+            "application/json",
+            &json!({"model":RESPONSE_MODEL}).to_string(),
+        )
+        .await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+
+        let updated = json!({
+            "schema_version": 2,
+            "network": "mainnet",
+            "revision": 42,
+            "bindings": [
+                runtime_row(),
+                row(
+                    NEW_MODEL,
+                    "runtime",
+                    "openai_chat",
+                    NEW_SELECTOR,
+                    RESPONSE_MODEL,
+                    REGION,
+                    &[REGION],
+                    42,
+                ),
+            ],
+        });
+        let snapshot = parse_bindings_payload(&updated.to_string().into_bytes(), "mainnet")
+            .expect("updated binding snapshot");
+        state
+            .shared
+            .write()
+            .await
+            .apply_snapshot(snapshot, Instant::now())
+            .expect("apply updated binding snapshot");
+
+        let blocked = run_request(
+            state.clone(),
+            request(&json!({"model":NEW_MODEL}).to_string(), "42"),
+        )
+        .await;
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(upstream
+            .received_requests()
+            .await
+            .expect("upstream requests before new selector verification")
+            .is_empty());
+
+        let existing = run_request(
+            state.clone(),
+            request(&json!({"model":MODEL}).to_string(), REVISION),
+        )
+        .await;
+        assert_eq!(existing.status(), StatusCode::OK);
+
+        let verified_selectors = vec![SELECTOR.to_owned(), NEW_SELECTOR.to_owned()];
+        state
+            .mark_full_verified(REGION, TokioInstant::now(), &verified_selectors)
+            .await;
+        let served = run_request(
+            state,
+            request(&json!({"model":NEW_MODEL}).to_string(), "42"),
+        )
+        .await;
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(
+            upstream
+                .received_requests()
+                .await
+                .expect("upstream requests after full selector evidence")
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
