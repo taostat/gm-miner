@@ -1,0 +1,258 @@
+use std::io::ErrorKind;
+
+use reqwest::StatusCode;
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationFailureKind {
+    Transient,
+    Definitive,
+}
+
+#[derive(Debug, Error)]
+pub enum VerificationError {
+    #[error("AWS request signing failed")]
+    Signing(#[source] anyhow::Error),
+    #[error("AWS request failed")]
+    Transport(#[source] reqwest::Error),
+    #[error("AWS response body could not be read")]
+    Body(#[source] reqwest::Error),
+    #[error("AWS response body exceeded the verifier limit")]
+    BodyTooLarge,
+    #[error("AWS response could not be decoded")]
+    Decode(#[source] serde_json::Error),
+    #[error("AWS returned HTTP {status} (service code: {code:?})")]
+    HttpStatus {
+        status: StatusCode,
+        code: Option<String>,
+        body_codes: Vec<String>,
+        decodable: bool,
+        body_is_object: bool,
+    },
+    #[error("AWS response was not valid STS identity XML")]
+    StsXml,
+    #[error("AWS Chat Completions response did not contain a model identifier")]
+    MalformedChatCompletion,
+    #[error("invalid region name")]
+    InvalidRegion,
+    #[error("invalid Bedrock inference profile selector")]
+    InvalidSelector,
+    #[error("Bedrock verification found account policy violations:\n{0}")]
+    Findings(String),
+    #[error("Bedrock verification could not complete: {0}")]
+    Incomplete(String),
+}
+
+impl VerificationError {
+    pub(crate) fn status(
+        status: StatusCode,
+        code: Option<String>,
+        body_codes: Vec<String>,
+        decodable: bool,
+        body_is_object: bool,
+    ) -> Self {
+        Self::HttpStatus {
+            status,
+            code,
+            body_codes,
+            decodable,
+            body_is_object,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_service_code(&self, expected: &str) -> bool {
+        match self {
+            Self::HttpStatus { code, .. } => code.as_deref() == Some(expected),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_absence_response(
+        &self,
+        expected_status: StatusCode,
+        expected_code: &str,
+    ) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus {
+                status,
+                code: Some(code),
+                body_codes,
+                decodable: true,
+                body_is_object: true,
+            } if *status == expected_status
+                && code == expected_code
+                && body_codes.iter().all(|body_code| body_code == code)
+        )
+    }
+}
+
+/// Classify errors using the same rule as the Azure verifier: a known AWS
+/// denial or invalid request is definitive; throttling, server failures and
+/// incomplete responses remain retryable.
+#[must_use]
+pub fn classify_verification_error(error: &anyhow::Error) -> VerificationFailureKind {
+    for cause in error.chain() {
+        if let Some(verification_error) = cause.downcast_ref::<VerificationError>() {
+            return classify(verification_error);
+        }
+        if let Some(reqwest_error) = cause.downcast_ref::<reqwest::Error>() {
+            if reqwest_error.is_timeout()
+                || reqwest_error.is_connect()
+                || reqwest_error.is_decode()
+                || reqwest_error.status().is_some_and(status_is_transient)
+                || is_dropped_connection(reqwest_error)
+            {
+                return VerificationFailureKind::Transient;
+            }
+        }
+    }
+    VerificationFailureKind::Definitive
+}
+
+pub(crate) fn classify(error: &VerificationError) -> VerificationFailureKind {
+    match error {
+        VerificationError::Transport(_)
+        | VerificationError::Body(_)
+        | VerificationError::BodyTooLarge
+        | VerificationError::Decode(_)
+        | VerificationError::StsXml
+        | VerificationError::MalformedChatCompletion
+        | VerificationError::Incomplete(_) => VerificationFailureKind::Transient,
+        VerificationError::HttpStatus {
+            status,
+            code,
+            decodable,
+            ..
+        } => {
+            if matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                || code.as_deref() == Some("AccessDeniedException")
+            {
+                return VerificationFailureKind::Definitive;
+            }
+            if status_is_transient(*status) || service_code_is_transient(code.as_deref()) {
+                return VerificationFailureKind::Transient;
+            }
+            if !decodable {
+                return VerificationFailureKind::Transient;
+            }
+            VerificationFailureKind::Definitive
+        }
+        VerificationError::Signing(_)
+        | VerificationError::InvalidRegion
+        | VerificationError::InvalidSelector
+        | VerificationError::Findings(_) => VerificationFailureKind::Definitive,
+    }
+}
+
+fn service_code_is_transient(code: Option<&str>) -> bool {
+    code.is_some_and(|value| {
+        matches!(
+            value,
+            "ThrottlingException" | "TooManyRequestsException" | "RequestLimitExceeded"
+        )
+    })
+}
+
+fn status_is_transient(status: StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+        )
+}
+
+fn is_dropped_connection(error: &reqwest::Error) -> bool {
+    std::iter::successors(std::error::Error::source(error), |cause| cause.source())
+        .any(cause_is_dropped_connection)
+}
+
+fn cause_is_dropped_connection(cause: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+        return matches!(
+            io_error.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        );
+    }
+    cause
+        .downcast_ref::<hyper::Error>()
+        .is_some_and(hyper::Error::is_incomplete_message)
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::anyhow;
+
+    use super::{classify_verification_error, VerificationError, VerificationFailureKind as Kind};
+
+    #[test]
+    fn http_classification_rules_are_explicit() {
+        for status in [
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::NOT_FOUND,
+            reqwest::StatusCode::BAD_REQUEST,
+        ] {
+            let error = anyhow!(VerificationError::status(
+                status,
+                None,
+                Vec::new(),
+                true,
+                false,
+            ));
+            assert_eq!(classify_verification_error(&error), Kind::Definitive);
+        }
+        for status in [
+            reqwest::StatusCode::REQUEST_TIMEOUT,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let error = anyhow!(VerificationError::status(
+                status,
+                None,
+                Vec::new(),
+                true,
+                false,
+            ));
+            assert_eq!(classify_verification_error(&error), Kind::Transient);
+        }
+        let denied = anyhow!(VerificationError::status(
+            reqwest::StatusCode::BAD_REQUEST,
+            Some("AccessDeniedException".to_owned()),
+            Vec::new(),
+            true,
+            false,
+        ));
+        assert_eq!(classify_verification_error(&denied), Kind::Definitive);
+        let throttled = anyhow!(VerificationError::status(
+            reqwest::StatusCode::BAD_REQUEST,
+            Some("TooManyRequestsException".to_owned()),
+            Vec::new(),
+            true,
+            false,
+        ));
+        assert_eq!(classify_verification_error(&throttled), Kind::Transient);
+        let undecodable = anyhow!(VerificationError::status(
+            reqwest::StatusCode::NOT_FOUND,
+            None,
+            Vec::new(),
+            false,
+            false,
+        ));
+        assert_eq!(classify_verification_error(&undecodable), Kind::Transient);
+    }
+
+    #[test]
+    fn arbitrary_errors_remain_definitive() {
+        assert_eq!(
+            classify_verification_error(&anyhow!("invalid verifier configuration")),
+            Kind::Definitive
+        );
+    }
+}

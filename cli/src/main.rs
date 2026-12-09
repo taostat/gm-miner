@@ -222,17 +222,17 @@ enum Command {
         app_id: String,
     },
 
-    /// Compute a released image's compose/OS hashes offline and publish them
-    /// to the target network's registry allow-list.
+    /// Compute a released image's compose/OS hashes and publish them to the
+    /// target network's registry allow-list.
     ///
     /// Run by the release pipeline, not operators. dstack's `compose_hash` is
     /// re-derivable offline (sha256 over the canonical `app_compose`
     /// serialization) and `os_image_hash` is the pinned OS image's published
     /// measurement, so this needs no Phala Cloud deploy: it renders the
-    /// compose for the target network, computes both hashes from source, and
-    /// POSTs them to that network's `POST /admin/image-versions` (idempotent
-    /// upsert). Authenticates with the registry admin key
-    /// (`REGISTRY_ADMIN_KEY`), not the operator OAuth token or a Phala key.
+    /// compose for the target network and computes both hashes from source.
+    /// `--output` writes request JSON without publishing; otherwise the
+    /// command POSTs requests to `/admin/image-versions` using
+    /// `REGISTRY_ADMIN_KEY`.
     #[command(hide = true)]
     PublishImageVersion {
         #[command(flatten)]
@@ -707,9 +707,7 @@ pub(crate) struct DeployFlags {
     pub(crate) accept_terms: bool,
 }
 
-/// Flags for `gmcli publish-image-version`. The release pipeline supplies
-/// the digest-pinned image ref, the registry admin key, and the git
-/// provenance; both hashes are computed offline from source.
+/// Flags for `gmcli publish-image-version`.
 #[derive(clap::Args)]
 pub(crate) struct PublishImageVersionFlags {
     /// Digest-pinned released image reference (registry/repo@sha256:...).
@@ -717,13 +715,17 @@ pub(crate) struct PublishImageVersionFlags {
     #[arg(long, env = "GM_IMAGE_REF")]
     pub(crate) image_ref: String,
 
-    /// Registry admin API key (the `X-API-Key` for `/admin/image-versions`).
+    /// Registry admin API key (required unless `--output` is set).
     #[arg(
         long = "registry-admin-key",
         env = "REGISTRY_ADMIN_KEY",
         value_name = "KEY"
     )]
-    pub(crate) registry_admin_key: String,
+    pub(crate) registry_admin_key: Option<String>,
+
+    /// Write computed request bodies as a JSON array without publishing them.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) output: Option<PathBuf>,
 
     /// Release tag recorded on the published row (e.g. `v0.1.2`).
     #[arg(long)]
@@ -1498,6 +1500,41 @@ mod tests {
         }
     }
 
+    fn registry_default_kms_roots() -> serde_json::Value {
+        serde_json::json!({
+            "roots": [{
+                "ca_pubkey": "registry-default-ca",
+                "kms_contract_id": "registry-default",
+                "allowed_until": null,
+                "is_default": true,
+            }]
+        })
+    }
+
+    fn assert_release_failure(error: &anyhow::Error, template_mismatch: bool) {
+        let message = format!("{error:#}");
+        if template_mismatch {
+            assert!(
+                message.contains(
+                    "the local gmcli compose template does not match any approved release for the chosen KMS root"
+                ),
+                "{message}"
+            );
+            assert!(message.contains("Update gmcli"), "{message}");
+            assert!(
+                message.contains("choose a supported --version"),
+                "{message}"
+            );
+            assert!(message.contains("No CVM was created"), "{message}");
+        } else {
+            assert!(message.contains("no supported image"), "{message}");
+            assert!(
+                !message.contains("local gmcli compose template"),
+                "unknown release should keep its distinct error: {message}"
+            );
+        }
+    }
+
     /// Mount `GET /miners/me` + `GET /miners/{hotkey}/workers` returning
     /// exactly `live` — the workers the registry still knows about.
     async fn mock_registry_workers(live: &[(&str, &str)]) -> wiremock::MockServer {
@@ -1507,13 +1544,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/kms-roots"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "roots": [{
-                    "kms_contract_id": "registry-default",
-                    "allowed_until": null,
-                    "is_default": true,
-                }]
-            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(registry_default_kms_roots()))
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -1586,10 +1617,13 @@ mod tests {
         use super::{cmd_deploy, DeployArgs, RegistryClient, WorkerRegistration};
         use gm_miner_cli::config::ProviderKeys;
         use gm_miner_cli::deploy::{DeployOutcome, PhalaClient, RegistryCredentials};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        struct NoDeploy;
+        struct NoDeploy {
+            deploy_calls: AtomicUsize,
+        }
         impl PhalaClient for NoDeploy {
             fn deploy(
                 &self,
@@ -1600,6 +1634,7 @@ mod tests {
                 _: Option<&RegistryCredentials>,
                 _: u64,
             ) -> anyhow::Result<DeployOutcome> {
+                self.deploy_calls.fetch_add(1, Ordering::Relaxed);
                 anyhow::bail!("unexpected CVM creation attempt");
             }
             fn existing_cvm_app_id(&self) -> anyhow::Result<Option<String>> {
@@ -1607,25 +1642,17 @@ mod tests {
             }
         }
 
-        for (tag, pin, expected) in [
-            ("v99.0.0", None, "no supported image"),
-            (
-                concat!("v", env!("CARGO_PKG_VERSION")),
-                None,
-                "no CVM was created",
-            ),
-            ("v99.0.0", Some(1), "no CVM was created"),
+        for (tag, pin, template_mismatch) in [
+            ("v99.0.0", None, false),
+            (concat!("v", env!("CARGO_PKG_VERSION")), None, true),
+            ("v99.0.0", Some(1), true),
         ] {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path("/kms-roots"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "roots": [{
-                        "kms_contract_id": "registry-default",
-                        "allowed_until": null,
-                        "is_default": true,
-                    }]
-                })))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(registry_default_kms_roots()),
+                )
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -1655,10 +1682,13 @@ mod tests {
                 ..crate::commands::deploy::default_test_deploy_args()
             };
             let mut client = RegistryClient::new(cfg.clone());
+            let phala = NoDeploy {
+                deploy_calls: AtomicUsize::new(0),
+            };
             let error = cmd_deploy(
                 &cfg,
                 &mut client,
-                &NoDeploy,
+                &phala,
                 &args,
                 &WorkerRegistration::Add {
                     hotkey: "5HK".to_owned(),
@@ -1666,7 +1696,12 @@ mod tests {
             )
             .await
             .expect_err("must fail before creating a CVM");
-            assert!(error.to_string().contains(expected), "{error:#}");
+            assert_release_failure(&error, template_mismatch);
+            assert_eq!(
+                phala.deploy_calls.load(Ordering::Relaxed),
+                0,
+                "the CLI must reject the release before asking Phala to create a CVM"
+            );
             assert!(server
                 .received_requests()
                 .await

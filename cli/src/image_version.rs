@@ -1,43 +1,16 @@
-//! `gmcli publish-image-version` — publish a release's `ImageVersion` to a
-//! network's registry, computing both hashes offline from source.
+//! `gmcli publish-image-version` computes release measurements from source and
+//! publishes one row for each non-expiring KMS root on the selected network.
 //!
-//! ## Why this exists
-//!
-//! The registry's attestation enforcement compares a miner CVM's measured
-//! `compose_hash` / `os_image_hash` against an allow-list of approved
-//! `ImageVersion` rows. That allow-list used to be hand-published. The CLI's
-//! rendered compose changes between releases — the digest-pinned image ref
-//! and the `GM_NETWORK` literal both feed the compose, and the compose feeds
-//! the hash — so a hand-published hash drifts from what the released CLI
-//! actually deploys, surfacing as a "HASH MISMATCH" at deploy time. This
-//! command closes that gap: the release pipeline runs it so the approved hash
-//! is always the one the released CLI produces.
-//!
-//! ## Why it computes offline (not deploy-and-read)
-//!
-//! dstack's `compose_hash` is `sha256` over the canonical serialization of
-//! the CVM's `app_compose` object — re-derivable offline by design (see
-//! [`crate::compose_hash`]). The `os_image_hash` is the pinned dstack OS
-//! image's published reproducible measurement. Both are computed from the
-//! release's source with no Phala Cloud deploy and no spend — so the publish
-//! needs only a registry admin key, never a `PHALA_API_KEY`.
-//!
-//! ## Flow
-//!
-//! 1. Render the compose for the target network around the digest-pinned
-//!    `image_ref`, build the `app_compose` object, and `sha256` its canonical
-//!    serialization to get `compose_hash`; read `os_image_hash` from the
-//!    pinned OS image.
-//! 2. POST the pair to that network's registry admin endpoint
-//!    (`POST /admin/image-versions`, `X-API-Key`). The endpoint is an upsert
-//!    keyed on `(compose_hash, os_image_hash)`, so re-publishing the same
-//!    release is a no-op update — the publish step is idempotent by
-//!    construction.
+//! Each compose hash includes the rendered Docker Compose file, pre-launch
+//! script, declared environment names, and the selected root's CA public key.
+//! The OS image hash is the pinned measurement for `dstack-0.6.5`. See
+//! [`crate::compose_hash`] for the normalized manifest v3 serialization.
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use crate::bedrock_bindings::BEDROCK_MANTLE_IMAGE_FEATURE;
+use crate::compose_hash::app_compose_hash;
 use crate::deploy::normalize_hash;
 use crate::network::Network;
 
@@ -49,15 +22,14 @@ pub const REGISTRY_ADMIN_KEY_HEADER: &str = "X-API-Key";
 
 /// Body for `POST /admin/image-versions`.
 ///
-/// Mirrors the registry's `AdminImageVersionRequest`: `compose_hash` and
-/// `os_image_hash` are required and must be bare lowercase 64-hex;
-/// everything else is optional metadata. `status` defaults to `supported`
-/// server-side, so it is omitted here. `image_ref` must be digest-pinned
-/// (`<repo>@sha256:<64-hex>`) to satisfy the registry's pattern.
+/// `app_compose` is the rendered JSON string. `compose_hash` is the SHA-256
+/// of its UTF-8 bytes. Both hashes use lowercase hex. Published image refs
+/// are digest-pinned, and omitting `status` uses the `supported` default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminImageVersionRequest {
     pub compose_hash: String,
     pub os_image_hash: String,
+    pub app_compose: String,
     /// Capabilities of the image being published, stamped as a
     /// compile-time constant of THIS release: a build without slot
     /// support cannot claim it. The registry keys worker slot-capability
@@ -102,23 +74,19 @@ pub struct GitProvenance {
     pub repo: Option<String>,
 }
 
-/// Build the admin request body for a computed version.
-///
-/// `compose_hash` / `os_image_hash` are normalized (lowercased, `sha256:`
-/// prefix stripped) so they satisfy the registry's `^[0-9a-f]{64}$` pattern.
-/// The `notes` string references the git tag + commit so an operator reading
-/// the allow-list can trace a row back to the release that produced it.
+/// Build the admin request body for a rendered app-compose.
 #[must_use]
 pub fn build_admin_request(
-    compose_hash: &str,
+    app_compose: &str,
     os_image_hash: &str,
     image_ref: &str,
     network: Network,
     provenance: &GitProvenance,
 ) -> AdminImageVersionRequest {
     AdminImageVersionRequest {
-        compose_hash: normalize_hash(compose_hash),
+        compose_hash: app_compose_hash(app_compose),
         os_image_hash: normalize_hash(os_image_hash),
+        app_compose: app_compose.to_owned(),
         features: IMAGE_FEATURES.iter().map(ToString::to_string).collect(),
         notes: Some(release_notes(network, provenance)),
         git_repo: provenance.repo.clone(),
@@ -270,7 +238,7 @@ mod publication_tests {
             .mount(&server)
             .await;
         let body = build_admin_request(
-            &"a".repeat(64),
+            "{}",
             &"b".repeat(64),
             "ghcr.io/taostat/gm-miner@sha256:abc",
             Network::Testnet,
@@ -298,7 +266,7 @@ mod publication_tests {
             .mount(&server)
             .await;
         let body = build_admin_request(
-            &"a".repeat(64),
+            "{}",
             &"b".repeat(64),
             "ghcr.io/taostat/gm-miner@sha256:abc",
             Network::Testnet,
@@ -330,7 +298,7 @@ mod publication_tests {
             .mount(&server)
             .await;
         let body = build_admin_request(
-            &"a".repeat(64),
+            "{}",
             &"b".repeat(64),
             "ghcr.io/taostat/gm-miner@sha256:abc",
             Network::Testnet,
@@ -383,20 +351,45 @@ mod tests {
         );
     }
 
-    /// The published hashes are normalized to bare lowercase hex so they
-    /// satisfy the registry's `^[0-9a-f]{64}$` pattern even when passed
-    /// uppercased or `sha256:`-prefixed.
     #[test]
-    fn admin_request_normalizes_hashes() {
+    fn admin_request_normalizes_the_os_image_hash() {
         let req = build_admin_request(
-            "sha256:ABCDEF",
-            "DEF456",
+            "{}",
+            "sha256:DEF456",
             "ghcr.io/taostat/gm-miner@sha256:abc",
             Network::Testnet,
             &provenance(),
         );
-        assert_eq!(req.compose_hash, "abcdef");
         assert_eq!(req.os_image_hash, "def456");
+    }
+
+    #[test]
+    fn admin_request_sends_the_app_compose_its_hash_was_computed_from() {
+        let image_ref = "ghcr.io/taostat/gm-miner@sha256:3d292284becadcfaf4b722cb5f8183f911429d56090079eafed00fac601267a6";
+        let key_provider_id = "ca-registry-default";
+        let app_compose =
+            crate::compose_hash::render_app_compose(image_ref, Network::Testnet, key_provider_id)
+                .unwrap();
+        let req = build_admin_request(
+            &app_compose,
+            crate::compose_hash::PINNED_OS_IMAGE_HASH,
+            image_ref,
+            Network::Testnet,
+            &provenance(),
+        );
+        let json = serde_json::to_value(&req).unwrap();
+
+        let sent = json["app_compose"].as_str().unwrap();
+        assert_eq!(sent, app_compose);
+        assert_eq!(
+            json["compose_hash"],
+            crate::compose_hash::compute_compose_hash(image_ref, Network::Testnet, key_provider_id)
+                .unwrap()
+        );
+        assert_eq!(
+            json["compose_hash"].as_str().unwrap(),
+            app_compose_hash(sent)
+        );
     }
 
     /// Provenance flows into the structured git fields and the `image_ref` is
@@ -404,7 +397,7 @@ mod tests {
     #[test]
     fn admin_request_carries_provenance() {
         let req = build_admin_request(
-            "abc",
+            "{}",
             "def",
             "ghcr.io/taostat/gm-miner@sha256:abc",
             Network::Mainnet,
@@ -424,7 +417,7 @@ mod tests {
     #[test]
     fn admin_request_omits_status_and_empty_options() {
         let req = build_admin_request(
-            "abc",
+            "{}",
             "def",
             "ghcr.io/taostat/gm-miner@sha256:abc",
             Network::Testnet,
@@ -439,6 +432,7 @@ mod tests {
         // Required fields and notes always serialize.
         assert!(obj.contains_key("compose_hash"));
         assert!(obj.contains_key("os_image_hash"));
+        assert!(obj.contains_key("app_compose"));
         assert!(obj.contains_key("notes"));
         assert!(obj.contains_key("image_ref"));
         // Every published row carries this release's capability stamp.

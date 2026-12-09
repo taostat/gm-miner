@@ -5,7 +5,7 @@ use reqwest::Url;
 use serde_json::Value;
 
 pub(crate) use self::streaming::{
-    assess_streaming_configuration, log_streaming_assessment, retain_observable_deployments,
+    assess_streaming_configuration, is_canonical_rai_policy_name, log_streaming_assessment,
     split_azure_governed_deployments,
 };
 use crate::arm::{ArmAccount, ArmChildResource, DiagnosticSettingsList, ARM_API_VERSION};
