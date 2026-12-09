@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["attestd", "azure-verify", "cli"]
+members = ["attestd", "azure-verify", "bedrock-verify", "cli"]
 
 [workspace.package]
-version = "0.6.2"
+version = "0.6.6"
 edition = "2021"
 # 1.88 is the workspace floor for the attestation crates: the dstack-sdk ->
 # alloy chain (pulled in by attestd) requires rustc 1.88+ transitively
-# (time, serde_with). gmcli overrides this to 1.89 for serde-saphyr in
-# cli/Cargo.toml. The image uses a newer toolchain; see image/Dockerfile.
+# (time, serde_with). gmcli and the Bedrock verifier set their own higher MSRV
+# for aws-sigv4 1.6.6; the image uses a newer toolchain (see image/Dockerfile).
 rust-version = "1.88"
 license = "Apache-2.0"
 publish = false
@@ -59,6 +59,7 @@ dstack-sdk = "0.1"
 # cargo-dist family that builds the releases it updates from.
 axoupdater = "0.10"
 gm-azure-verify = { path = "azure-verify" }
+gm-bedrock-verify = { path = "bedrock-verify" }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
