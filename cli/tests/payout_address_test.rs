@@ -313,7 +313,7 @@ async fn status_keeps_miner_output_when_payout_capability_or_endpoint_is_unavail
             Mock::given(method("GET"))
                 .and(path("/miners/me/payout-address"))
                 .respond_with(ResponseTemplate::new(status).set_body_json(json!({
-                    "error": "temporarily_unavailable"
+                    "detail": {"code": "chain_owner_unavailable"}
                 })))
                 .expect(1)
                 .mount(&server)
@@ -373,7 +373,7 @@ async fn init_degrades_gracefully_on_older_or_unavailable_payout_endpoints() {
             Mock::given(method("GET"))
                 .and(path("/miners/me/payout-address"))
                 .respond_with(ResponseTemplate::new(status).set_body_json(json!({
-                    "error": "temporarily_unavailable"
+                    "detail": {"code": "chain_owner_unavailable"}
                 })))
                 .expect(1)
                 .mount(&server)
@@ -471,12 +471,24 @@ async fn confirm_submits_signature_and_prints_the_confirmed_address() {
 }
 
 #[tokio::test]
-async fn each_confirm_registry_error_has_actionable_guidance_and_registry_fields() {
+async fn each_confirm_registry_code_has_actionable_guidance() {
     let cases = [
-        ("no_pending_challenge", 409, "Request a fresh challenge"),
-        ("challenge_expired", 409, "challenge expired"),
+        ("bad_checksum", 422, "valid EIP-55 address"),
+        ("invalid_address", 422, "0x-prefixed 40-hex-digit address"),
         ("bad_signature", 400, "current coldkey"),
+        (
+            "chain_owner_unavailable",
+            503,
+            "could not read the chain owner; retry shortly",
+        ),
+        ("challenge_expired", 409, "challenge expired"),
         ("coldkey_changed", 409, "challenge was consumed"),
+        (
+            "hotkey_not_on_chain",
+            409,
+            "hotkey has no owner on this network",
+        ),
+        ("no_pending_challenge", 409, "Request a fresh challenge"),
     ];
     for (code, status, guidance) in cases {
         let server = MockServer::start().await;
@@ -485,9 +497,7 @@ async fn each_confirm_registry_error_has_actionable_guidance_and_registry_fields
             .and(path("/miners/me/payout-address"))
             .and(body_json(json!({"signature": SIGNATURE})))
             .respond_with(ResponseTemplate::new(status).set_body_json(json!({
-                "error": code,
-                "reason": "registry reason",
-                "message": "registry message"
+                "detail": {"code": code}
             })))
             .expect(1)
             .mount(&server)
@@ -498,12 +508,7 @@ async fn each_confirm_registry_error_has_actionable_guidance_and_registry_fields
         let output = run_gmcli(&dir, &["payout-address", "confirm", SIGNATURE]).await;
         assert!(!output.status.success(), "{code} unexpectedly succeeded");
         let stderr = String::from_utf8(output.stderr).unwrap();
-        for expected in [
-            code,
-            "reason=registry reason",
-            "message=registry message",
-            guidance,
-        ] {
+        for expected in [code, guidance] {
             assert!(
                 stderr.contains(expected),
                 "{code}: missing {expected:?}: {stderr}"
@@ -794,8 +799,7 @@ async fn init_displays_bad_signature_details_and_the_confirmation_retry() {
         .and(path("/miners/me/payout-address"))
         .and(body_json(json!({"signature": SIGNATURE})))
         .respond_with(ResponseTemplate::new(400).set_body_json(json!({
-            "error": "bad_signature",
-            "reason": "signature did not match the current coldkey"
+            "detail": {"code": "bad_signature"}
         })))
         .expect(1)
         .mount(&server)
@@ -831,9 +835,10 @@ async fn init_displays_bad_signature_details_and_the_confirmation_retry() {
     assert!(status.success(), "{stdout}");
     assert!(stdout.contains("error=bad_signature"), "{stdout}");
     assert!(
-        stdout.contains(
-            "The challenge remains usable; retry with `gmcli payout-address confirm <signature>` before it expires."
-        ),
+        stdout.contains(concat!(
+            "The challenge remains usable; retry with ",
+            "`gmcli payout-address confirm <signature>` before it expires."
+        )),
         "{stdout}"
     );
     assert!(

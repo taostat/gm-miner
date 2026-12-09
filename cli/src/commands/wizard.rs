@@ -7,6 +7,7 @@
 use anyhow::Result;
 
 use gm_miner_cli::{
+    client::{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX},
     config::{Config, ProviderKeys},
     network::Network,
     notifications::escape_controls,
@@ -650,13 +651,17 @@ async fn wizard_set_payout_address(
 
 fn payout_setup_failure(error: &anyhow::Error, set_command: &str) -> (String, StepOutcome) {
     let detail = escape_controls(&format!("{error:#}"));
+    let bad_signature_marker =
+        format!("{PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE}");
     let challenge_is_usable = error
         .chain()
-        .any(|cause| cause.to_string().contains("error=bad_signature"));
+        .any(|cause| cause.to_string().ends_with(&bad_signature_marker));
     if challenge_is_usable {
+        let confirm_command = PAYOUT_CONFIRM_COMMAND;
         (
             format!(
-                "Payout-address setup failed: {detail}\nThe challenge remains usable; retry with `{PAYOUT_CONFIRM_COMMAND}` before it expires."
+                "Payout-address setup failed: {detail}\n\
+                 The challenge remains usable; retry with `{confirm_command}` before it expires."
             ),
             StepOutcome::Outstanding(PAYOUT_CONFIRM_COMMAND.to_owned()),
         )
@@ -708,6 +713,7 @@ mod tests {
         wizard_deploy, wizard_has_provider_key, wizard_login, wizard_payout_address,
         wizard_payout_address_choice, wizard_provider_keys, wizard_register_hotkey,
         wizard_set_payout_address, Config, ProviderKeys, StepOutcome, WizardFlow,
+        PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX,
     };
     use gm_miner_cli::config::{NetworkEntry, TokenEntry};
     use serde_json::json;
@@ -984,7 +990,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/miners/me/payout-address/challenge"))
             .respond_with(ResponseTemplate::new(503).set_body_json(json!({
-                "error": "temporarily_unavailable"
+                "detail": {"code": "chain_owner_unavailable"}
             })))
             .expect(1)
             .mount(&server)
@@ -1003,16 +1009,18 @@ mod tests {
     }
 
     #[test]
-    fn payout_setup_preserves_escaped_registry_error_and_retry_guidance() {
+    fn payout_setup_retries_a_challenge_after_bad_signature() {
         let error = anyhow::anyhow!(
-            "confirm payout address failed. Registry response: error=bad_signature; reason=bad\u{001b}[2J signature"
+            "confirm payout address failed. Registry response: \
+             {PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE}"
         );
 
         let (message, outcome) = payout_setup_failure(&error, "gmcli payout-address set <0x…>");
 
-        assert!(message.contains("error=bad_signature"), "{message}");
         assert!(
-            message.contains("reason=bad\\u{1b}[2J signature"),
+            message.contains(&format!(
+                "{PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE}"
+            )),
             "{message}"
         );
         assert!(
@@ -1025,6 +1033,18 @@ mod tests {
             command_of(&outcome),
             "gmcli payout-address confirm <signature>"
         );
+    }
+
+    #[test]
+    fn payout_setup_does_not_retry_for_a_code_with_a_bad_signature_prefix() {
+        let error = anyhow::anyhow!(
+            "confirm payout address failed. Registry response: \
+             {PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE}_invalid"
+        );
+
+        let (_, outcome) = payout_setup_failure(&error, "gmcli payout-address set <0x…>");
+
+        assert_eq!(command_of(&outcome), "gmcli payout-address set <0x…>");
     }
 
     #[test]

@@ -18,6 +18,8 @@ use crate::{
 };
 
 pub const VIDEO_JOBS_HEADER: &str = "x-gm-video-jobs";
+pub const PAYOUT_ADDRESS_ERROR_CODE_PREFIX: &str = "error=";
+pub const PAYOUT_ADDRESS_BAD_SIGNATURE_CODE: &str = "bad_signature";
 
 fn advertise_capabilities(
     request: reqwest::RequestBuilder,
@@ -461,22 +463,30 @@ async fn payout_address_json<T: DeserializeOwned>(
 }
 
 fn payout_address_error(operation: &str, status: StatusCode, body: &str) -> anyhow::Error {
-    let payload = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
-    let field = |name: &str| {
-        payload
-            .get(name)
-            .and_then(Value::as_str)
-            .map(crate::notifications::escape_controls)
-    };
-    let error = field("error");
-    let reason = field("reason");
-    let message = field("message");
-    let action = match error.as_deref() {
+    let payload = serde_json::from_str::<Value>(body).ok();
+    let code = payload
+        .as_ref()
+        .and_then(|value| value.get("detail"))
+        .and_then(|detail| detail.get("code"))
+        .and_then(Value::as_str);
+    let action = match code {
         Some("bad_checksum") => {
             "Use a valid EIP-55 address, then run `gmcli payout-address set <0x…>` again."
         }
+        Some("invalid_address") => {
+            concat!(
+                "Use a 0x-prefixed 40-hex-digit address, then run ",
+                "`gmcli payout-address set <0x…>` again."
+            )
+        }
         Some("hotkey_not_on_chain") => {
-            "The hotkey has no owner on this network; check `--network mainnet|testnet` and register the hotkey first."
+            concat!(
+                "The hotkey has no owner on this network; check ",
+                "`--network mainnet|testnet` and register the hotkey first."
+            )
+        }
+        Some("chain_owner_unavailable") => {
+            "The registry could not read the chain owner; retry shortly."
         }
         Some("no_pending_challenge") => {
             "Request a fresh challenge with `gmcli payout-address set <0x…>`."
@@ -484,27 +494,29 @@ fn payout_address_error(operation: &str, status: StatusCode, body: &str) -> anyh
         Some("challenge_expired") => {
             "The challenge expired; request a fresh one with `gmcli payout-address set <0x…>`."
         }
-        Some("bad_signature") => {
-            "Check that the exact message was signed by the current coldkey, then run `gmcli payout-address confirm <signature>` again before expiry."
+        Some(PAYOUT_ADDRESS_BAD_SIGNATURE_CODE) => {
+            concat!(
+                "Check that the exact message was signed by the current coldkey, then run ",
+                "`gmcli payout-address confirm <signature>` again before expiry."
+            )
         }
         Some("coldkey_changed") => {
-            "The challenge was consumed because the hotkey owner changed; request a new challenge and sign it with the current coldkey."
+            concat!(
+                "The challenge was consumed because the hotkey owner changed; ",
+                "request a new challenge and sign it with the current coldkey."
+            )
         }
-        _ => "Review the registry details below and retry or contact the registry operator.",
+        _ => "The registry returned an unrecognised error; retry or contact the registry operator.",
     };
-    let fields = [
-        error.map(|value| format!("error={value}")),
-        reason.map(|value| format!("reason={value}")),
-        message.map(|value| format!("message={value}")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    let detail = if fields.is_empty() {
-        "registry supplied no error, reason, or message fields".to_owned()
-    } else {
-        fields.join("; ")
-    };
+    let detail = code.map_or_else(
+        || "registry supplied no string error code".to_owned(),
+        |code| {
+            format!(
+                "{PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{}",
+                crate::notifications::escape_controls(code)
+            )
+        },
+    );
     anyhow::anyhow!("{operation} failed ({status}). {action} Registry response: {detail}")
 }
 
@@ -518,6 +530,7 @@ mod tests {
     use std::sync::Arc;
 
     use rcgen::{generate_simple_self_signed, CertifiedKey};
+    use reqwest::StatusCode;
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     use rustls::ServerConfig;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -528,29 +541,100 @@ mod tests {
 
     use super::{
         build_data_plane_probe_client, build_http_client, payout_address_error, RegistryClient,
-        CAPABILITIES_PATH, UPSTREAM_MODEL_ECHO_CAPABILITY,
+        CAPABILITIES_PATH, PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX,
+        UPSTREAM_MODEL_ECHO_CAPABILITY,
     };
     use crate::config::{Config, NetworkEntry, TokenEntry};
     use wiremock::matchers::method;
 
     #[test]
-    fn payout_registry_error_fields_are_control_escaped() {
-        const CONTROLLED: &str = "registry\u{001b}[2J\u{202e}\nfield";
-        const ESCAPED: &str = "registry\\u{1b}[2J\\u{202e}\\nfield";
+    fn every_payout_registry_code_has_actionable_guidance() {
+        let cases = [
+            (
+                "bad_checksum",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "valid EIP-55 address",
+            ),
+            (
+                "invalid_address",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "0x-prefixed 40-hex-digit address",
+            ),
+            (
+                PAYOUT_ADDRESS_BAD_SIGNATURE_CODE,
+                StatusCode::BAD_REQUEST,
+                "current coldkey",
+            ),
+            (
+                "chain_owner_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not read the chain owner; retry shortly",
+            ),
+            (
+                "challenge_expired",
+                StatusCode::CONFLICT,
+                "challenge expired",
+            ),
+            (
+                "coldkey_changed",
+                StatusCode::CONFLICT,
+                "challenge was consumed",
+            ),
+            (
+                "hotkey_not_on_chain",
+                StatusCode::CONFLICT,
+                "hotkey has no owner on this network",
+            ),
+            (
+                "no_pending_challenge",
+                StatusCode::CONFLICT,
+                "Request a fresh challenge",
+            ),
+        ];
 
+        for (code, status, guidance) in cases {
+            let body = serde_json::json!({"detail": {"code": code}});
+            let rendered =
+                payout_address_error("confirm payout address", status, &body.to_string())
+                    .to_string();
+
+            assert!(
+                rendered.contains(&format!("{PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{code}")),
+                "{code}: {rendered}"
+            );
+            assert!(rendered.contains(guidance), "{code}: {rendered}");
+        }
+    }
+
+    #[test]
+    fn request_validation_detail_list_gets_a_generic_error_without_raw_body() {
         let body = serde_json::json!({
-            "error": CONTROLLED,
-            "reason": CONTROLLED,
-            "message": CONTROLLED,
+            "detail": [{"loc": ["body", "address"], "msg": "invalid raw detail"}],
         });
         let error = payout_address_error(
-            "read payout address",
-            reqwest::StatusCode::BAD_REQUEST,
+            "set payout address",
+            StatusCode::UNPROCESSABLE_ENTITY,
             &body.to_string(),
         );
         let rendered = error.to_string();
 
-        assert_eq!(rendered.matches(ESCAPED).count(), 3, "{rendered}");
+        assert!(rendered.contains("The registry returned an unrecognised error"));
+        assert!(rendered.contains("registry supplied no string error code"));
+        assert!(!rendered.contains("invalid raw detail"));
+    }
+
+    #[test]
+    fn payout_registry_error_code_is_control_escaped() {
+        let controlled = format!("{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE}\u{001b}[2J\u{202e}");
+        let body = serde_json::json!({"detail": {"code": controlled}});
+        let rendered = payout_address_error(
+            "confirm payout address",
+            StatusCode::BAD_REQUEST,
+            &body.to_string(),
+        )
+        .to_string();
+
+        assert!(rendered.contains("bad_signature\\u{1b}[2J\\u{202e}"));
         assert!(!rendered.contains('\u{001b}'));
         assert!(!rendered.contains('\u{202e}'));
     }
