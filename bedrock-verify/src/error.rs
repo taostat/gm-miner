@@ -33,8 +33,6 @@ pub enum VerificationError {
     StsXml,
     #[error("CloudTrail history response is malformed ({0})")]
     CloudTrailMalformed(&'static str),
-    #[error("AWS Account Management ListRegions returned a malformed response")]
-    AccountRegionListMalformed,
     #[error("the CloudTrail verification anchor is outside the supported event-history range")]
     CloudTrailAnchorUnavailable,
     #[error("the CloudTrail verification anchor is later than the current time")]
@@ -151,7 +149,6 @@ pub(crate) fn classify(error: &VerificationError) -> VerificationFailureKind {
         | VerificationError::InvalidRegion
         | VerificationError::InvalidSelector
         | VerificationError::CloudTrailMalformed(_)
-        | VerificationError::AccountRegionListMalformed
         | VerificationError::CloudTrailAnchorUnavailable
         | VerificationError::CloudTrailFutureAnchor
         | VerificationError::Findings(_) => VerificationFailureKind::Definitive,

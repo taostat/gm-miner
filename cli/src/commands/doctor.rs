@@ -527,10 +527,6 @@ fn bedrock_history_checks(report: &BedrockHistoryAuditReport) -> Vec<Check> {
     {
         let label = if note.starts_with("CloudTrail history range requested:") {
             "Bedrock CloudTrail history range"
-        } else if note.starts_with("account region coverage")
-            || note.starts_with("CloudTrail Bedrock history")
-        {
-            "Bedrock history region coverage"
         } else {
             "Bedrock CloudTrail history information"
         };
@@ -1044,11 +1040,6 @@ mod tests {
                             .to_owned(),
                         kind: VerificationFailureKind::Definitive,
                     },
-                    BedrockHistoryReadError {
-                        message: "AWS denied Account Management ListRegions (AccessDeniedException)".to_owned(),
-                        fix: "Grant account:ListRegions to the verification IAM user.".to_owned(),
-                        kind: VerificationFailureKind::Definitive,
-                    },
                 ],
             }],
             organization_events: Vec::new(),
@@ -1070,10 +1061,11 @@ mod tests {
             rendered.contains("deleting the current setting cannot remove this historical event")
         );
         assert!(rendered.contains("Grant cloudtrail:LookupEvents"));
-        assert!(rendered.contains("Grant account:ListRegions"));
         assert!(rendered.contains("[--] Bedrock C7 Organizations history"));
         assert!(rendered.contains("not a complete record"));
         assert!(rendered.contains("17 LookupEvents requests in this audit"));
+        assert!(!rendered.contains("region coverage"));
+        assert!(!rendered.contains("enrollment history"));
         assert!(!rendered.contains("organizations:DescribeOrganization"));
         assert!(!rendered.contains("requestParameters"));
         assert!(!rendered.contains("bucketName"));

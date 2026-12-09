@@ -137,7 +137,6 @@ struct Endpoints {
     sts: Option<String>,
     organizations: Option<String>,
     cloudtrail: Option<String>,
-    account: Option<String>,
 }
 
 /// Read-only Bedrock verifier. A verifier instance caches the STS account
@@ -169,7 +168,6 @@ impl BedrockVerifier {
                 sts: None,
                 organizations: None,
                 cloudtrail: None,
-                account: None,
             },
         ))
     }

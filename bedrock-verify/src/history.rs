@@ -20,17 +20,13 @@ use crate::{
 
 const BEDROCK_EVENT_SOURCE: &str = "bedrock.amazonaws.com";
 const ORGANIZATIONS_EVENT_SOURCE: &str = "organizations.amazonaws.com";
-const ACCOUNT_MANAGEMENT_EVENT_SOURCE: &str = "account.amazonaws.com";
 const ORGANIZATIONS_REGION: &str = "us-east-1";
-const ACCOUNT_MANAGEMENT_REGION: &str = "us-east-1";
 const MAX_RESULTS: u8 = 50;
-const REGION_LIST_MAX_RESULTS: u8 = 50;
-const REGION_LIST_MAX_PAGES: usize = 20;
 pub(super) const MAX_PAGES: usize = 20;
 const CLOUDTRAIL_EVENT_HISTORY_RETENTION: Duration = Duration::from_hours(2_160);
-const REGION_LIFECYCLE_LEAD_MARGIN: Duration = Duration::from_hours(168);
+const DOCTOR_SAFETY_MARGIN: Duration = Duration::from_hours(24);
 const DOCTOR_LOOKBACK: Duration = Duration::from_secs(
-    CLOUDTRAIL_EVENT_HISTORY_RETENTION.as_secs() - REGION_LIFECYCLE_LEAD_MARGIN.as_secs(),
+    CLOUDTRAIL_EVENT_HISTORY_RETENTION.as_secs() - DOCTOR_SAFETY_MARGIN.as_secs(),
 );
 const VERIFY_OVERLAP: Duration = Duration::from_mins(15);
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
@@ -58,41 +54,6 @@ struct HistoryBudget {
     exceeded: AtomicBool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RegionOptInStatus {
-    Enabled,
-    EnabledByDefault,
-    Disabled,
-    Enabling,
-    Disabling,
-}
-
-impl RegionOptInStatus {
-    fn is_enabled(self) -> bool {
-        matches!(self, Self::Enabled | Self::EnabledByDefault)
-    }
-
-    fn requires_opt_in_history(self) -> bool {
-        !matches!(self, Self::EnabledByDefault)
-    }
-
-    fn is_in_progress(self) -> bool {
-        matches!(self, Self::Enabling | Self::Disabling)
-    }
-}
-
-struct AccountRegion {
-    name: String,
-    opt_in_status: RegionOptInStatus,
-}
-
-#[derive(Default)]
-struct RegionOptInHistory {
-    changed_regions: HashSet<String>,
-    uncovered_regions: HashSet<String>,
-    failures: Vec<BedrockHistoryReadError>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BedrockHistoryEvent {
     pub check: &'static str,
@@ -117,12 +78,10 @@ pub struct BedrockHistoryAudit {
     pub read_errors: Vec<BedrockHistoryReadError>,
 }
 
-/// Results from one `verify_since` call. Organizations history is not part of
-/// this gate; its lookup is shown by `audit_history` as incomplete information.
+/// Results from one `verify_since` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BedrockHistoryPoll {
     pub lookup_count: usize,
-    pub informational: Vec<String>,
 }
 
 /// Results from one complete doctor history audit across the supplied regions.
@@ -184,9 +143,7 @@ pub(super) struct HistoryRange {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EventScope {
     Regional,
-    BedrockAccountWide,
     Organizations,
-    RegionOptInHistory,
 }
 
 #[derive(Clone, Copy)]
@@ -204,9 +161,7 @@ enum EventBehavior {
     Informational,
     LoggingConfiguration,
     AccountRetention,
-    TrustedAccessEnrollment,
     DefaultProject,
-    RegionOptInHistory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,7 +186,6 @@ struct LookupPage {
 struct HistoryRead {
     events: Vec<ParsedEvent>,
     failure: Option<BedrockHistoryReadError>,
-    not_covered_region: Option<String>,
 }
 
 #[derive(Default)]
@@ -305,57 +259,6 @@ fn history_budget_error() -> VerificationError {
     )
 }
 
-fn parse_account_regions(
-    body: &[u8],
-    seen_regions: &mut HashSet<String>,
-) -> Result<(Vec<AccountRegion>, Option<String>), VerificationError> {
-    let response: Value =
-        serde_json::from_slice(body).map_err(|_| VerificationError::AccountRegionListMalformed)?;
-    let response = response
-        .as_object()
-        .ok_or(VerificationError::AccountRegionListMalformed)?;
-    let regions = response
-        .get("Regions")
-        .and_then(Value::as_array)
-        .ok_or(VerificationError::AccountRegionListMalformed)?;
-    let next_token = match response.get("NextToken") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(token)) if !token.is_empty() => Some(token.clone()),
-        Some(_) => return Err(VerificationError::AccountRegionListMalformed),
-    };
-    let mut parsed = Vec::with_capacity(regions.len());
-    for region in regions {
-        let region = region
-            .as_object()
-            .ok_or(VerificationError::AccountRegionListMalformed)?;
-        let name = region
-            .get("RegionName")
-            .and_then(Value::as_str)
-            .filter(|name| super::valid_region(name))
-            .ok_or(VerificationError::AccountRegionListMalformed)?
-            .to_owned();
-        if !seen_regions.insert(name.clone()) {
-            return Err(VerificationError::AccountRegionListMalformed);
-        }
-        let opt_in_status = match region.get("RegionOptStatus").and_then(Value::as_str) {
-            Some("ENABLED") => RegionOptInStatus::Enabled,
-            Some("ENABLED_BY_DEFAULT") => RegionOptInStatus::EnabledByDefault,
-            Some("DISABLED") => RegionOptInStatus::Disabled,
-            Some("ENABLING") => RegionOptInStatus::Enabling,
-            Some("DISABLING") => RegionOptInStatus::Disabling,
-            _ => return Err(VerificationError::AccountRegionListMalformed),
-        };
-        parsed.push(AccountRegion {
-            name,
-            opt_in_status,
-        });
-    }
-    if parsed.is_empty() && next_token.is_some() {
-        return Err(VerificationError::AccountRegionListMalformed);
-    }
-    Ok((parsed, next_token))
-}
-
 const EVENT_RULES: &[EventRule] = &[
     EventRule {
         source: BEDROCK_EVENT_SOURCE,
@@ -401,20 +304,6 @@ const EVENT_RULES: &[EventRule] = &[
     },
     EventRule {
         source: BEDROCK_EVENT_SOURCE,
-        name: "PutTrustedAccessProgramAccountEnrollment",
-        check: "C4",
-        scope: EventScope::BedrockAccountWide,
-        behavior: EventBehavior::TrustedAccessEnrollment,
-    },
-    EventRule {
-        source: BEDROCK_EVENT_SOURCE,
-        name: "PutTrustedAccessProgramOrganizationEnrollment",
-        check: "C4",
-        scope: EventScope::BedrockAccountWide,
-        behavior: EventBehavior::Informational,
-    },
-    EventRule {
-        source: BEDROCK_EVENT_SOURCE,
         name: "UpdateProject",
         check: "C5",
         scope: EventScope::Regional,
@@ -433,20 +322,6 @@ const EVENT_RULES: &[EventRule] = &[
         check: "C6",
         scope: EventScope::Regional,
         behavior: EventBehavior::Informational,
-    },
-    EventRule {
-        source: ACCOUNT_MANAGEMENT_EVENT_SOURCE,
-        name: "EnableRegion",
-        check: "Region coverage",
-        scope: EventScope::RegionOptInHistory,
-        behavior: EventBehavior::RegionOptInHistory,
-    },
-    EventRule {
-        source: ACCOUNT_MANAGEMENT_EVENT_SOURCE,
-        name: "DisableRegion",
-        check: "Region coverage",
-        scope: EventScope::RegionOptInHistory,
-        behavior: EventBehavior::RegionOptInHistory,
     },
     EventRule {
         source: ORGANIZATIONS_EVENT_SOURCE,
@@ -507,134 +382,10 @@ const EVENT_RULES: &[EventRule] = &[
 ];
 
 impl BedrockVerifier {
-    async fn list_account_regions(
-        &self,
-        credentials: &BedrockCredentials,
-        budget: &HistoryBudget,
-    ) -> Result<Vec<AccountRegion>, VerificationError> {
-        let mut seen_regions = HashSet::new();
-        let mut regions = Vec::new();
-        let mut next_token = None::<String>;
-        let mut seen_tokens = HashSet::new();
-        for _ in 0..REGION_LIST_MAX_PAGES {
-            let mut body = json!({"MaxResults":REGION_LIST_MAX_RESULTS});
-            if let Some(token) = &next_token {
-                body["NextToken"] = Value::String(token.clone());
-            }
-            let body = serde_json::to_vec(&body)
-                .map_err(|_| VerificationError::AccountRegionListMalformed)?;
-            budget.reserve_request()?;
-            let response = budget
-                .run(self.request(
-                    credentials,
-                    super::AwsRequest {
-                        method: Method::POST,
-                        url: account_management_endpoint(self)?,
-                        signing_region: ACCOUNT_MANAGEMENT_REGION,
-                        service: "account",
-                        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-                        body: &body,
-                    },
-                ))
-                .await??;
-            if !response.status.is_success() {
-                return Err(super::http_error(
-                    response.status,
-                    &response.body,
-                    true,
-                    response.error_type.as_deref(),
-                ));
-            }
-            let (page, page_token) = parse_account_regions(&response.body, &mut seen_regions)?;
-            regions.extend(page);
-            match page_token {
-                None if regions.is_empty() => {
-                    return Err(VerificationError::AccountRegionListMalformed);
-                }
-                None => return Ok(regions),
-                Some(token) if seen_tokens.insert(token.clone()) => next_token = Some(token),
-                Some(_) => return Err(VerificationError::AccountRegionListMalformed),
-            }
-        }
-        Err(VerificationError::Incomplete(
-            "AWS Account Management ListRegions reached the page limit".to_owned(),
-        ))
-    }
-
-    async fn read_region_opt_in_history(
-        &self,
-        credentials: &BedrockCredentials,
-        account_regions: &[AccountRegion],
-        range: HistoryRange,
-        pacer: &mut RequestPacer,
-        budget: &HistoryBudget,
-        lookup_count: &mut usize,
-    ) -> RegionOptInHistory {
-        let mut history = RegionOptInHistory::default();
-        let opt_in_regions = account_regions
-            .iter()
-            .filter(|region| region.opt_in_status.requires_opt_in_history())
-            .map(|region| region.name.clone())
-            .collect::<HashSet<_>>();
-        for region in account_regions {
-            if region.opt_in_status.is_in_progress() {
-                history.uncovered_regions.insert(region.name.clone());
-            }
-        }
-        if opt_in_regions.is_empty() {
-            return history;
-        }
-
-        for rule in rules_for_scope(EventScope::RegionOptInHistory) {
-            if budget.was_exceeded() {
-                history
-                    .uncovered_regions
-                    .extend(opt_in_regions.iter().cloned());
-                break;
-            }
-            let mut read = self
-                .read_events(
-                    credentials,
-                    ACCOUNT_MANAGEMENT_REGION,
-                    rule,
-                    range,
-                    pacer,
-                    budget,
-                    lookup_count,
-                )
-                .await;
-            if let Some(error) = &mut read.failure {
-                history.failures.push(error.clone());
-                history
-                    .uncovered_regions
-                    .extend(opt_in_regions.iter().cloned());
-            }
-            if read.not_covered_region.is_some() {
-                history
-                    .uncovered_regions
-                    .extend(opt_in_regions.iter().cloned());
-                history.failures.push(BedrockHistoryReadError {
-                    message: format!(
-                        "CloudTrail region opt-in history could not be read in {ACCOUNT_MANAGEMENT_REGION}"
-                    ),
-                    fix: format!(
-                        "Check CloudTrail LookupEvents access in {ACCOUNT_MANAGEMENT_REGION}."
-                    ),
-                    kind: VerificationFailureKind::Transient,
-                });
-            }
-            history
-                .changed_regions
-                .extend(read.events.into_iter().map(|event| event.record.region));
-        }
-        history
-    }
-
     /// Audit `CloudTrail` history for the supplied Bedrock regions.
     ///
-    /// Regional changes are read from the supplied regions. Account-wide
-    /// Bedrock changes use the regions returned by Account Management `ListRegions`.
-    /// Organizations events are returned as incomplete informational history.
+    /// Regional changes are read from the supplied regions. Organizations
+    /// events are returned as informational history.
     ///
     /// # Errors
     /// Returns an error when a supplied region is invalid.
@@ -694,59 +445,15 @@ impl BedrockVerifier {
             ],
             lookup_count: 0,
         };
-        let account_regions = match self.list_account_regions(credentials, &budget).await {
-            Ok(regions) => regions,
-            Err(error) => {
-                let error = region_list_read_error(error);
-                report.informational.push(format!(
-                    "account region coverage could not be established: {}",
-                    error.message
-                ));
-                for audit in &mut report.audits {
-                    audit.read_errors.push(error.clone());
-                }
-                Vec::new()
-            }
-        };
-        let account_region_status = account_regions
-            .iter()
-            .map(|region| (region.name.as_str(), region.opt_in_status))
-            .collect::<HashMap<_, _>>();
-        let organization_pacer = pacers
-            .entry(ACCOUNT_MANAGEMENT_REGION.to_owned())
-            .or_default();
-        let opt_in_history = self
-            .read_region_opt_in_history(
-                credentials,
-                &account_regions,
-                region_lifecycle_range(range),
-                organization_pacer,
-                &budget,
-                &mut report.lookup_count,
-            )
-            .await;
-        let mut uncovered_regions = opt_in_history.uncovered_regions.clone();
-        uncovered_regions.extend(opt_in_history.changed_regions.iter().cloned());
-        for audit in &mut report.audits {
-            audit
-                .read_errors
-                .extend(opt_in_history.failures.iter().cloned());
-        }
         let regional_rules = rules_for_scope(EventScope::Regional)
             .filter(|rule| rule.behavior != EventBehavior::Informational)
             .collect::<Vec<_>>();
         for audit_index in 0..report.audits.len() {
             let region = report.audits[audit_index].region.clone();
-            if !account_region_status.contains_key(region.as_str()) && !account_regions.is_empty() {
-                uncovered_regions.insert(region.clone());
-            }
-            if account_region_status
-                .get(region.as_str())
-                .is_some_and(|status| !status.is_enabled())
-            {
-                continue;
-            }
             for rule in &regional_rules {
+                if budget.was_exceeded() {
+                    break;
+                }
                 let pacer = pacers.entry(region.clone()).or_default();
                 let read = self
                     .read_events(
@@ -759,91 +466,10 @@ impl BedrockVerifier {
                         &mut report.lookup_count,
                     )
                     .await;
-                if let Some(uncovered_region) = &read.not_covered_region {
-                    uncovered_regions.insert(uncovered_region.clone());
-                }
-                let region_not_covered = read.not_covered_region.is_some();
                 append_read(&mut report.audits[audit_index], read);
-                if region_not_covered || budget.was_exceeded() {
+                if budget.was_exceeded() {
                     break;
                 }
-            }
-        }
-
-        let account_wide_rules = rules_for_scope(EventScope::BedrockAccountWide)
-            .filter(|rule| rule.behavior != EventBehavior::Informational)
-            .collect::<Vec<_>>();
-        let mut account_wide_reads = Vec::new();
-        let work = account_regions.iter().map(|account_region| {
-            let region = account_region.name.clone();
-            let opt_in_status = account_region.opt_in_status;
-            let pacer = pacers.remove(&region).unwrap_or_default();
-            let account_wide_rules = account_wide_rules.clone();
-            let budget = Arc::clone(&budget);
-            async move {
-                let mut pacer = pacer;
-                let mut lookup_count = 0;
-                let mut reads = Vec::new();
-                if !opt_in_status.is_enabled() {
-                    return (
-                        region,
-                        pacer,
-                        lookup_count,
-                        reads,
-                        opt_in_status.is_in_progress(),
-                    );
-                }
-                let mut uncovered = false;
-                for rule in &account_wide_rules {
-                    if budget.was_exceeded() {
-                        break;
-                    }
-                    let mut read = self
-                        .read_events(
-                            credentials,
-                            &region,
-                            *rule,
-                            range,
-                            &mut pacer,
-                            &budget,
-                            &mut lookup_count,
-                        )
-                        .await;
-                    if let Some(error) = &mut read.failure {
-                        error.kind = VerificationFailureKind::Transient;
-                    }
-                    uncovered |= read.not_covered_region.is_some();
-                    reads.push(read);
-                }
-                (region, pacer, lookup_count, reads, uncovered)
-            }
-        });
-        for (region, pacer, lookup_count, reads, uncovered) in
-            futures_util::future::join_all(work).await
-        {
-            report.lookup_count += lookup_count;
-            pacers.insert(region.clone(), pacer);
-            if uncovered {
-                uncovered_regions.insert(region.clone());
-            }
-            account_wide_reads.extend(reads);
-        }
-        for audit in &mut report.audits {
-            for read in &account_wide_reads {
-                append_read(audit, clone_read(read));
-            }
-        }
-
-        if !uncovered_regions.is_empty() {
-            let regions = sorted_regions(uncovered_regions);
-            let coverage_error = region_coverage_read_error(&regions, false);
-            report.informational.extend(
-                regions
-                    .iter()
-                    .map(|region| region_not_covered_message(region)),
-            );
-            for audit in &mut report.audits {
-                audit.read_errors.push(coverage_error.clone());
             }
         }
 
@@ -875,12 +501,6 @@ impl BedrockVerifier {
                     break;
                 }
                 let region = report.audits[audit_index].region.clone();
-                if account_region_status
-                    .get(region.as_str())
-                    .is_some_and(|status| !status.is_enabled())
-                {
-                    continue;
-                }
                 let pacer = pacers.entry(region.clone()).or_default();
                 for rule in &regional_informational_rules {
                     if informational_budget.was_exceeded() {
@@ -900,7 +520,6 @@ impl BedrockVerifier {
                         .await;
                     report.lookup_count += lookup_count;
                     let failure = read.failure.take();
-                    let not_covered_region = read.not_covered_region.take();
                     append_read(&mut report.audits[audit_index], read);
                     if let Some(error) = failure {
                         report.informational.push(format!(
@@ -909,63 +528,12 @@ impl BedrockVerifier {
                             format_read_error(&error)
                         ));
                     }
-                    if not_covered_region.is_some() {
-                        report.informational.push(format!(
-                            "{} regional history is informational and could not be read in {region}.",
-                            rule.name
-                        ));
-                    }
                 }
             }
-
-            let enrollment_rules = rules_for_scope(EventScope::BedrockAccountWide)
-                .filter(|rule| rule.behavior == EventBehavior::Informational)
-                .collect::<Vec<_>>();
-            for account_region in &account_regions {
-                if !account_region.opt_in_status.is_enabled() {
-                    continue;
-                }
-                let region = account_region.name.as_str();
-                let pacer = pacers.entry(region.to_owned()).or_default();
-                for rule in &enrollment_rules {
-                    if informational_budget.was_exceeded() {
-                        break;
-                    }
-                    let mut lookup_count = 0;
-                    let mut read = self
-                        .read_events(
-                            credentials,
-                            region,
-                            *rule,
-                            range,
-                            pacer,
-                            &informational_budget,
-                            &mut lookup_count,
-                        )
-                        .await;
-                    report.lookup_count += lookup_count;
-                    if let Some(error) = read.failure.take() {
-                        report.informational.push(format!(
-                            "C4 organization-enrollment history in {region} is informational and could not be read: {}",
-                            format_read_error(&error)
-                        ));
-                    }
-                    if read.not_covered_region.is_some() {
-                        report.informational.push(format!(
-                            "C4 organization-enrollment history is informational and could not be read in {region}."
-                        ));
-                    }
-                    for audit in &mut report.audits {
-                        append_read(audit, clone_read(&read));
-                    }
-                }
-            }
-
             let organization_rules = rules_for_scope(EventScope::Organizations).collect::<Vec<_>>();
             let organization_pacer = pacers.entry(ORGANIZATIONS_REGION.to_owned()).or_default();
-            let mut organizations_not_covered = false;
             for rule in organization_rules {
-                if organizations_not_covered || informational_budget.was_exceeded() {
+                if informational_budget.was_exceeded() {
                     break;
                 }
                 let mut lookup_count = 0;
@@ -981,12 +549,6 @@ impl BedrockVerifier {
                     )
                     .await;
                 report.lookup_count += lookup_count;
-                if read.not_covered_region.is_some() {
-                    organizations_not_covered = true;
-                    report.informational.push(format!(
-                    "C7 Organizations history could not be read in {ORGANIZATIONS_REGION}; the available record is incomplete."
-                ));
-                }
                 if let Some(error) = read.failure {
                     report.informational.push(format!(
                     "C7 Organizations history lookup was unavailable: {}; the available record is incomplete.",
@@ -1007,7 +569,7 @@ impl BedrockVerifier {
         Ok(report)
     }
 
-    /// Verify regional and account-wide Bedrock history associated with an anchor.
+    /// Verify regional Bedrock history associated with an anchor.
     ///
     /// C7 Organizations history is not part of this gate. The current effective
     /// policy check remains the gate for C7.
@@ -1039,10 +601,6 @@ impl BedrockVerifier {
             .await
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one poll budget coordinates regional and account-wide history reads"
-    )]
     pub(super) async fn verify_since_at_with_limits(
         &self,
         credentials: &BedrockCredentials,
@@ -1053,151 +611,28 @@ impl BedrockVerifier {
     ) -> anyhow::Result<BedrockHistoryPoll> {
         let range = verify_range(anchor, now)?;
         let mut audit = BedrockHistoryAudit::new(region);
-        let mut poll = BedrockHistoryPoll {
-            lookup_count: 0,
-            informational: Vec::new(),
-        };
+        let mut poll = BedrockHistoryPoll { lookup_count: 0 };
         let budget = Arc::new(HistoryBudget::new(limits));
-        let mut pacers = HashMap::<String, RequestPacer>::new();
-        let account_regions = match self.list_account_regions(credentials, &budget).await {
-            Ok(regions) => regions,
-            Err(error) => {
-                audit.read_errors.push(region_list_read_error(error));
-                Vec::new()
-            }
-        };
-        let account_region_status = account_regions
-            .iter()
-            .map(|account_region| (account_region.name.as_str(), account_region.opt_in_status))
-            .collect::<HashMap<_, _>>();
-        let lifecycle_pacer = pacers
-            .entry(ACCOUNT_MANAGEMENT_REGION.to_owned())
-            .or_default();
-        let mut opt_in_history = self
-            .read_region_opt_in_history(
-                credentials,
-                &account_regions,
-                region_lifecycle_range(range),
-                lifecycle_pacer,
-                &budget,
-                &mut poll.lookup_count,
-            )
-            .await;
-        for error in &mut opt_in_history.failures {
-            error.kind = VerificationFailureKind::Transient;
-        }
-        audit
-            .read_errors
-            .extend(opt_in_history.failures.iter().cloned());
-        let mut uncovered_regions = opt_in_history.uncovered_regions.clone();
-        uncovered_regions.extend(opt_in_history.changed_regions.iter().cloned());
-        if !account_regions.is_empty() && !account_region_status.contains_key(region) {
-            uncovered_regions.insert(region.to_owned());
-        }
+        let mut pacer = RequestPacer::default();
         let regional_rules = rules_for_scope(EventScope::Regional)
             .filter(|rule| rule.behavior != EventBehavior::Informational)
             .collect::<Vec<_>>();
-        let region_enabled = account_region_status
-            .get(region)
-            .is_none_or(|status| status.is_enabled());
-        if region_enabled {
-            for rule in &regional_rules {
-                if budget.was_exceeded() {
-                    break;
-                }
-                let pacer = pacers.entry(region.to_owned()).or_default();
-                let read = self
-                    .read_events(
-                        credentials,
-                        region,
-                        *rule,
-                        range,
-                        pacer,
-                        &budget,
-                        &mut poll.lookup_count,
-                    )
-                    .await;
-                if let Some(uncovered_region) = &read.not_covered_region {
-                    uncovered_regions.insert(uncovered_region.clone());
-                }
-                let region_not_covered = read.not_covered_region.is_some();
-                append_read(&mut audit, read);
-                if region_not_covered || budget.was_exceeded() {
-                    break;
-                }
+        for rule in regional_rules {
+            if budget.was_exceeded() {
+                break;
             }
-        }
-
-        let account_wide_rules = rules_for_scope(EventScope::BedrockAccountWide)
-            .filter(|rule| rule.behavior != EventBehavior::Informational)
-            .collect::<Vec<_>>();
-        let work = account_regions.iter().map(|account_region| {
-            let bedrock_region = account_region.name.clone();
-            let opt_in_status = account_region.opt_in_status;
-            let pacer = pacers.remove(&bedrock_region).unwrap_or_default();
-            let account_wide_rules = account_wide_rules.clone();
-            let budget = Arc::clone(&budget);
-            async move {
-                let mut pacer = pacer;
-                let mut lookup_count = 0;
-                let mut reads = Vec::new();
-                if !opt_in_status.is_enabled() {
-                    return (
-                        bedrock_region,
-                        lookup_count,
-                        reads,
-                        opt_in_status.is_in_progress(),
-                    );
-                }
-                let mut uncovered = false;
-                for rule in &account_wide_rules {
-                    if budget.was_exceeded() {
-                        break;
-                    }
-                    let mut read = self
-                        .read_events(
-                            credentials,
-                            &bedrock_region,
-                            *rule,
-                            range,
-                            &mut pacer,
-                            &budget,
-                            &mut lookup_count,
-                        )
-                        .await;
-                    if let Some(error) = &mut read.failure {
-                        error.kind = VerificationFailureKind::Transient;
-                    }
-                    uncovered |= read.not_covered_region.is_some();
-                    reads.push(read);
-                }
-                (bedrock_region, lookup_count, reads, uncovered)
-            }
-        });
-        for (bedrock_region, lookup_count, reads, uncovered) in
-            futures_util::future::join_all(work).await
-        {
-            poll.lookup_count += lookup_count;
-            if uncovered {
-                uncovered_regions.insert(bedrock_region);
-            }
-            for read in reads {
-                if let Some(uncovered_region) = &read.not_covered_region {
-                    uncovered_regions.insert(uncovered_region.clone());
-                }
-                append_read(&mut audit, read);
-            }
-        }
-        if !uncovered_regions.is_empty() {
-            let regions = sorted_regions(uncovered_regions);
-            poll.informational.extend(
-                regions
-                    .iter()
-                    .map(|region| region_not_covered_message(region)),
-            );
-            audit
-                .read_errors
-                .push(region_coverage_read_error(&regions, true));
+            let read = self
+                .read_events(
+                    credentials,
+                    region,
+                    rule,
+                    range,
+                    &mut pacer,
+                    &budget,
+                    &mut poll.lookup_count,
+                )
+                .await;
+            append_read(&mut audit, read);
         }
         if budget.was_exceeded()
             && !audit
@@ -1242,10 +677,6 @@ impl BedrockVerifier {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    if is_opt_in_required(&error) {
-                        result.not_covered_region = Some(region.to_owned());
-                        return result;
-                    }
                     result.failure = Some(history_read_error(error, region));
                     return result;
                 }
@@ -1361,16 +792,6 @@ fn doctor_range(now: SystemTime) -> HistoryRange {
     }
 }
 
-fn region_lifecycle_range(range: HistoryRange) -> HistoryRange {
-    HistoryRange {
-        start: range
-            .start
-            .checked_sub(REGION_LIFECYCLE_LEAD_MARGIN)
-            .unwrap_or(UNIX_EPOCH),
-        end: range.end,
-    }
-}
-
 pub(super) fn verify_range(
     anchor: SystemTime,
     now: SystemTime,
@@ -1423,16 +844,6 @@ fn cloudtrail_endpoint(
         str::to_owned,
     );
     super::endpoint(&base, "/", None)
-}
-
-fn account_management_endpoint(
-    verifier: &BedrockVerifier,
-) -> Result<reqwest::Url, VerificationError> {
-    let base = verifier.endpoints.account.as_deref().map_or_else(
-        || "https://account.us-east-1.amazonaws.com/".to_owned(),
-        str::to_owned,
-    );
-    super::endpoint(&base, "/listRegions", None)
 }
 
 fn parse_lookup_page(
@@ -1523,17 +934,15 @@ fn parse_cloudtrail_event(
     {
         return Ok(None);
     }
-    if rule.behavior != EventBehavior::RegionOptInHistory {
-        if let Some(error_code) = detail.get("errorCode") {
-            if let Value::String(error_code) = error_code {
-                if !error_code.is_empty() {
-                    return Ok(None);
-                }
-            } else if !error_code.is_null() {
-                return Err(VerificationError::CloudTrailMalformed(
-                    "invalid CloudTrailEvent errorCode",
-                ));
+    if let Some(error_code) = detail.get("errorCode") {
+        if let Value::String(error_code) = error_code {
+            if !error_code.is_empty() {
+                return Ok(None);
             }
+        } else if !error_code.is_null() {
+            return Err(VerificationError::CloudTrailMalformed(
+                "invalid CloudTrailEvent errorCode",
+            ));
         }
     }
     if !detail
@@ -1552,22 +961,11 @@ fn parse_cloudtrail_event(
         .and_then(Value::as_str)
         .filter(|arn| !arn.is_empty())
         .ok_or(VerificationError::CloudTrailMalformed("missing caller ARN"))?;
-    let region = if rule.behavior == EventBehavior::RegionOptInHistory {
-        parameter_value(
-            detail.get("requestParameters"),
-            &["regionName", "RegionName"],
-        )
-        .filter(|region| super::valid_region(region))
-        .ok_or(VerificationError::CloudTrailMalformed(
-            "missing region opt-in target region",
-        ))?
-    } else {
-        detail
-            .get("awsRegion")
-            .and_then(Value::as_str)
-            .filter(|region| !region.is_empty())
-            .unwrap_or(query_region)
-    };
+    let region = detail
+        .get("awsRegion")
+        .and_then(Value::as_str)
+        .filter(|region| !region.is_empty())
+        .unwrap_or(query_region);
     let disposition = event_disposition(rule.behavior, detail.get("requestParameters"));
     if disposition == EventDisposition::Ignore {
         return Ok(None);
@@ -1619,20 +1017,11 @@ fn event_rule_by_name(event_name: &str) -> Option<EventRule> {
 
 fn event_disposition(behavior: EventBehavior, params: Option<&Value>) -> EventDisposition {
     match behavior {
-        EventBehavior::Finding | EventBehavior::RegionOptInHistory => EventDisposition::Finding,
+        EventBehavior::Finding => EventDisposition::Finding,
         EventBehavior::Informational => EventDisposition::Informational,
         EventBehavior::LoggingConfiguration => logging_configuration_disposition(params),
         EventBehavior::AccountRetention => {
             if parameter_value(params, &["mode"]) == Some("none") {
-                EventDisposition::Informational
-            } else {
-                EventDisposition::Finding
-            }
-        }
-        EventBehavior::TrustedAccessEnrollment => {
-            if parameter_value(params, &["optIn", "optInStatus", "status"])
-                .is_some_and(|value| value.eq_ignore_ascii_case("disabled"))
-            {
                 EventDisposition::Informational
             } else {
                 EventDisposition::Finding
@@ -1697,46 +1086,6 @@ fn project_disposition(params: Option<&Value>) -> EventDisposition {
     }
 }
 
-fn is_opt_in_required(error: &VerificationError) -> bool {
-    matches!(
-        error,
-        VerificationError::HttpStatus {
-            code: Some(code),
-            ..
-        } if code == "OptInRequiredException"
-    )
-}
-
-fn region_not_covered_message(region: &str) -> String {
-    format!(
-        "CloudTrail Bedrock history in {region} is incomplete; review region status and CloudTrail access."
-    )
-}
-
-fn sorted_regions(regions: HashSet<String>) -> Vec<String> {
-    let mut regions = regions.into_iter().collect::<Vec<_>>();
-    regions.sort();
-    regions
-}
-
-fn region_coverage_read_error(regions: &[String], poll: bool) -> BedrockHistoryReadError {
-    let kind = if poll {
-        VerificationFailureKind::Transient
-    } else {
-        VerificationFailureKind::Definitive
-    };
-    BedrockHistoryReadError {
-        message: format!(
-            "CloudTrail history coverage could not be confirmed for AWS region(s) {}",
-            regions.join(", ")
-        ),
-        fix: format!(
-            "Review AWS Region status and allow account:ListRegions and cloudtrail:LookupEvents in {ACCOUNT_MANAGEMENT_REGION}."
-        ),
-        kind,
-    }
-}
-
 fn history_budget_read_error() -> BedrockHistoryReadError {
     BedrockHistoryReadError {
         message: "the overall CloudTrail history request or deadline budget was exceeded"
@@ -1745,46 +1094,6 @@ fn history_budget_read_error() -> BedrockHistoryReadError {
             .to_owned(),
         kind: VerificationFailureKind::Transient,
     }
-}
-
-fn region_list_read_error(error: VerificationError) -> BedrockHistoryReadError {
-    let kind = classify(&error);
-    let code = match &error {
-        VerificationError::HttpStatus { code, .. } => code.as_deref(),
-        _ => None,
-    };
-    let denied = matches!(
-        code,
-        Some("AccessDeniedException" | "UnauthorizedOperation" | "UnrecognizedClientException")
-    ) || matches!(
-        &error,
-        VerificationError::HttpStatus {
-            status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
-            ..
-        }
-    );
-    if denied {
-        return BedrockHistoryReadError {
-            message: format!(
-                "AWS denied Account Management ListRegions ({})",
-                code.unwrap_or("AccessDenied")
-            ),
-            fix: "Grant account:ListRegions to the verification IAM user.".to_owned(),
-            kind: VerificationFailureKind::Definitive,
-        };
-    }
-    let message = match error {
-        VerificationError::AccountRegionListMalformed => {
-            "AWS Account Management ListRegions returned a malformed response".to_owned()
-        }
-        error => format!("AWS Account Management ListRegions could not complete: {error}"),
-    };
-    let fix = if kind == VerificationFailureKind::Transient {
-        "Retry AWS Account Management ListRegions when AWS is available.".to_owned()
-    } else {
-        "Check the AWS Account Management ListRegions response and grant account:ListRegions to the verification IAM user.".to_owned()
-    };
-    BedrockHistoryReadError { message, fix, kind }
 }
 
 fn parameter_value<'a>(params: Option<&'a Value>, keys: &[&str]) -> Option<&'a str> {
@@ -1803,21 +1112,6 @@ fn append_read(audit: &mut BedrockHistoryAudit, read: HistoryRead) {
     }
     if let Some(error) = read.failure {
         audit.read_errors.push(error);
-    }
-}
-
-fn clone_read(read: &HistoryRead) -> HistoryRead {
-    HistoryRead {
-        events: read
-            .events
-            .iter()
-            .map(|event| ParsedEvent {
-                record: event.record.clone(),
-                disposition: event.disposition,
-            })
-            .collect(),
-        failure: read.failure.clone(),
-        not_covered_region: read.not_covered_region.clone(),
     }
 }
 
