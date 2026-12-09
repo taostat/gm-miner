@@ -2489,6 +2489,55 @@ async fn history_doctor_keeps_findings_and_gate_stops_after_a_finding() {
 }
 
 #[tokio::test]
+async fn verify_since_stops_after_a_definitive_read_error_before_the_next_lookup() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutModelInvocationLoggingConfiguration",
+        vec![json_response(403, json!({"message":"denied"}))],
+    );
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutAccountDataRetention",
+        vec![ResponseTemplate::new(200)
+            .set_delay(Duration::from_secs(5))
+            .set_body_json(json!({"Events":[]}))],
+    );
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        verifier.verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_hours(2),
+        ),
+    )
+    .await
+    .expect("a definitive CloudTrail read error returns before the next lookup")
+    .expect_err("a denied history read is definitive");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+
+    let fixture = fixture.lock().expect("fixture lock");
+    assert_eq!(
+        fixture
+            .history_calls
+            .get(&format!("{REGION}:PutModelInvocationLoggingConfiguration")),
+        Some(&1)
+    );
+    assert!(
+        !fixture
+            .history_calls
+            .contains_key(&format!("{REGION}:PutAccountDataRetention")),
+        "the later delayed CloudTrail endpoint must not receive a request"
+    );
+}
+
+#[tokio::test]
 async fn verify_since_stops_after_a_finding_without_reading_the_next_page() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
     let anchor = SystemTime::now() - Duration::from_hours(2);

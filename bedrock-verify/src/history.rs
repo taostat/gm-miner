@@ -637,7 +637,12 @@ impl BedrockVerifier {
                 )
                 .await;
             append_read(&mut audit, read);
-            if !audit.findings.is_empty() {
+            if !audit.findings.is_empty()
+                || audit
+                    .read_errors
+                    .iter()
+                    .any(|error| error.kind == VerificationFailureKind::Definitive)
+            {
                 break;
             }
         }
