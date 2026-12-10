@@ -147,13 +147,14 @@ successful upstream probe is not evidence of admission:
 | `anthropic/*` | Claude on Microsoft Foundry | `--anthropic-upstream foundry` (see [foundry-setup.md](foundry-setup.md)) — qualified measured transport |
 | `openai/*` | Azure OpenAI chat completions | `--openai-upstream azure` — qualified measured transport; `/v1/responses` is rejected |
 
-Name each Azure or Foundry deployment exactly the canonical gm model id. The
-image verifies through ARM that a deployment named X in the adapter's catalog
-serves model X, with exact ASCII names and format `OpenAI` for Azure OpenAI or
-`Anthropic` for Foundry. A mismatch fails the boot gate and is definitive during
-periodic verification. Non-catalog names are ignored
-by this binding check; missing deployments are handled by registry per-offer probes
-and the gateway. The gateway still checks each response's model echo.
+Every deployment on the bound Azure account must serve the model it is named after:
+ARM `properties.model.name` must equal the deployment `name` byte for byte, including
+case. Deployments in another present model format (for example, Meta on Foundry) are
+allowed but are not served through that adapter. An alias, missing model name, or missing
+format refuses boot or takes the worker offline on the next 60-second poll. Azure cannot
+rename deployments; delete and recreate one under the model's name, or delete it if gm
+does not need it. Use an account dedicated to gm. New models need no miner release; deploy
+them under their gm ids. The gateway still checks each response's model echo.
 
 [Foundry setup](foundry-setup.md) gives the deployment creation prerequisites,
 creation API version, and replacement procedure. These operator actions are
@@ -162,8 +163,8 @@ separate from the verifier's ARM reads.
 The CLI retains the `upstream-model-hop` image feature check and the
 `upstream-model-echo` registry capability fence. Declare qualified cloud routes
 with the same canonical `provider/model` as direct routes. `gmcli doctor` lists
-ARM name, format, model and version, flags catalog-named violations, then sends
-one 1-token request per honestly named catalog deployment and prints its model echo.
+ARM name, format, model and version, flags every deployment that would take the worker
+offline, then sends one echo probe per servable deployment and prints its model echo.
 Direct Anthropic/OpenAI routes still require verified key slots enforced inside
 the miner runtime.
 

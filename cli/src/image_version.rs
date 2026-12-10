@@ -51,7 +51,8 @@ pub struct AdminImageVersionRequest {
 /// Features this release's image supports. Stamped verbatim onto every
 /// published whitelist row. These are registry features, unrelated to the
 /// `app_compose` `features` that [`crate::compose_hash`] measures.
-pub const IMAGE_FEATURES: [&str; 9] = [
+pub const IMAGE_FEATURES: [&str; 10] = [
+    "azure-honest-deployments-v1",
     "upstream-key-slots",
     "upstream-model-hop",
     BEDROCK_MANTLE_IMAGE_FEATURE,
@@ -439,6 +440,7 @@ mod tests {
         assert_eq!(
             json["features"],
             serde_json::json!([
+                "azure-honest-deployments-v1",
                 "upstream-key-slots",
                 "upstream-model-hop",
                 BEDROCK_MANTLE_IMAGE_FEATURE,

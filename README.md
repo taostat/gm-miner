@@ -198,13 +198,15 @@ a paid image. See the [provider support
 matrix](docs/provider-model-support.md) for the provider-side setup.
 
 Azure OpenAI chat completions and Microsoft Foundry Messages forward the request body
-unchanged through Envoy's existing TLS clusters. **Name each Azure or Foundry deployment
-exactly the canonical gm model id**, such as `gpt-5.4` or `claude-opus-4-6`.
-The image verifies through ARM that a catalog-named deployment X serves model X, with
-format `OpenAI` for Azure OpenAI or `Anthropic` for Foundry, using exact ASCII comparison.
-A mismatch blocks boot or takes the worker offline at the next 60-second deployment poll.
-Non-catalog names are ignored by this binding check; a missing deployment is handled by
-the registry's per-offer probe and the gateway's upstream 404 handling.
+unchanged through Envoy's existing TLS clusters. Every deployment on the bound Azure
+account must serve the model it is named after: ARM `properties.model.name` must equal
+the deployment `name` byte for byte, including case. Deployments with another present
+model format (for example, Meta on Foundry) are allowed on the account but are not served
+through that adapter. An alias deployment or a missing model identity or format refuses
+boot and takes the worker offline when the 60-second deployment poll observes it. Azure
+cannot rename a deployment: delete and recreate it under the model's name, or delete it if
+gm does not need it. Use an account dedicated to gm. A new model needs no miner release;
+deploy it under its gm id.
 
 Cloud registration, recovery and declaration require registry capability
 `upstream-model-echo`; deployment also requires the approved image feature
@@ -249,11 +251,11 @@ See [Foundry setup](docs/foundry-setup.md) for deployment creation prerequisites
 the creation API version, replacement procedure, and capture controls to clear.
 The verifier reads ARM identities; it does not create or replace deployments.
 
-Run `gmcli doctor` before deploying. It lists the bound account's ARM deployments
-(name, format, model, version), flags every catalog-named mismatch, and sends one
-1-token request per honestly named catalog deployment, printing the echoed model beside
-the deployment name. Worker `backends` remain transport provenance; offers use the same
-canonical `provider/model` as direct supply.
+Run `gmcli doctor` before deploying. It lists every deployment on the bound account
+(name, format, model, version), flags each one that would take the worker offline, and
+sends one echo probe for each servable deployment. The completion budget is 256 tokens for Azure OpenAI
+and one token for Foundry. Worker `backends` remain
+transport provenance; offers use the same canonical `provider/model` as direct supply.
 
 
 ### 4. Deploy your miner

@@ -12,7 +12,6 @@
 
 mod arm;
 mod binding;
-mod catalog;
 mod checks;
 mod config;
 mod endpoint;
@@ -40,7 +39,7 @@ use crate::history::{assess_events, doctor_read_range, read_activity_log, Histor
 use crate::periodic::run_periodic_azure_verification;
 
 pub use crate::arm::{AzureVerifier, LOGIN_BASE_URL, MANAGEMENT_BASE_URL};
-pub use crate::binding::AzureDeployment;
+pub use crate::binding::{AzureDeployment, DeploymentBinding};
 pub use crate::config::{AzureProvider, AzureVerifyConfig};
 pub use crate::history::{AzureChangeKind, AzureChangeRecord};
 
@@ -504,8 +503,8 @@ impl AzureVerifier {
     /// Deployment evidence remains bound to its account, so each poll also checks
     /// the account binding. Foundry child capture collections stay on the full
     /// owner-capture sweep.
-    /// The deployment list may span several ARM pages. A catalog-named deployment
-    /// serving another model is a definitive binding violation.
+    /// The deployment list may span several ARM pages. Every deployment must
+    /// report its own name as the ARM model name.
     ///
     /// # Errors
     /// Returns a definitive binding error or the transport error that prevented
@@ -1753,7 +1752,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn boot_gate_rejects_every_catalog_named_mismatch() {
+    async fn boot_gate_rejects_every_deployment_name_mismatch() {
         let empty = serde_json::json!({"value": []});
         let server = foundry_arm(empty.clone(), ok_json(empty)).await;
         override_deployments(
@@ -1762,8 +1761,8 @@ mod tests {
                 {"name":"claude-opus-4-6","properties":{"model":{
                     "format":"Anthropic","name":"claude-haiku-4-5","version":"1"
                 }}},
-                {"name":"claude-sonnet-4-6","properties":{"model":{
-                    "format":"OpenAI","name":"claude-sonnet-4-6","version":"1"
+                {"name":"claude-sonnet-4-6-copy","properties":{"model":{
+                    "format":"Anthropic","name":"claude-sonnet-4-6","version":"1"
                 }}}
             ]}),
         )
@@ -1776,7 +1775,7 @@ mod tests {
         assert_eq!(audit.deployments.len(), 2);
         assert_eq!(audit.findings.len(), 2);
         assert!(audit.findings[0].contains("claude-opus-4-6"));
-        assert!(audit.findings[1].contains("claude-sonnet-4-6"));
+        assert!(audit.findings[1].contains("claude-sonnet-4-6-copy"));
         assert!(audit.binding_verified_at.is_none());
         let error = verifier
             .verify_target(&foundry_target())
@@ -1789,23 +1788,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn boot_and_poll_ignore_non_catalog_names_and_absent_deployments() {
-        for value in [
-            serde_json::json!([]),
-            serde_json::json!([{"name":"private-deployment","properties":{}}]),
+    async fn boot_and_poll_accept_an_empty_deployment_list() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        override_deployments(&server, serde_json::json!({"value":[]})).await;
+        let verifier = verifier_for(&server);
+        verifier
+            .verify_target(&foundry_target())
+            .await
+            .expect("boot passes");
+        verifier
+            .verify_deployment_bindings(&foundry_target())
+            .await
+            .expect("poll passes");
+    }
+
+    #[tokio::test]
+    async fn boot_and_poll_reject_a_deployment_with_no_model_identity() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        override_deployments(
+            &server,
+            serde_json::json!({"value":[
+                {"name":"model-a","properties":{}},
+                {"name":"model-b","properties":null},
+                {"name":"model-c","properties":{"model":null}}
+            ]}),
+        )
+        .await;
+        let verifier = verifier_for(&server);
+        let target = foundry_target();
+        let audit = verifier.audit_target(&target).await.expect("ARM audit");
+        assert_eq!(audit.findings.len(), 3);
+        assert!(audit.binding_verified_at.is_none());
+        for (finding, name) in audit.findings.iter().zip(["model-a", "model-b", "model-c"]) {
+            assert!(
+                finding.contains(name) && finding.contains("model '<missing>'"),
+                "{finding}"
+            );
+        }
+        for result in [
+            verifier.verify_target(&target).await,
+            verifier.verify_deployment_bindings(&target).await,
         ] {
-            let empty = serde_json::json!({"value": []});
-            let server = foundry_arm(empty.clone(), ok_json(empty)).await;
-            override_deployments(&server, serde_json::json!({"value":value})).await;
-            let verifier = verifier_for(&server);
-            verifier
-                .verify_target(&foundry_target())
-                .await
-                .expect("boot passes");
-            verifier
-                .verify_deployment_bindings(&foundry_target())
-                .await
-                .expect("poll passes");
+            let error = result.expect_err("ARM model identity is required");
+            assert_eq!(
+                classify_verification_error(&error),
+                VerificationFailureKind::Definitive
+            );
         }
     }
 

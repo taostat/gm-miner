@@ -172,7 +172,7 @@ fn validate_selector(name: &str, value: &str, allowed: &[&str]) -> Result<()> {
 /// The `ANTHROPIC_UPSTREAM=foundry` transport flag group: the Claude-on-Azure
 /// data-plane endpoint and key, plus the read-only Entra service principal
 /// `attestd` uses to verify the Foundry account carries no owner-capture
-/// controls and verifies catalog-named deployment identities through ARM.
+/// controls and verifies every deployment's model identity through ARM.
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct FoundryArgs {
     /// Microsoft Foundry transport endpoint for `ANTHROPIC_UPSTREAM=foundry`

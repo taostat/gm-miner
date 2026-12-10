@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 
 use gm_azure_verify::{
-    AzureAudit, AzureDeployment, AzureProvider, AzureVerifier, AzureVerifyConfig,
+    AzureAudit, AzureDeployment, AzureProvider, AzureVerifier, AzureVerifyConfig, DeploymentBinding,
 };
 use gm_bedrock_verify::{
     classify_verification_error, BedrockAudit, BedrockCredentials, BedrockFinding,
@@ -565,9 +565,16 @@ fn deployment_inventory(deployments: &[AzureDeployment], provider: AzureProvider
         .iter()
         .map(|deployment| {
             let binding = match deployment.verify_binding(provider) {
-                Ok(true) => "verified".to_owned(),
-                Ok(false) => "non-catalog".to_owned(),
-                Err(error) => format!("INVALID: {}", error.to_string().escape_debug()),
+                Ok(DeploymentBinding::Servable) => "verified".to_owned(),
+                Ok(DeploymentBinding::OtherModelFormat) => format!(
+                    "not served by this adapter (format {})",
+                    deployment
+                        .format
+                        .as_deref()
+                        .unwrap_or("<missing>")
+                        .escape_debug()
+                ),
+                Err(error) => format!("INVALID: {error}"),
             };
             vec![
                 deployment.name.escape_debug().to_string(),
@@ -685,21 +692,28 @@ async fn cloud_deployment_checks(
     deployments: &[AzureDeployment],
 ) -> Vec<Check> {
     let mut checks = Vec::new();
-    for deployment in deployments {
-        if matches!(deployment.verify_binding(target.provider), Ok(true)) {
-            checks.push(
-                cloud_identity_check(
-                    client,
-                    target.provider,
-                    &target.endpoint,
-                    api_key,
-                    &deployment.name,
-                )
-                .await,
-            );
-        }
+    for name in servable_deployment_names(deployments, target.provider) {
+        checks.push(
+            cloud_identity_check(client, target.provider, &target.endpoint, api_key, &name).await,
+        );
     }
     checks
+}
+
+fn servable_deployment_names(
+    deployments: &[AzureDeployment],
+    provider: AzureProvider,
+) -> Vec<String> {
+    deployments
+        .iter()
+        .filter(|deployment| {
+            matches!(
+                deployment.verify_binding(provider),
+                Ok(DeploymentBinding::Servable)
+            )
+        })
+        .map(|deployment| deployment.name.clone())
+        .collect()
 }
 
 fn azure_audit_check(audit: &AzureAudit) -> Check {
@@ -708,7 +722,7 @@ fn azure_audit_check(audit: &AzureAudit) -> Check {
         return Check::pass(
             label,
             format!(
-                "{} · account and {} project(s) clean; catalog-named deployment bindings verified; change history clean",
+                "{} · account and {} project(s) clean; every deployment serves the model it is named after; change history clean",
                 audit.host, audit.projects_swept,
             ),
         );
@@ -910,11 +924,11 @@ async fn payout_address_check(cfg: Config) -> Check {
 )]
 mod tests {
     use super::{
-        azure_change_history_check, azure_check, azure_checks, cloud_deployment_checks,
-        cloud_identity_check, cloud_probe_body, cloud_probe_url, deployment_inventory,
-        provider_keys_check, unqualified_checks, Check, Status,
+        azure_audit_check, azure_change_history_check, azure_check, azure_checks,
+        cloud_deployment_checks, cloud_identity_check, cloud_probe_body, cloud_probe_url,
+        deployment_inventory, provider_keys_check, unqualified_checks, Check, Status,
     };
-    use gm_azure_verify::{AzureChangeKind, AzureChangeRecord};
+    use gm_azure_verify::{AzureChangeKind, AzureChangeRecord, AzureDeployment, DeploymentBinding};
     use gm_azure_verify::{AzureProvider, AzureVerifier, AzureVerifyConfig};
     use gm_miner_cli::config::{Config, ProviderKeys};
     use serde_json::json;
@@ -1269,9 +1283,11 @@ mod tests {
             output_limit_error(OUTPUT_LIMIT_MESSAGE),
             json!({"choices": []}),
             json!({"model": "gpt-5.4"}),
+            json!({"model": "unexpected\nmodel"}),
         ] {
             let check = probe_response(AzureProvider::OpenAi, 200, &body.to_string()).await;
             assert_eq!(check.status, Status::Fail, "{body}");
+            assert_eq!(check.note.lines().count(), 1);
         }
     }
 
@@ -1622,6 +1638,87 @@ mod tests {
         assert!(checks[0].note.contains("properties.contentFilters"));
     }
 
+    fn azure_deployment(name: &str, format: Option<&str>, model: Option<&str>) -> AzureDeployment {
+        AzureDeployment {
+            name: name.to_owned(),
+            format: format.map(str::to_owned),
+            model: model.map(str::to_owned),
+            version: Some("1".to_owned()),
+        }
+    }
+
+    #[test]
+    fn deployment_inventory_reports_binding_and_serving_states() {
+        let deployments = [
+            azure_deployment("gm-echo-test", Some("OpenAI"), Some("gpt-5")),
+            azure_deployment("gpt-99-future", Some("OpenAI"), Some("gpt-99-future")),
+            azure_deployment("Llama-4-Maverick", Some("Meta"), Some("Llama-4-Maverick")),
+        ];
+        let inventory =
+            crate::commands::doctor::deployment_inventory(&deployments, AzureProvider::OpenAi);
+
+        assert!(
+            inventory
+                .note
+                .contains("INVALID: Azure OpenAI deployment 'gm-echo-test'"),
+            "{}",
+            inventory.note
+        );
+        assert!(
+            inventory.note.contains("gm-echo-test"),
+            "{}",
+            inventory.note
+        );
+        assert!(inventory.note.contains("gpt-5"), "{}", inventory.note);
+        assert!(
+            inventory.note.contains("gmcli doctor"),
+            "{}",
+            inventory.note
+        );
+        assert!(
+            inventory.note.contains("gpt-99-future"),
+            "{}",
+            inventory.note
+        );
+        assert!(inventory.note.contains("verified"), "{}", inventory.note);
+        assert!(
+            inventory.note.contains("Llama-4-Maverick"),
+            "{}",
+            inventory.note
+        );
+        assert!(
+            inventory.note.contains("not served by this adapter"),
+            "{}",
+            inventory.note
+        );
+        assert!(matches!(
+            deployments[1].verify_binding(AzureProvider::OpenAi),
+            Ok(DeploymentBinding::Servable)
+        ));
+        assert!(matches!(
+            deployments[2].verify_binding(AzureProvider::OpenAi),
+            Ok(DeploymentBinding::OtherModelFormat)
+        ));
+    }
+
+    #[test]
+    fn cloud_probe_candidates_are_exactly_the_servable_deployments() {
+        let deployments = [
+            azure_deployment("gm-echo-test", Some("OpenAI"), Some("gpt-5")),
+            azure_deployment("gpt-99-future", Some("OpenAI"), Some("gpt-99-future")),
+            azure_deployment(
+                "claude-zeta-9-9",
+                Some("Anthropic"),
+                Some("claude-zeta-9-9"),
+            ),
+        ];
+
+        let names =
+            crate::commands::doctor::servable_deployment_names(&deployments, AzureProvider::OpenAi);
+
+        assert_eq!(names, vec!["gpt-99-future"]);
+    }
+
     fn verifier_for(server: &MockServer) -> AzureVerifier {
         AzureVerifier::with_endpoints(reqwest::Client::new(), server.uri(), server.uri())
     }
@@ -1666,7 +1763,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doctor_lists_arm_inventory_and_probes_only_honest_catalog_deployments_once() {
+    async fn doctor_lists_every_deployment_and_probes_only_servable_deployments_once() {
         let empty = json!({"value": []});
         let server = foundry_arm(empty.clone(), empty).await;
         let deployments = json!({"value": [
@@ -1689,8 +1786,20 @@ mod tests {
             .expect("ARM audit");
         assert_eq!(audit.deployments.len(), 5);
         assert_eq!(audit.findings.len(), 2);
+        let gate_output = azure_audit_check(&audit).render_text();
+        assert!(
+            gate_output.contains("each Azure deployment must serve the model it is named after")
+        );
+        assert!(
+            gate_output.contains("Delete 'private-sandbox' and recreate it as 'claude-opus-4-6'")
+        );
+        assert!(gate_output.contains("Then run `gmcli doctor`"));
+        assert!(!gate_output.contains("<redacted>"));
         let inventory = deployment_inventory(&audit.deployments, target.provider);
         assert_eq!(inventory.note.matches("INVALID:").count(), 2);
+        assert!(inventory
+            .note
+            .contains("not served by this adapter (format OpenAI)"));
         for deployment in &audit.deployments {
             assert!(inventory.note.contains(&deployment.name));
             assert!(inventory
