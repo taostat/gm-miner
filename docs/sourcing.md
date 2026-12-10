@@ -291,25 +291,30 @@ verifier. It sends every NEAR request to the NEAR AI Cloud gateway
 (`cloud-api.near.ai`) as an E2EE v4 envelope. There is no plaintext NEAR path:
 when encryption cannot be done, the request fails closed.
 
-Each TLS connection to the gateway is attested before use. The verifier fetches
-`/v1/attestation/report` with a fresh nonce on that connection, and the
-gateway's Intel TDX quote must bind its signing key, the live TLS public key
-and the nonce. Its RTMR3 event log must replay to the quote, its compose must
+Each TLS connection to the gateway is attested before use. The gateway's
+certificate must chain to a WebPKI root and be valid for `cloud-api.near.ai`.
+The verifier then fetches `/v1/attestation/report` with a fresh nonce on that
+connection, and the gateway's Intel TDX quote must bind its signing key, the
+live TLS public key and the nonce. Its RTMR3 event log must replay to the quote, its compose must
 match MRCONFIGID, and its app id is pinned.
 
-The same report lists the model replicas. A replica's key is accepted only if
-all of these hold:
+When a model key must be verified, the report also lists the model replicas;
+otherwise the verifier asks for the gateway evidence alone. A replica's key is
+accepted only if all of these hold:
 
 - its TDX quote binds that key, its TLS fingerprint and the nonce;
 - its RTMR3 log replays to a pinned model-launcher app id and a reviewed
   launcher compose;
 - its MRTD, RTMR1 and RTMR2 match a reviewed OS image;
-- its compose-manager quote comes from the same TD and binds its actions and
-  the nonce;
+- its compose-manager quote comes from the same TD, records the same RTMR3
+  instance id, and binds its actions and the nonce;
 - NVIDIA NRAS returns a signed, nonce-bound verdict for every GPU.
 
-A key is used only if every replica presenting it passes. Verified keys are
-cached per model for ten minutes.
+A key is used only if every replica presenting it passes and it has not been
+revoked. Verified keys are cached per model for ten minutes, or until the
+earliest Intel collateral or NVIDIA verdict behind them expires if that is
+sooner. When NEAR answers 421 for a pinned key, that key is dropped and the
+next request verifies a fresh one; the failed request is not replayed.
 
 Each request is sealed to the verified key with a fresh client key. The outer
 request carries only the model, the ciphertext and, for chat, the stream flag.
@@ -323,9 +328,11 @@ events, an unencrypted body, a frame for another request, or a model mismatch
 fail the response. NEAR's unencrypted ids, usage and error bodies are never
 forwarded: an error status passes through with a gm-authored body.
 
-After a chat completes, the verifier fetches NEAR's signed receipt. If a
-receipt signed by the model key names another model or another request hash
-than the bytes the verifier sent, that key is revoked for the process.
+When a chat's authenticated end arrives, the verifier schedules a fetch of
+NEAR's signed receipt. If a receipt whose signature verifies under the model
+key names another model or another request hash than the bytes the verifier
+sent, that key is revoked for the process. A missing, malformed or foreign
+receipt is logged as unverified.
 
 Connections follow the shared pool rules:
 
@@ -333,7 +340,8 @@ Connections follow the shared pool rules:
   start of attestation and up to 100 requests;
 - each idle period is limited to 90 seconds;
 - errors, timeouts, cancellations and early body drops close the connection;
-- a request that was never written is resealed once on a freshly attested
+- a request that was never written, or whose connection expired or key was
+  revoked while it was sealed, is resealed once on a freshly attested
   connection;
 - the attestation fetch has a 120-second deadline and a 16 MiB limit;
 - inference has an 1800-second deadline.

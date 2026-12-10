@@ -2,10 +2,11 @@
 //!
 //! A `provider_tee` receipt is `<model>:<sha256(request)>:<sha256(response)>`
 //! signed by the model key, where the request hash covers the exact envelope
-//! bytes the model proxy received. It must name the target, hash to the bytes
-//! attestd encrypted and sent, and verify under the key it encrypted to.
+//! bytes the model proxy received. Only a receipt that verifies under the key
+//! attestd encrypted to can contradict the request; anything else proves
+//! nothing either way.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 
@@ -27,6 +28,8 @@ pub enum Outcome {
     Verified,
     /// The receipt was not signed in the model TEE, so it proves nothing.
     NotModelSigned(String),
+    /// The model key signed another model or other request bytes.
+    Contradicted(String),
 }
 
 #[derive(Deserialize)]
@@ -42,8 +45,8 @@ struct Receipt {
 ///
 /// # Errors
 ///
-/// Returns an error when a model-signed receipt contradicts the request:
-/// another signer, an invalid signature, another model or another request.
+/// Returns an error when the body is not a receipt the attested key signed:
+/// an error object, malformed fields, another signer or an invalid signature.
 pub fn check(body: &[u8], expected: &Expected) -> Result<Outcome> {
     let receipt: Receipt = serde_json::from_slice(body).context("decode NEAR receipt")?;
     let kind = receipt.signature_kind.unwrap_or_default();
@@ -62,17 +65,22 @@ pub fn check(body: &[u8], expected: &Expected) -> Result<Outcome> {
         .verify_strict(receipt.text.as_bytes(), &Signature::from_bytes(&signature))
         .context("receipt signature does not verify under the attested key")?;
     let mut parts = receipt.text.rsplitn(3, ':');
-    let (_response_hash, request_hash, model) = (parts.next(), parts.next(), parts.next());
+    let (Some(_response_hash), Some(request_hash), Some(model)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        bail!("signed receipt text is not model:request:response");
+    };
     let target = expected.target.model;
-    ensure!(
-        model == Some(target),
-        "receipt names model {model:?}, not {target}"
-    );
-    ensure!(
-        request_hash.and_then(|hash| decode_hex::<32>(hash, "receipt request hash").ok())
-            == Some(expected.request_hash),
-        "receipt request hash differs from the envelope attestd sent"
-    );
+    if model != target {
+        return Ok(Outcome::Contradicted(format!(
+            "receipt names model {model:?}, not {target}"
+        )));
+    }
+    if decode_hex::<32>(request_hash, "receipt request hash").ok() != Some(expected.request_hash) {
+        return Ok(Outcome::Contradicted(
+            "receipt request hash differs from the envelope attestd sent".to_owned(),
+        ));
+    }
     Ok(Outcome::Verified)
 }
 
@@ -121,8 +129,12 @@ mod tests {
     fn a_receipt_for_other_request_bytes_fails() {
         let model = ModelSide::new(7);
         let body = receipt(&model, &text([6; 32]), "provider_tee");
-        let error = check(&body, &expected(&model)).unwrap_err();
-        assert!(format!("{error:#}").contains("request hash"), "{error:#}");
+        assert_eq!(
+            check(&body, &expected(&model)).unwrap(),
+            Outcome::Contradicted(
+                "receipt request hash differs from the envelope attestd sent".to_owned()
+            )
+        );
     }
 
     #[test]
@@ -133,7 +145,10 @@ mod tests {
             hex::encode([4; 32]),
             hex::encode([5; 32])
         );
-        assert!(check(&receipt(&model, &other, "provider_tee"), &expected(&model)).is_err());
+        assert_eq!(
+            check(&receipt(&model, &other, "provider_tee"), &expected(&model)).unwrap(),
+            Outcome::Contradicted(format!("receipt names model \"z-ai/glm-5.2\", not {MODEL}"))
+        );
     }
 
     #[test]
@@ -150,6 +165,13 @@ mod tests {
             format!("{error:#}").contains("does not verify"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn an_error_object_in_place_of_a_receipt_is_unverified() {
+        let model = ModelSide::new(7);
+        let body = br#"{"error_code":"STREAM_DISCONNECTED","message":"stream ended early"}"#;
+        assert!(check(body, &expected(&model)).is_err());
     }
 
     #[test]

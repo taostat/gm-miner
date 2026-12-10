@@ -170,6 +170,60 @@ fn a_compose_manager_quote_from_another_td_fails() {
     );
 }
 
+/// Rewrite one runtime event and return the RTMR3 its log now replays to.
+fn rewrite_event(log: &mut EventLog, name: &str, payload: &str) -> Register {
+    if let EventLog::Json(json) = log {
+        *log = EventLog::Entries(serde_json::from_str(json).unwrap());
+    }
+    let EventLog::Entries(entries) = log else {
+        unreachable!("the log was just made inline")
+    };
+    let mut register: Register = [0; 48];
+    for entry in entries.iter_mut().filter(|entry| entry.imr == 3) {
+        if entry.event == name {
+            entry.event_payload = payload.to_owned();
+            entry.digest.clear();
+        }
+        extend(&mut register, &event_digest(entry).unwrap());
+    }
+    register
+}
+
+#[test]
+fn a_compose_manager_from_another_instance_fails() {
+    let mut replica = replicas()[0].clone();
+    let quote = quote_fields(&replica.intel_quote);
+    let mut manager = quote_fields(&replica.compose_manager_attestation.quote);
+    let other = hex::encode([7_u8; 20]);
+    manager.rt_mr[3] = rewrite_event(
+        &mut replica.compose_manager_attestation.event_log,
+        "instance-id",
+        &other,
+    );
+    let error = verify_replica(&replica, MODEL, &nonce(), &quote, &manager).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("another instance"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_replica_reporting_another_instance_than_its_rtmr3_fails() {
+    let mut replica = replicas()[0].clone();
+    replica.info.instance_id = hex::encode([7_u8; 20]);
+    let error = verify(&replica).unwrap_err();
+    assert!(format!("{error:#}").contains("RTMR3 records"), "{error:#}");
+}
+
+#[test]
+fn the_verified_instance_id_is_the_one_rtmr3_records() {
+    let replica = &replicas()[1];
+    assert_eq!(
+        verify(replica).unwrap().instance_id,
+        "0e37e762461970e8e40eb0eaddbb180588524827"
+    );
+}
+
 #[test]
 fn compose_manager_actions_hash_with_sorted_keys_whatever_their_order() {
     let replicas = replicas();
@@ -204,6 +258,7 @@ fn outcome(key: &str, passed: bool) -> (String, Result<VerifiedReplica>) {
             instance_id: "i".to_owned(),
             compose_hash: "c".to_owned(),
             latest_deployment: "d".to_owned(),
+            expires_at: u64::MAX,
         })
     } else {
         Err(anyhow::anyhow!("replica failed"))
@@ -222,13 +277,17 @@ fn key_hex(seed: u8) -> String {
 #[test]
 fn a_key_is_used_only_if_every_replica_presenting_it_passed() {
     let (first, second) = (key_hex(1), key_hex(2));
-    let selected = select_key(&[outcome(&first, true), outcome(&first, true)]).unwrap();
+    let (selected, _) = select_key(&[outcome(&first, true), outcome(&first, true)], any).unwrap();
     assert_eq!(selected.hex(), first);
-    assert!(select_key(&[outcome(&first, true), outcome(&first.to_uppercase(), false)]).is_err());
-    let selected = select_key(&[outcome(&first, false), outcome(&second, true)]).unwrap();
+    assert!(select_key(
+        &[outcome(&first, true), outcome(&first.to_uppercase(), false)],
+        any
+    )
+    .is_err());
+    let (selected, _) = select_key(&[outcome(&first, false), outcome(&second, true)], any).unwrap();
     assert_eq!(selected.hex(), second);
-    assert!(select_key(&[]).is_err());
-    assert!(select_key(&[outcome(&first, false)]).is_err());
+    assert!(select_key(&[], any).is_err());
+    assert!(select_key(&[outcome(&first, false)], any).is_err());
 }
 
 #[test]
@@ -288,6 +347,39 @@ fn a_repeated_identity_event_fails() {
     assert!(format!("{error:#}").contains("twice"), "{error:#}");
 }
 
+fn any(_: &ModelKey) -> bool {
+    true
+}
+
+#[test]
+fn a_key_lasts_only_as_long_as_the_earliest_evidence_behind_it() {
+    let (first, second) = (key_hex(1), key_hex(2));
+    let expiring = |key: &str, at: u64| {
+        let (presented, mut outcome) = outcome(key, true);
+        outcome.as_mut().unwrap().expires_at = at;
+        (presented, outcome)
+    };
+    let outcomes = [
+        expiring(&first, 500),
+        expiring(&second, 100),
+        expiring(&first, 300),
+    ];
+    let (selected, expires_at) = select_key(&outcomes, any).unwrap();
+    assert_eq!((selected.hex(), expires_at), (first, 300));
+}
+
+#[test]
+fn a_revoked_key_gives_way_to_the_next_qualifying_one() {
+    let (first, second) = (key_hex(1), key_hex(2));
+    let outcomes = [outcome(&first, true), outcome(&second, true)];
+    let (revoked, _) = select_key(&outcomes, any).unwrap();
+    assert_eq!(revoked.hex(), first);
+    let (selected, _) = select_key(&outcomes, |key| *key != revoked).unwrap();
+    assert_eq!(selected.hex(), second);
+    let error = select_key(&outcomes[..1], |key| *key != revoked).unwrap_err();
+    assert!(format!("{error:#}").contains("revoked"), "{error:#}");
+}
+
 #[test]
 fn of_several_qualifying_keys_the_first_presented_wins() {
     let (first, second) = (key_hex(1), key_hex(2));
@@ -296,11 +388,11 @@ fn of_several_qualifying_keys_the_first_presented_wins() {
         outcome(&first, true),
         outcome(&second, true),
     ];
-    assert_eq!(select_key(&outcomes).unwrap().hex(), second);
+    assert_eq!(select_key(&outcomes, any).unwrap().0.hex(), second);
     let outcomes = [
         outcome(&second, false),
         outcome(&first, true),
         outcome(&second, true),
     ];
-    assert_eq!(select_key(&outcomes).unwrap().hex(), first);
+    assert_eq!(select_key(&outcomes, any).unwrap().0.hex(), first);
 }

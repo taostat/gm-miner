@@ -142,6 +142,10 @@ impl StreamDecryptor {
         let mut scan = self.scanned;
         while let Some(offset) = pending[scan..].iter().position(|byte| *byte == b'\n') {
             let end = scan + offset;
+            ensure!(
+                end - start <= MAX_EVENT_BYTES,
+                "upstream event exceeds {MAX_EVENT_BYTES} bytes"
+            );
             let line =
                 std::str::from_utf8(&pending[start..end]).context("upstream event is not UTF-8")?;
             self.relay_event(line.trim_end(), &mut output)?;
@@ -158,18 +162,29 @@ impl StreamDecryptor {
         Ok(output)
     }
 
-    /// Check the stream ended with the authenticated end frame, and return
-    /// the decrypted completion id if a chunk named one.
+    /// Whether the authenticated end frame has been accepted.
+    #[must_use]
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// The decrypted completion id, if a chunk named one.
+    #[must_use]
+    pub fn id(&self) -> Option<&str> {
+        self.relay.id.as_deref()
+    }
+
+    /// Check the stream ended with the authenticated end frame.
     ///
     /// # Errors
     ///
     /// Returns an error when it did not.
-    pub fn finish(self) -> Result<Option<String>> {
+    pub fn finish(&self) -> Result<()> {
         ensure!(
             self.ended,
             "upstream stream ended before the authenticated encrypted_end"
         );
-        Ok(self.relay.id)
+        Ok(())
     }
 
     fn relay_event(&mut self, line: &str, output: &mut Vec<u8>) -> Result<()> {

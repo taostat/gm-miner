@@ -156,11 +156,15 @@ pub(super) async fn sealed_request(
     Ok((sealed, request))
 }
 
-pub(super) fn report_request(target: NearTarget, nonce: &[u8; 32]) -> Result<Request<Body>> {
+/// The gateway's report, with every replica's evidence when `target` is set.
+pub(super) fn report_request(
+    target: Option<NearTarget>,
+    nonce: &[u8; 32],
+) -> Result<Request<Body>> {
+    let model = target.map_or_else(String::new, |target| format!("model={}&", target.model));
     let uri: Uri = format!(
-        "/v1/attestation/report?model={}&provider=near&signing_algo=ed25519\
+        "/v1/attestation/report?{model}provider=near&signing_algo=ed25519\
          &include_tls_fingerprint=true&nonce={}",
-        target.model,
         hex::encode(nonce)
     )
     .parse()

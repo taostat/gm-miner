@@ -174,6 +174,7 @@ impl QuoteFields {
 struct RuntimeEvents {
     app_id: Option<String>,
     compose_hash: Option<String>,
+    instance_id: Option<String>,
     os_image_hash: Option<String>,
 }
 
@@ -185,6 +186,9 @@ pub struct VerifiedReplica {
     pub compose_hash: String,
     /// The latest `compose_up` the compose manager recorded, for the log.
     pub latest_deployment: String,
+    /// Unix second the earliest evidence behind it expires; the caller
+    /// narrows it as it appraises collateral and GPU evidence.
+    pub expires_at: u64,
 }
 
 /// Check the gateway evidence against the live TLS key and the fresh nonce.
@@ -269,18 +273,27 @@ pub fn verify_replica(
         "replica launcher compose {compose_hash} is not reviewed"
     );
     require_image(&events, quote)?;
+    let instance_id = events
+        .instance_id
+        .context("replica RTMR3 records no instance id")?;
+    ensure!(
+        replica.info.instance_id.eq_ignore_ascii_case(&instance_id),
+        "replica reports instance {}, but RTMR3 records {instance_id}",
+        replica.info.instance_id
+    );
     let latest_deployment = verify_compose_manager(
         &replica.compose_manager_attestation,
         nonce,
-        quote,
+        (quote, &instance_id),
         manager_quote,
     )
     .context("replica compose-manager attestation")?;
     Ok(VerifiedReplica {
         key,
-        instance_id: replica.info.instance_id.clone(),
+        instance_id,
         compose_hash,
         latest_deployment,
+        expires_at: u64::MAX,
     })
 }
 
@@ -311,38 +324,59 @@ pub fn gpu_request(replica: &ModelAttestation, nonce: &[u8; 32]) -> Result<(Valu
     Ok((request, evidence.len()))
 }
 
-/// The key to encrypt to: one that at least one replica presents and every
-/// replica presenting it passed.
+/// Every replica presenting one key: whether all passed, the first that did,
+/// and the earliest evidence expiry among those that did.
+struct Candidate {
+    all_passed: bool,
+    first: Option<(usize, ModelKey)>,
+    expires_at: u64,
+}
+
+/// The key to encrypt to: an `eligible` one that at least one replica
+/// presents and every replica presenting it passed. Returns it with the
+/// earliest evidence expiry among those replicas.
 ///
 /// # Errors
 ///
 /// Returns an error when no key qualifies.
-pub fn select_key(outcomes: &[(String, Result<VerifiedReplica>)]) -> Result<ModelKey> {
-    // Per presented key: whether every replica passed, and the first that did.
-    let mut keys: BTreeMap<String, (bool, Option<(usize, ModelKey)>)> = BTreeMap::new();
+pub fn select_key(
+    outcomes: &[(String, Result<VerifiedReplica>)],
+    eligible: impl Fn(&ModelKey) -> bool,
+) -> Result<(ModelKey, u64)> {
+    let mut keys: BTreeMap<String, Candidate> = BTreeMap::new();
     let mut failures = Vec::new();
     for (index, (presented, outcome)) in outcomes.iter().enumerate() {
         let normalized = presented
             .strip_prefix("0x")
             .unwrap_or(presented)
             .to_ascii_lowercase();
-        let (all_passed, first) = keys.entry(normalized).or_insert((true, None));
+        let candidate = keys.entry(normalized).or_insert(Candidate {
+            all_passed: true,
+            first: None,
+            expires_at: u64::MAX,
+        });
         match outcome {
+            Ok(replica) if eligible(&replica.key) => {
+                candidate.first.get_or_insert((index, replica.key));
+                candidate.expires_at = candidate.expires_at.min(replica.expires_at);
+            }
             Ok(replica) => {
-                first.get_or_insert((index, replica.key));
+                candidate.all_passed = false;
+                failures.push(format!("key {} was revoked", replica.key.hex()));
             }
             Err(error) => {
-                *all_passed = false;
+                candidate.all_passed = false;
                 failures.push(format!("{error:#}"));
             }
         }
     }
     let chosen = keys
         .into_values()
-        .filter_map(|(all_passed, first)| first.filter(|_| all_passed))
-        .min_by_key(|(index, _)| *index);
-    if let Some((_, key)) = chosen {
-        return Ok(key);
+        .filter(|candidate| candidate.all_passed)
+        .filter_map(|candidate| candidate.first.map(|first| (first, candidate.expires_at)))
+        .min_by_key(|((index, _), _)| *index);
+    if let Some(((_, key), expires_at)) = chosen {
+        return Ok((key, expires_at));
     }
     if outcomes.is_empty() {
         bail!("NEAR attestation report lists no model replica");
@@ -356,7 +390,7 @@ pub fn select_key(outcomes: &[(String, Result<VerifiedReplica>)]) -> Result<Mode
 fn verify_compose_manager(
     manager: &ComposeManagerAttestation,
     nonce: &[u8; 32],
-    replica_quote: &QuoteFields,
+    (replica_quote, instance_id): (&QuoteFields, &str),
     manager_quote: &QuoteFields,
 ) -> Result<String> {
     require_nonce(&manager.nonce, nonce, "compose-manager attestation")?;
@@ -382,7 +416,12 @@ fn verify_compose_manager(
             && manager_quote.rt_mr[..3] == replica_quote.rt_mr[..3],
         "compose-manager quote is not from the replica's TD"
     );
-    replay_rtmr3(&manager.event_log, &manager_quote.rt_mr[3]).context("compose-manager RTMR3")?;
+    let events = replay_rtmr3(&manager.event_log, &manager_quote.rt_mr[3])
+        .context("compose-manager RTMR3")?;
+    ensure!(
+        events.instance_id.as_deref() == Some(instance_id),
+        "compose-manager RTMR3 records another instance than the replica's {instance_id}"
+    );
     Ok(latest_deployment(&manager.actions))
 }
 
@@ -523,6 +562,7 @@ fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
             let slot = match entry.event.as_str() {
                 "app-id" => &mut events.app_id,
                 "compose-hash" => &mut events.compose_hash,
+                "instance-id" => &mut events.instance_id,
                 "os-image-hash" => &mut events.os_image_hash,
                 _ => continue,
             };

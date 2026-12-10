@@ -286,7 +286,8 @@ fn the_stream_records_the_decrypted_completion_id() {
     for event in upstream.happy() {
         decryptor.feed(event.as_bytes()).unwrap();
     }
-    assert_eq!(decryptor.finish().unwrap().as_deref(), Some("chatcmpl-1"));
+    decryptor.finish().unwrap();
+    assert_eq!(decryptor.id(), Some("chatcmpl-1"));
 }
 
 fn sealed_completion(opened: &OpenedRequest, payload: &Value) -> Vec<u8> {
@@ -374,7 +375,8 @@ fn events_split_across_reads_are_reassembled() {
     for piece in whole.as_bytes().chunks(7) {
         output.extend(decryptor.feed(piece).unwrap());
     }
-    assert_eq!(decryptor.finish().unwrap().as_deref(), Some("chatcmpl-1"));
+    decryptor.finish().unwrap();
+    assert_eq!(decryptor.id(), Some("chatcmpl-1"));
     assert!(String::from_utf8(output)
         .unwrap()
         .ends_with("data: [DONE]\n\n"));
@@ -399,4 +401,37 @@ fn a_null_model_or_non_object_chunk_fails() {
     assert!(run(&[upstream.event(&nulled)], opener).is_err());
     let (opener, mut upstream) = streamed();
     assert!(run(&[upstream.event(&serde_json::json!([MODEL]))], opener).is_err());
+}
+
+#[test]
+fn an_oversized_event_fails_however_it_is_chunked() {
+    let line = format!("data: {}\n\n", "x".repeat(MAX_EVENT_BYTES));
+    let (opener, _) = streamed();
+    let error = StreamDecryptor::new(opener, MODEL)
+        .feed(line.as_bytes())
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
+    let (opener, _) = streamed();
+    let mut decryptor = StreamDecryptor::new(opener, MODEL);
+    let (head, tail) = line.as_bytes().split_at(MAX_EVENT_BYTES);
+    decryptor.feed(head).unwrap();
+    let error = decryptor.feed(tail).unwrap_err();
+    assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
+}
+
+#[test]
+fn the_completion_id_is_ready_at_the_authenticated_end_before_done() {
+    let (opener, mut upstream) = streamed();
+    let mut decryptor = StreamDecryptor::new(opener, MODEL);
+    let mut events = upstream.happy();
+    let done = events.pop().unwrap();
+    let end = events.pop().unwrap();
+    for event in &events {
+        decryptor.feed(event.as_bytes()).unwrap();
+    }
+    assert!(!decryptor.ended());
+    decryptor.feed(end.as_bytes()).unwrap();
+    assert!(decryptor.ended());
+    assert_eq!(decryptor.id(), Some("chatcmpl-1"));
+    assert_eq!(decryptor.feed(done.as_bytes()).unwrap(), b"");
 }

@@ -51,9 +51,9 @@ impl NearError {
     }
 
     // NEAR's own error bodies are outside the encrypted envelope, so the body
-    // stays gm-authored; the gm gateway reads these phrases as a worker account
-    // failure and reroutes instead of returning the status to the buyer.
-    fn account_marker(&self) -> Option<&'static str> {
+    // stays gm-authored; the gm gateway reads these `error.code`s as a worker
+    // account failure and reroutes instead of returning the status to the buyer.
+    fn account_code(&self) -> Option<&'static str> {
         match self {
             Self::MissingCredential => Some("invalid_api_key"),
             Self::Upstream { status } => match *status {
@@ -69,12 +69,13 @@ impl NearError {
     #[must_use]
     pub fn into_response(self) -> Response<Body> {
         let status = self.status();
-        let message = match self.account_marker() {
-            Some(marker) => format!("{self} ({marker})"),
-            None => self.to_string(),
-        };
+        let message = self.to_string();
         warn!(%status, kind = self.kind(), cause = %message, "NEAR request failed closed");
-        let body = serde_json::json!({"error": {"type": self.kind(), "message": message}});
+        let mut error = serde_json::json!({"type": self.kind(), "message": message});
+        if let Some(code) = self.account_code() {
+            error["code"] = serde_json::Value::from(code);
+        }
+        let body = serde_json::json!({ "error": error });
         let mut response = Response::new(Body::from(body.to_string()));
         *response.status_mut() = status;
         response.headers_mut().insert(
@@ -89,7 +90,7 @@ impl NearError {
 #[expect(clippy::unwrap_used, reason = "test bodies are local JSON")]
 mod tests {
     use super::*;
-    use crate::gateway_contract::signals_drain;
+    use crate::gateway_contract::{gateway_reads_drain, signals_drain};
     use http_body_util::BodyExt as _;
 
     async fn body_text(error: NearError) -> (StatusCode, String) {
@@ -108,11 +109,11 @@ mod tests {
         ] {
             let (passed, text) = body_text(NearError::Upstream { status }).await;
             assert_eq!(passed, status);
-            assert!(signals_drain(&text), "{text}");
+            assert!(gateway_reads_drain(status, &text), "{text}");
         }
         let (status, text) = body_text(NearError::MissingCredential).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert!(signals_drain(&text), "{text}");
+        assert!(gateway_reads_drain(status, &text), "{text}");
     }
 
     #[tokio::test]
