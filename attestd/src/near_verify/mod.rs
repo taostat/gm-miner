@@ -332,7 +332,7 @@ impl NearVerifier {
                 response: ResponseDigest::default(),
                 authorization: prepared.authorization,
             };
-            return Ok(stream_response(state));
+            return open_stream(state).await;
         }
         let (bytes, budget) = self
             .buffer_response(sent.response.into_body(), response_budget)
@@ -1041,43 +1041,80 @@ fn log_replica(target: NearTarget, instance: &str, outcome: &Result<VerifiedRepl
     }
 }
 
-/// Decrypted SSE out, or an error that ends the body when the stream fails a
-/// check; the receipt audit starts only after the authenticated end.
-fn stream_response(state: StreamState) -> Response<Body> {
-    let events = futures_util::stream::try_unfold(state, |mut state| async move {
-        loop {
-            let Some(chunk) = state.upstream.next().await else {
-                state.decryptor.finish()?;
-                if let Some((connection, pool)) = state.held.take() {
-                    pool.give_back(connection);
-                }
-                return Ok(None);
-            };
-            let bytes = chunk.map_err(|error| anyhow::anyhow!("read NEAR stream: {error}"))?;
-            state.response.hasher.update(&bytes);
-            let output = state.decryptor.feed(&bytes)?;
-            // Before [DONE] goes out: the buyer may drop the body right after it.
-            if let (true, Some(id)) = (state.decryptor.ended(), state.decryptor.id()) {
-                if let Some(pending) = state.audit.take() {
-                    let (answered, response) = oneshot::channel();
-                    state.response.audit = Some(answered);
-                    let authorization = state.authorization.clone();
-                    state.verifier.spawn_receipt_audit(
-                        id.to_owned(),
-                        (pending, response),
-                        authorization,
-                    );
-                }
-            }
-            if !output.is_empty() {
-                return Ok(Some((Bytes::from(output), state)));
+/// Read until the stream's first decrypted output before answering, so a model
+/// that aborts before releasing anything is answered as an HTTP error.
+async fn open_stream(mut state: StreamState) -> Result<Response<Body>, NearError> {
+    let first = next_output(&mut state).await.map_err(|error| {
+        match error.downcast_ref::<response::ModelAbort>() {
+            Some(abort) => aborted_before_output(abort),
+            None => NearError::BadResponse(error),
+        }
+    })?;
+    Ok(stream_response(state, first))
+}
+
+// 400, 413 and 422 are the buyer's request; 429 and 5xx keep their status;
+// anything else from inside the TEE is no answer the buyer can act on.
+fn aborted_before_output(abort: &response::ModelAbort) -> NearError {
+    let status = abort.code.and_then(|code| StatusCode::from_u16(code).ok());
+    match status {
+        Some(status)
+            if matches!(status.as_u16(), 400 | 413 | 422 | 429) || status.is_server_error() =>
+        {
+            NearError::Upstream {
+                status,
+                retry_after: None,
             }
         }
-    })
-    .map_err(|error: anyhow::Error| {
-        warn!(cause = %format!("{error:#}"), "NEAR stream aborted");
-        std::io::Error::other(format!("{error:#}"))
+        _ => NearError::BadResponse(anyhow::anyhow!("{abort}")),
+    }
+}
+
+/// The stream's next decrypted output, or `None` once its end authenticated;
+/// the receipt audit starts at the authenticated end, before `[DONE]` goes out.
+async fn next_output(state: &mut StreamState) -> anyhow::Result<Option<Bytes>> {
+    loop {
+        let Some(chunk) = state.upstream.next().await else {
+            state.decryptor.finish()?;
+            if let Some((connection, pool)) = state.held.take() {
+                pool.give_back(connection);
+            }
+            return Ok(None);
+        };
+        let bytes = chunk.map_err(|error| anyhow::anyhow!("read NEAR stream: {error}"))?;
+        state.response.hasher.update(&bytes);
+        let output = state.decryptor.feed(&bytes)?;
+        // Before [DONE] goes out: the buyer may drop the body right after it.
+        if let (true, Some(id)) = (state.decryptor.ended(), state.decryptor.id()) {
+            if let Some(pending) = state.audit.take() {
+                let (answered, response) = oneshot::channel();
+                state.response.audit = Some(answered);
+                let authorization = state.authorization.clone();
+                state.verifier.spawn_receipt_audit(
+                    id.to_owned(),
+                    (pending, response),
+                    authorization,
+                );
+            }
+        }
+        if !output.is_empty() {
+            return Ok(Some(Bytes::from(output)));
+        }
+    }
+}
+
+/// Decrypted SSE out, or an error that ends the body when the stream fails a
+/// check.
+fn stream_response(state: StreamState, first: Option<Bytes>) -> Response<Body> {
+    let rest = futures_util::stream::try_unfold(state, |mut state| async move {
+        Ok(next_output(&mut state).await?.map(|output| (output, state)))
     });
+    let events = futures_util::stream::iter(first.map(Ok))
+        .chain(rest)
+        .map_err(|error: anyhow::Error| {
+            warn!(cause = %format!("{error:#}"), "NEAR stream aborted");
+            std::io::Error::other(format!("{error:#}"))
+        });
     let mut response = Response::new(Body::from_stream(events));
     response
         .headers_mut()

@@ -239,9 +239,7 @@ impl StreamDecryptor {
                 self.ended = true;
                 Ok(())
             }
-            FrameKind::StreamAbort | FrameKind::Response => {
-                bail!("model aborted the stream: {}", abort_reason(payload))
-            }
+            FrameKind::StreamAbort | FrameKind::Response => Err(ModelAbort::read(payload).into()),
         }
     }
 }
@@ -328,16 +326,25 @@ fn require_model(named: Option<&Value>, model: &str) -> Result<()> {
     Ok(())
 }
 
-fn abort_reason(payload: &[u8]) -> String {
-    serde_json::from_slice::<Value>(payload)
-        .ok()
-        .and_then(|abort| {
-            abort
-                .pointer("/error/type")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "unspecified".to_owned())
+/// The model's authenticated abort: NEAR's protocol error type and the HTTP
+/// status the failure carried, if any.
+#[derive(Debug, thiserror::Error)]
+#[error("model aborted the stream: {kind}")]
+pub struct ModelAbort {
+    pub kind: String,
+    pub code: Option<u16>,
+}
+
+impl ModelAbort {
+    fn read(payload: &[u8]) -> Self {
+        let abort = serde_json::from_slice::<Value>(payload).unwrap_or_default();
+        let kind = abort.pointer("/error/type").and_then(Value::as_str);
+        let code = abort.pointer("/error/code").and_then(Value::as_u64);
+        Self {
+            kind: kind.unwrap_or("unspecified").to_owned(),
+            code: code.and_then(|code| u16::try_from(code).ok()),
+        }
+    }
 }
 
 /// Write one SSE `data:` event. JSON whitespace may include line breaks,

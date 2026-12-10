@@ -56,6 +56,8 @@ enum Reply {
     Tampered,
     CutStream,
     Abort,
+    /// An authenticated abort as the first event, with this `code`.
+    AbortFirst(Option<u16>),
     Status(StatusCode, &'static str),
     RateLimited(&'static str),
     Fail,
@@ -360,6 +362,7 @@ fn stream_reply(mut upstream: Upstream, reply: Reply) -> Response<Body> {
             upstream.event(&response::tests::content("Hel", 11)),
             upstream.abort(),
         ],
+        Reply::AbortFirst(code) => vec![upstream.abort_with(&serde_json::json!(code))],
         Reply::Plaintext => vec![format!("data: {}\n\n", response::tests::content("Hel", 11))],
         Reply::Incomplete | Reply::BodyError => {
             let first = upstream.event(&response::tests::content("Hel", 11));
@@ -913,7 +916,7 @@ async fn plaintext_tampered_or_swapped_responses_fail_closed() {
 
 #[tokio::test]
 async fn a_stream_that_is_cut_downgraded_or_aborted_errors_without_usage() {
-    for reply in [Reply::CutStream, Reply::Plaintext, Reply::Abort] {
+    for reply in [Reply::CutStream, Reply::Abort] {
         let (verifier, state) = local_verifier();
         state.reply_next(reply);
         let response = verifier
@@ -934,6 +937,32 @@ async fn a_stream_that_is_cut_downgraded_or_aborted_errors_without_usage() {
         assert!(
             !released.contains("usage") && !released.contains("[DONE]"),
             "{released}"
+        );
+        assert_eq!(verifier.idle_connections(CHAT), 0, "{reply:?} retired");
+    }
+}
+
+#[tokio::test]
+async fn a_stream_failing_before_any_output_is_an_http_error() {
+    for (reply, status) in [
+        (Reply::AbortFirst(Some(400)), StatusCode::BAD_REQUEST),
+        (
+            Reply::AbortFirst(Some(503)),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (Reply::AbortFirst(Some(401)), StatusCode::BAD_GATEWAY),
+        (Reply::AbortFirst(None), StatusCode::BAD_GATEWAY),
+        (Reply::Plaintext, StatusCode::BAD_GATEWAY),
+    ] {
+        let (verifier, state) = local_verifier();
+        state.reply_next(reply);
+        let (answered, text) =
+            failure(&verifier, request_with(CHAT, &buyer_body(CHAT, true))).await;
+        assert_eq!(answered, status, "{reply:?}: {text}");
+        assert!(!text.contains("Upstream request failed"), "{text}");
+        assert!(
+            !crate::gateway_contract::gateway_reads_drain(answered, &text),
+            "{text}"
         );
         assert_eq!(verifier.idle_connections(CHAT), 0, "{reply:?} retired");
     }

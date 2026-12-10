@@ -150,7 +150,8 @@ impl NearError {
 /// types the account case `insufficient_credits`, and a key's per-request
 /// shortfall is the `api_key_limit_exceeded` whose message its per-attempt
 /// admission prefixes `Limit exceeded:`; a key at its limit carries no prefix.
-/// A model the account may not use: chat refuses it as a 400 on `param: model`,
+/// A model the account may not use, or one NEAR now resolves as an alias: chat
+/// refuses either as a 400, on `param: model` or typed `model_alias_rejected`,
 /// and the verifier always names the attested model, so the buyer did not cause it.
 pub(super) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<NearError> {
     #[derive(serde::Deserialize)]
@@ -176,7 +177,10 @@ pub(super) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<NearError>
     };
     match status {
         StatusCode::PAYMENT_REQUIRED if over_credit => Some(NearError::RequestOverCredit),
-        StatusCode::BAD_REQUEST if text(&error.param).as_deref() == Some("model") => {
+        StatusCode::BAD_REQUEST
+            if text(&error.param).as_deref() == Some("model")
+                || kind.as_deref() == Some("model_alias_rejected") =>
+        {
             Some(NearError::ModelNotPermitted)
         }
         StatusCode::BAD_REQUEST
@@ -382,6 +386,13 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("not a valid model name"), "{text}");
+        let alias = r#"{"error":{"message":"Model 'Qwen/Qwen3.8-27B' is an alias of 'x'.","type":"model_alias_rejected","param":null,"code":null}}"#;
+        let (status, text) = answered(StatusCode::BAD_REQUEST, alias).await;
+        assert_eq!(
+            gateway_status_verdict(status),
+            GatewayStatusVerdict::RerouteModel
+        );
+        assert!(!text.contains("alias of"), "{text}");
         let other = r#"{"error":{"message":"bad temperature","type":"invalid_request_error","param":"temperature","code":null}}"#;
         let (status, _) = answered(StatusCode::BAD_REQUEST, other).await;
         assert_eq!(

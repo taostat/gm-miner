@@ -64,9 +64,15 @@ impl Upstream {
     }
 
     pub(crate) fn abort(&mut self) -> String {
+        self.abort_with(&Value::from(500))
+    }
+
+    // inference-proxy `build_stream_abort_frame` (e5fc15a): a sanitized
+    // descriptor whose `code` is the failure's HTTP status, if it had one.
+    pub(crate) fn abort_with(&mut self, code: &Value) -> String {
         let payload = serde_json::json!({
             "chunk_count": self.seq,
-            "error": {"message": "upstream failed", "type": "upstream_error", "code": 500},
+            "error": {"message": "Upstream request failed", "type": "BadRequestError", "code": code},
         });
         let frame = self
             .opened
@@ -233,7 +239,11 @@ fn an_authenticated_abort_fails_the_stream() {
     let (opener, mut upstream) = streamed();
     let events = vec![upstream.event(&content("a", 11)), upstream.abort()];
     let error = run(&events, opener).unwrap_err();
-    assert!(format!("{error:#}").contains("upstream_error"), "{error:#}");
+    let abort = error.downcast_ref::<ModelAbort>().unwrap();
+    assert_eq!(
+        (abort.kind.as_str(), abort.code),
+        ("BadRequestError", Some(500))
+    );
 }
 
 #[test]
