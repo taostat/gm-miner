@@ -46,7 +46,7 @@ pub struct NearTarget {
     pub path: &'static str,
 }
 
-pub const TARGETS: [NearTarget; 3] = [
+pub const TARGETS: [NearTarget; 4] = [
     NearTarget {
         model: "Qwen/Qwen3.8-27B",
         host: "qwen3-8-27b.completions.near.ai",
@@ -55,6 +55,11 @@ pub const TARGETS: [NearTarget; 3] = [
     NearTarget {
         model: "z-ai/glm-5.3-flash",
         host: "glm-5-3-flash.completions.near.ai",
+        path: CHAT_COMPLETIONS,
+    },
+    NearTarget {
+        model: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        host: "deepseek-v4-1-flash.completions.near.ai",
         path: CHAT_COMPLETIONS,
     },
     NearTarget {
@@ -683,6 +688,8 @@ mod tests {
     const FLUX_KLEIN_HOST: &str = "flux2-klein.completions.near.ai";
     const GLM_53_FLASH_MODEL: &str = "z-ai/glm-5.3-flash";
     const GLM_53_FLASH_HOST: &str = "glm-5-3-flash.completions.near.ai";
+    const DEEPSEEK_V41_FLASH_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+    const DEEPSEEK_V41_FLASH_HOST: &str = "deepseek-v4-1-flash.completions.near.ai";
     const TEST_LEAF: &[u8] = include_bytes!("../tests/fixtures/kubetee/test_leaf.der");
     const TEST_KEY: &[u8] = include_bytes!("../tests/fixtures/kubetee/test_leaf_key.pk8");
 
@@ -1764,6 +1771,48 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_v41_flash_resolves_to_its_chat_target() {
+        let target = target_for_model(DEEPSEEK_V41_FLASH_MODEL).unwrap();
+        assert_eq!(target.host, DEEPSEEK_V41_FLASH_HOST);
+        assert_eq!(target.path, CHAT_COMPLETIONS);
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(CHAT_COMPLETIONS)
+            .body(Body::empty())
+            .unwrap();
+        let upstream = upstream_request(request, target).unwrap();
+        assert_eq!(upstream.headers()[HOST], DEEPSEEK_V41_FLASH_HOST);
+        assert_eq!(upstream.uri().path(), CHAT_COMPLETIONS);
+    }
+
+    #[test]
+    fn deepseek_v41_flash_attestation_for_another_snapshot_fails_closed() {
+        let target = target_for_model(DEEPSEEK_V41_FLASH_MODEL).unwrap();
+        let nonce = [1_u8; 32];
+        let spki = [2_u8; 32];
+        let other_snapshot = attestation(
+            nonce,
+            spki,
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated",
+        );
+        let (report_data, mr_config_id) = fields(&other_snapshot, nonce, spki);
+
+        let error = verify_identity(
+            &other_snapshot,
+            target,
+            &nonce,
+            &spki,
+            AttestedFields {
+                report_data: &report_data,
+                mr_config_id: &mr_config_id,
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("attested model"));
+    }
+
+    #[test]
     fn unknown_selector_has_no_network_target() {
         assert!(target_for_model("attacker/model").is_none());
     }
@@ -1779,6 +1828,7 @@ mod tests {
             vec![
                 ("Qwen/Qwen3.8-27B", "qwen3-8-27b.completions.near.ai"),
                 (GLM_53_FLASH_MODEL, GLM_53_FLASH_HOST),
+                (DEEPSEEK_V41_FLASH_MODEL, DEEPSEEK_V41_FLASH_HOST),
                 (FLUX_KLEIN_MODEL, FLUX_KLEIN_HOST),
             ]
         );

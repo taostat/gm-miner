@@ -82,6 +82,7 @@ explains the table and how to set each upstream up.
 | `google/gemma-4-31b-turbo-tee` | `near/google/gemma-4-31B-it` | retired by NEAR (2026-09-24) | `--near` |
 | `qwen/qwen3.8-27b-tee` | `near/Qwen/Qwen3.8-27B` | `qwen3-8-27b.completions.near.ai` | `--near` |
 | `zai/glm-5.3-flash-tee` | `near/z-ai/glm-5.3-flash` | `glm-5-3-flash.completions.near.ai` | `--near` |
+| `deepseek/deepseek-v4.1-flash-1017-tee` | `near/deepseek-ai/DeepSeek-V4.1-Flash-1017` | `deepseek-v4-1-flash.completions.near.ai` | `--near` |
 | `bfl/flux.2-klein-4b` | `near/black-forest-labs/FLUX.2-klein-4B` | `flux2-klein.completions.near.ai` | `--near` |
 | `bfl/flux.2-klein-4b` | `deepinfra/black-forest-labs/FLUX-2-klein-4b` | `api.deepinfra.com` | `--deepinfra` |
 
@@ -280,6 +281,7 @@ gmcli declare-product --provider kubetee --model z-ai/glm-5.3-flash --discount-p
 gmcli declare-product --provider kubetee --model deepseek/deepseek-v4.1-flash --discount-pct 5
 gmcli declare-product --provider kubetee --model black-forest-labs/flux.2-klein-4b --discount-pct 5
 gmcli declare-product --provider near --model z-ai/glm-5.3-flash --discount-pct 5
+gmcli declare-product --provider near --model deepseek-ai/DeepSeek-V4.1-Flash-1017 --discount-pct 5
 gmcli declare-product --provider moonmath --model glm-5.2 --discount-pct 5
 gmcli declare-product --provider moonmath --model kimi-k3 --discount-pct 5
 ```
@@ -307,8 +309,9 @@ errors, timeouts, cancellations, and early body drops close it. Diagnostic
 preflights always attest and close a fresh connection. When an inference
 request was never written to the upstream, the verifier allows one retry on a
 freshly attested connection. The same checks cover
-`POST /v1/chat/completions` for `near/Qwen/Qwen3.8-27B` and
-`near/z-ai/glm-5.3-flash`, plus `POST /v1/images/generations` for
+`POST /v1/chat/completions` for `near/Qwen/Qwen3.8-27B`,
+`near/z-ai/glm-5.3-flash` and `near/deepseek-ai/DeepSeek-V4.1-Flash-1017`,
+plus `POST /v1/images/generations` for
 `near/black-forest-labs/FLUX.2-klein-4B`. The verifier streams request bodies to
 the selected endpoint and sends inference only on a connection that passed
 attestation.

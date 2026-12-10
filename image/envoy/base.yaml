@@ -458,6 +458,7 @@ static_resources:
                             near = {
                               ["Qwen/Qwen3.8-27B"] = true,
                               ["z-ai/glm-5.3-flash"] = true,
+                              ["deepseek-ai/DeepSeek-V4.1-Flash-1017"] = true,
                               ["black-forest-labs/FLUX.2-klein-4B"] = true,
                             },
                             kubetee = {

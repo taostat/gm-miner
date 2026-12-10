@@ -719,11 +719,11 @@ fn near_only_passes_approved_source_models_to_the_local_verifier() {
         route(&parsed, "near", "/v1/chat/completions")["route"]["cluster"],
         "near_verify_proxy"
     );
-    for model in [
-        "Qwen/Qwen3.8-27B",
-        "z-ai/glm-5.3-flash",
-        "unapproved-source",
-    ] {
+    let chat_models = gm_miner_attestd::near_verify::TARGETS
+        .iter()
+        .filter(|target| target.path == "/v1/chat/completions")
+        .map(|target| target.model);
+    for model in chat_models.chain(["unapproved-source"]) {
         let lua = run_request(
             &rendered,
             &[
