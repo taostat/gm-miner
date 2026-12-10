@@ -35,7 +35,7 @@ declaration, and price management.
   `x-litellm-*`; malformed or duplicate IDs are ignored. Models and image
   requests do not receive the session header.
 - `image/` — the miner container image (Dockerfile, `start.sh`, and `envoy/`: `base.yaml` plus one `upstreams/<provider>[.<variant>].yaml` per upstream — see `image/envoy/README.md`)
-- `cli/src/envoy_render.rs` — hidden `gmcli render-envoy`: assembles the Envoy config inside the TEE at start (token fill, route/cluster splice, generated Lua `slot_config`); writes JSON so no scalar is retyped. `scripts/validate-envoy.sh` (CI job `envoy-validate`) loads every rendered variant into the pinned Envoy image with `--mode validate`
+- `cli/src/envoy_render.rs` — hidden `gmcli render-envoy`: assembles the Envoy config inside the TEE at start (token fill, route/cluster splice, generated Lua `slot_config`); writes JSON so no scalar is retyped. `scripts/validate-envoy.sh` (CI job `envoy-validate`) loads every rendered variant into the pinned Envoy image with `--mode validate`; `scripts/check-envoy-upstream-headers.sh` (same job) sends requests through that Envoy to a local recording upstream and fails on any header outside the forwarded set or any refused path that gets through
 - `dstack/` — the compose template `gmcli deploy` renders and submits to Phala Cloud
 
 ## Build / lint / test
