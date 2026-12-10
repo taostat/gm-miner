@@ -656,7 +656,7 @@ mod tests {
 
     #[test]
     fn endpoint_serves_only_the_tracked_cvm() {
-        let app_id = "4af6e4e3718bfdbfa5586f2bc110a1d6c9c0af00";
+        let app_id = "0123456789abcdef0123456789abcdef01234567";
         for endpoint in [
             format!("https://{app_id}-8080s.dstack-pha-prod9.phala.network"),
             format!(
@@ -674,7 +674,7 @@ mod tests {
             format!("https://{app_id}-8080s.dstack-prod5.phala.network.evil.example"),
             format!("https://{app_id}-8080s.evilphala.network"),
             format!("https://x{app_id}-8080s.dstack-prod5.phala.network"),
-            "https://d2d6944be4e9af000ea65d03afff9369a9db0dda-8080s.dstack-prod5.phala.network"
+            "https://fedcba9876543210fedcba9876543210fedcba98-8080s.dstack-prod5.phala.network"
                 .to_owned(),
             "not a url".to_owned(),
         ] {

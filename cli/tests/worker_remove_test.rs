@@ -708,7 +708,7 @@ async fn removal_proceeds_when_the_registry_endpoint_is_the_tracked_cvm() {
 /// the idle CVM, so nothing happens and both sides are printed.
 #[tokio::test]
 async fn removal_refuses_when_the_registry_serves_the_worker_from_another_cvm() {
-    let moved = "https://d2d6944be4e9af000ea65d03afff9369a9db0dda-8080s.dstack-prod5.phala.network";
+    let moved = "https://abcdef0123456789abcdef0123456789abcdef01-8080s.dstack-prod5.phala.network";
     for args in [&[WORKER_ID][..], &[WORKER_ID, "--keep-cvm"][..]] {
         let fixture = Fixture::new(Registry::Unused).await;
         fixture.registered_at(moved).await;
