@@ -754,10 +754,22 @@ impl PhalaClient for RealPhalaClient {
         fs::write(&prelaunch_path, PRELAUNCH_SCRIPT)
             .with_context(|| format!("write {}", prelaunch_path.display()))?;
 
-        // Write the env file at mode 0600 so the secrets are never visible
-        // with broader permissions. `phala deploy` reads this file and
-        // encrypts its contents client-side to the CVM key.
-        let env_path = project_dir.join(".env");
+        // The env file holds every provider key, the node secret and the
+        // pull credential in plaintext. `phala deploy` reads it once and
+        // encrypts it client-side to the CVM key, so it is staged in a
+        // private (0700) temporary directory, not the project directory,
+        // and dropping `env_dir` deletes it however this function returns.
+        let mut env_dir = tempfile::Builder::new();
+        env_dir.prefix("gmcli-deploy-env-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            env_dir.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let env_dir = env_dir
+            .tempdir()
+            .context("create private directory for the deploy env file")?;
+        let env_path = env_dir.path().join(".env");
         write_env_file(&env_path, env_vars, node_secret, registry_creds)?;
 
         let compose_arg = compose_path.to_string_lossy().into_owned();
@@ -776,7 +788,9 @@ impl PhalaClient for RealPhalaClient {
 
         let mut command = phala_command(self.api_key.as_deref())?;
         command.args(&args);
-        let out = phala_output(&mut command, "run phala deploy")?;
+        let out = phala_output(&mut command, "run phala deploy");
+        remove_env_dir(env_dir);
+        let out = out?;
         if !out.status.success() {
             bail!(
                 "phala deploy exited with status {}: {}",
@@ -801,6 +815,21 @@ impl PhalaClient for RealPhalaClient {
         find_phala_cvm_app_id_by_name(|page| {
             read_phala_cvm_list_page(page, &self.app_name, self.api_key.as_deref())
         })
+    }
+}
+
+/// Delete the staged env file's directory as soon as `phala deploy` has read
+/// it, rather than at the end of the multi-minute boot poll. A failure is
+/// reported loudly but does not abort: the CVM may already exist, and
+/// stopping here would leave it running unregistered.
+fn remove_env_dir(env_dir: tempfile::TempDir) {
+    let path = env_dir.path().to_owned();
+    if let Err(error) = env_dir.close() {
+        eprintln!(
+            "WARNING: could not delete {}: {error}. It holds your provider keys in \
+             plaintext; delete it by hand.",
+            path.display()
+        );
     }
 }
 

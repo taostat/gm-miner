@@ -8,17 +8,16 @@
 ##     non-determinism (parallel codegen, DWARF timestamps).
 ##   - SOURCE_DATE_EPOCH is set to a fixed epoch so embedded build
 ##     timestamps are constant.
-##   - Remaining non-determinism: Docker layer timestamps (not part of
-##     the Envoy attestation measurement; the compose-hash covers only
-##     docker-compose.yaml) and any platform-dependent entropy in LLVM's
+##   - Remaining non-determinism: Docker layer timestamps (so a rebuild
+##     does not reproduce the published image digest, which the
+##     compose-hash pins) and any platform-dependent entropy in LLVM's
 ##     code layout. Fully reproducible Docker is post-v1 per Phala docs.
 
 ## ── Stage 1: Rust builder ──────────────────────────────────────────────
-## Pinned to the rust:1.92-slim-bookworm multi-arch index digest. 1.92
-## matches the gm gateway image's toolchain; the locked dependency tree
-## (dstack-sdk -> alloy, pulled in by the attestd crate) needs rustc
-## 1.88+, so the previous 1.87 base no longer builds.
-## Update the pin via: docker buildx imagetools inspect rust:1.92-slim-bookworm
+## Pinned to the rust:1.96-slim-bookworm multi-arch index digest. It must
+## be at least the highest `rust-version` in the workspace's Cargo.toml
+## files.
+## Update the pin via: docker buildx imagetools inspect rust:1.96-slim-bookworm
 FROM rust:1.96-slim-bookworm@sha256:b5f842fac1e3b4ff718a652a8e0173b62d9403ec826ef4998880b9347db30684 AS builder
 
 ## Reproducibility: fixed build timestamp, single codegen unit.
@@ -168,6 +167,8 @@ EXPOSE 9902
 ## and write access to /tmp (world-writable) for the RA-TLS PEM files.
 USER envoy
 
-## start.sh provisions the RA-TLS cert, launches the attestation server
-## in the background, then runs envoy.
-ENTRYPOINT ["/usr/local/bin/start.sh"]
+## gmcli start-env checks every compose variable against its value rule and
+## runs start.sh with only those and the image's own, so bash never starts
+## with anything else. start.sh provisions the RA-TLS cert, launches the
+## attestation server in the background, then runs envoy.
+ENTRYPOINT ["/usr/local/bin/gmcli", "start-env", "--", "/usr/local/bin/start.sh", "--env-checked"]

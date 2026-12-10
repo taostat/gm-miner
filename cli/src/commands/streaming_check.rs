@@ -21,7 +21,7 @@ use gm_miner_cli::{
         MinerStatus, Product, ProductCatalogResponse, Provider, SourceProduct, WorkerEntry,
         WorkerListResponse,
     },
-    workers::first_live_worker_id,
+    workers::{endpoint_mismatch, endpoint_serves_cvm, first_live_worker_id},
 };
 use reqwest::Url;
 use serde_json::Value;
@@ -528,8 +528,9 @@ async fn resolve_primary_worker(cfg: &Config) -> Result<StreamingTarget> {
 /// # Errors
 /// Returns an error when the registry lists no live worker, when the live
 /// worker has no matching local record (the node secret is only ever known
-/// locally, so there is nothing to probe with), or when that record is
-/// otherwise invalid ([`validate_local_worker`]).
+/// locally, so there is nothing to probe with), when that record is
+/// otherwise invalid ([`validate_local_worker`]), or when the registry's
+/// endpoint for the worker is not the record's CVM ([`endpoint_serves_cvm`]).
 fn pick_target_worker(local: &[WorkerRecord], live: &[WorkerEntry]) -> Result<StreamingTarget> {
     let worker_id = first_live_worker_id(live).ok_or_else(|| {
         anyhow::anyhow!("registry lists no live worker; run `gmcli deploy` first")
@@ -548,6 +549,16 @@ fn pick_target_worker(local: &[WorkerRecord], live: &[WorkerEntry]) -> Result<St
             )
         })?;
     validate_local_worker(record)?;
+    // The probe carries this worker's node secret. Send it only to the CVM
+    // the secret was minted for, never to whatever endpoint the registry names.
+    if !endpoint_serves_cvm(&worker.endpoint, &record.app_id) {
+        bail!(
+            "{}\n  The node secret was not sent. Run `gmcli worker list` to compare; if \
+             the local record is stale, redeploy with `gmcli deploy --app-name {}`.",
+            endpoint_mismatch(worker_id, &worker.endpoint, &record.app_id),
+            record.app_name
+        );
+    }
 
     Ok(StreamingTarget {
         endpoint: worker.endpoint.clone(),
@@ -2515,7 +2526,7 @@ mod tests {
     fn live_worker(worker_id: &str, created_at: &str) -> WorkerEntry {
         serde_json::from_value(serde_json::json!({
             "worker_id": worker_id,
-            "endpoint": format!("https://{worker_id}.example.org"),
+            "endpoint": data_plane_endpoint(worker_id),
             "status": "active",
             "last_attestation_at": null,
             "created_at": created_at,
@@ -2523,10 +2534,17 @@ mod tests {
         .expect("decode live worker entry")
     }
 
+    fn data_plane_endpoint(worker_id: &str) -> String {
+        format!(
+            "https://{}-8080s.dstack-prod5.phala.network",
+            worker_id.to_ascii_lowercase()
+        )
+    }
+
     fn local_record(worker_id: &str) -> WorkerRecord {
         WorkerRecord {
             worker_id: worker_id.to_owned(),
-            app_id: format!("app_{worker_id}"),
+            app_id: worker_id.to_ascii_lowercase(),
             app_name: format!("gm-miner-{worker_id}"),
             node_secret: format!("secret-{worker_id}"),
             ..Default::default()
@@ -2554,7 +2572,7 @@ mod tests {
         let live = vec![live_worker("01J0Z", "2026-07-03T00:00:00Z")];
 
         let target = pick_target_worker(&local, &live).expect("resolves the live worker");
-        assert_eq!(target.endpoint, "https://01J0Z.example.org");
+        assert_eq!(target.endpoint, data_plane_endpoint("01J0Z"));
         assert_eq!(target.node_secret, "secret-01J0Z");
     }
 
@@ -2994,5 +3012,44 @@ mod tests {
         let live = vec![live_worker("01J0Z", "2026-07-03T00:00:00Z")];
         let err = pick_target_worker(&local, &live).expect_err("no matching local record");
         assert!(err.to_string().contains("no matching local record"));
+    }
+
+    /// The registry's worker row names an endpoint that is not the CVM the
+    /// local record (and its node secret) belongs to: no target is built, so
+    /// the secret is never sent, and both sides are printed.
+    #[test]
+    fn pick_target_worker_refuses_an_endpoint_on_another_cvm() {
+        for endpoint in [
+            data_plane_endpoint("01J0B"),
+            "https://attacker.example.org".to_owned(),
+            "http://01j0a-8080s.dstack-prod5.phala.network".to_owned(),
+        ] {
+            let local = vec![local_record("01J0A")];
+            let mut worker = live_worker("01J0A", "2026-07-01T00:00:00Z");
+            worker.endpoint.clone_from(&endpoint);
+            let err = pick_target_worker(&local, &[worker]).expect_err(&endpoint);
+            let message = err.to_string();
+            assert!(
+                message.contains(&format!("registered: {endpoint}")),
+                "{message}"
+            );
+            assert!(
+                message.contains("tracked:    CVM app_id 01j0a"),
+                "{message}"
+            );
+            assert!(message.contains("node secret was not sent"), "{message}");
+        }
+    }
+
+    #[test]
+    fn pick_target_worker_refuses_a_record_without_an_app_id() {
+        let mut record = local_record("01J0A");
+        record.app_id = String::new();
+        let live = vec![live_worker("01J0A", "2026-07-01T00:00:00Z")];
+        let err = pick_target_worker(&[record], &live).expect_err("nothing to compare against");
+        assert!(
+            err.to_string().contains("tracked:    no CVM app_id"),
+            "{err}"
+        );
     }
 }
