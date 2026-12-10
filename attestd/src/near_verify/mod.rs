@@ -166,6 +166,7 @@ pub struct NearVerifier {
     /// Keys NEAR answered 421 for, and when; avoided while another key passes.
     misrouted: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     deployments: &'static deployment::Allowlist,
+    model_keys: &'static evidence::ModelKeys,
     audits: Arc<Semaphore>,
     /// MiB of buffered request bodies, sealing buffers and complete responses
     /// with their decryption, process-wide.
@@ -248,6 +249,7 @@ impl NearVerifier {
             revoked: Arc::default(),
             misrouted: Arc::default(),
             deployments: deployment::compiled()?,
+            model_keys: &evidence::MODEL_KEYS,
             audits: Arc::new(Semaphore::new(MAX_RECEIPT_AUDITS)),
             budget: Arc::new(Semaphore::new(BUDGET_MIB)),
             receipt_delays: &RECEIPT_DELAYS,
@@ -483,8 +485,8 @@ impl NearVerifier {
             return NearError::StaleModelKey;
         }
         if let Ok(Ok(collected)) = read {
-            if error::exceeds_context_window(status, &collected.to_bytes()) {
-                return NearError::ContextWindowExceeded { status };
+            if let Some(refusal) = error::read_refusal(status, &collected.to_bytes()) {
+                return refusal;
             }
         }
         NearError::Upstream {
@@ -800,11 +802,11 @@ impl NearVerifier {
                     .context("compose-manager quote")
             },)?;
         let nonce = *nonce;
-        let deployments = self.deployments;
+        let (deployments, keys) = (self.deployments, self.model_keys);
         let (mut verified, request, gpus) = blocking(move || {
             let verified = evidence::verify_replica(
                 &replica,
-                (target.model, deployments),
+                (target.model, deployments, keys),
                 &nonce,
                 &quote,
                 &manager,

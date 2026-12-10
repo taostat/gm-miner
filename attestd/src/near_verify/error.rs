@@ -31,6 +31,10 @@ pub enum NearError {
     /// next request verifies a fresh one; this one is not replayed.
     #[error("NEAR no longer serves the verified model key; retry")]
     StaleModelKey,
+    /// NEAR's credit left on the account cannot hold this request; a smaller
+    /// one may still pass, so it is no account failure.
+    #[error("the NEAR account's remaining credit cannot cover this request")]
+    RequestOverCredit,
     /// The shared budget for buffered responses is in use; retry.
     #[error("the NEAR verifier is buffering its maximum response volume; retry")]
     Busy,
@@ -51,7 +55,9 @@ impl NearError {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::StaleModelKey | Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
+            Self::StaleModelKey | Self::Busy | Self::RequestOverCredit => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::MissingCredential => StatusCode::UNAUTHORIZED,
             Self::ContextWindowExceeded { status } => *status,
             Self::Upstream { status, .. }
@@ -72,6 +78,7 @@ impl NearError {
             Self::PayloadTooLarge { .. } => "gm_near_payload_too_large",
             Self::StaleModelKey => "gm_near_stale_model_key",
             Self::Busy => "gm_near_busy",
+            Self::RequestOverCredit => "gm_near_request_over_credit",
             Self::MissingCredential => "gm_near_missing_credential",
             Self::Upstream { .. } => "gm_near_upstream_status",
             Self::ContextWindowExceeded { .. } => "gm_near_context_window_exceeded",
@@ -130,9 +137,11 @@ impl NearError {
     }
 }
 
-/// Whether NEAR's error body refuses a request as too long for the model: its
-/// own limit carries `error.code`, an engine's limit only the engine's message.
-pub(super) fn exceeds_context_window(status: StatusCode, body: &[u8]) -> bool {
+/// The refusals in NEAR's error body that the gm gateway must tell apart:
+/// a request too long for the model, whose own limit carries `error.code` and
+/// an engine's only the engine's message, and a request whose hold exceeds the
+/// account's remaining credit, which a smaller request could still pass.
+pub(super) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<NearError> {
     #[derive(serde::Deserialize)]
     struct Body {
         error: Detail,
@@ -140,19 +149,28 @@ pub(super) fn exceeds_context_window(status: StatusCode, body: &[u8]) -> bool {
     #[derive(serde::Deserialize)]
     struct Detail {
         code: Option<serde_json::Value>,
+        #[serde(rename = "type")]
+        kind: Option<serde_json::Value>,
         message: Option<String>,
     }
-    if !matches!(
-        status,
-        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY
-    ) {
-        return false;
+    let Body { error } = serde_json::from_slice::<Body>(body).ok()?;
+    let text = |field: &Option<serde_json::Value>| field.as_ref()?.as_str().map(str::to_owned);
+    match status {
+        StatusCode::PAYMENT_REQUIRED
+            if text(&error.kind).as_deref() == Some("insufficient_credits") =>
+        {
+            Some(NearError::RequestOverCredit)
+        }
+        StatusCode::BAD_REQUEST
+        | StatusCode::PAYLOAD_TOO_LARGE
+        | StatusCode::UNPROCESSABLE_ENTITY
+            if text(&error.code).as_deref() == Some("context_length_exceeded")
+                || error.message.as_deref().is_some_and(signals_context_window) =>
+        {
+            Some(NearError::ContextWindowExceeded { status })
+        }
+        _ => None,
     }
-    let Ok(Body { error }) = serde_json::from_slice::<Body>(body) else {
-        return false;
-    };
-    error.code.as_ref().and_then(serde_json::Value::as_str) == Some("context_length_exceeded")
-        || error.message.as_deref().is_some_and(signals_context_window)
 }
 
 #[cfg(test)]
@@ -251,6 +269,13 @@ mod tests {
         assert!(unavailable.headers().get(header::RETRY_AFTER).is_none());
     }
 
+    fn context_window_refused(status: StatusCode, body: &[u8]) -> bool {
+        matches!(
+            read_refusal(status, body),
+            Some(NearError::ContextWindowExceeded { .. })
+        )
+    }
+
     #[test]
     fn only_a_request_status_reads_as_a_context_window_refusal() {
         let near = br#"{"error":{"message":"x","code":"context_length_exceeded"}}"#;
@@ -260,20 +285,54 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
             StatusCode::UNPROCESSABLE_ENTITY,
         ] {
-            assert!(exceeds_context_window(status, near));
-            assert!(exceeds_context_window(status, engine));
+            assert!(context_window_refused(status, near));
+            assert!(context_window_refused(status, engine));
         }
-        assert!(!exceeds_context_window(
+        assert!(!context_window_refused(
             StatusCode::SERVICE_UNAVAILABLE,
             near
         ));
-        assert!(!exceeds_context_window(
+        assert!(!context_window_refused(
             StatusCode::BAD_REQUEST,
             b"maximum context length"
         ));
-        assert!(!exceeds_context_window(
+        assert!(!context_window_refused(
             StatusCode::BAD_REQUEST,
             br#"{"error":{"message":"request entity too large","code":"too_large"}}"#
         ));
+    }
+
+    // cloud-api authorize.rs (d6f1e32) `refusal`: the 402 bodies it sends.
+    fn near_402(kind: &str) -> String {
+        format!(r#"{{"error":{{"message":"m","type":"{kind}","param":null,"code":null}}}}"#)
+    }
+
+    async fn answered_402(kind: &str) -> (StatusCode, String) {
+        let body = near_402(kind);
+        let error = read_refusal(StatusCode::PAYMENT_REQUIRED, body.as_bytes()).unwrap_or(
+            NearError::Upstream {
+                status: StatusCode::PAYMENT_REQUIRED,
+                retry_after: None,
+            },
+        );
+        body_text(error).await
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_account_drains_but_one_unaffordable_request_does_not() {
+        for kind in [
+            "no_credits",
+            "api_key_limit_exceeded",
+            "no_limit_configured",
+        ] {
+            let (status, text) = answered_402(kind).await;
+            assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{kind}");
+            assert!(gateway_reads_drain(status, &text), "{kind}: {text}");
+        }
+        let (status, text) = answered_402("insufficient_credits").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!gateway_reads_drain(status, &text), "{text}");
+        assert!(!signals_drain(&text), "{text}");
+        assert!(text.contains("gm_near_request_over_credit"), "{text}");
     }
 }

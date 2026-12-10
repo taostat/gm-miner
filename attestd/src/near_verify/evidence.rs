@@ -79,6 +79,28 @@ const NEAR_KMS_ROOT: &str = "3059301306072a8648ce3d020106082a8648ce3d03010703420
                              a457cb835f7f47423f57ff3ead71b92abff6bdc14d905b319f2e13961b42c50740da\
                              e4498d9c51dd7a2e227660c9e5c504083cda06b6c11682";
 
+/// Each target's persistent ed25519 model key. The quote binds a key but not
+/// its model; NEAR's KMS derives the key from the pinned KMS root, the pinned
+/// launcher app id and the path `{model}/ed25519-signing-key`, so every
+/// replica of a model presents this one key and no other model's proxy can.
+pub const MODEL_KEYS: [(&str, &str); 3] = [
+    (
+        "Qwen/Qwen3.8-27B",
+        "89154a43a47684742c3d1753252bb6f49f61da9d8c84fc9b1def2df130cb2d93",
+    ),
+    (
+        "z-ai/glm-5.3-flash",
+        "5a0210f2442c79355784f9de021985429561da5bacc3a4424b01ac52b7e0caff",
+    ),
+    (
+        "black-forest-labs/FLUX.2-klein-4B",
+        "aa9e67d1a913f386ccdb4d1de0d4a64f29da3fc99cd1e0982025033a1081c424",
+    ),
+];
+
+/// Pinned model keys as `(model, hex key)` pairs.
+pub type ModelKeys = [(&'static str, &'static str)];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyProvider {
@@ -281,7 +303,7 @@ pub fn verify_gateway(
 /// Returns an error naming the first failing check.
 pub fn verify_replica(
     replica: &ModelAttestation,
-    (model, deployments): (&str, &Allowlist),
+    (model, deployments, keys): (&str, &Allowlist, &[(&str, &str)]),
     nonce: &[u8; 32],
     quote: &QuoteFields,
     manager_quote: &QuoteFields,
@@ -300,6 +322,12 @@ pub fn verify_replica(
     );
     let key_bytes = decode_hex(&replica.signing_public_key, "model signing key")?;
     let key = ModelKey::from_bytes(key_bytes)?;
+    ensure!(
+        keys.iter()
+            .any(|(pinned, hex)| *pinned == model && *hex == key.hex()),
+        "replica key {} is not NEAR's key for {model}",
+        key.hex()
+    );
     require_nonce(&replica.request_nonce, nonce, "replica attestation")?;
     let tls = decode_hex(&replica.tls_cert_fingerprint, "replica TLS fingerprint")?;
     let td = Td {

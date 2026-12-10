@@ -320,6 +320,10 @@ When a model key must be verified, one connection per model fetches the report
 with the model replicas; the others ask for the gateway evidence alone and
 reuse that verdict. A replica's key is accepted only if all of these hold:
 
+- it is the model's pinned key. The quote binds a key but not its model;
+  NEAR's KMS derives each model's key from the pinned KMS root, the pinned
+  launcher app id and the model's name, so every replica of a model presents
+  one known key and another model's proxy on the same TD cannot present it;
 - its TDX quote binds that key, its TLS fingerprint and the nonce;
 - its RTMR3 log replays to a pinned model-launcher app id and a reviewed
   launcher compose;
@@ -391,7 +395,10 @@ a web search result or an iteration-limit finish. With several choices only the
 aggregate usage chunk counts, and running usage may not fall within a choice. Plaintext
 events, an unencrypted body, a frame for another request, or a model mismatch
 fail the response. NEAR's unencrypted ids, usage and error bodies are never
-forwarded: an error status passes through with a gm-authored body, a refusal
+forwarded: an error status passes through with a gm-authored body; a 402 for a request
+whose hold exceeds the account's remaining credit becomes 503, since a smaller
+request could still pass, while every other 402 reads as an exhausted account;
+a refusal
 for exceeding the model's context window keeps the code
 `context_length_exceeded`, a 429 keeps a `Retry-After` of at most 300 seconds, and a 2xx or 3xx other than 200 becomes
 502.
@@ -433,7 +440,7 @@ and `near/z-ai/glm-5.3-flash`, and `POST /v1/images/generations` for
 capability check is answered locally from that compiled list. The registry's
 one-token balance check takes the full encrypted path.
 
-The model list, gateway identity and every pinned measurement are compiled into
+The model list, model keys, gateway identity and every pinned measurement are compiled into
 the measured miner image. When NEAR redeploys its launcher or OS image,
 requests fail closed until a new image with the reviewed values is built and
 approved through the registry image-approval process.

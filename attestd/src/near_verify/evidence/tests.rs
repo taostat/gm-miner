@@ -42,7 +42,7 @@ fn gateway_spki(report: &Report) -> [u8; 32] {
 fn verify(replica: &ModelAttestation) -> Result<VerifiedReplica> {
     verify_replica(
         replica,
-        (MODEL, deployments()),
+        (MODEL, deployments(), &MODEL_KEYS),
         &nonce(),
         &quote_fields(&replica.intel_quote),
         &quote_fields(&replica.compose_manager_attestation.quote),
@@ -108,7 +108,7 @@ fn a_replica_for_another_model_fails() {
     let manager = quote_fields(&replica.compose_manager_attestation.quote);
     let error = verify_replica(
         replica,
-        ("z-ai/glm-5.3-flash", deployments()),
+        ("z-ai/glm-5.3-flash", deployments(), &MODEL_KEYS),
         &nonce(),
         &quote,
         &manager,
@@ -123,7 +123,14 @@ fn a_replica_bound_to_another_nonce_or_key_fails() {
     let replica = &replicas[0];
     let quote = quote_fields(&replica.intel_quote);
     let manager = quote_fields(&replica.compose_manager_attestation.quote);
-    assert!(verify_replica(replica, (MODEL, deployments()), &[3; 32], &quote, &manager).is_err());
+    assert!(verify_replica(
+        replica,
+        (MODEL, deployments(), &MODEL_KEYS),
+        &[3; 32],
+        &quote,
+        &manager
+    )
+    .is_err());
     let mut swapped = replica.clone();
     let other = hex::encode(
         ed25519_dalek::SigningKey::from_bytes(&[5; 32])
@@ -131,9 +138,15 @@ fn a_replica_bound_to_another_nonce_or_key_fails() {
             .to_bytes(),
     );
     swapped.signing_public_key.clone_from(&other);
-    swapped.signing_address = other;
-    let error =
-        verify_replica(&swapped, (MODEL, deployments()), &nonce(), &quote, &manager).unwrap_err();
+    swapped.signing_address.clone_from(&other);
+    let error = verify_replica(
+        &swapped,
+        (MODEL, deployments(), &[(MODEL, other.as_str())]),
+        &nonce(),
+        &quote,
+        &manager,
+    )
+    .unwrap_err();
     assert!(format!("{error:#}").contains("report_data"), "{error:#}");
 }
 
@@ -145,8 +158,14 @@ fn an_unreviewed_os_image_or_boot_chain_fails() {
     for register in [1, 2] {
         let mut quote = quote_fields(&replica.intel_quote);
         quote.rt_mr[register][0] ^= 1;
-        let error = verify_replica(replica, (MODEL, deployments()), &nonce(), &quote, &manager)
-            .unwrap_err();
+        let error = verify_replica(
+            replica,
+            (MODEL, deployments(), &MODEL_KEYS),
+            &nonce(),
+            &quote,
+            &manager,
+        )
+        .unwrap_err();
         assert!(
             format!("{error:#}").contains("do not match OS image"),
             "{error:#}"
@@ -154,7 +173,14 @@ fn an_unreviewed_os_image_or_boot_chain_fails() {
     }
     let mut quote = quote_fields(&replica.intel_quote);
     quote.mr_td[0] ^= 1;
-    assert!(verify_replica(replica, (MODEL, deployments()), &nonce(), &quote, &manager).is_err());
+    assert!(verify_replica(
+        replica,
+        (MODEL, deployments(), &MODEL_KEYS),
+        &nonce(),
+        &quote,
+        &manager
+    )
+    .is_err());
 }
 
 #[test]
@@ -164,8 +190,14 @@ fn an_unreviewed_launcher_compose_fails() {
     let mut quote = quote_fields(&replica.intel_quote);
     quote.mr_config_id[1] ^= 1;
     let manager = quote_fields(&replica.compose_manager_attestation.quote);
-    let error =
-        verify_replica(replica, (MODEL, deployments()), &nonce(), &quote, &manager).unwrap_err();
+    let error = verify_replica(
+        replica,
+        (MODEL, deployments(), &MODEL_KEYS),
+        &nonce(),
+        &quote,
+        &manager,
+    )
+    .unwrap_err();
     assert!(format!("{error:#}").contains("MRCONFIGID"), "{error:#}");
 }
 
@@ -184,8 +216,14 @@ fn a_compose_manager_quote_from_another_td_fails() {
     let quote = quote_fields(&replica.intel_quote);
     let mut manager = quote_fields(&replica.compose_manager_attestation.quote);
     manager.rt_mr[0][0] ^= 1;
-    let error =
-        verify_replica(replica, (MODEL, deployments()), &nonce(), &quote, &manager).unwrap_err();
+    let error = verify_replica(
+        replica,
+        (MODEL, deployments(), &MODEL_KEYS),
+        &nonce(),
+        &quote,
+        &manager,
+    )
+    .unwrap_err();
     assert!(
         format!("{error:#}").contains("not from the replica's TD"),
         "{error:#}"
@@ -222,8 +260,14 @@ fn a_compose_manager_from_another_instance_fails() {
         "instance-id",
         &other,
     );
-    let error =
-        verify_replica(&replica, (MODEL, deployments()), &nonce(), &quote, &manager).unwrap_err();
+    let error = verify_replica(
+        &replica,
+        (MODEL, deployments(), &MODEL_KEYS),
+        &nonce(),
+        &quote,
+        &manager,
+    )
+    .unwrap_err();
     assert!(
         format!("{error:#}").contains("another instance"),
         "{error:#}"
@@ -254,7 +298,7 @@ fn a_replica_without_a_reviewed_deployment_of_the_model_fails() {
     replica.model_name = FLUX.to_owned();
     let error = verify_replica(
         &replica,
-        (FLUX, deployments()),
+        (FLUX, deployments(), &[(FLUX, MODEL_KEYS[0].1)]),
         &nonce(),
         &quote_fields(&replica.intel_quote),
         &quote_fields(&replica.compose_manager_attestation.quote),
@@ -282,7 +326,7 @@ fn an_unreviewed_deployment_after_the_serving_one_fails() {
     manager_quote.report_data[..32].copy_from_slice(&actions_hash);
     let error = verify_replica(
         &replica,
-        (MODEL, deployments()),
+        (MODEL, deployments(), &MODEL_KEYS),
         &nonce(),
         &quote,
         &manager_quote,
@@ -607,4 +651,27 @@ fn identity_events_must_each_appear_once_in_order() {
             replay_rtmr3(&EventLog::Entries(entries.clone()), &replayed(&entries)).unwrap_err();
         assert!(format!("{error:#}").contains(expected), "{error:#}");
     }
+}
+
+// The quote binds the key, not the model: a gateway relabelling one model's
+// genuine evidence as another's is caught by the per-model key pin.
+#[test]
+fn genuine_evidence_relabelled_as_another_model_fails_on_its_key() {
+    let mut replica = replicas().remove(1);
+    let quote = quote_fields(&replica.intel_quote);
+    let manager = quote_fields(&replica.compose_manager_attestation.quote);
+    verify(&replica).unwrap();
+    replica.model_name = "z-ai/glm-5.3-flash".to_owned();
+    let error = verify_replica(
+        &replica,
+        ("z-ai/glm-5.3-flash", deployments(), &MODEL_KEYS),
+        &nonce(),
+        &quote,
+        &manager,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("is not NEAR's key for z-ai/glm-5.3-flash"),
+        "{error:#}"
+    );
 }

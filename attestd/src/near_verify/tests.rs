@@ -668,6 +668,18 @@ const UNREVIEWED_FILES: [&str; 2] = [
 
 // The captured TDs serve Qwen and stand in for every target here: each
 // target gets Qwen's reviewed deployment from the compiled allow-list.
+// Every local replica key, seeds 7 and 8, is pinned for every target.
+static LOCAL_MODEL_KEYS: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
+    let mut keys = Vec::new();
+    for target in TARGETS {
+        for seed in [7, 8] {
+            let hex: &'static str = ModelSide::new(seed).key().hex().leak();
+            keys.push((target.model, hex));
+        }
+    }
+    keys
+});
+
 static LOCAL_DEPLOYMENTS: LazyLock<deployment::Allowlist> = LazyLock::new(|| {
     const QWEN: &str = "Qwen/Qwen3.8-27B";
     let mut file: Value = serde_json::from_str(deployment::ALLOWLIST).unwrap();
@@ -704,6 +716,7 @@ fn verifier_trusting(roots: RootCertStore) -> (NearVerifier, Arc<LocalServerStat
     let mut verifier = NearVerifier::with_roots(roots).unwrap();
     verifier.test_factory = Some(factory);
     verifier.deployments = &LOCAL_DEPLOYMENTS;
+    verifier.model_keys = &LOCAL_MODEL_KEYS;
     verifier.receipt_delays = &[];
     (verifier, state)
 }
@@ -1841,6 +1854,39 @@ async fn a_rate_limit_passes_a_bounded_retry_hint_and_no_near_body() {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert!(!String::from_utf8_lossy(&body).contains("near says"));
     }
+}
+
+#[tokio::test]
+async fn only_an_exhausted_near_account_reads_as_a_drain() {
+    use crate::gateway_contract::gateway_reads_drain;
+    let exhausted = r#"{"error":{"message":"No credits available.","type":"no_credits","param":null,"code":null}}"#;
+    let over = r#"{"error":{"message":"Credit limit exceeded.","type":"insufficient_credits","param":null,"code":null}}"#;
+    for (body, status, drains) in [
+        (exhausted, StatusCode::PAYMENT_REQUIRED, true),
+        (over, StatusCode::SERVICE_UNAVAILABLE, false),
+    ] {
+        let (verifier, state) = local_verifier();
+        state.reply_next(Reply::Status(StatusCode::PAYMENT_REQUIRED, body));
+        let (answered, text) = failure(&verifier, inference_request(CHAT)).await;
+        assert_eq!(answered, status, "{text}");
+        assert_eq!(gateway_reads_drain(answered, &text), drains, "{text}");
+    }
+}
+
+// A key presented for a model it is not pinned to, such as another model's
+// proxy relabelled by the gateway, is never sealed to.
+#[tokio::test]
+async fn a_key_not_pinned_to_the_model_fails_closed_before_sealing() {
+    static OTHER_MODEL_ONLY: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
+        let hex: &'static str = ModelSide::new(7).key().hex().leak();
+        vec![(TARGETS[0].model, hex)]
+    });
+    let (mut verifier, state) = local_verifier();
+    verifier.model_keys = &OTHER_MODEL_ONLY;
+    let (status, text) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+    assert!(text.contains("is not NEAR's key for"), "{text}");
+    assert_eq!(LocalServerState::count(&state.inferences), 0);
 }
 
 // NEAR's own limit (cloud-api conversions.rs) and an engine's, which NEAR
