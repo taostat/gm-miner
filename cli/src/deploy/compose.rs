@@ -25,7 +25,7 @@ const GM_NETWORK_PLACEHOLDER: &str = "__GM_NETWORK__";
 /// secret, and (optional) private-registry pull credentials.
 ///
 /// Every provider key NAME is written on its own line unconditionally — a
-/// configured key gets `NAME=<value>`, an unset key gets a bare `NAME=`
+/// configured key gets `NAME=<quoted value>`, an unset key gets a bare `NAME=`
 /// (empty value). The `phala` CLI derives the CVM's measured `allowed_envs`
 /// from the `.env` line keys, keeping any key whose line is non-blank
 /// regardless of its value, so emitting every name fixes `allowed_envs` to
@@ -35,39 +35,86 @@ const GM_NETWORK_PLACEHOLDER: &str = "__GM_NETWORK__";
 /// 401, the registry capability probe excludes it, and no pool forms. The
 /// name order matches `CANONICAL_ALLOWED_ENVS`.
 ///
+/// Values are quoted so the `phala` CLI reads back exactly the configured
+/// bytes; see [`quote_env_value`].
+///
 /// The filesystem write is kept separate so the exact env-file contents can
 /// be asserted in tests without touching disk.
-#[must_use]
+///
+/// # Errors
+/// Returns an error naming the variable when a value has no form the `phala`
+/// CLI reads back unchanged.
 pub fn render_env_file(
     env_vars: &ProviderKeys,
     node_secret: &str,
     registry_creds: Option<&RegistryCredentials>,
-) -> String {
-    let mut lines = render_provider_envs(env_vars);
-    lines.push_str("GM_NODE_SECRET=");
-    lines.push_str(node_secret);
-    lines.push('\n');
+) -> Result<String> {
+    let mut entries = provider_envs(env_vars);
+    entries.push(("GM_NODE_SECRET", Some(node_secret)));
 
     // Private-registry pull credentials, consumed by the CVM's pre-launch
     // script (`docker login` before pulling the private miner image).
     if let Some(creds) = registry_creds {
-        lines.push_str("DSTACK_DOCKER_REGISTRY=");
-        lines.push_str(&creds.registry);
-        lines.push('\n');
-        lines.push_str("DSTACK_DOCKER_USERNAME=");
-        lines.push_str(&creds.username);
-        lines.push('\n');
-        lines.push_str("DSTACK_DOCKER_PASSWORD=");
-        lines.push_str(&creds.password);
-        lines.push('\n');
+        entries.push(("DSTACK_DOCKER_REGISTRY", Some(&creds.registry)));
+        entries.push(("DSTACK_DOCKER_USERNAME", Some(&creds.username)));
+        entries.push(("DSTACK_DOCKER_PASSWORD", Some(&creds.password)));
     }
 
-    lines
+    let mut lines = String::new();
+    for (name, value) in entries {
+        lines.push_str(name);
+        lines.push('=');
+        lines.push_str(&quote_env_value(name, value.unwrap_or(""))?);
+        lines.push('\n');
+    }
+    Ok(lines)
 }
 
-fn render_provider_envs(env_vars: &ProviderKeys) -> String {
-    let mut lines = String::new();
-    for (name, value) in [
+/// Quote one env-file value so the `phala` CLI's parser returns it byte for
+/// byte.
+///
+/// That parser (dotenv's) trims unquoted values and cuts them at `#`. It
+/// applies no escapes inside single quotes or backticks; inside double quotes
+/// it turns the two-character sequences `\n` and `\r` into line breaks. A
+/// quoted value ends at the first matching quote not preceded by a
+/// backslash. So the value is wrapped in the first of `'`, `` ` `` and `"`
+/// it does not contain, using `"` only when the value holds no `\n` or `\r`
+/// sequence.
+///
+/// # Errors
+/// A value with a line break, a trailing backslash, or every usable quote
+/// character has no such form. The error names `name`, never the value.
+fn quote_env_value(name: &str, value: &str) -> Result<String> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    if value.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        bail!(
+            "{name} contains a line break, which the deploy env file cannot carry; \
+             set it again without one"
+        );
+    }
+    if value.ends_with('\\') {
+        bail!(
+            "{name} ends with a backslash, which the deploy env file cannot carry; \
+             set it again without one"
+        );
+    }
+    let double_quote_safe = !value.contains("\\n") && !value.contains("\\r");
+    let quote = ['\'', '`', '"']
+        .into_iter()
+        .find(|&quote| !value.contains(quote) && (quote != '"' || double_quote_safe));
+    let Some(quote) = quote else {
+        bail!(
+            "{name} contains both ' and `, plus \" or a \\n / \\r sequence, which the deploy \
+             env file cannot carry together; set it again without ' or `"
+        );
+    };
+    Ok(format!("{quote}{value}{quote}"))
+}
+
+fn provider_envs(env_vars: &ProviderKeys) -> Vec<(&'static str, Option<&str>)> {
+    vec![
         ("ANTHROPIC_API_KEY", env_vars.anthropic.as_deref()),
         ("ANTHROPIC_UPSTREAM", env_vars.anthropic_upstream.as_deref()),
         ("BEDROCK_REGION", env_vars.bedrock_region.as_deref()),
@@ -133,68 +180,38 @@ fn render_provider_envs(env_vars: &ProviderKeys) -> String {
         ("ENGY_API_KEY", env_vars.engy.as_deref()),
         ("MOONMATH_API_KEY", env_vars.moonmath.as_deref()),
         ("NEAR_API_KEY", env_vars.near.as_deref()),
-    ] {
-        lines.push_str(name);
-        lines.push('=');
-        lines.push_str(value.unwrap_or(""));
-        lines.push('\n');
-    }
-    lines
+    ]
 }
 
 /// Write the provider keys + node secret + registry credentials to
 /// `env_path` at mode 0600.
 ///
-/// Uses a temp-file-then-rename so the target file is always at mode 0600
-/// from the moment it exists — no window where a partially-written or
-/// broader-permission file is present on disk.
+/// The contents go to a fresh, randomly named temp file beside `env_path`,
+/// created exclusively at mode 0600, which is then renamed into place. No
+/// file holding them ever exists with broader permissions, and a file or
+/// link already in the directory is never opened.
 pub(crate) fn write_env_file(
     env_path: &std::path::Path,
     env_vars: &ProviderKeys,
     node_secret: &str,
     registry_creds: Option<&RegistryCredentials>,
 ) -> Result<()> {
-    use std::fs;
     use std::io::Write as _;
-    #[cfg(unix)]
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-    let lines = render_env_file(env_vars, node_secret, registry_creds);
+    let lines = render_env_file(env_vars, node_secret, registry_creds)?;
 
     let parent = env_path
         .parent()
         .context("env file path has no parent directory")?;
-    let tmp_path = parent.join(".env.tmp");
-
-    #[cfg(unix)]
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .with_context(|| format!("open {}", tmp_path.display()))?;
-        file.write_all(lines.as_bytes())
-            .with_context(|| format!("write {}", tmp_path.display()))?;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 600 {}", tmp_path.display()))?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .with_context(|| format!("open {}", tmp_path.display()))?;
-        file.write_all(lines.as_bytes())
-            .with_context(|| format!("write {}", tmp_path.display()))?;
-    }
-
-    fs::rename(&tmp_path, env_path)
-        .with_context(|| format!("rename {} -> {}", tmp_path.display(), env_path.display()))
+    let mut file = tempfile::Builder::new()
+        .prefix(".env.")
+        .tempfile_in(parent)
+        .with_context(|| format!("create a temp env file in {}", parent.display()))?;
+    file.write_all(lines.as_bytes())
+        .with_context(|| format!("write {}", file.path().display()))?;
+    file.persist(env_path)
+        .with_context(|| format!("rename temp env file to {}", env_path.display()))?;
+    Ok(())
 }
 
 /// Render the compose template, substituting `${GM_IMAGE_REF...}` with
@@ -338,11 +355,11 @@ mod tests {
             zai: Some("zai-key".to_owned()),
             ..ProviderKeys::default()
         };
-        let body = render_env_file(&keys, "node-secret-xyz", None);
-        assert!(body.contains("ANTHROPIC_API_KEY=sk-ant\n"));
-        assert!(body.contains("CHUTES_API_KEY=cpk-chutes\n"));
-        assert!(body.contains("ZAI_API_KEY=zai-key\n"));
-        assert!(body.contains("GM_NODE_SECRET=node-secret-xyz\n"));
+        let body = render_env_file(&keys, "node-secret-xyz", None).expect("render");
+        assert!(body.contains("ANTHROPIC_API_KEY='sk-ant'\n"));
+        assert!(body.contains("CHUTES_API_KEY='cpk-chutes'\n"));
+        assert!(body.contains("ZAI_API_KEY='zai-key'\n"));
+        assert!(body.contains("GM_NODE_SECRET='node-secret-xyz'\n"));
         // Unset keys are emitted as empty-value lines so their names still
         // land in the CVM's measured allowed_envs.
         assert!(body.contains("OPENAI_API_KEY=\n"));
@@ -364,9 +381,9 @@ mod tests {
             openai: Some("sk-a;sk-b".to_owned()),
             ..ProviderKeys::default()
         };
-        let body = render_env_file(&keys, "node-secret", None);
-        assert!(body.contains("ANTHROPIC_API_KEY=sk-ant-a; sk-ant-b \n"));
-        assert!(body.contains("OPENAI_API_KEY=sk-a;sk-b\n"));
+        let body = render_env_file(&keys, "node-secret", None).expect("render");
+        assert!(body.contains("ANTHROPIC_API_KEY='sk-ant-a; sk-ant-b '\n"));
+        assert!(body.contains("OPENAI_API_KEY='sk-a;sk-b'\n"));
         assert!(!body.contains("GM_ANTHROPIC_KEY_SLOT_"));
     }
 
@@ -384,7 +401,7 @@ mod tests {
             chutes: Some("cpk-only".to_owned()),
             ..ProviderKeys::default()
         };
-        let body = render_env_file(&keys, "node-secret", None);
+        let body = render_env_file(&keys, "node-secret", None).expect("render");
         let names: Vec<&str> = body
             .lines()
             .filter_map(|l| l.split('=').next())
@@ -438,9 +455,250 @@ mod tests {
             username: "miner-bot".to_owned(),
             password: "ghp_token".to_owned(),
         };
-        let body = render_env_file(&keys, "node-secret", Some(&creds));
-        assert!(body.contains("DSTACK_DOCKER_REGISTRY=ghcr.io\n"));
-        assert!(body.contains("DSTACK_DOCKER_USERNAME=miner-bot\n"));
-        assert!(body.contains("DSTACK_DOCKER_PASSWORD=ghp_token\n"));
+        let body = render_env_file(&keys, "node-secret", Some(&creds)).expect("render");
+        assert!(body.contains("DSTACK_DOCKER_REGISTRY='ghcr.io'\n"));
+        assert!(body.contains("DSTACK_DOCKER_USERNAME='miner-bot'\n"));
+        assert!(body.contains("DSTACK_DOCKER_PASSWORD='ghp_token'\n"));
+    }
+
+    /// The `phala` CLI's env-file parser (dotenv's `parse`, as bundled in
+    /// phala 1.2.8), ported statement for statement. Rust's `regex` uses the
+    /// same leftmost-first semantics as JavaScript's backtracking engine for
+    /// this pattern, which has no backreferences.
+    fn phala_parse(source: &str) -> Vec<(String, String)> {
+        let line = regex::Regex::new(
+            r#"(?m)(?:^|^)\s*(?:export\s+)?([A-Za-z0-9_.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)"#,
+        )
+        .expect("parser pattern");
+        let source = source.replace("\r\n", "\n").replace('\r', "\n");
+        let mut parsed: Vec<(String, String)> = Vec::new();
+        for captures in line.captures_iter(&source) {
+            let key = captures[1].to_owned();
+            // JavaScript's trim also strips U+FEFF, which Rust's does not.
+            let raw = captures
+                .get(2)
+                .map_or("", |value| value.as_str())
+                .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+            let first = raw.chars().next();
+            let mut value = raw.to_owned();
+            if let Some(quote @ ('\'' | '"' | '`')) = first {
+                if raw.len() >= 2 && raw.ends_with(quote) {
+                    value = raw[1..raw.len() - 1].to_owned();
+                }
+            }
+            if first == Some('"') {
+                value = value.replace("\\n", "\n").replace("\\r", "\r");
+            }
+            match parsed.iter_mut().find(|(existing, _)| *existing == key) {
+                Some(entry) => entry.1 = value,
+                None => parsed.push((key, value)),
+            }
+        }
+        parsed
+    }
+
+    /// Whether a value has no quoted form the parser reads back unchanged.
+    fn unrepresentable(value: &str) -> bool {
+        value.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+            || value.ends_with('\\')
+            || (value.contains('\'')
+                && value.contains('`')
+                && (value.contains('"') || value.contains("\\n") || value.contains("\\r")))
+    }
+
+    const TRICKY: [char; 20] = [
+        'a', 'Z', '0', ' ', '\t', '#', '=', '\'', '"', '`', '\\', '$', 'n', 'r', ':', '\n', '\r',
+        '\u{e9}', '\u{a0}', '\u{feff}',
+    ];
+
+    /// Every string up to three characters long over [`TRICKY`], then a
+    /// fixed-seed pseudo-random sample of longer ones.
+    fn tricky_values() -> Vec<String> {
+        let mut values = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..3 {
+            let mut next = Vec::new();
+            for prefix in &frontier {
+                for ch in TRICKY {
+                    let mut value = prefix.clone();
+                    value.push(ch);
+                    next.push(value);
+                }
+            }
+            values.extend(next.iter().cloned());
+            frontier = next;
+        }
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..3000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let length = 4 + usize::try_from(state % 29).expect("small");
+            let mut value = String::new();
+            for _ in 0..length {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                value.push(TRICKY[usize::try_from(state % 20).expect("small")]);
+            }
+            values.push(value);
+        }
+        values
+    }
+
+    /// Each value is rendered as a provider key, with neighbours on both
+    /// sides, and parsed back as the `phala` CLI would: either every entry
+    /// round-trips exactly (no entry lost, altered or added) or the value is
+    /// one the quoting cannot carry and rendering refuses it.
+    #[test]
+    fn env_values_round_trip_through_the_phala_parser_or_are_refused() {
+        let mut refused = 0;
+        for value in tricky_values() {
+            let keys = ProviderKeys {
+                anthropic: Some("before#x".to_owned()),
+                google: Some(value.clone()),
+                chutes: Some("after".to_owned()),
+                ..ProviderKeys::default()
+            };
+            match render_env_file(&keys, "node-secret", None) {
+                Ok(body) => {
+                    assert!(!unrepresentable(&value), "{value:?} should be refused");
+                    let expected: Vec<(String, String)> = provider_envs(&keys)
+                        .into_iter()
+                        .chain([("GM_NODE_SECRET", Some("node-secret"))])
+                        .map(|(name, configured)| {
+                            (name.to_owned(), configured.unwrap_or("").to_owned())
+                        })
+                        .collect();
+                    assert_eq!(phala_parse(&body), expected, "value {value:?}\n{body}");
+                }
+                Err(error) => {
+                    refused += 1;
+                    assert!(unrepresentable(&value), "{value:?} refused: {error}");
+                    let message = error.to_string();
+                    assert!(message.contains("GOOGLE_API_KEY"), "{message}");
+                }
+            }
+        }
+        assert!(refused > 0, "the sample must exercise refusal");
+    }
+
+    /// The parser silently changed these before they were quoted: `#` cut
+    /// the value, outer spaces were trimmed, and a line break added an entry.
+    #[test]
+    fn values_the_unquoted_form_altered_are_carried_or_refused() {
+        for value in [
+            "key#suffix",
+            "  spaced  ",
+            "$HOME",
+            "it's",
+            "a\"b",
+            "`x`'y'",
+        ] {
+            let keys = ProviderKeys {
+                openai: Some(value.to_owned()),
+                ..ProviderKeys::default()
+            };
+            let body = render_env_file(&keys, "node-secret", None).expect("render");
+            let parsed = phala_parse(&body);
+            let openai = parsed
+                .iter()
+                .find(|(name, _)| name == "OPENAI_API_KEY")
+                .expect("OPENAI_API_KEY");
+            assert_eq!(openai.1, value);
+        }
+        let keys = ProviderKeys {
+            openai: Some("secret-value\nEXTRA_NAME=1".to_owned()),
+            ..ProviderKeys::default()
+        };
+        let error = render_env_file(&keys, "node-secret", None)
+            .expect_err("a line break must be refused")
+            .to_string();
+        assert!(error.contains("OPENAI_API_KEY"), "{error}");
+        assert!(!error.contains("secret-value"), "{error}");
+    }
+
+    #[test]
+    fn registry_password_and_node_secret_are_checked_too() {
+        let keys = ProviderKeys::default();
+        let error = render_env_file(&keys, "node\\", None)
+            .expect_err("trailing backslash")
+            .to_string();
+        assert!(error.contains("GM_NODE_SECRET"), "{error}");
+        let creds = RegistryCredentials {
+            registry: "ghcr.io".to_owned(),
+            username: "miner-bot".to_owned(),
+            password: "line\nbreak".to_owned(),
+        };
+        let error = render_env_file(&keys, "node-secret", Some(&creds))
+            .expect_err("line break")
+            .to_string();
+        assert!(error.contains("DSTACK_DOCKER_PASSWORD"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_is_private_and_never_follows_a_planted_temp_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::NamedTempFile::new().expect("outside file");
+        for planted in [".env.tmp", ".env.0", ".env.a"] {
+            std::os::unix::fs::symlink(outside.path(), dir.path().join(planted))
+                .expect("plant symlink");
+        }
+        let env_path = dir.path().join(".env");
+        let keys = ProviderKeys {
+            google: Some("google-key".to_owned()),
+            ..ProviderKeys::default()
+        };
+        write_env_file(&env_path, &keys, "node-secret", None).expect("write");
+
+        let metadata = std::fs::symlink_metadata(&env_path).expect("env metadata");
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let written = std::fs::read_to_string(&env_path).expect("read env");
+        assert_eq!(
+            written,
+            render_env_file(&keys, "node-secret", None).expect("render")
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path()).expect("outside"),
+            "",
+            "credentials must not reach a planted link's target"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("list dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [".env", ".env.0", ".env.a", ".env.tmp"],
+            "no temp file left"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewriting_an_existing_env_file_keeps_it_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env_path = dir.path().join(".env");
+        std::fs::write(&env_path, "STALE=1\n").expect("stale env");
+        std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        write_env_file(&env_path, &ProviderKeys::default(), "node-secret", None).expect("write");
+        let metadata = std::fs::metadata(&env_path).expect("metadata");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert!(!std::fs::read_to_string(&env_path)
+            .expect("read")
+            .contains("STALE"));
     }
 }
