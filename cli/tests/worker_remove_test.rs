@@ -125,6 +125,20 @@ impl Fixture {
         Self { dir, server }
     }
 
+    /// Have the registry list `WORKER_ID` as served from `endpoint`.
+    async fn registered_at(&self, endpoint: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/miners/{HOTKEY}/workers")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "workers": [{
+                    "worker_id": WORKER_ID, "endpoint": endpoint,
+                    "status": "active", "last_attestation_at": null,
+                }],
+            })))
+            .mount(&self.server)
+            .await;
+    }
+
     fn run(&self, args: &[&str], phala_delete: &str) -> std::process::Output {
         self.command(args, phala_delete)
             .output()
@@ -670,4 +684,48 @@ fn offline_registration_during_preflight_must_not_report_removal_success() {
         actual["networks"]["testnet"]["workers"],
         config["networks"]["testnet"]["workers"]
     );
+}
+
+#[tokio::test]
+async fn removal_proceeds_when_the_registry_endpoint_is_the_tracked_cvm() {
+    let fixture = Fixture::new(Registry::Deletes).await;
+    fixture
+        .registered_at(&format!(
+            "https://{APP_ID}-8080s.dstack-prod5.phala.network"
+        ))
+        .await;
+    let out = fixture.run(&[WORKER_ID], "ok");
+
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert_eq!(
+        fixture.phala_calls(),
+        format!("cvms delete {APP_ID} --force --json key=saved-key\n")
+    );
+}
+
+/// The registry moved the worker to another CVM since gmcli recorded it:
+/// deregistering would take down the serving worker and deleting would hit
+/// the idle CVM, so nothing happens and both sides are printed.
+#[tokio::test]
+async fn removal_refuses_when_the_registry_serves_the_worker_from_another_cvm() {
+    let moved = "https://d2d6944be4e9af000ea65d03afff9369a9db0dda-8080s.dstack-prod5.phala.network";
+    for args in [&[WORKER_ID][..], &[WORKER_ID, "--keep-cvm"][..]] {
+        let fixture = Fixture::new(Registry::Unused).await;
+        fixture.registered_at(moved).await;
+        let out = fixture.run(args, "ok");
+        let stderr = text(&out.stderr);
+
+        assert!(!out.status.success(), "a moved worker must not be removed");
+        assert!(stderr.contains(&format!("registered: {moved}")), "{stderr}");
+        assert!(
+            stderr.contains(&format!("tracked:    CVM app_id {APP_ID}")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("Nothing was deregistered or deleted"),
+            "{stderr}"
+        );
+        assert_eq!(fixture.phala_calls(), "", "no CVM may be deleted");
+        assert!(fixture.tracked_app_ids().contains(&APP_ID.to_owned()));
+    }
 }
