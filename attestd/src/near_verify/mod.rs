@@ -1074,9 +1074,6 @@ fn aborted_before_output(abort: &response::ModelAbort) -> NearError {
 /// the receipt audit starts at the authenticated end, before `[DONE]` goes out.
 async fn next_output(state: &mut StreamState) -> anyhow::Result<Option<Bytes>> {
     loop {
-        if let Some(failure) = state.decryptor.take_failure() {
-            return Err(failure);
-        }
         let Some(chunk) = state.upstream.next().await else {
             state.decryptor.finish()?;
             if let Some((connection, pool)) = state.held.take() {

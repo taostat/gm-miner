@@ -1,6 +1,5 @@
 #![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     reason = "test fixtures intentionally fail hard on malformed local values"
 )]
 
@@ -56,10 +55,7 @@ enum Reply {
     OtherModel,
     Tampered,
     CutStream,
-    /// Content, then an authenticated abort in a later read.
     Abort,
-    /// The same content and abort bytes in one read, then the connection held open.
-    AbortInOneRead,
     /// An authenticated abort as the first event, with this `code`.
     AbortFirst(Option<u16>),
     Status(StatusCode, &'static str),
@@ -362,15 +358,10 @@ fn stream_reply(mut upstream: Upstream, reply: Reply) -> Response<Body> {
             let usage = upstream.event(&response::tests::usage_chunk(11));
             vec![content, usage]
         }
-        Reply::Abort | Reply::AbortInOneRead => {
-            let content = upstream.event(&response::tests::content("Hel", 11));
-            let abort = upstream.abort();
-            if reply == Reply::AbortInOneRead {
-                vec![content + &abort]
-            } else {
-                return two_reads(content, abort);
-            }
-        }
+        Reply::Abort => vec![
+            upstream.event(&response::tests::content("Hel", 11)),
+            upstream.abort(),
+        ],
         Reply::AbortFirst(code) => vec![upstream.abort_with(&serde_json::json!(code))],
         Reply::Plaintext => vec![format!("data: {}\n\n", response::tests::content("Hel", 11))],
         Reply::Incomplete | Reply::BodyError => {
@@ -382,22 +373,13 @@ fn stream_reply(mut upstream: Upstream, reply: Reply) -> Response<Body> {
     let chunks = events
         .into_iter()
         .map(|event| Ok::<_, std::io::Error>(Bytes::from(event)));
-    if matches!(reply, Reply::HeldOpen | Reply::AbortInOneRead) {
+    if reply == Reply::HeldOpen {
         let held = futures_util::stream::pending();
         return Response::new(Body::from_stream(
             futures_util::stream::iter(chunks).chain(held),
         ));
     }
     Response::new(Body::from_stream(futures_util::stream::iter(chunks)))
-}
-
-fn two_reads(first: String, second: String) -> Response<Body> {
-    let chunks = futures_util::stream::once(async { Ok::<_, std::io::Error>(Bytes::from(first)) })
-        .chain(futures_util::stream::once(async {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            Ok(Bytes::from(second))
-        }));
-    Response::new(Body::from_stream(chunks))
 }
 
 fn partial_body(reply: Reply, first: &[u8]) -> Response<Body> {
@@ -936,51 +918,28 @@ async fn plaintext_tampered_or_swapped_responses_fail_closed() {
 async fn a_stream_that_is_cut_downgraded_or_aborted_errors_without_usage() {
     for reply in [Reply::CutStream, Reply::Abort] {
         let (verifier, state) = local_verifier();
-        let (released, failed) = streamed_then_failed(&verifier, &state, reply).await;
+        state.reply_next(reply);
+        let response = verifier
+            .forward(request_with(CHAT, &buyer_body(CHAT, true)))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut released = Vec::new();
+        let mut failed = false;
+        while let Some(frame) = body.frame().await {
+            match frame {
+                Ok(frame) => released.extend(frame.into_data().unwrap()),
+                Err(_) => failed = true,
+            }
+        }
         assert!(failed, "{reply:?}");
+        let released = String::from_utf8(released).unwrap();
         assert!(
             !released.contains("usage") && !released.contains("[DONE]"),
             "{released}"
         );
         assert_eq!(verifier.idle_connections(CHAT), 0, "{reply:?} retired");
     }
-}
-
-#[tokio::test]
-async fn content_before_an_abort_is_released_however_the_reads_split() {
-    let (verifier, state) = local_verifier();
-    let split = streamed_then_failed(&verifier, &state, Reply::Abort).await;
-    let joined = tokio::time::timeout(
-        Duration::from_secs(5),
-        streamed_then_failed(&verifier, &state, Reply::AbortInOneRead),
-    )
-    .await
-    .expect("the abort fails the body without waiting for more upstream bytes");
-    assert!(split.0.contains("Hel") && split.1, "{split:?}");
-    assert_eq!(split, joined);
-}
-
-/// The 200 stream's released text, and whether its body then failed.
-async fn streamed_then_failed(
-    verifier: &NearVerifier,
-    state: &LocalServerState,
-    reply: Reply,
-) -> (String, bool) {
-    state.reply_next(reply);
-    let response = verifier
-        .forward(request_with(CHAT, &buyer_body(CHAT, true)))
-        .await;
-    assert_eq!(response.status(), StatusCode::OK, "{reply:?}");
-    let mut body = response.into_body();
-    let mut released = Vec::new();
-    let mut failed = false;
-    while let Some(frame) = body.frame().await {
-        match frame {
-            Ok(frame) => released.extend(frame.into_data().unwrap()),
-            Err(_) => failed = true,
-        }
-    }
-    (String::from_utf8(released).unwrap(), failed)
 }
 
 #[tokio::test]

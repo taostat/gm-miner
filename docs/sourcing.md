@@ -350,7 +350,8 @@ checks that log against a reviewed allow-list. The action log is not measured
 into RTMR3, and any container with access to `dstack.sock` can request a
 quote, so the check is a monitor for drift in NEAR's deployments. NEAR records
 a deploy before it runs and never records the outcome, so a failed rollout can
-leave the previous proxy serving.
+leave the previous proxy serving. Output decrypted in the same read as an
+authenticated abort is not relayed.
 
 `attestd/references/near/compose-allowlist.json` is emitted offline by
 gm-provider-audit from the reviewed compose files and compiled into the image
@@ -400,8 +401,6 @@ exceed the gateway's 25 MiB body limit gets 413 before any connection is used.
 Only authenticated frames are decrypted and returned. A stream is answered
 only once its first frame decrypts: a model abort before any output becomes an
 HTTP error with the abort's status (400, 413, 422, 429 and 5xx; others 502).
-Output decrypted before a failure is released first, however the upstream
-bytes were split across reads; the body then fails.
 A stream must end with the model's signed end frame, and usage is released
 only with it. The latest
 final usage, whether a usage-only chunk or the counts on a single-choice

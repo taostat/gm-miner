@@ -247,38 +247,6 @@ fn an_authenticated_abort_fails_the_stream() {
 }
 
 #[test]
-fn output_before_an_abort_is_released_however_the_reads_split() {
-    let released = |split: bool| {
-        let (opener, mut upstream) = streamed();
-        let bytes = [upstream.event(&content("a", 11)), upstream.abort()].concat();
-        let bytes = bytes.as_bytes();
-        let reads = if split {
-            vec![&bytes[..bytes.len() / 2], &bytes[bytes.len() / 2..]]
-        } else {
-            vec![bytes]
-        };
-        let mut decryptor = StreamDecryptor::new(opener, MODEL);
-        let mut output = Vec::new();
-        let mut failure = None;
-        for read in reads {
-            match decryptor.feed(read) {
-                Ok(bytes) => output.extend(bytes),
-                Err(error) => failure = Some(error),
-            }
-        }
-        let failure = failure.or_else(|| decryptor.finish().err()).unwrap();
-        assert!(
-            failure.downcast_ref::<ModelAbort>().is_some(),
-            "{failure:#}"
-        );
-        String::from_utf8(output).unwrap()
-    };
-    let whole = released(false);
-    assert!(whole.contains("\"content\":\"a\""), "{whole}");
-    assert_eq!(whole, released(true));
-}
-
-#[test]
 fn a_tampered_frame_fails() {
     let (opener, mut upstream) = streamed();
     let event = upstream.event(&content("a", 11));
