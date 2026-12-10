@@ -6,14 +6,17 @@ use anyhow::{Context, Result};
 use axum::body::{Body, Bytes};
 use axum::http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, HOST};
 use axum::http::{HeaderValue, Method, Request, Uri};
-use http_body_util::{BodyExt as _, LengthLimitError, Limited};
+use std::sync::Arc;
+
+use http_body_util::BodyExt as _;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::near_verify::e2ee::{self, Envelope, ModelKey, ResponseOpener};
 use crate::near_verify::{
-    offload, target_for_model, NearError, NearTarget, GATEWAY_HOST, SELECTOR_HEADER,
+    offload, reserve, target_for_model, NearError, NearTarget, GATEWAY_HOST, SELECTOR_HEADER,
 };
 use crate::tee_evidence;
 
@@ -23,6 +26,8 @@ pub(super) struct Prepared {
     pub(super) authorization: HeaderValue,
     pub(super) body: Bytes,
     pub(super) stream: bool,
+    /// Budget held for the body and its sealing until the request is sent.
+    pub(super) reservation: OwnedSemaphorePermit,
 }
 
 /// The body fields checked on admission; the body itself is sealed unchanged.
@@ -39,22 +44,29 @@ fn bad(message: String) -> NearError {
 
 /// Admit a request for exactly one target and read its body. Runs before any
 /// connection is used or opened.
-pub(super) async fn prepare(request: Request<Body>) -> Result<Prepared, NearError> {
+pub(super) async fn prepare(
+    request: Request<Body>,
+    budget: &Arc<Semaphore>,
+) -> Result<Prepared, NearError> {
     let target = select_target(&request)?;
     let authorization = bearer(&request)?;
-    // Any body past the outer limit is too large however it would seal.
-    let body = match Limited::new(request.into_body(), e2ee::MAX_OUTER_BYTES)
-        .collect()
-        .await
-    {
-        Ok(collected) => collected.to_bytes(),
-        Err(error) if error.is::<LengthLimitError>() => {
-            return Err(NearError::PayloadTooLarge {
-                size: e2ee::MAX_OUTER_BYTES + 1,
-            })
+    let mut reservation = reserve(budget, None, 0)?;
+    let mut incoming = request.into_body();
+    let mut buffered = Vec::new();
+    while let Some(frame) = incoming.frame().await {
+        let frame = frame.map_err(|error| bad(format!("read NEAR request body: {error}")))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        let size = buffered.len() + data.len();
+        // Any body past the outer limit is too large however it would seal.
+        if size > e2ee::MAX_OUTER_BYTES {
+            return Err(NearError::PayloadTooLarge { size });
         }
-        Err(error) => return Err(bad(format!("read NEAR request body: {error}"))),
-    };
+        reservation = reserve(budget, Some(reservation), size)?;
+        buffered.extend_from_slice(&data);
+    }
+    let body = Bytes::from(buffered);
     let admitted = body.clone();
     let stream = offload(body.len(), move || admit(&admitted, target))
         .await
@@ -63,11 +75,15 @@ pub(super) async fn prepare(request: Request<Body>) -> Result<Prepared, NearErro
     if size > e2ee::MAX_OUTER_BYTES {
         return Err(NearError::PayloadTooLarge { size });
     }
+    // The body, its padded frame and the hex envelope live together while
+    // sealing; the frame is about half the envelope.
+    let reservation = reserve(budget, Some(reservation), body.len() + size + size / 2)?;
     Ok(Prepared {
         target,
         authorization,
         body,
         stream,
+        reservation,
     })
 }
 

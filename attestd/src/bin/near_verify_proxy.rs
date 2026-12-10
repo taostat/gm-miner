@@ -9,7 +9,7 @@ use axum::routing::{any, get};
 use axum::{Json, Router};
 use gm_miner_attestd::near_verify::{NearVerifier, GATEWAY_HOST, TARGETS};
 use gm_miner_attestd::upstream_proxy::option_value;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 const BIND_ADDR: &str = "127.0.0.1:8082";
@@ -47,7 +47,7 @@ async fn run() -> Result<()> {
             .into_iter()
             .filter(|target| selected_model.is_none_or(|model| target.model == model))
         {
-            verifier
+            let tally = verifier
                 .preflight(target, connect_ip)
                 .await
                 .with_context(|| {
@@ -57,12 +57,25 @@ async fn run() -> Result<()> {
                         connect_ip.map_or_else(String::new, |ip| format!(" via {ip}"))
                     )
                 })?;
-            info!(
-                model = target.model,
-                gateway = GATEWAY_HOST,
-                connect_ip = ?connect_ip,
-                "NEAR gateway and model attestation verified"
-            );
+            if tally.verified < tally.listed {
+                warn!(
+                    model = target.model,
+                    gateway = GATEWAY_HOST,
+                    connect_ip = ?connect_ip,
+                    verified = tally.verified,
+                    listed = tally.listed,
+                    "NEAR model key verified with partial approval: replicas presenting other keys failed"
+                );
+            } else {
+                info!(
+                    model = target.model,
+                    gateway = GATEWAY_HOST,
+                    connect_ip = ?connect_ip,
+                    verified = tally.verified,
+                    listed = tally.listed,
+                    "NEAR gateway and every model replica verified"
+                );
+            }
         }
         return Ok(());
     }

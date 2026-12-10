@@ -301,7 +301,10 @@ certificate must chain to a WebPKI root and be valid for `cloud-api.near.ai`.
 The verifier then fetches `/v1/attestation/report` with a fresh nonce on that
 connection, and the gateway's Intel TDX quote must bind its signing key, the
 live TLS public key and the nonce. Its RTMR3 event log must replay to the
-quote, its compose must match MRCONFIGID, and its app id is pinned. The
+quote from dstack runtime events only, each digest recomputed from its name and
+payload, with app-id, compose-hash, instance-id and os-image-hash each recorded
+once in that order (replicas and compose-managers alike). Its compose must
+match MRCONFIGID, and its app id is pinned. The
 connection retires when the gateway's Intel collateral expires.
 
 When a model key must be verified, one connection per model fetches the report
@@ -361,8 +364,8 @@ wall clock. When NEAR answers 421 for a pinned key,
 that key is dropped and the request fails with 503 without being replayed;
 requests still being sealed to it are resealed to a fresh key before dispatch,
 and for the next minute another key that passes is preferred to it. A failed
-replica verification is shared with the requests waiting on it, and the next
-attempt waits five seconds.
+replica verification is shared with the requests waiting on it, and for five
+seconds new requests fail with it without connecting.
 
 Each request is sealed to the verified key with a fresh client key. The outer
 request carries only the model, the ciphertext and, for chat, the stream flag.
@@ -396,9 +399,11 @@ Connections follow the shared pool rules:
 - each idle period is limited to 90 seconds;
 - errors, timeouts, cancellations and early body drops close the connection;
 - a connection returns to the pool only after its answer authenticates;
-- complete responses share a 512 MiB buffer budget, counting each response's
-  bytes and half again for its decrypted copy until it is delivered; past it a
-  request gets 503;
+- one 512 MiB budget covers request bodies with their sealing buffers until
+  the request is sent, and complete responses with half again for their
+  decrypted copy until delivered; a request that cannot reserve its share,
+  including a complete response's first MiB before dispatch, gets 503 without
+  reaching NEAR;
 - a request that was never written, or whose connection or key expired or
   key was revoked while it was sealed, is resealed once on a freshly attested
   connection;
@@ -406,7 +411,9 @@ Connections follow the shared pool rules:
 - inference has an 1800-second deadline.
 
 `gm-near-verify-proxy --verify-once [--model M] [--connect-ip IP]` attests
-the gateway and every replica without sending inference. It needs no API key.
+the gateway and every replica without sending inference, and logs each
+replica's result. It succeeds when a key qualifies, and reports partial
+approval when replicas presenting other keys failed. It needs no API key.
 
 The verifier covers `POST /v1/chat/completions` for `near/Qwen/Qwen3.8-27B`
 and `near/z-ai/glm-5.3-flash`, and `POST /v1/images/generations` for

@@ -1004,9 +1004,24 @@ async fn rejected_evidence_never_carries_inference_or_enters_the_pool() {
             body.contains("gm_near_attestation_failed"),
             "{fault:?}: {body}"
         );
+        // A failed replica verification is not repeated within the backoff;
+        // a failed gateway check is retried.
+        let gateway_fault = matches!(
+            fault,
+            EvidenceFault::TlsKey
+                | EvidenceFault::Nonce
+                | EvidenceFault::GatewayReportData
+                | EvidenceFault::Quote
+        );
+        let attempts = if gateway_fault {
+            upstream_proxy::ATTESTATION_ATTEMPTS
+        } else {
+            1
+        };
         assert_eq!(
             LocalServerState::count(&state.attestations),
-            upstream_proxy::ATTESTATION_ATTEMPTS
+            attempts,
+            "{fault:?}"
         );
         assert_eq!(LocalServerState::count(&state.inferences), 0, "{fault:?}");
         assert_eq!(verifier.idle_connections(CHAT), 0);
@@ -1479,7 +1494,14 @@ async fn a_gateway_certificate_for_another_host_fails_before_any_request() {
 #[tokio::test]
 async fn preflight_verifies_every_replica_without_pooling() {
     let (verifier, state) = local_verifier();
-    verifier.preflight(CHAT, None).await.unwrap();
+    let tally = verifier.preflight(CHAT, None).await.unwrap();
+    assert_eq!(
+        tally,
+        ReplicaTally {
+            listed: REPLICAS,
+            verified: REPLICAS
+        }
+    );
     assert_eq!(verifier.idle_connections(CHAT), 0);
     assert_eq!(LocalServerState::count(&state.completed_drivers), 1);
     assert_eq!(LocalServerState::count(&state.gpu_checks), REPLICAS);
@@ -1854,23 +1876,41 @@ async fn a_key_forgotten_while_sealing_is_resealed_before_dispatch() {
 }
 
 #[tokio::test]
-async fn a_buffered_response_holds_its_budget_until_delivered_and_refuses_beyond_it() {
+async fn a_buffered_response_holds_its_budget_and_refused_work_never_reaches_near() {
     let (mut verifier, state) = local_verifier();
-    verifier.responses = Arc::new(Semaphore::new(1));
+    // One MiB for the request while it is sealed, one for the response.
+    verifier.budget = Arc::new(Semaphore::new(2));
     let response = verifier.forward(inference_request(CHAT)).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
-        verifier.responses.available_permits(),
-        0,
-        "held until delivered"
+        verifier.budget.available_permits(),
+        1,
+        "the response is held until delivered; the request part is released"
     );
     let (status, body) = failure(&verifier, inference_request(CHAT)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(body.contains("gm_near_busy"), "{body}");
+    assert_eq!(
+        LocalServerState::count(&state.inferences),
+        1,
+        "refused before NEAR"
+    );
     response.into_body().collect().await.unwrap();
-    assert_eq!(verifier.responses.available_permits(), 1);
+    assert_eq!(verifier.budget.available_permits(), 2);
     complete_inference(&verifier, CHAT).await;
-    assert_eq!(LocalServerState::count(&state.inferences), 3);
+    assert_eq!(LocalServerState::count(&state.inferences), 2);
+}
+
+#[tokio::test]
+async fn a_request_larger_than_the_budget_is_refused_before_any_connection() {
+    let (mut verifier, state) = local_verifier();
+    verifier.budget = Arc::new(Semaphore::new(4));
+    let mut body = buyer_body(CHAT, true);
+    body["messages"][1]["content"] = Value::from("x".repeat(2 * 1024 * 1024));
+    let (status, text) = failure(&verifier, request_with(CHAT, &body)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    assert_eq!(LocalServerState::count(&state.attestations), 0);
+    assert_eq!(verifier.budget.available_permits(), 4);
 }
 
 #[tokio::test]
@@ -1918,4 +1958,35 @@ async fn a_fresh_receipt_connection_past_its_collateral_never_carries_the_creden
         .unwrap_err();
     assert!(format!("{error:#}").contains("expired"), "{error:#}");
     assert_eq!(LocalServerState::count(&state.receipts), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_known_verification_failure_fails_without_connecting_until_the_backoff_passes() {
+    let (verifier, state) = local_verifier();
+    *state.fault.lock().unwrap() = EvidenceFault::GpuVerdict;
+    let (status, _) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let connections = state.drivers.lock().unwrap().len();
+    assert_eq!(connections, 1, "retries reuse the known failure");
+    let (status, body) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("within the last"), "{body}");
+    assert_eq!(state.drivers.lock().unwrap().len(), connections);
+    *state.fault.lock().unwrap() = EvidenceFault::None;
+    tokio::time::advance(REFRESH_BACKOFF).await;
+    complete_inference(&verifier, CHAT).await;
+}
+
+#[tokio::test]
+async fn preflight_reports_partial_approval() {
+    let (verifier, state) = local_verifier();
+    *state.fault.lock().unwrap() = EvidenceFault::SecondReplicaKeyUnbound;
+    let tally = verifier.preflight(CHAT, None).await.unwrap();
+    assert_eq!(
+        tally,
+        ReplicaTally {
+            listed: REPLICAS,
+            verified: REPLICAS - 1
+        }
+    );
 }

@@ -516,3 +516,70 @@ fn the_captured_qwen_report_fails_closed_with_the_compiled_allow_list() {
         "{error:#}"
     );
 }
+
+fn runtime_event(name: &str, payload: &str) -> EventEntry {
+    EventEntry {
+        imr: 3,
+        event_type: DSTACK_RUNTIME_EVENT,
+        digest: String::new(),
+        event: name.to_owned(),
+        event_payload: payload.to_owned(),
+    }
+}
+
+fn replayed(entries: &[EventEntry]) -> Register {
+    let mut register = [0_u8; 48];
+    for entry in entries {
+        let digest = event_digest(entry)
+            .or_else(|_| decode_hex(&entry.digest, "stated digest"))
+            .unwrap();
+        extend(&mut register, &digest);
+    }
+    register
+}
+
+fn identity_events() -> Vec<EventEntry> {
+    ["app-id", "compose-hash", "instance-id", "os-image-hash"]
+        .iter()
+        .map(|name| runtime_event(name, "ab"))
+        .collect()
+}
+
+#[test]
+fn an_rtmr3_event_of_another_type_fails_even_when_it_replays() {
+    let mut entries = identity_events();
+    entries.insert(
+        1,
+        EventEntry {
+            event_type: 1,
+            digest: hex::encode([3_u8; 48]),
+            ..runtime_event("app-id", "cd")
+        },
+    );
+    let error = replay_rtmr3(&EventLog::Entries(entries.clone()), &replayed(&entries)).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unsupported type"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn identity_events_must_each_appear_once_in_order() {
+    let entries = identity_events();
+    replay_rtmr3(&EventLog::Entries(entries.clone()), &replayed(&entries)).unwrap();
+    let mut swapped = identity_events();
+    swapped.swap(0, 1);
+    let mut missing = identity_events();
+    missing.pop();
+    let mut repeated = identity_events();
+    repeated.push(runtime_event("instance-id", "ef"));
+    for (entries, expected) in [
+        (swapped, "out of order"),
+        (missing, "does not record os-image-hash"),
+        (repeated, "twice"),
+    ] {
+        let error =
+            replay_rtmr3(&EventLog::Entries(entries.clone()), &replayed(&entries)).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
+}

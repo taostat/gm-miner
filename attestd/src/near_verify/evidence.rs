@@ -65,6 +65,8 @@ const MODEL_IMAGES: [MeasuredImage; 2] = [
 ];
 
 const DSTACK_RUNTIME_EVENT: u32 = 0x0800_0001;
+/// The identity events dstack records in RTMR3, each once and in this order.
+const IDENTITY_EVENTS: [&str; 4] = ["app-id", "compose-hash", "instance-id", "os-image-hash"];
 
 /// The replicas stay raw until a key refresh needs them. NEAR omits the list
 /// when it is empty, as in a gateway-only report.
@@ -567,23 +569,32 @@ fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
     };
     let mut register: Register = [0; 48];
     let mut events = RuntimeEvents::default();
+    let mut identities = 0_usize;
     let mut count = 0_usize;
     for entry in entries.iter().filter(|entry| entry.imr == 3) {
         extend(&mut register, &event_digest(entry)?);
         count += 1;
-        if entry.event_type == DSTACK_RUNTIME_EVENT {
-            let slot = match entry.event.as_str() {
-                "app-id" => &mut events.app_id,
-                "compose-hash" => &mut events.compose_hash,
-                "instance-id" => &mut events.instance_id,
-                "os-image-hash" => &mut events.os_image_hash,
-                _ => continue,
-            };
-            ensure!(slot.is_none(), "RTMR3 records {} twice", entry.event);
-            *slot = Some(entry.event_payload.to_ascii_lowercase());
-        }
+        let Some(position) = IDENTITY_EVENTS.iter().position(|name| *name == entry.event) else {
+            continue;
+        };
+        ensure!(
+            position == identities,
+            "RTMR3 records {} twice or out of order",
+            entry.event
+        );
+        identities += 1;
+        let slot = match position {
+            0 => &mut events.app_id,
+            1 => &mut events.compose_hash,
+            2 => &mut events.instance_id,
+            _ => &mut events.os_image_hash,
+        };
+        *slot = Some(entry.event_payload.to_ascii_lowercase());
     }
     ensure!(count > 0, "event log has no RTMR3 events");
+    if let Some(missing) = IDENTITY_EVENTS.get(identities) {
+        bail!("RTMR3 does not record {missing}");
+    }
     ensure!(
         register == *quoted,
         "event log does not replay to the quoted RTMR3"
@@ -591,10 +602,15 @@ fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
     Ok(events)
 }
 
+// Every RTMR3 event must be a dstack runtime event, whose digest is
+// recomputed from its name and payload; no stated digest is trusted.
 fn event_digest(entry: &EventEntry) -> Result<Register> {
-    if entry.event_type != DSTACK_RUNTIME_EVENT {
-        return decode_hex(&entry.digest, "event digest");
-    }
+    ensure!(
+        entry.event_type == DSTACK_RUNTIME_EVENT,
+        "RTMR3 event {:?} has unsupported type {:#x}",
+        entry.event,
+        entry.event_type
+    );
     let payload = hex::decode(&entry.event_payload).context("runtime event payload is not hex")?;
     let mut hasher = Sha384::new();
     hasher.update(DSTACK_RUNTIME_EVENT.to_le_bytes());

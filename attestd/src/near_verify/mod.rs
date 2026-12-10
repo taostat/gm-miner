@@ -76,9 +76,9 @@ const MAX_RECEIPT_AUDITS: usize = 4;
 // Bodies at least this large are parsed or sealed off the async workers.
 const OFFLOAD_BYTES: usize = 64 * 1024;
 const MAX_RETRY_AFTER_SECS: u32 = 300;
-// Room for two maximum image responses with their decrypted copies, within a
-// 4 GB CVM shared with the other miner services.
-const RESPONSE_BUDGET_MIB: usize = 512;
+// Room for two maximum image responses with their decrypted copies, or many
+// sealed requests, within a 4 GB CVM shared with the other miner services.
+const BUDGET_MIB: usize = 512;
 const MIB: usize = 1024 * 1024;
 const REFRESH_BACKOFF: Duration = Duration::from_secs(5);
 const MISROUTE_WINDOW: Duration = Duration::from_secs(60);
@@ -145,6 +145,15 @@ struct TargetState {
     /// The last failed replica verification, shared with requests that were
     /// waiting on it until the backoff passes.
     failed: Mutex<Option<(Instant, String)>>,
+    /// How many replicas the latest verification listed and passed.
+    tally: Mutex<ReplicaTally>,
+}
+
+/// The replicas one key verification listed, and how many passed every check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplicaTally {
+    pub listed: usize,
+    pub verified: usize,
 }
 
 #[derive(Clone)]
@@ -158,8 +167,9 @@ pub struct NearVerifier {
     misrouted: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     deployments: &'static deployment::Allowlist,
     audits: Arc<Semaphore>,
-    /// MiB of buffered complete responses and their decryption, process-wide.
-    responses: Arc<Semaphore>,
+    /// MiB of buffered request bodies, sealing buffers and complete responses
+    /// with their decryption, process-wide.
+    budget: Arc<Semaphore>,
     receipt_delays: &'static [Duration],
     #[cfg(test)]
     test_factory: Option<Arc<tests::LocalConnectionFactory>>,
@@ -239,7 +249,7 @@ impl NearVerifier {
             misrouted: Arc::default(),
             deployments: deployment::compiled()?,
             audits: Arc::new(Semaphore::new(MAX_RECEIPT_AUDITS)),
-            responses: Arc::new(Semaphore::new(RESPONSE_BUDGET_MIB)),
+            budget: Arc::new(Semaphore::new(BUDGET_MIB)),
             receipt_delays: &RECEIPT_DELAYS,
             #[cfg(test)]
             test_factory: None,
@@ -250,15 +260,19 @@ impl NearVerifier {
     /// sending inference. `ip` pins the TCP peer; TLS SNI, HTTP Host and every
     /// attestation binding still use the compiled gateway identity.
     ///
+    /// Succeeds when a key qualifies: every listed replica presenting it
+    /// passed. The tally shows whether replicas presenting other keys failed.
+    ///
     /// # Errors
     ///
     /// Returns an error for any connection or attestation failure.
-    pub async fn preflight(&self, target: NearTarget, ip: Option<IpAddr>) -> Result<()> {
+    pub async fn preflight(&self, target: NearTarget, ip: Option<IpAddr>) -> Result<ReplicaTally> {
         *self.state(target).key.lock().await = None;
         self.state(target).generation.fetch_add(1, Ordering::SeqCst);
         *lock(&self.state(target).failed) = None;
         let (connection, _key) = self.connect_and_attest(target, ip, true).await?;
-        connection.close(PROVIDER).await
+        connection.close(PROVIDER).await?;
+        Ok(*lock(&self.state(target).tally))
     }
 
     /// Serve one request; every failure becomes a response naming its cause.
@@ -278,13 +292,21 @@ impl NearVerifier {
     }
 
     async fn try_forward(&self, request: Request<Body>) -> Result<Response<Body>, NearError> {
-        let prepared = request::prepare(request).await?;
+        let prepared = request::prepare(request, &self.budget).await?;
         let target = prepared.target;
+        // Work the budget cannot take is refused before it reaches NEAR.
+        let response_budget = if prepared.stream {
+            None
+        } else {
+            Some(reserve(&self.budget, None, 0)?)
+        };
+        self.known_failure(target).map_err(NearError::Attestation)?;
         let (connection, key) = self
             .checkout(target, "fresh NEAR connection")
             .await
             .map_err(NearError::Attestation)?;
         let sent = self.send(&prepared, connection, key).await?;
+        drop((prepared.body, prepared.reservation));
         let status = sent.response.status();
         let retry_after = upstream_proxy::retry_after_secs(sent.response.headers())
             .map(|seconds| seconds.min(MAX_RETRY_AFTER_SECS));
@@ -314,7 +336,9 @@ impl NearVerifier {
             };
             return Ok(stream_response(state));
         }
-        let (bytes, budget) = self.buffer_response(sent.response.into_body()).await?;
+        let (bytes, budget) = self
+            .buffer_response(sent.response.into_body(), response_budget)
+            .await?;
         let connection = sent.connection;
         let opener = sent.opener;
         let audited = sent.audit.is_some();
@@ -339,10 +363,8 @@ impl NearVerifier {
     async fn buffer_response(
         &self,
         mut body: hyper::body::Incoming,
+        mut permit: Option<OwnedSemaphorePermit>,
     ) -> Result<(Bytes, OwnedSemaphorePermit), NearError> {
-        let mut permit = Arc::clone(&self.responses)
-            .try_acquire_owned()
-            .map_err(|_| NearError::Busy)?;
         let mut buffered = Vec::new();
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|error| {
@@ -357,21 +379,10 @@ impl NearVerifier {
                 )));
             }
             let len = buffered.len() + data.len();
-            let needed = (len + len / 2).div_ceil(MIB);
-            if let Some(more) = needed
-                .checked_sub(permit.num_permits())
-                .filter(|more| *more > 0)
-            {
-                let more = u32::try_from(more).map_err(|_| NearError::Busy)?;
-                permit.merge(
-                    Arc::clone(&self.responses)
-                        .try_acquire_many_owned(more)
-                        .map_err(|_| NearError::Busy)?,
-                );
-            }
+            permit = Some(reserve(&self.budget, permit, len + len / 2)?);
             buffered.extend_from_slice(&data);
         }
-        Ok((Bytes::from(buffered), permit))
+        Ok((Bytes::from(buffered), reserve(&self.budget, permit, 0)?))
     }
 
     // Only a request that never reached the wire is sent again, on a freshly
@@ -571,6 +582,9 @@ impl NearVerifier {
         attempt: usize,
         want_key: bool,
     ) -> Result<(Attested, Option<CachedKey>)> {
+        if want_key {
+            self.known_failure(target)?;
+        }
         let upstream = self.connect(ip, attempt).await?;
         let live_spki = tee_evidence::spki_sha256(upstream.leaf.as_ref())
             .context("hash NEAR gateway TLS certificate key")?;
@@ -666,9 +680,7 @@ impl NearVerifier {
         if let Some(cached) = slot.filter(|cached| self.usable_key(target, cached)) {
             return Ok(cached);
         }
-        if let Some(why) = self.recent_failure(target) {
-            bail!("NEAR model key verification failed within the last {REFRESH_BACKOFF:?}: {why}");
-        }
+        self.known_failure(target)?;
         // The connection's gateway is already attested; only the replicas
         // must be bound to this fresh nonce.
         let nonce = tee_evidence::random_nonce();
@@ -730,10 +742,30 @@ impl NearVerifier {
                 }
             }))
             .await;
+        *lock(&self.state(target).tally) = ReplicaTally {
+            listed: outcomes.len(),
+            verified: outcomes
+                .iter()
+                .filter(|(_, outcome)| outcome.is_ok())
+                .count(),
+        };
         evidence::select_key(&outcomes, |key| {
             !self.is_revoked(key) && !self.misrouted_recently(key)
         })
         .or_else(|_| evidence::select_key(&outcomes, |key| !self.is_revoked(key)))
+    }
+
+    /// A replica verification that failed within the backoff fails again
+    /// without connecting.
+    fn known_failure(&self, target: NearTarget) -> Result<()> {
+        match self.recent_failure(target) {
+            Some(why) => {
+                bail!(
+                    "NEAR model key verification failed within the last {REFRESH_BACKOFF:?}: {why}"
+                )
+            }
+            None => Ok(()),
+        }
     }
 
     fn recent_failure(&self, target: NearTarget) -> Option<String> {
@@ -1052,6 +1084,31 @@ fn stream_response(state: StreamState) -> Response<Body> {
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
     response
+}
+
+/// Grow `held` to cover `bytes` (at least one MiB) from the shared budget, or
+/// refuse without waiting.
+fn reserve(
+    budget: &Arc<Semaphore>,
+    held: Option<OwnedSemaphorePermit>,
+    bytes: usize,
+) -> Result<OwnedSemaphorePermit, NearError> {
+    let have = held.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
+    let more = bytes.div_ceil(MIB).max(1).saturating_sub(have);
+    if more == 0 {
+        return held.ok_or(NearError::Busy);
+    }
+    let added = u32::try_from(more)
+        .ok()
+        .and_then(|more| Arc::clone(budget).try_acquire_many_owned(more).ok())
+        .ok_or(NearError::Busy)?;
+    Ok(match held {
+        Some(mut held) => {
+            held.merge(added);
+            held
+        }
+        None => added,
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
