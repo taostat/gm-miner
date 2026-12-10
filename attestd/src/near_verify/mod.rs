@@ -21,6 +21,7 @@ mod response;
 use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -123,6 +124,8 @@ struct CachedKey {
     usable_until: Instant,
     /// The Unix second the earliest Intel collateral or NVIDIA verdict expires.
     evidence_expires_at: u64,
+    /// The target's key generation when this key was cached.
+    generation: u64,
 }
 
 /// One target's attested connections and its verified model key.
@@ -130,6 +133,9 @@ struct CachedKey {
 struct TargetState {
     pool: Arc<Pool>,
     key: tokio::sync::Mutex<Option<CachedKey>>,
+    /// Bumped whenever the cached key is invalidated, so copies of it already
+    /// checked out are not dispatched.
+    generation: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -165,7 +171,9 @@ struct Sent {
 
 /// What a stream's body carries between upstream chunks.
 struct StreamState {
-    upstream: http_body_util::BodyDataStream<Lease>,
+    upstream: http_body_util::BodyDataStream<hyper::body::Incoming>,
+    /// Returned to the pool once the stream's end authenticates.
+    held: Option<(Attested, Arc<Pool>)>,
     decryptor: StreamDecryptor,
     verifier: NearVerifier,
     /// Taken when the audit is scheduled, so it runs once.
@@ -232,6 +240,7 @@ impl NearVerifier {
     /// Returns an error for any connection or attestation failure.
     pub async fn preflight(&self, target: NearTarget, ip: Option<IpAddr>) -> Result<()> {
         *self.state(target).key.lock().await = None;
+        self.state(target).generation.fetch_add(1, Ordering::SeqCst);
         let (connection, _key) = self.connect_and_attest(target, ip, true).await?;
         connection.close(PROVIDER).await
     }
@@ -269,15 +278,18 @@ impl NearVerifier {
             }
         }
         let pool = Arc::clone(&self.state(target).pool);
-        let body = Lease::new(Body::new(sent.response.into_body()), sent.connection, pool);
         if status != StatusCode::OK {
+            let body = Lease::new(Body::new(sent.response.into_body()), sent.connection, pool);
             return Err(self
                 .upstream_error(target, sent.key, (status, retry_after), body)
                 .await);
         }
+        // The connection returns to the pool only after its answer
+        // authenticates; any failure before then drops and so retires it.
         if prepared.stream {
             let state = StreamState {
-                upstream: body.into_data_stream(),
+                upstream: sent.response.into_body().into_data_stream(),
+                held: Some((sent.connection, pool)),
                 decryptor: StreamDecryptor::new(sent.opener, target.model),
                 verifier: self.clone(),
                 audit: sent.audit,
@@ -286,11 +298,12 @@ impl NearVerifier {
             };
             return Ok(stream_response(state));
         }
-        let bytes = to_bytes(Body::new(body), MAX_RESPONSE_BYTES)
+        let bytes = to_bytes(Body::new(sent.response.into_body()), MAX_RESPONSE_BYTES)
             .await
             .map_err(|error| {
                 NearError::Transport(anyhow::anyhow!("read NEAR response: {error}"))
             })?;
+        let connection = sent.connection;
         let opener = sent.opener;
         let audited = sent.audit.is_some();
         let (json, id, response_hash) = blocking(move || {
@@ -300,6 +313,7 @@ impl NearVerifier {
         })
         .await
         .map_err(NearError::BadResponse)?;
+        pool.give_back(connection);
         if let (Some(id), Some(pending), Some(response_hash)) = (id, sent.audit, response_hash) {
             let (answered, response) = oneshot::channel();
             let _ = answered.send(response_hash);
@@ -352,7 +366,9 @@ impl NearVerifier {
         #[cfg(test)]
         self.before_inference().await;
         // Key refresh and sealing can outlast the connection or the key.
-        if !self.state(prepared.target).pool.usable(&connection) || !self.usable_key(&cached) {
+        if !self.state(prepared.target).pool.usable(&connection)
+            || !self.usable_key(prepared.target, &cached)
+        {
             connection.retire();
             return Ok(Err(InferenceSendError::Unsent(anyhow::anyhow!(
                 "NEAR connection or model key expired, or the key was revoked, before dispatch"
@@ -399,6 +415,9 @@ impl NearVerifier {
             Limited::new(body, ERROR_BODY_LIMIT).collect(),
         )
         .await;
+        if status == StatusCode::MISDIRECTED_REQUEST {
+            return NearError::StaleModelKey;
+        }
         NearError::Upstream {
             status,
             retry_after,
@@ -549,11 +568,10 @@ impl NearVerifier {
         // connection that takes an empty key slot asks for it with its own
         // gateway report; the others wait for that verdict.
         let owner = if want_key {
-            self.state(target)
-                .key
-                .try_lock()
-                .ok()
-                .filter(|slot| slot.as_ref().is_none_or(|cached| !self.usable_key(cached)))
+            self.state(target).key.try_lock().ok().filter(|slot| {
+                slot.as_ref()
+                    .is_none_or(|cached| !self.usable_key(target, cached))
+            })
         } else {
             None
         };
@@ -583,7 +601,7 @@ impl NearVerifier {
         sender: &mut SendRequest<Body>,
     ) -> Result<CachedKey> {
         let mut slot = self.state(target).key.lock().await;
-        if let Some(cached) = slot.filter(|cached| self.usable_key(cached)) {
+        if let Some(cached) = slot.filter(|cached| self.usable_key(target, cached)) {
             return Ok(cached);
         }
         // The connection's gateway is already attested; only the replicas
@@ -608,6 +626,7 @@ impl NearVerifier {
             key,
             usable_until: Instant::now() + evidence_left.min(MAX_AGE),
             evidence_expires_at: expires_at,
+            generation: self.state(target).generation.load(Ordering::SeqCst),
         };
         *slot = Some(cached);
         Ok(cached)
@@ -734,21 +753,23 @@ impl NearVerifier {
 
     // The wall clock checks the evidence itself; the monotonic clock bounds
     // the key's age even if the wall clock steps back.
-    fn usable_key(&self, cached: &CachedKey) -> bool {
-        Instant::now() < cached.usable_until
+    fn usable_key(&self, target: NearTarget, cached: &CachedKey) -> bool {
+        cached.generation == self.state(target).generation.load(Ordering::SeqCst)
+            && Instant::now() < cached.usable_until
             && tee_evidence::unix_now().is_ok_and(|now| now < cached.evidence_expires_at)
             && !self.is_revoked(&cached.key)
     }
 
     async fn current_key(&self, target: NearTarget) -> Option<CachedKey> {
         let slot = self.state(target).key.lock().await;
-        slot.filter(|cached| self.usable_key(cached))
+        slot.filter(|cached| self.usable_key(target, cached))
     }
 
     async fn forget_key(&self, target: NearTarget, key: ModelKey) {
         let mut slot = self.state(target).key.lock().await;
         if slot.is_some_and(|cached| cached.key == key) {
             *slot = None;
+            self.state(target).generation.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -910,6 +931,9 @@ fn stream_response(state: StreamState) -> Response<Body> {
         loop {
             let Some(chunk) = state.upstream.next().await else {
                 state.decryptor.finish()?;
+                if let Some((connection, pool)) = state.held.take() {
+                    pool.give_back(connection);
+                }
                 return Ok(None);
             };
             let bytes = chunk.map_err(|error| anyhow::anyhow!("read NEAR stream: {error}"))?;

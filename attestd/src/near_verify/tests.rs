@@ -93,6 +93,7 @@ struct LocalServerState {
     /// The bytes of the latest inference response, as sent.
     answered: Arc<Mutex<Vec<u8>>>,
     revoke_before_inference: Mutex<Option<RevokedKeys>>,
+    forget_before_inference: Mutex<Option<NearVerifier>>,
     attestation_delay: Mutex<Duration>,
     fault: Mutex<EvidenceFault>,
     replies: Mutex<VecDeque<Reply>>,
@@ -125,6 +126,7 @@ impl Default for LocalServerState {
             quote_lifetime: Mutex::new(Duration::from_secs(86_400)),
             answered: Arc::default(),
             revoke_before_inference: Mutex::default(),
+            forget_before_inference: Mutex::default(),
             attestation_delay: Mutex::default(),
             fault: Mutex::default(),
             replies: Mutex::default(),
@@ -501,7 +503,11 @@ fn rebind_replica(
     gpu["nonce"] = Value::from(hex::encode(gpu_nonce));
     replica["nvidia_payload"] = Value::from(gpu.to_string());
     let manager = &mut replica["compose_manager_attestation"];
-    let actions_hash = hex::decode(manager["actions_hash"].as_str().unwrap()).unwrap();
+    let actions = manager["actions"].as_array_mut().unwrap();
+    actions
+        .retain(|action| !UNREVIEWED_FILES.contains(&action["file"].as_str().unwrap_or_default()));
+    let actions_hash = Sha256::digest(evidence::canonical_json(actions).unwrap());
+    manager["actions_hash"] = Value::from(hex::encode(actions_hash));
     let report_data = [actions_hash.as_slice(), nonce].concat();
     manager["nonce"] = Value::from(hex::encode(nonce));
     manager["report_data"] = Value::from(hex::encode(&report_data));
@@ -533,6 +539,10 @@ impl LocalConnectionFactory {
         let advance = std::mem::take(&mut *self.state.advance_before_inference.lock().unwrap());
         if !advance.is_zero() {
             tokio::time::advance(advance).await;
+        }
+        let forgetting = self.state.forget_before_inference.lock().unwrap().take();
+        if let Some(verifier) = forgetting {
+            verifier.forget_key(CHAT, self.state.model.key()).await;
         }
         let revoked = self.state.revoke_before_inference.lock().unwrap().take();
         if let Some(revoked) = revoked {
@@ -642,9 +652,15 @@ impl LocalConnectionFactory {
     }
 }
 
-// The fixture's TDs serve Qwen. Review its deployment as serving every
-// target, and the two tools in its log as utilities, so each target runs
-// through the local lifecycle on the same real evidence.
+// The captured replicas also ran two privileged utilities that the compiled
+// allow-list leaves out; the test gateway serves their logs without them.
+const UNREVIEWED_FILES: [&str; 2] = [
+    "prod/rotate-compose-manager-token.yaml",
+    "prod/sage-pull.yaml",
+];
+
+// The captured TDs serve Qwen and stand in for every target here: each
+// target gets Qwen's reviewed deployment from the compiled allow-list.
 static LOCAL_DEPLOYMENTS: LazyLock<deployment::Allowlist> = LazyLock::new(|| {
     const QWEN: &str = "Qwen/Qwen3.8-27B";
     let mut file: Value = serde_json::from_str(deployment::ALLOWLIST).unwrap();
@@ -654,10 +670,10 @@ static LOCAL_DEPLOYMENTS: LazyLock<deployment::Allowlist> = LazyLock::new(|| {
         .values_mut()
         .flat_map(|shas| shas.as_object_mut().unwrap().values_mut())
     {
-        if let Some(chain) = version.pointer(&format!("/serving/{}", QWEN.replace('/', "~1"))) {
-            let chain = chain.clone();
+        if let Some(holders) = version.pointer(&format!("/serving/{}", QWEN.replace('/', "~1"))) {
+            let holders = holders.clone();
             for target in TARGETS {
-                version["serving"][target.model] = chain.clone();
+                version["serving"][target.model] = holders.clone();
             }
         }
     }
@@ -665,20 +681,8 @@ static LOCAL_DEPLOYMENTS: LazyLock<deployment::Allowlist> = LazyLock::new(|| {
     for target in TARGETS {
         file["targets"][target.model] = holders.clone();
     }
-    for (path, sha, service) in [
-        (
-            "prod/rotate-compose-manager-token.yaml",
-            ROTATE_TOKEN,
-            "rotate-token",
-        ),
-        ("prod/sage-pull.yaml", SAGE_PULL, "sage-pull"),
-    ] {
-        file["versions"][path][sha] = serde_json::json!({"kind": "utility", "services": [service]});
-    }
     deployment::Allowlist::parse(&file.to_string()).unwrap()
 });
-const ROTATE_TOKEN: &str = "3154095bde664e261c18e034f2c74419014559583e260799f1528fd9bb016371";
-const SAGE_PULL: &str = "f51ae989d8d8159b383a3a9b2f513b5ab894cb29fa6d2017fb1411c4fbe08b9b";
 
 fn local_verifier() -> (NearVerifier, Arc<LocalServerState>) {
     let mut roots = RootCertStore::empty();
@@ -894,6 +898,7 @@ async fn plaintext_tampered_or_swapped_responses_fail_closed() {
             "{reply:?}: {body}"
         );
         assert!(!body.contains("\"hi\""), "{reply:?}: {body}");
+        assert_eq!(verifier.idle_connections(CHAT), 0, "{reply:?} retired");
     }
 }
 
@@ -921,6 +926,7 @@ async fn a_stream_that_is_cut_downgraded_or_aborted_errors_without_usage() {
             !released.contains("usage") && !released.contains("[DONE]"),
             "{released}"
         );
+        assert_eq!(verifier.idle_connections(CHAT), 0, "{reply:?} retired");
     }
 }
 
@@ -946,8 +952,13 @@ async fn a_retired_model_key_is_reverified_before_the_next_request() {
         StatusCode::MISDIRECTED_REQUEST,
         "{\"error\":{\"message\":\"The encryption key is no longer valid.\"}}",
     ));
-    let (status, _) = failure(&verifier, inference_request(CHAT)).await;
-    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
+    let (status, body) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("gm_near_stale_model_key"), "{body}");
+    assert!(
+        !crate::gateway_contract::gateway_reads_drain(status, &body),
+        "{body}"
+    );
     assert_eq!(
         LocalServerState::count(&state.inferences),
         1,
@@ -1822,4 +1833,14 @@ async fn a_key_is_reverified_once_its_evidence_expires_by_the_wall_clock() {
     std::thread::sleep(Duration::from_millis(1_100));
     complete_inference(&verifier, CHAT).await;
     assert_eq!(LocalServerState::count(&state.gpu_checks), 2 * REPLICAS);
+}
+
+#[tokio::test]
+async fn a_key_forgotten_while_sealing_is_resealed_before_dispatch() {
+    let (verifier, state) = local_verifier();
+    complete_inference(&verifier, CHAT).await;
+    *state.forget_before_inference.lock().unwrap() = Some(verifier.clone());
+    complete_inference(&verifier, CHAT).await;
+    assert_eq!(LocalServerState::count(&state.gpu_checks), 2 * REPLICAS);
+    assert_eq!(LocalServerState::count(&state.inferences), 2);
 }

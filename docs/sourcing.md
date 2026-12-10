@@ -358,8 +358,8 @@ A key is used only while it has not been revoked. Verified keys are cached per
 model for ten minutes, or until the earliest Intel collateral or NVIDIA verdict
 behind them expires if that is sooner, checked on both the monotonic and the
 wall clock. When NEAR answers 421 for a pinned key,
-that key is dropped and the next request verifies a fresh one; the failed
-request is not replayed.
+that key is dropped and the request fails with 503 without being replayed;
+requests still being sealed to it are resealed to a fresh key before dispatch.
 
 Each request is sealed to the verified key with a fresh client key. The outer
 request carries only the model, the ciphertext and, for chat, the stream flag.
@@ -390,6 +390,7 @@ Connections follow the shared pool rules:
   start of attestation and up to 100 requests;
 - each idle period is limited to 90 seconds;
 - errors, timeouts, cancellations and early body drops close the connection;
+- a connection returns to the pool only after its answer authenticates;
 - a request that was never written, or whose connection or key expired or
   key was revoked while it was sealed, is resealed once on a freshly attested
   connection;

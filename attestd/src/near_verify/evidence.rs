@@ -614,7 +614,7 @@ fn event_digest(entry: &EventEntry) -> Result<Register> {
 }
 
 /// Compact JSON with every object's keys sorted, as compose-manager hashes it.
-fn canonical_json(actions: &[Value]) -> Result<Vec<u8>> {
+pub(super) fn canonical_json(actions: &[Value]) -> Result<Vec<u8>> {
     fn sorted(value: &Value) -> Value {
         match value {
             Value::Object(map) => {

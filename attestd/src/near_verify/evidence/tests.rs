@@ -501,3 +501,18 @@ fn a_gateway_only_report_omits_its_replicas() {
     let report: Report = serde_json::from_value(report).unwrap();
     assert!(report.model_attestations.is_none());
 }
+
+// When Mark decides on the privileged utilities, re-emit the allow-list and
+// update this to the outcome it gives.
+#[test]
+fn the_captured_qwen_report_fails_closed_with_the_compiled_allow_list() {
+    let outcomes: Vec<_> = replicas()
+        .iter()
+        .map(|replica| (replica.signing_public_key.clone(), verify(replica)))
+        .collect();
+    let error = select_key(&outcomes, |_| true).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unreviewed prod/rotate-compose-manager-token.yaml"),
+        "{error:#}"
+    );
+}
