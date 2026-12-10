@@ -136,13 +136,14 @@ pub struct Product {
 }
 
 impl Product {
-    /// Image and video generation products are excluded from chat-only probes.
+    /// Image, video, and audio-output-only products are excluded from chat-only probes.
     #[must_use]
     pub fn has_no_chat_surface(&self) -> bool {
         self.capabilities.as_ref().is_some_and(|capabilities| {
             capabilities.generates_images()
                 || capabilities.video_generation
                 || capabilities.api.as_deref() == Some("openai_videos")
+                || capabilities.audio_output_only == Some(true)
         })
     }
 }
@@ -156,6 +157,8 @@ pub struct ProductCapabilities {
     pub image_generation: bool,
     #[serde(default)]
     pub video_generation: bool,
+    #[serde(default)]
+    pub audio_output_only: Option<bool>,
     #[serde(default)]
     pub api: Option<String>,
 }
