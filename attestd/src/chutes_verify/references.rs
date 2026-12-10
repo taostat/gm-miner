@@ -2,7 +2,7 @@
 //!
 //! The file is the verbatim body of `GET api.chutes.ai/servers/tee/measurements`
 //! and must hash to [`PUBLISHED_SHA256`]; a Chutes VM release is admitted only
-//! after gm commits the newer file. The current file was fetched 2026-11-09T15:50:10Z.
+//! after gm commits the newer file. The current file was fetched 2026-12-10T14:38:38Z.
 
 use std::sync::OnceLock;
 
@@ -10,9 +10,9 @@ use anyhow::{bail, Context, Result};
 use dcap_qvl::quote::TDReport10;
 use serde::Deserialize;
 
-const PUBLISHED: &[u8] = include_bytes!("../../references/chutes/measurements-2026-11-09.json");
+const PUBLISHED: &[u8] = include_bytes!("../../references/chutes/measurements-2026-12-10.json");
 pub const PUBLISHED_SHA256: &str =
-    "08609318828cea9d2091d28060530b2ca84c112d6023a0b34d32cbd13e2a61bd";
+    "1651cd63d1f1acfa015f0187abc8ae46bedabd718f7580ef0932d20e632c4005";
 
 /// One measured Chutes VM release on one hardware class.
 #[derive(Clone, Debug)]
@@ -158,7 +158,7 @@ mod tests {
     fn compiled_file_is_the_published_payload() {
         assert_eq!(hex::encode(Sha256::digest(PUBLISHED)), PUBLISHED_SHA256);
         let references = published().unwrap();
-        assert_eq!(references.len(), 61);
+        assert_eq!(references.len(), 47);
         assert!(references
             .iter()
             .all(|reference| reference.gpu_arch.is_some()));
@@ -206,6 +206,28 @@ mod tests {
         let matched = match_td(published().unwrap(), &td).unwrap();
         assert_eq!(matched.version, "1.5.0");
         assert!(matched.name.starts_with("8xpro_6000"), "{}", matched.name);
+        assert_eq!(matched.gpu_arch, Some("BLACKWELL"));
+    }
+
+    #[test]
+    fn a_vm_1_5_0_pro_6000_480g_quote_is_admitted() {
+        let td = td_with(
+            "261CE538B435E2D0E85FC97E254BC99154C507B7A8E13D59B69F8532384F1D0B\
+             FAADFDDF3FCCC6E0A411203840BBEE8D",
+            [
+                "EA202D61F0A47602A099A060E8327C9787092D715A22559AA13FB1A461811D5E\
+                 BFE4602A9413C23C4317A363BF7D991F",
+                "D3A862FF47357F374FC72C7F02A480A13790D1805E24AAA8DE1F03994256625C\
+                 E0F593AE35EA8F0C24D09F7DF36CB0ED",
+                "E1DE99043052F3E1AB5A4463D3310B5680E851631ADF10E071B15CBD8B4D664E\
+                 A435B0EC33E7F18E908DDA60734056F7",
+                "9617BE835BEAC8C62093A9DB424F015F3E12651235D0101C112729E7225B7A70\
+                 836A184DEE0B45F28CD190F1871AFE6E",
+            ],
+        );
+        let matched = match_td(published().unwrap(), &td).unwrap();
+        assert_eq!(matched.version, "1.5.0");
+        assert!(matched.name.contains("numa-124c-480g"), "{}", matched.name);
         assert_eq!(matched.gpu_arch, Some("BLACKWELL"));
     }
 
