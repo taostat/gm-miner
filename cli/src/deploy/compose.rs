@@ -175,10 +175,12 @@ pub(crate) fn write_env_file(
             .mode(0o600)
             .open(&tmp_path)
             .with_context(|| format!("open {}", tmp_path.display()))?;
-        file.write_all(lines.as_bytes())
-            .with_context(|| format!("write {}", tmp_path.display()))?;
+        // `mode` applies only when the file is created, so narrow a file
+        // that already existed before any secret is written into it.
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod 600 {}", tmp_path.display()))?;
+        file.write_all(lines.as_bytes())
+            .with_context(|| format!("write {}", tmp_path.display()))?;
     }
 
     #[cfg(not(unix))]
