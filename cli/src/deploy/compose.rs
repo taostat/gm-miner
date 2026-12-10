@@ -575,9 +575,9 @@ mod tests {
         parsed
     }
 
-    const TRICKY: [char; 24] = [
-        'a', 'Z', '0', '-', ';', ' ', '\t', '#', '=', '\'', '"', '`', '\\', '$', 'n', ':', '/',
-        '\n', '\r', '\u{e9}', '\u{a0}', '\u{feff}', '\u{85}', '\u{2028}',
+    const TRICKY: [char; 28] = [
+        'a', 'Z', '0', '-', ';', '+', '&', '(', ' ', '\t', '#', '=', '\'', '"', '`', '\\', '$',
+        'n', ':', '/', '\n', '\r', '\u{e9}', '\u{a0}', '\u{feff}', '\u{85}', '\u{2028}', '~',
     ];
 
     /// Every string up to three characters long over [`TRICKY`], then a
@@ -612,34 +612,43 @@ mod tests {
     }
 
     /// Whatever the rules accept, the `phala` CLI reads back byte for byte,
-    /// with no entry lost, altered or added.
+    /// with no entry lost, altered or added. Each value goes into one
+    /// variable per charset on its own, so no charset is tested only where
+    /// it overlaps another.
     #[test]
     fn accepted_values_round_trip_through_the_phala_parser() {
-        let mut accepted = 0;
-        let mut refused = 0;
-        for value in tricky_values() {
-            let keys = ProviderKeys {
-                anthropic: Some("before".to_owned()),
-                google: Some(value.clone()),
-                azure_openai_endpoint: Some(value.clone()),
-                chutes: Some("after".to_owned()),
-                ..ProviderKeys::default()
-            };
-            let Ok(body) = render_env_file(&keys, "node-secret-0001", None) else {
-                refused += 1;
-                continue;
-            };
-            accepted += 1;
-            let expected: Vec<(String, String)> = provider_envs(&keys)
-                .into_iter()
-                .chain([("GM_NODE_SECRET", Some("node-secret-0001"))])
-                .map(|(name, value)| (name.to_owned(), value.unwrap_or("").to_owned()))
-                .collect();
-            assert_eq!(phala_parse(&body), expected, "value {value:?}");
+        let placements: [fn(&mut ProviderKeys, String); 4] = [
+            |keys, value| keys.google = Some(value),
+            |keys, value| keys.azure_openai_endpoint = Some(value),
+            |keys, value| keys.azure_resource_group = Some(value),
+            |keys, value| keys.anthropic_upstream = Some(value),
+        ];
+        for place in placements {
+            let mut accepted = 0;
+            let mut refused = 0;
+            for value in tricky_values() {
+                let mut keys = ProviderKeys {
+                    anthropic: Some("before".to_owned()),
+                    chutes: Some("after".to_owned()),
+                    ..ProviderKeys::default()
+                };
+                place(&mut keys, value.clone());
+                let Ok(body) = render_env_file(&keys, "node-secret-0001", None) else {
+                    refused += 1;
+                    continue;
+                };
+                accepted += 1;
+                let expected: Vec<(String, String)> = provider_envs(&keys)
+                    .into_iter()
+                    .chain([("GM_NODE_SECRET", Some("node-secret-0001"))])
+                    .map(|(name, value)| (name.to_owned(), value.unwrap_or("").to_owned()))
+                    .collect();
+                assert_eq!(phala_parse(&body), expected, "value {value:?}");
+            }
+            assert!(
+                accepted > 10 && refused > 100,
+                "{accepted} accepted, {refused} refused"
+            );
         }
-        assert!(
-            accepted > 100 && refused > 100,
-            "{accepted} accepted, {refused} refused"
-        );
     }
 }

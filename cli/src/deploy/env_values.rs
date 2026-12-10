@@ -33,7 +33,7 @@ pub enum Charset {
     NodeSecret,
     /// ASCII letters, digits, `.`, `:` and `-`: a registry host and port.
     RegistryHost,
-    /// ASCII letters, digits and `.`, `_`, `@`, `-`.
+    /// ASCII letters, digits and `.`, `_`, `@`, `+`, `-`.
     RegistryUser,
 }
 
@@ -51,7 +51,7 @@ impl Charset {
             Self::ResourceGroup => alnum || "._()-".contains(ch),
             Self::NodeSecret => alnum || "_-".contains(ch),
             Self::RegistryHost => alnum || ".:-".contains(ch),
-            Self::RegistryUser => alnum || "._@-".contains(ch),
+            Self::RegistryUser => alnum || "._@+-".contains(ch),
         }
     }
 
@@ -68,7 +68,7 @@ impl Charset {
             Self::ResourceGroup => "letters, digits and . _ ( ) -",
             Self::NodeSecret => "letters, digits, '_' and '-'",
             Self::RegistryHost => "letters, digits, '.', ':' and '-'",
-            Self::RegistryUser => "letters, digits and . _ @ -",
+            Self::RegistryUser => "letters, digits and . _ @ + -",
         }
     }
 }
@@ -208,6 +208,8 @@ mod tests {
             ("GM_NODE_SECRET", &"0123456789abcdef".repeat(4)),
             ("DSTACK_DOCKER_REGISTRY", "registry.example.com:5000"),
             ("DSTACK_DOCKER_USERNAME", "miner.bot_1@example.com"),
+            // Quay robot accounts are named `<namespace>+<robot>`.
+            ("DSTACK_DOCKER_USERNAME", "mycompany+deploy"),
             ("GOOGLE_API_KEY", ""),
         ] {
             let result = check_env_value(name, value);
