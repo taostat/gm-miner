@@ -12,7 +12,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
 use crate::chutes_verify::crypto::{ResponseKey, StreamKey};
-use crate::upstream_proxy::{require_billable, usage_total};
+use crate::usage::{require_billable, usage_total};
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 

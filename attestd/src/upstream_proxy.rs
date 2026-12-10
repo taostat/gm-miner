@@ -6,14 +6,13 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
 use axum::http::header::{CONNECTION, TRANSFER_ENCODING, UPGRADE};
 use axum::http::{HeaderMap, HeaderName, Response, StatusCode};
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::{CertificateDer, ServerName};
-use serde_json::Value;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{lookup_host, TcpStream};
 use tokio::task::JoinHandle;
@@ -23,6 +22,9 @@ use tracing::{info, warn};
 
 /// How many times an attestation is attempted before the request fails.
 pub const ATTESTATION_ATTEMPTS: usize = 3;
+/// Matches the Envoy route timeout: non-streaming inference may not return
+/// response headers until generation completes.
+pub const INFERENCE_TIMEOUT: Duration = Duration::from_secs(1800);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
@@ -240,36 +242,6 @@ pub fn option_value<'a>(arguments: &'a [String], option: &str) -> Result<Option<
         .map(String::as_str)
         .map(Some)
         .with_context(|| format!("{option} requires a value"))
-}
-
-/// The terminal usage frame is what the request is billed on: it must carry
-/// non-negative integer prompt and completion counts, and a total, if given,
-/// equal to their sum.
-pub(crate) fn require_billable(usage: &Value) -> Result<()> {
-    let count = |name: &str| {
-        usage
-            .get(name)
-            .and_then(Value::as_u64)
-            .with_context(|| format!("terminal usage has no integer {name}"))
-    };
-    let prompt = count("prompt_tokens")?;
-    let completion = count("completion_tokens")?;
-    if usage.get("total_tokens").is_some() {
-        ensure!(
-            Some(count("total_tokens")?) == prompt.checked_add(completion),
-            "terminal usage total_tokens is not prompt_tokens + completion_tokens"
-        );
-    }
-    Ok(())
-}
-
-pub(crate) fn usage_total(usage: &Value) -> u64 {
-    let count = |name: &str| usage.get(name).and_then(Value::as_u64);
-    count("total_tokens").unwrap_or_else(|| {
-        count("prompt_tokens")
-            .unwrap_or(0)
-            .saturating_add(count("completion_tokens").unwrap_or(0))
-    })
 }
 
 #[cfg(test)]

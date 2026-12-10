@@ -4,7 +4,9 @@
 )]
 
 use super::*;
+use chacha20poly1305::aead::{Aead as _, Payload};
 use curve25519_dalek::MontgomeryPoint;
+use serde_json::Value;
 
 pub(crate) const PATH: &str = "/v1/chat/completions";
 pub(crate) const MODEL: &str = "z-ai/glm-5.3-flash";
@@ -72,7 +74,15 @@ impl ModelSide {
             .mul_clamped(self.signing.to_scalar_bytes())
             .to_bytes();
         let key = hkdf(&[], &shared_secret, &[REQUEST_KEY_INFO])?;
-        let frame = xchacha_open(&key, &blob[32..56], &blob[56..], &aad)?;
+        let cipher = XChaCha20Poly1305::new(&key.into());
+        let xnonce = XNonce::try_from(&blob[32..56])?;
+        let payload = Payload {
+            msg: &blob[56..],
+            aad: &aad,
+        };
+        let frame = cipher
+            .decrypt(&xnonce, payload)
+            .map_err(|_| anyhow::anyhow!("request does not authenticate"))?;
         ensure!(frame[0] == REQUEST_FRAME_VERSION, "frame version");
         let sent = u64::from_be_bytes(frame[1..9].try_into().unwrap());
         ensure!(now.abs_diff(sent) <= 300, "stale request");
@@ -126,18 +136,31 @@ impl OpenedRequest {
         info.push(0);
         info.extend_from_slice(&self.request_nonce);
         let key = hkdf(&self.salt, &self.shared_secret, &[&info]).unwrap();
-        let opener = ResponseOpener {
-            shared_secret: self.shared_secret,
-            reply_key: self.reply_key,
-            request_nonce: self.request_nonce,
-            path: self.path,
-            stream: self.stream,
-        };
-        let aad = opener.response_aad(&self.salt, kind, seq, is_final);
+        let mut aad = RESPONSE_DOMAIN.to_vec();
+        aad.push(SUITE_ED25519);
+        aad.extend_from_slice(&self.reply_key);
+        aad.push(0);
+        aad.extend_from_slice(&self.request_nonce);
+        aad.push(0);
+        aad.extend_from_slice(&self.salt);
+        aad.push(0);
+        aad.extend_from_slice(self.path.as_bytes());
+        aad.push(0);
+        aad.push(u8::from(self.stream));
+        aad.push(0);
+        aad.push(kind as u8);
+        aad.push(0);
+        aad.extend_from_slice(&seq.to_be_bytes());
+        aad.push(u8::from(is_final));
         let xnonce: [u8; XNONCE_LEN] = random_bytes();
         let mut blob = self.salt.to_vec();
         blob.extend_from_slice(&xnonce);
-        blob.extend(xchacha_seal(&key, &xnonce, &frame, &aad).unwrap());
+        let cipher = XChaCha20Poly1305::new(&key.into());
+        let payload = Payload {
+            msg: &frame,
+            aad: &aad,
+        };
+        blob.extend(cipher.encrypt(&XNonce::from(xnonce), payload).unwrap());
         hex::encode(blob)
     }
 }
@@ -170,11 +193,11 @@ fn model_opens_the_exact_inner_body_and_its_response_opens() {
     assert_eq!(serde_json::to_vec(&opened.inner).unwrap(), body);
     let payload = serde_json::json!({"model": MODEL, "choices": []});
     let frame = opened.seal(&payload, FrameKind::StreamEvent, 0, false);
-    let (json, salt) = sealed
-        .opener
+    let mut opener = sealed.opener;
+    let (json, salt) = opener
         .open(&frame, FrameKind::StreamEvent, 0, false)
         .unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&json).unwrap(), payload);
+    assert_eq!(serde_json::from_slice::<Value>(json).unwrap(), payload);
     assert_eq!(salt, opened.salt);
 }
 
@@ -236,7 +259,7 @@ fn a_tampered_or_misplaced_response_frame_is_rejected() {
         3,
         false,
     );
-    let opener = &sealed.opener;
+    let mut opener = sealed.opener;
     assert!(opener
         .open(&frame, FrameKind::StreamEvent, 3, false)
         .is_ok());
@@ -268,7 +291,7 @@ fn a_frame_for_another_request_does_not_open() {
     let frame = opened.seal(&serde_json::json!({}), FrameKind::Response, 0, true);
     assert!(second
         .opener
-        .open(&frame, FrameKind::Response, 0, true)
+        .open_once(&frame, FrameKind::Response)
         .is_err());
 }
 
@@ -277,7 +300,7 @@ fn padding_must_be_canonical_and_zero() {
     assert!(unpad_response_frame(&[0, 0, 0, 2, b'{', b'}']).is_err());
     let mut frame = vec![0_u8; 64];
     frame[..6].copy_from_slice(&[0, 0, 0, 2, b'{', b'}']);
-    assert_eq!(unpad_response_frame(&frame).unwrap(), b"{}");
+    assert_eq!(unpad_response_frame(&frame).unwrap(), 4..6);
     frame[63] = 1;
     assert!(unpad_response_frame(&frame).is_err());
     assert!(unpad_response_frame(&[0, 0]).is_err());
@@ -339,4 +362,46 @@ fn the_model_x25519_key_is_the_birational_map_of_its_signing_key() {
     let scalar = model.signing_key().to_scalar_bytes();
     let derived = MontgomeryPoint::mul_base_clamped(scalar).to_bytes();
     assert_eq!(derived, model.key().x25519);
+}
+
+#[test]
+fn frames_under_different_salts_each_open() {
+    let model = ModelSide::new(7);
+    let sealed = seal(&chat_body(), &model.key(), envelope(true), NOW).unwrap();
+    let mut opened = model
+        .open(&sealed.body, PATH, &sealed.reply_key_hex, NOW)
+        .unwrap();
+    let mut opener = sealed.opener;
+    let first = opened.seal(
+        &serde_json::json!({"n": 0}),
+        FrameKind::StreamEvent,
+        0,
+        false,
+    );
+    let (_, first_salt) = opener
+        .open(&first, FrameKind::StreamEvent, 0, false)
+        .unwrap();
+    opened.salt = [3; 16];
+    let second = opened.seal(
+        &serde_json::json!({"n": 1}),
+        FrameKind::StreamEvent,
+        1,
+        false,
+    );
+    let (json, second_salt) = opener
+        .open(&second, FrameKind::StreamEvent, 1, false)
+        .unwrap();
+    assert_eq!(json, br#"{"n":1}"#);
+    assert_ne!(first_salt, second_salt);
+}
+
+#[test]
+fn the_envelope_is_exactly_model_ciphertext_and_stream() {
+    let model = ModelSide::new(7);
+    let sealed = seal(&chat_body(), &model.key(), envelope(false), NOW).unwrap();
+    let outer: serde_json::Map<String, Value> = serde_json::from_slice(&sealed.body).unwrap();
+    let keys: Vec<&str> = outer.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["model", "encrypted_request", "stream"]);
+    assert_eq!(outer["model"], MODEL);
+    assert_eq!(outer["stream"], false);
 }

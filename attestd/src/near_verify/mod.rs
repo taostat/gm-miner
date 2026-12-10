@@ -14,9 +14,10 @@ mod e2ee;
 mod error;
 mod evidence;
 mod receipt;
+mod request;
 mod response;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,10 +25,10 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use axum::body::{to_bytes, Body, Bytes};
-use axum::http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, HOST};
-use axum::http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderValue, Request, Response, StatusCode};
 use dcap_qvl::collateral::CollateralClient;
-use futures_util::StreamExt as _;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use http_body_util::{BodyExt as _, Limited};
 use hyper::client::conn::http1::SendRequest;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -37,19 +38,19 @@ use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, Signatur
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 use tokio_rustls::TlsConnector;
 use tracing::{error, info, warn};
 
 use crate::attested_pool::{Attested, Lease, Pool, MAX_AGE};
 use crate::tee_evidence::{self, nras};
-use crate::upstream_proxy::{self, retry_attestation};
+use crate::upstream_proxy::{self, retry_attestation, UpstreamConnection, INFERENCE_TIMEOUT};
 
 pub use error::NearError;
 
-use e2ee::{Envelope, ModelKey, SealedRequest};
-use evidence::{ModelAttestation, QuoteFields, Report};
+use e2ee::{ModelKey, ResponseOpener};
+use evidence::{ModelAttestation, QuoteFields, Report, VerifiedReplica};
+use request::Prepared;
 use response::StreamDecryptor;
 
 pub const SELECTOR_HEADER: &str = "x-gm-upstream-model";
@@ -57,9 +58,6 @@ pub const GATEWAY_HOST: &str = "cloud-api.near.ai";
 const PROVIDER: &str = "NEAR";
 const ATTESTATION_LIMIT: usize = 16 * 1024 * 1024;
 const ATTESTATION_TIMEOUT: Duration = Duration::from_secs(120);
-// Match the Envoy route timeout: non-streaming inference may not return
-// response headers until generation completes.
-const INFERENCE_TIMEOUT: Duration = Duration::from_secs(1800);
 const READY_TIMEOUT: Duration = Duration::from_secs(1);
 const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
 const IMAGES_GENERATIONS: &str = "/v1/images/generations";
@@ -75,6 +73,8 @@ const RECEIPT_DELAYS: [Duration; 4] = [
     Duration::from_secs(8),
 ];
 const MAX_RECEIPT_AUDITS: usize = 4;
+// Bodies at least this large are parsed or sealed off the async workers.
+const OFFLOAD_BYTES: usize = 64 * 1024;
 // NEAR's documented answers when the pinned key no longer serves the model.
 const KEY_RETIRED_CODES: [&str; 2] = ["stale_model_key", "ephemeral_replica_unavailable"];
 
@@ -82,20 +82,25 @@ const KEY_RETIRED_CODES: [&str; 2] = ["stale_model_key", "ephemeral_replica_unav
 pub struct NearTarget {
     pub model: &'static str,
     pub path: &'static str,
+    /// This target's index in [`TARGETS`]; private so every value is one of them.
+    slot: usize,
 }
 
 pub const TARGETS: [NearTarget; 3] = [
     NearTarget {
         model: "Qwen/Qwen3.8-27B",
         path: CHAT_COMPLETIONS,
+        slot: 0,
     },
     NearTarget {
         model: "z-ai/glm-5.3-flash",
         path: CHAT_COMPLETIONS,
+        slot: 1,
     },
     NearTarget {
         model: "black-forest-labs/FLUX.2-klein-4B",
         path: IMAGES_GENERATIONS,
+        slot: 2,
     },
 ];
 
@@ -166,15 +171,19 @@ struct CachedKey {
     verified_at: Instant,
 }
 
-type KeySlot = tokio::sync::Mutex<Option<CachedKey>>;
+/// One target's attested connections and its verified model key.
+#[derive(Default)]
+struct TargetState {
+    pool: Arc<Pool>,
+    key: tokio::sync::Mutex<Option<CachedKey>>,
+}
 
 #[derive(Clone)]
 pub struct NearVerifier {
     tls: TlsConnector,
     collateral: CollateralClient,
     nras: nras::NrasClient,
-    pools: Arc<HashMap<NearTarget, Arc<Pool>>>,
-    keys: Arc<HashMap<NearTarget, KeySlot>>,
+    targets: Arc<[TargetState; TARGETS.len()]>,
     revoked: Arc<Mutex<HashSet<[u8; 32]>>>,
     audits: Arc<Semaphore>,
     receipt_delays: &'static [Duration],
@@ -190,12 +199,29 @@ impl fmt::Debug for NearVerifier {
     }
 }
 
-/// A buyer request admitted for one target, read in full.
-struct Prepared {
-    target: NearTarget,
+/// An inference request that reached the gateway, with what checks its answer.
+struct Sent {
+    connection: Attested,
+    response: Response<hyper::body::Incoming>,
+    opener: ResponseOpener,
+    audit: receipt::Expected,
+}
+
+/// What a stream's body carries between upstream chunks.
+struct StreamState {
+    upstream: http_body_util::BodyDataStream<Lease>,
+    decryptor: StreamDecryptor,
+    verifier: NearVerifier,
+    audit: receipt::Expected,
     authorization: HeaderValue,
-    body: Bytes,
-    stream: bool,
+}
+
+/// Where a key refresh reads its replica evidence from.
+enum KeySource<'a> {
+    /// The report that just attested a new connection, and its nonce.
+    Report(&'a Report, &'a [u8; 32]),
+    /// A connection that is already attested: a fresh report is fetched on it.
+    Connection(&'a mut SendRequest<Body>),
 }
 
 impl NearVerifier {
@@ -213,18 +239,7 @@ impl NearVerifier {
             tls: TlsConnector::from(Arc::new(tls_config)),
             collateral: tee_evidence::collateral_client()?,
             nras: nras::NrasClient::new()?,
-            pools: Arc::new(
-                TARGETS
-                    .into_iter()
-                    .map(|target| (target, Arc::new(Pool::default())))
-                    .collect(),
-            ),
-            keys: Arc::new(
-                TARGETS
-                    .into_iter()
-                    .map(|target| (target, KeySlot::default()))
-                    .collect(),
-            ),
+            targets: Arc::default(),
             revoked: Arc::default(),
             audits: Arc::new(Semaphore::new(MAX_RECEIPT_AUDITS)),
             receipt_delays: &RECEIPT_DELAYS,
@@ -234,26 +249,16 @@ impl NearVerifier {
     }
 
     /// Verify the gateway and every model replica for `target` without
-    /// sending inference.
+    /// sending inference. `ip` pins the TCP peer; TLS SNI, HTTP Host and every
+    /// attestation binding still use the compiled gateway identity.
     ///
     /// # Errors
     ///
     /// Returns an error for any connection or attestation failure.
-    pub async fn preflight(&self, target: NearTarget) -> Result<()> {
+    pub async fn preflight(&self, target: NearTarget, ip: Option<IpAddr>) -> Result<()> {
         self.forget_key(target).await;
-        finish_preflight(self.connect_and_attest(target).await?).await
-    }
-
-    /// [`Self::preflight`] with the TCP connection pinned to an
-    /// operator-selected gateway IP. TLS SNI, HTTP Host and every attestation
-    /// binding still use the compiled gateway identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for any connection or attestation failure.
-    pub async fn preflight_at(&self, target: NearTarget, ip: IpAddr) -> Result<()> {
-        self.forget_key(target).await;
-        finish_preflight(self.connect_and_attest_once(target, Some(ip), 0).await?).await
+        let (connection, _key) = self.connect_and_attest(target, ip, true).await?;
+        connection.close(PROVIDER).await
     }
 
     /// Serve one request; every failure becomes a response naming its cause.
@@ -265,47 +270,54 @@ impl NearVerifier {
 
     #[must_use]
     pub fn idle_connections(&self, target: NearTarget) -> usize {
-        self.pools.get(&target).map_or(0, |pool| pool.idle())
+        self.state(target).pool.idle()
+    }
+
+    fn state(&self, target: NearTarget) -> &TargetState {
+        &self.targets[target.slot]
     }
 
     async fn try_forward(&self, request: Request<Body>) -> Result<Response<Body>, NearError> {
-        let prepared = prepare(request).await?;
+        let prepared = request::prepare(request).await?;
         let target = prepared.target;
-        let pool = self.pool_for(target).map_err(NearError::Attestation)?;
         let (connection, key) = self
-            .checkout(target, &pool, "fresh NEAR connection")
+            .checkout(target, "fresh NEAR connection")
             .await
             .map_err(NearError::Attestation)?;
-        let (connection, key, sealed, response) =
-            self.send(&prepared, &pool, connection, key).await?;
-        let status = response.status();
-        if let Some(served_by) = response.headers().get("x-serving-provider") {
+        let sent = self.send(&prepared, connection, key).await?;
+        let status = sent.response.status();
+        if let Some(served_by) = sent.response.headers().get("x-serving-provider") {
             if served_by != "near" {
                 warn!(model = target.model, served_by = ?served_by, "NEAR gateway reports another provider");
             }
         }
-        let body = Lease::new(Body::new(response.into_body()), connection, pool);
+        let pool = Arc::clone(&self.state(target).pool);
+        let body = Lease::new(Body::new(sent.response.into_body()), sent.connection, pool);
         if status != StatusCode::OK {
             return Err(self.upstream_error(target, status, body).await);
         }
-        let audit = receipt::Expected {
-            model: target.model,
-            key,
-            request_hash: Sha256::digest(&sealed.body).into(),
-        };
         if prepared.stream {
-            return Ok(self.stream_response(body, sealed, audit, prepared.authorization));
+            let state = StreamState {
+                upstream: body.into_data_stream(),
+                decryptor: StreamDecryptor::new(sent.opener, target.model),
+                verifier: self.clone(),
+                audit: sent.audit,
+                authorization: prepared.authorization,
+            };
+            return Ok(stream_response(state));
         }
         let bytes = to_bytes(Body::new(body), MAX_RESPONSE_BYTES)
             .await
             .map_err(|error| {
                 NearError::Transport(anyhow::anyhow!("read NEAR response: {error}"))
             })?;
+        let opener = sent.opener;
         let (json, id) =
-            response::open_complete(&sealed.opener, &bytes, target.model, target.chat())
+            blocking(move || response::open_complete(opener, &bytes, target.model, target.chat()))
+                .await
                 .map_err(NearError::BadResponse)?;
         if let (true, Some(id)) = (target.chat(), id) {
-            self.spawn_receipt_audit(id, audit, prepared.authorization);
+            self.spawn_receipt_audit(id, sent.audit, prepared.authorization);
         }
         Ok(json_response(json))
     }
@@ -315,50 +327,58 @@ impl NearVerifier {
     async fn send(
         &self,
         prepared: &Prepared,
-        pool: &Arc<Pool>,
-        mut connection: Attested,
+        connection: Attested,
         key: ModelKey,
-    ) -> Result<
-        (
-            Attested,
-            ModelKey,
-            SealedRequest,
-            Response<hyper::body::Incoming>,
-        ),
-        NearError,
-    > {
-        let (sealed, request) = sealed_request(prepared, &key)?;
-        #[cfg(test)]
-        self.before_inference().await;
-        connection.requests += 1;
-        let source = match send_inference(&mut connection.sender, request).await {
-            Ok(response) => return Ok((connection, key, sealed, response)),
+    ) -> Result<Sent, NearError> {
+        let source = match self.attempt(prepared, connection, key).await? {
+            Ok(sent) => return Ok(sent),
             Err(InferenceSendError::Unsent(source)) => source,
-            Err(InferenceSendError::Failed(error)) => {
-                connection.retire();
-                return Err(NearError::Transport(error));
-            }
+            Err(InferenceSendError::Failed(error)) => return Err(NearError::Transport(error)),
         };
-        connection.retire();
-        let (mut retry, key) = self
-            .fresh_connection(prepared.target, pool, "fresh NEAR retry connection")
+        let (retry, key) = self
+            .fresh_connection(prepared.target, "fresh NEAR retry connection")
             .await
             .map_err(|error| {
                 NearError::Attestation(error.context(format!(
                     "freshly attest NEAR connection after unsent request: {source:#}"
                 )))
             })?;
-        let (sealed, request) = sealed_request(prepared, &key)?;
-        #[cfg(test)]
-        self.before_inference().await;
-        retry.requests += 1;
-        match send_inference(&mut retry.sender, request).await {
-            Ok(response) => Ok((retry, key, sealed, response)),
+        match self.attempt(prepared, retry, key).await? {
+            Ok(sent) => Ok(sent),
             Err(InferenceSendError::Unsent(error) | InferenceSendError::Failed(error)) => {
-                retry.retire();
                 Err(NearError::Transport(error.context(format!(
                     "fresh NEAR inference retry after unsent request: {source:#}"
                 ))))
+            }
+        }
+    }
+
+    /// Seal and send once. The outer error is a failure to seal; the inner
+    /// one a send failure, after which the connection is retired.
+    async fn attempt(
+        &self,
+        prepared: &Prepared,
+        mut connection: Attested,
+        key: ModelKey,
+    ) -> Result<Result<Sent, InferenceSendError>, NearError> {
+        let (sealed, request) = request::sealed_request(prepared, key).await?;
+        #[cfg(test)]
+        self.before_inference().await;
+        connection.requests += 1;
+        match send_inference(&mut connection.sender, request).await {
+            Ok(response) => Ok(Ok(Sent {
+                connection,
+                response,
+                audit: receipt::Expected {
+                    target: prepared.target,
+                    key,
+                    request_hash: Sha256::digest(&sealed.body).into(),
+                },
+                opener: sealed.opener,
+            })),
+            Err(error) => {
+                connection.retire();
+                Ok(Err(error))
             }
         }
     }
@@ -391,118 +411,84 @@ impl NearVerifier {
         NearError::Upstream { status }
     }
 
-    fn stream_response(
-        &self,
-        body: Lease,
-        sealed: SealedRequest,
-        audit: receipt::Expected,
-        authorization: HeaderValue,
-    ) -> Response<Body> {
-        let decryptor = StreamDecryptor::new(sealed.opener, audit.model);
-        let verifier = self.clone();
-        let state = Some((
-            body.into_data_stream(),
-            decryptor,
-            Some((audit, authorization)),
-        ));
-        let events = futures_util::stream::unfold(state, move |state| {
-            let verifier = verifier.clone();
-            async move {
-                let (mut upstream, mut decryptor, mut audit) = state?;
-                loop {
-                    let outcome = match upstream.next().await {
-                        Some(Ok(bytes)) => decryptor.feed(&bytes).map(Some),
-                        Some(Err(error)) => Err(anyhow::anyhow!("read NEAR stream: {error}")),
-                        None => decryptor.finish().map(|()| None),
-                    };
-                    match outcome {
-                        Ok(Some(output)) if output.is_empty() => {}
-                        Ok(Some(output)) => {
-                            return Some((
-                                Ok(Bytes::from(output)),
-                                Some((upstream, decryptor, audit)),
-                            ))
-                        }
-                        Ok(None) => {
-                            if let (Some((expected, authorization)), Some(id)) =
-                                (audit.take(), decryptor.id())
-                            {
-                                verifier.spawn_receipt_audit(
-                                    id.to_owned(),
-                                    expected,
-                                    authorization,
-                                );
-                            }
-                            return None;
-                        }
-                        Err(error) => {
-                            warn!(cause = %format!("{error:#}"), "NEAR stream aborted");
-                            return Some((Err(std::io::Error::other(format!("{error:#}"))), None));
-                        }
-                    }
+    /// A ready pooled connection with a current key, refreshing the key over
+    /// that connection when it has expired, else a freshly attested one.
+    async fn checkout(&self, target: NearTarget, fresh: &str) -> Result<(Attested, ModelKey)> {
+        let pool = &self.state(target).pool;
+        let current = self.current_key(target).await;
+        while let Some(mut connection) = pool.take() {
+            if wait_for_readiness(&mut connection.sender).await.is_err()
+                || !pool.usable(&connection)
+            {
+                connection.retire();
+                continue;
+            }
+            let refreshed = match current {
+                Some(key) => Ok(key),
+                None => {
+                    self.refresh_key(target, KeySource::Connection(&mut connection.sender))
+                        .await
+                }
+            };
+            match refreshed {
+                Ok(key) => return Ok((connection, key)),
+                Err(error) => {
+                    warn!(model = target.model, error = %format!("{error:#}"), "NEAR key refresh on a pooled connection failed");
+                    connection.retire();
+                    break;
                 }
             }
-        });
-        let mut response = Response::new(Body::from_stream(events));
-        response
-            .headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-        response
+        }
+        self.fresh_connection(target, fresh).await
     }
 
-    fn pool_for(&self, target: NearTarget) -> Result<Arc<Pool>> {
-        self.pools
-            .get(&target)
-            .cloned()
-            .with_context(|| format!("no NEAR connection pool for {}", target.model))
-    }
-
-    async fn checkout(
-        &self,
-        target: NearTarget,
-        pool: &Arc<Pool>,
-        fresh: &str,
-    ) -> Result<(Attested, ModelKey)> {
+    /// A ready pooled connection whose gateway is attested, for requests that
+    /// need no model key.
+    async fn checkout_gateway(&self, target: NearTarget) -> Result<Attested> {
+        let pool = &self.state(target).pool;
         while let Some(mut connection) = pool.take() {
             if wait_for_readiness(&mut connection.sender).await.is_ok() && pool.usable(&connection)
             {
-                if let Some(key) = self.current_key(target).await {
-                    return Ok((connection, key));
-                }
+                return Ok(connection);
             }
             connection.retire();
         }
-        self.fresh_connection(target, pool, fresh).await
+        let (connection, _key) = self.connect_and_attest(target, None, false).await?;
+        Ok(connection)
     }
 
     async fn fresh_connection(
         &self,
         target: NearTarget,
-        pool: &Arc<Pool>,
         what: &str,
     ) -> Result<(Attested, ModelKey)> {
-        let mut connection = self.connect_and_attest(target).await?;
+        let (mut connection, key) = self.connect_and_attest(target, None, true).await?;
         if let Err(error) = wait_for_readiness(&mut connection.sender).await {
             connection.retire();
             return Err(error.context(format!("{what} is not ready")));
         }
-        if !pool.usable(&connection) {
+        if !self.state(target).pool.usable(&connection) {
             connection.retire();
             bail!("{what} expired or closed before inference");
         }
-        let Some(key) = self.current_key(target).await else {
+        let Some(key) = key else {
             connection.retire();
-            bail!("NEAR model key expired before inference");
+            bail!("NEAR model key was not verified");
         };
         Ok((connection, key))
     }
 
-    async fn connect_and_attest(&self, target: NearTarget) -> Result<Attested> {
+    async fn connect_and_attest(
+        &self,
+        target: NearTarget,
+        ip: Option<IpAddr>,
+        want_key: bool,
+    ) -> Result<(Attested, Option<ModelKey>)> {
         let mut attempt = 0;
         retry_attestation(PROVIDER, || {
             let current_attempt = attempt;
             attempt += 1;
-            self.connect_and_attest_once(target, None, current_attempt)
+            self.connect_and_attest_once(target, ip, current_attempt, want_key)
         })
         .await
     }
@@ -512,111 +498,93 @@ impl NearVerifier {
         target: NearTarget,
         ip: Option<IpAddr>,
         attempt: usize,
-    ) -> Result<Attested> {
-        let (sender, driver, live_spki, peer) = self.connect(ip, attempt).await?;
+        want_key: bool,
+    ) -> Result<(Attested, Option<ModelKey>)> {
+        let upstream = self.connect(ip, attempt).await?;
+        let live_spki = tee_evidence::spki_sha256(upstream.leaf.as_ref())
+            .context("hash NEAR gateway TLS certificate key")?;
+        let peer = upstream.peer;
         let mut connection = Attested {
-            sender,
-            driver,
+            sender: upstream.sender,
+            driver: upstream.driver,
             attested_at: Instant::now(),
             idle_since: None,
             expires_at: None,
             requests: 0,
         };
-        self.attest(&mut connection.sender, target, &live_spki)
+        let key = self
+            .attest(&mut connection.sender, target, live_spki, want_key)
             .await
             .with_context(|| format!("attest {GATEWAY_HOST} for {} via {peer}", target.model))?;
         #[cfg(test)]
         if let Some(factory) = &self.test_factory {
             factory.after_attestation().await;
         }
-        Ok(connection)
+        Ok((connection, key))
     }
 
-    async fn connect(
-        &self,
-        ip: Option<IpAddr>,
-        attempt: usize,
-    ) -> Result<(
-        SendRequest<Body>,
-        JoinHandle<Result<(), hyper::Error>>,
-        [u8; 32],
-        SocketAddr,
-    )> {
+    async fn connect(&self, ip: Option<IpAddr>, attempt: usize) -> Result<UpstreamConnection> {
         #[cfg(test)]
         if let Some(factory) = &self.test_factory {
             return factory.connect(&self.tls, ip).await;
         }
 
-        let connection = upstream_proxy::connect(
+        upstream_proxy::connect(
             &self.tls,
             PROVIDER,
             GATEWAY_HOST,
             ip.map(|ip| SocketAddr::new(ip, 443)),
             attempt,
         )
-        .await?;
-        let live_spki = tee_evidence::spki_sha256(connection.leaf.as_ref())
-            .context("hash NEAR gateway TLS certificate key")?;
-        Ok((
-            connection.sender,
-            connection.driver,
-            live_spki,
-            connection.peer,
-        ))
+        .await
     }
 
+    /// Verify the gateway on this connection, and the model key if wanted.
     async fn attest(
         &self,
         sender: &mut SendRequest<Body>,
         target: NearTarget,
-        live_spki: &[u8; 32],
-    ) -> Result<()> {
+        live_spki: [u8; 32],
+        want_key: bool,
+    ) -> Result<Option<ModelKey>> {
         let nonce = tee_evidence::random_nonce();
-        let body = fetch_attestation(sender, report_request(target, &nonce)?).await?;
-        let report = evidence::parse_report(&body)?;
-        let gateway = &report.gateway_attestation;
+        let report = fetch_report(sender, target, &nonce).await?;
         let quote = self
-            .quote_fields(&gateway.intel_quote)
+            .quote_fields(&report.gateway_attestation.intel_quote)
             .await
             .context("NEAR gateway quote")?;
-        evidence::verify_gateway(gateway, &quote, &nonce, live_spki)?;
-        self.refresh_key(target, &report, &nonce).await
+        let report = blocking(move || {
+            evidence::verify_gateway(&report.gateway_attestation, &quote, &nonce, &live_spki)?;
+            Ok(report)
+        })
+        .await?;
+        if !want_key {
+            return Ok(None);
+        }
+        self.refresh_key(target, KeySource::Report(&report, &nonce))
+            .await
+            .map(Some)
     }
 
     // One verification per target at a time; the others wait and reuse it.
-    async fn refresh_key(
-        &self,
-        target: NearTarget,
-        report: &Report,
-        nonce: &[u8; 32],
-    ) -> Result<()> {
-        let mut slot = self.key_slot(target)?.lock().await;
-        if slot.is_some_and(|cached| self.usable_key(&cached)) {
-            return Ok(());
+    async fn refresh_key(&self, target: NearTarget, source: KeySource<'_>) -> Result<ModelKey> {
+        let mut slot = self.state(target).key.lock().await;
+        if let Some(cached) = slot.filter(|cached| self.usable_key(cached)) {
+            return Ok(cached.key);
         }
         *slot = None;
-        let mut outcomes = Vec::with_capacity(report.model_attestations.len());
-        for replica in &report.model_attestations {
-            let outcome = self.verify_replica(target, replica, nonce).await;
-            match &outcome {
-                Ok(verified) => info!(
-                    model = target.model,
-                    instance = %verified.instance_id,
-                    key = %verified.key.hex(),
-                    compose_hash = %verified.compose_hash,
-                    latest_deployment = %verified.latest_deployment,
-                    "NEAR model replica verified"
-                ),
-                Err(error) => warn!(
-                    model = target.model,
-                    instance = %replica.info.instance_id,
-                    error = %format!("{error:#}"),
-                    "NEAR model replica rejected"
-                ),
+        let fetched;
+        let (report, nonce) = match source {
+            KeySource::Report(report, nonce) => (report, *nonce),
+            // The connection's gateway is already attested; only the replicas
+            // must be bound to this fresh nonce.
+            KeySource::Connection(sender) => {
+                let nonce = tee_evidence::random_nonce();
+                fetched = fetch_report(sender, target, &nonce).await?;
+                (&fetched, nonce)
             }
-            outcomes.push((replica.signing_public_key.clone(), outcome));
-        }
-        let key = evidence::select_key(&outcomes)?;
+        };
+        let key = self.verify_replicas(target, report, &nonce).await?;
         if self.is_revoked(&key) {
             bail!(
                 "NEAR model key {} was revoked after a receipt mismatch",
@@ -627,38 +595,87 @@ impl NearVerifier {
             key,
             verified_at: Instant::now(),
         });
-        Ok(())
+        Ok(key)
+    }
+
+    async fn verify_replicas(
+        &self,
+        target: NearTarget,
+        report: &Report,
+        nonce: &[u8; 32],
+    ) -> Result<ModelKey> {
+        let raw = report.model_attestations.clone();
+        let replicas = blocking(move || evidence::replicas(&raw)).await?;
+        let jwks = self.nras_keys().await?;
+        let outcomes = futures_util::future::join_all(replicas.into_iter().map(|replica| {
+            let presented = replica.signing_public_key.clone();
+            let instance = replica.info.instance_id.clone();
+            let jwks = jwks.as_ref();
+            async move {
+                let outcome = self.verify_replica(target, replica, nonce, jwks).await;
+                log_replica(target, &instance, &outcome);
+                (presented, outcome)
+            }
+        }))
+        .await;
+        evidence::select_key(&outcomes)
     }
 
     async fn verify_replica(
         &self,
         target: NearTarget,
-        replica: &ModelAttestation,
+        replica: ModelAttestation,
         nonce: &[u8; 32],
-    ) -> Result<evidence::VerifiedReplica> {
-        let quote = self.quote_fields(&replica.intel_quote).await?;
-        let manager = self
-            .quote_fields(&replica.compose_manager_attestation.quote)
-            .await
-            .context("compose-manager quote")?;
-        let verified = evidence::verify_replica(replica, target.model, nonce, &quote, &manager)?;
-        let (request, gpus) = evidence::gpu_request(replica, nonce)?;
-        self.appraise_gpus(&request, gpus, nonce)
+        jwks: Option<&nras::Jwks>,
+    ) -> Result<VerifiedReplica> {
+        let (quote, manager) = tokio::try_join!(self.quote_fields(&replica.intel_quote), async {
+            self.quote_fields(&replica.compose_manager_attestation.quote)
+                .await
+                .context("compose-manager quote")
+        },)?;
+        let nonce = *nonce;
+        let (verified, request, gpus) = blocking(move || {
+            let verified =
+                evidence::verify_replica(&replica, target.model, &nonce, &quote, &manager)?;
+            let (request, gpus) = evidence::gpu_request(&replica, &nonce)?;
+            Ok((verified, request, gpus))
+        })
+        .await?;
+        self.appraise_gpus(&request, gpus, &nonce, jwks)
             .await
             .context("replica GPU evidence")?;
         Ok(verified)
     }
 
-    async fn appraise_gpus(&self, request: &Value, gpus: usize, nonce: &[u8; 32]) -> Result<()> {
+    async fn nras_keys(&self) -> Result<Option<nras::Jwks>> {
+        #[cfg(test)]
+        if self.test_factory.is_some() {
+            return Ok(None);
+        }
+
+        self.nras
+            .jwks()
+            .await
+            .map(Some)
+            .context("fetch NVIDIA NRAS keys")
+    }
+
+    async fn appraise_gpus(
+        &self,
+        request: &Value,
+        gpus: usize,
+        nonce: &[u8; 32],
+        jwks: Option<&nras::Jwks>,
+    ) -> Result<()> {
         #[cfg(test)]
         if let Some(factory) = &self.test_factory {
             return factory.gpu_verdict(request);
         }
 
-        let jwks = self.nras.jwks().await.context("fetch NVIDIA NRAS keys")?;
-        let response = self.nras.attest_v4(request).await?;
-        let now = tee_evidence::unix_now()?;
-        nras::appraise_v4(&response, &jwks, &hex::encode(nonce), gpus, now)?;
+        let jwks = jwks.context("NVIDIA NRAS keys were not fetched")?;
+        self.nras
+            .appraise(request, jwks, &hex::encode(nonce), gpus)
+            .await?;
         Ok(())
     }
 
@@ -669,18 +686,15 @@ impl NearVerifier {
             return factory.quote_fields(&raw);
         }
 
-        let claims = tee_evidence::verify_quote(&self.collateral, &raw)
-            .await
-            .context("verify TDX quote against Intel collateral")?;
-        Ok(QuoteFields::from_td_report(tee_evidence::td_report(
-            &claims.report,
-        )?))
-    }
-
-    fn key_slot(&self, target: NearTarget) -> Result<&KeySlot> {
-        self.keys
-            .get(&target)
-            .with_context(|| format!("no NEAR key slot for {}", target.model))
+        let collateral = tee_evidence::fetch_collateral(&self.collateral, &raw).await?;
+        blocking(move || {
+            let now = tee_evidence::unix_now()?;
+            let claims = tee_evidence::verify_signature_chain(&raw, collateral, now)?;
+            let report = tee_evidence::appraise(&claims, now)
+                .context("verify TDX quote against Intel collateral")?;
+            Ok(QuoteFields::from_td_report(report))
+        })
+        .await
     }
 
     fn usable_key(&self, cached: &CachedKey) -> bool {
@@ -688,15 +702,13 @@ impl NearVerifier {
     }
 
     async fn current_key(&self, target: NearTarget) -> Option<ModelKey> {
-        let slot = self.key_slot(target).ok()?.lock().await;
+        let slot = self.state(target).key.lock().await;
         slot.filter(|cached| self.usable_key(cached))
             .map(|cached| cached.key)
     }
 
     async fn forget_key(&self, target: NearTarget) {
-        if let Ok(slot) = self.key_slot(target) {
-            *slot.lock().await = None;
-        }
+        *self.state(target).key.lock().await = None;
     }
 
     fn is_revoked(&self, key: &ModelKey) -> bool {
@@ -704,6 +716,13 @@ impl NearVerifier {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&key.ed25519())
+    }
+
+    fn revoke(&self, key: &ModelKey) {
+        self.revoked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.ed25519());
     }
 
     #[cfg(test)]
@@ -719,11 +738,9 @@ impl NearVerifier {
         expected: receipt::Expected,
         authorization: HeaderValue,
     ) {
+        let model = expected.target.model;
         let Ok(permit) = Arc::clone(&self.audits).try_acquire_owned() else {
-            warn!(
-                model = expected.model,
-                "NEAR receipt audit skipped: audits saturated"
-            );
+            warn!(model, "NEAR receipt audit skipped: audits saturated");
             return;
         };
         let verifier = self.clone();
@@ -741,60 +758,48 @@ impl NearVerifier {
         expected: &receipt::Expected,
         authorization: &HeaderValue,
     ) {
+        let model = expected.target.model;
         for delay in self.receipt_delays {
             tokio::time::sleep(*delay).await;
-            let body = match self.fetch_receipt(expected.model, id, authorization).await {
+            let body = match self.fetch_receipt(expected.target, id, authorization).await {
                 Ok(Some(body)) => body,
                 Ok(None) => continue,
                 Err(error) => {
-                    warn!(model = expected.model, error = %format!("{error:#}"), "NEAR receipt unavailable");
+                    warn!(model, error = %format!("{error:#}"), "NEAR receipt unavailable");
                     return;
                 }
             };
             match receipt::check(&body, expected) {
                 Ok(receipt::Outcome::Verified) => {
-                    info!(
-                        model = expected.model,
-                        id, "NEAR receipt matches the sealed request"
-                    );
+                    info!(model, id, "NEAR receipt matches the sealed request");
                 }
                 Ok(receipt::Outcome::NotModelSigned(kind)) => {
-                    warn!(
-                        model = expected.model,
-                        id, kind, "NEAR receipt is not model-signed"
-                    );
+                    warn!(model, id, kind, "NEAR receipt is not model-signed");
                 }
                 Err(mismatch) => {
                     error!(
-                        model = expected.model,
+                        model,
                         id,
                         key = %expected.key.hex(),
                         error = %format!("{mismatch:#}"),
                         "NEAR receipt contradicts the sealed request; revoking the model key"
                     );
-                    self.revoke(&expected.key).await;
+                    self.revoke(&expected.key);
                 }
             }
             return;
         }
-        warn!(
-            model = expected.model,
-            id, "NEAR receipt never became available"
-        );
+        warn!(model, id, "NEAR receipt never became available");
     }
 
     async fn fetch_receipt(
         &self,
-        model: &'static str,
+        target: NearTarget,
         id: &str,
         authorization: &HeaderValue,
     ) -> Result<Option<Bytes>> {
-        let target = target_for_model(model).context("receipt for an unknown model")?;
-        let pool = self.pool_for(target)?;
-        let (mut connection, _key) = self
-            .checkout(target, &pool, "fresh NEAR receipt connection")
-            .await?;
-        let request = receipt_request(model, id, authorization)?;
+        let mut connection = self.checkout_gateway(target).await?;
+        let request = request::receipt_request(target, id, authorization)?;
         connection.requests += 1;
         let response =
             match timeout(ATTESTATION_TIMEOUT, connection.sender.send_request(request)).await {
@@ -809,6 +814,7 @@ impl NearVerifier {
                 }
             };
         let status = response.status();
+        let pool = Arc::clone(&self.state(target).pool);
         let body = Lease::new(Body::new(response.into_body()), connection, pool);
         let body = timeout(
             ATTESTATION_TIMEOUT,
@@ -824,159 +830,84 @@ impl NearVerifier {
             status => bail!("NEAR receipt lookup answered {status}"),
         }
     }
+}
 
-    async fn revoke(&self, key: &ModelKey) {
-        self.revoked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.ed25519());
-        for target in TARGETS {
-            let Ok(slot) = self.key_slot(target) else {
-                continue;
+fn log_replica(target: NearTarget, instance: &str, outcome: &Result<VerifiedReplica>) {
+    match outcome {
+        Ok(verified) => info!(
+            model = target.model,
+            instance = %verified.instance_id,
+            key = %verified.key.hex(),
+            compose_hash = %verified.compose_hash,
+            latest_deployment = %verified.latest_deployment,
+            "NEAR model replica verified"
+        ),
+        Err(error) => warn!(
+            model = target.model,
+            instance,
+            error = %format!("{error:#}"),
+            "NEAR model replica rejected"
+        ),
+    }
+}
+
+/// Decrypted SSE out, or an error that ends the body when the stream fails a
+/// check; the receipt audit starts only after the authenticated end.
+fn stream_response(state: StreamState) -> Response<Body> {
+    let events = futures_util::stream::try_unfold(state, |mut state| async move {
+        loop {
+            let Some(chunk) = state.upstream.next().await else {
+                let StreamState {
+                    decryptor,
+                    verifier,
+                    audit,
+                    authorization,
+                    ..
+                } = state;
+                if let Some(id) = decryptor.finish()? {
+                    verifier.spawn_receipt_audit(id, audit, authorization);
+                }
+                return Ok(None);
             };
-            let mut slot = slot.lock().await;
-            if slot.is_some_and(|cached| cached.key == *key) {
-                *slot = None;
+            let bytes = chunk.map_err(|error| anyhow::anyhow!("read NEAR stream: {error}"))?;
+            let output = state.decryptor.feed(&bytes)?;
+            if !output.is_empty() {
+                return Ok(Some((Bytes::from(output), state)));
             }
         }
-    }
-}
-
-/// Admit a request for exactly one target and read its body. Runs before any
-/// connection is used or opened.
-async fn prepare(request: Request<Body>) -> Result<Prepared, NearError> {
-    let bad = |message: String| NearError::BadRequest(message);
-    let mut selectors = request.headers().get_all(SELECTOR_HEADER).iter();
-    let (Some(selector), None) = (selectors.next(), selectors.next()) else {
-        return Err(bad(format!(
-            "NEAR requests need exactly one {SELECTOR_HEADER}"
-        )));
-    };
-    let selector = selector
-        .to_str()
-        .map_err(|_| bad(format!("{SELECTOR_HEADER} is not ASCII")))?;
-    let target = target_for_model(selector)
-        .ok_or_else(|| bad(format!("{selector} is not a verified NEAR model")))?;
-    if request.method() != Method::POST || request.uri().path() != target.path {
-        return Err(bad(format!(
-            "{} is served only at POST {}, not {} {}",
-            target.model,
-            target.path,
-            request.method(),
-            request.uri().path()
-        )));
-    }
-    let authorization = request
-        .headers()
-        .get(AUTHORIZATION)
-        .filter(|value| {
-            value
-                .to_str()
-                .ok()
-                .and_then(|value| value.strip_prefix("Bearer "))
-                .is_some_and(|key| !key.is_empty())
-        })
-        .cloned()
-        .ok_or(NearError::MissingCredential)?;
-    let body = to_bytes(request.into_body(), e2ee::MAX_INNER_BYTES)
-        .await
-        .map_err(|error| bad(format!("read NEAR request body: {error}")))?;
-    let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(&body) else {
-        return Err(bad("request body is not a JSON object".to_owned()));
-    };
-    if fields.get("model").and_then(Value::as_str) != Some(target.model) {
-        return Err(bad(format!(
-            "body model must equal the selector {}",
-            target.model
-        )));
-    }
-    let stream = match fields.get("stream") {
-        None | Some(Value::Null | Value::Bool(false)) => false,
-        Some(Value::Bool(true)) if target.chat() => true,
-        Some(Value::Bool(true)) => return Err(bad(format!("{} does not stream", target.model))),
-        Some(_) => return Err(bad("stream must be a boolean".to_owned())),
-    };
-    Ok(Prepared {
-        target,
-        authorization,
-        body,
-        stream,
     })
+    .map_err(|error: anyhow::Error| {
+        warn!(cause = %format!("{error:#}"), "NEAR stream aborted");
+        std::io::Error::other(format!("{error:#}"))
+    });
+    let mut response = Response::new(Body::from_stream(events));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response
 }
 
-/// Seal the exact buyer bytes to `key` and build the only request shape that
-/// is ever sent to the gateway for inference.
-fn sealed_request(
-    prepared: &Prepared,
-    key: &ModelKey,
-) -> Result<(SealedRequest, Request<Body>), NearError> {
-    let target = prepared.target;
-    let envelope = Envelope {
-        path: target.path,
-        model: target.model,
-        stream: target.chat().then_some(prepared.stream),
-    };
-    let now = tee_evidence::unix_now().map_err(NearError::Attestation)?;
-    let sealed = e2ee::seal(&prepared.body, key, envelope, now)
-        .map_err(|error| NearError::BadRequest(format!("{error:#}")))?;
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri(target.path)
-        .header(HOST, GATEWAY_HOST)
-        .header(AUTHORIZATION, prepared.authorization.clone())
-        .header(CONTENT_TYPE, "application/json")
-        .header(ACCEPT_ENCODING, "identity")
-        .header("x-signing-algo", "ed25519")
-        .header("x-client-pub-key", &sealed.reply_key_hex)
-        .header("x-encryption-version", "4")
-        .header("x-model-pub-key", key.hex())
-        .header("x-no-aliasing", "true")
-        .body(Body::from(sealed.body.clone()))
-        .map_err(|error| {
-            NearError::Transport(anyhow::Error::new(error).context("build NEAR request"))
-        })?;
-    Ok((sealed, request))
+/// Run CPU-bound verification off the async workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .context("join NEAR verification task")?
 }
 
-fn report_request(target: NearTarget, nonce: &[u8; 32]) -> Result<Request<Body>> {
-    let uri: Uri = format!(
-        "/v1/attestation/report?model={}&provider=near&signing_algo=ed25519\
-         &include_tls_fingerprint=true&nonce={}",
-        target.model,
-        hex::encode(nonce)
-    )
-    .parse()
-    .context("build NEAR attestation URI")?;
-    Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .header(HOST, GATEWAY_HOST)
-        .header("x-no-aliasing", "true")
-        .body(Body::empty())
-        .context("build NEAR attestation request")
+/// [`blocking`] for work proportional to `len` bytes, inline when it is small.
+async fn offload<T: Send + 'static>(
+    len: usize,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    if len < OFFLOAD_BYTES {
+        return work();
+    }
+    blocking(work).await
 }
 
-fn receipt_request(model: &str, id: &str, authorization: &HeaderValue) -> Result<Request<Body>> {
-    anyhow::ensure!(
-        !id.is_empty()
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')),
-        "completion id is not URL-safe"
-    );
-    let uri: Uri = format!("/v1/signature/{id}?model={model}&signing_algo=ed25519")
-        .parse()
-        .context("build NEAR receipt URI")?;
-    Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .header(HOST, GATEWAY_HOST)
-        .header(AUTHORIZATION, authorization.clone())
-        .body(Body::empty())
-        .context("build NEAR receipt request")
-}
-
-fn json_response(json: Vec<u8>) -> Response<Body> {
+fn json_response(json: Bytes) -> Response<Body> {
     let mut response = Response::new(Body::from(json));
     response
         .headers_mut()
@@ -991,26 +922,13 @@ async fn wait_for_readiness(sender: &mut SendRequest<Body>) -> Result<()> {
         .context("NEAR connection closed before inference")
 }
 
-async fn finish_preflight(mut connection: Attested) -> Result<()> {
-    // Drop the sender to request graceful shutdown, but keep the driver owned
-    // by Attested so a timeout or cancellation still aborts the transport.
-    let (placeholder_io, placeholder_peer) = tokio::io::duplex(1);
-    let (placeholder_sender, placeholder_driver) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(placeholder_io))
-            .await
-            .context("prepare NEAR preflight connection shutdown")?;
-    drop(placeholder_driver);
-    drop(placeholder_peer);
-    drop(std::mem::replace(
-        &mut connection.sender,
-        placeholder_sender,
-    ));
-    match timeout(Duration::from_secs(2), &mut connection.driver).await {
-        Ok(joined) => joined
-            .context("join NEAR HTTP connection")?
-            .context("NEAR HTTP connection"),
-        Err(_) => Ok(()),
-    }
+async fn fetch_report(
+    sender: &mut SendRequest<Body>,
+    target: NearTarget,
+    nonce: &[u8; 32],
+) -> Result<Report> {
+    let body = fetch_attestation(sender, request::report_request(target, nonce)?).await?;
+    blocking(move || serde_json::from_slice(&body).context("decode NEAR attestation report")).await
 }
 
 async fn fetch_attestation(

@@ -11,10 +11,13 @@ use std::collections::BTreeMap;
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256, Sha384};
 
+use crate::eventlog::{extend, Register};
 use crate::near_verify::e2ee::ModelKey;
+use crate::tee_evidence::decode_hex;
 
 /// dstack app id of the NEAR AI Cloud gateway (`cloud-api`).
 const GATEWAY_APP_ID: &str = "f550fdfb4eb8ad787c1bcd423f091cbb4a4431ae";
@@ -60,11 +63,21 @@ const MODEL_IMAGES: [MeasuredImage; 2] = [
 
 const DSTACK_RUNTIME_EVENT: u32 = 0x0800_0001;
 
+/// The replicas stay raw until a key refresh needs them.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize, Clone))]
 pub struct Report {
     pub gateway_attestation: GatewayAttestation,
-    pub model_attestations: Vec<ModelAttestation>,
+    pub model_attestations: Box<RawValue>,
+}
+
+/// Decode a report's model replica entries.
+///
+/// # Errors
+///
+/// Returns an error when they are not NEAR replica attestations.
+pub fn replicas(raw: &RawValue) -> Result<Vec<ModelAttestation>> {
+    serde_json::from_str(raw.get()).context("decode NEAR model replicas")
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,15 +187,6 @@ pub struct VerifiedReplica {
     pub latest_deployment: String,
 }
 
-/// Parse a report body.
-///
-/// # Errors
-///
-/// Returns an error when the body is not a NEAR attestation report.
-pub fn parse_report(body: &[u8]) -> Result<Report> {
-    serde_json::from_slice(body).context("decode NEAR attestation report")
-}
-
 /// Check the gateway evidence against the live TLS key and the fresh nonce.
 ///
 /// # Errors
@@ -199,17 +203,20 @@ pub fn verify_gateway(
         "NEAR gateway attestation is not for its ed25519 key"
     );
     require_nonce(&gateway.request_nonce, nonce, "NEAR gateway attestation")?;
-    let attested_spki = decode_32(&gateway.tls_cert_fingerprint, "gateway TLS fingerprint")?;
+    let attested_spki = decode_hex(&gateway.tls_cert_fingerprint, "gateway TLS fingerprint")?;
     ensure!(
         attested_spki == *live_spki,
         "live NEAR gateway TLS key does not match the attested fingerprint"
     );
-    let signing_key = decode_32(&gateway.signing_address, "gateway signing key")?;
-    require_report_data(quote, &signing_key, live_spki, nonce)
-        .context("NEAR gateway report_data")?;
-    let app_compose = app_compose(&gateway.info)?;
-    let events = replay_rtmr3(&gateway.event_log, &quote.rt_mr[3]).context("NEAR gateway RTMR3")?;
-    require_compose(&events, &app_compose, &quote.mr_config_id).context("NEAR gateway compose")?;
+    let signing_key = decode_hex(&gateway.signing_address, "gateway signing key")?;
+    let td = Td {
+        quote,
+        signing_key: &signing_key,
+        tls_spki: live_spki,
+        info: &gateway.info,
+        event_log: &gateway.event_log,
+    };
+    let (events, _compose_hash) = verify_td(&td, nonce).context("NEAR gateway")?;
     ensure!(
         events.app_id.as_deref() == Some(GATEWAY_APP_ID),
         "NEAR gateway app id is not {GATEWAY_APP_ID}"
@@ -241,14 +248,18 @@ pub fn verify_replica(
                 .eq_ignore_ascii_case(&replica.signing_public_key),
         "replica does not attest one ed25519 signing key"
     );
-    let key_bytes = decode_32(&replica.signing_public_key, "model signing key")?;
+    let key_bytes = decode_hex(&replica.signing_public_key, "model signing key")?;
     let key = ModelKey::from_bytes(key_bytes)?;
     require_nonce(&replica.request_nonce, nonce, "replica attestation")?;
-    let tls = decode_32(&replica.tls_cert_fingerprint, "replica TLS fingerprint")?;
-    require_report_data(quote, &key_bytes, &tls, nonce).context("replica report_data")?;
-    let app_compose = app_compose(&replica.info)?;
-    let events = replay_rtmr3(&replica.event_log, &quote.rt_mr[3]).context("replica RTMR3")?;
-    let compose_hash = require_compose(&events, &app_compose, &quote.mr_config_id)?;
+    let tls = decode_hex(&replica.tls_cert_fingerprint, "replica TLS fingerprint")?;
+    let td = Td {
+        quote,
+        signing_key: &key_bytes,
+        tls_spki: &tls,
+        info: &replica.info,
+        event_log: &replica.event_log,
+    };
+    let (events, compose_hash) = verify_td(&td, nonce).context("replica")?;
     ensure!(
         events.app_id.as_deref() == Some(MODEL_APP_ID),
         "replica app id is not the NEAR model launcher {MODEL_APP_ID}"
@@ -281,14 +292,12 @@ pub fn verify_replica(
 pub fn gpu_request(replica: &ModelAttestation, nonce: &[u8; 32]) -> Result<(Value, usize)> {
     let payload: Value =
         serde_json::from_str(&replica.nvidia_payload).context("decode NVIDIA evidence")?;
+    let reported = payload
+        .get("nonce")
+        .and_then(Value::as_str)
+        .context("NVIDIA evidence has no nonce")?;
+    require_nonce(reported, nonce, "NVIDIA evidence")?;
     let nonce_hex = hex::encode(nonce);
-    ensure!(
-        payload
-            .get("nonce")
-            .and_then(Value::as_str)
-            .is_some_and(|value| value.eq_ignore_ascii_case(&nonce_hex)),
-        "NVIDIA evidence nonce does not match the fresh TDX nonce"
-    );
     let arch = payload
         .get("arch")
         .and_then(Value::as_str)
@@ -309,21 +318,31 @@ pub fn gpu_request(replica: &ModelAttestation, nonce: &[u8; 32]) -> Result<(Valu
 ///
 /// Returns an error when no key qualifies.
 pub fn select_key(outcomes: &[(String, Result<VerifiedReplica>)]) -> Result<ModelKey> {
-    let mut keys: BTreeMap<String, bool> = BTreeMap::new();
+    // Per presented key: whether every replica passed, and the first that did.
+    let mut keys: BTreeMap<String, (bool, Option<(usize, ModelKey)>)> = BTreeMap::new();
     let mut failures = Vec::new();
-    for (presented, outcome) in outcomes {
-        let passed = keys.entry(presented.to_ascii_lowercase()).or_insert(true);
-        if let Err(error) = outcome {
-            *passed = false;
-            failures.push(format!("{error:#}"));
-        }
-    }
-    for (presented, outcome) in outcomes {
-        if let Ok(replica) = outcome {
-            if keys.get(&presented.to_ascii_lowercase()) == Some(&true) {
-                return Ok(replica.key);
+    for (index, (presented, outcome)) in outcomes.iter().enumerate() {
+        let normalized = presented
+            .strip_prefix("0x")
+            .unwrap_or(presented)
+            .to_ascii_lowercase();
+        let (all_passed, first) = keys.entry(normalized).or_insert((true, None));
+        match outcome {
+            Ok(replica) => {
+                first.get_or_insert((index, replica.key));
+            }
+            Err(error) => {
+                *all_passed = false;
+                failures.push(format!("{error:#}"));
             }
         }
+    }
+    let chosen = keys
+        .into_values()
+        .filter_map(|(all_passed, first)| first.filter(|_| all_passed))
+        .min_by_key(|(index, _)| *index);
+    if let Some((_, key)) = chosen {
+        return Ok(key);
     }
     if outcomes.is_empty() {
         bail!("NEAR attestation report lists no model replica");
@@ -338,31 +357,32 @@ fn verify_compose_manager(
     manager: &ComposeManagerAttestation,
     nonce: &[u8; 32],
     replica_quote: &QuoteFields,
-    quote: &QuoteFields,
+    manager_quote: &QuoteFields,
 ) -> Result<String> {
     require_nonce(&manager.nonce, nonce, "compose-manager attestation")?;
     let actions_hash: [u8; 32] = Sha256::digest(canonical_json(&manager.actions)?).into();
     ensure!(
-        decode_32(&manager.actions_hash, "actions hash")? == actions_hash,
+        decode_hex::<32>(&manager.actions_hash, "actions hash")? == actions_hash,
         "compose-manager actions do not hash to the reported actions_hash"
     );
     ensure!(
-        quote.report_data[..32] == actions_hash && quote.report_data[32..] == *nonce,
+        manager_quote.report_data[..32] == actions_hash
+            && manager_quote.report_data[32..] == *nonce,
         "compose-manager quote does not bind its actions and the fresh nonce"
     );
     if let Some(reported) = &manager.report_data {
         ensure!(
-            reported.eq_ignore_ascii_case(&hex::encode(quote.report_data)),
+            decode_hex::<64>(reported, "compose-manager report_data")? == manager_quote.report_data,
             "compose-manager report_data differs from its quote"
         );
     }
     ensure!(
-        quote.mr_config_id == replica_quote.mr_config_id
-            && quote.mr_td == replica_quote.mr_td
-            && quote.rt_mr[..3] == replica_quote.rt_mr[..3],
+        manager_quote.mr_config_id == replica_quote.mr_config_id
+            && manager_quote.mr_td == replica_quote.mr_td
+            && manager_quote.rt_mr[..3] == replica_quote.rt_mr[..3],
         "compose-manager quote is not from the replica's TD"
     );
-    replay_rtmr3(&manager.event_log, &quote.rt_mr[3]).context("compose-manager RTMR3")?;
+    replay_rtmr3(&manager.event_log, &manager_quote.rt_mr[3]).context("compose-manager RTMR3")?;
     Ok(latest_deployment(&manager.actions))
 }
 
@@ -385,10 +405,30 @@ fn latest_deployment(actions: &[Value]) -> String {
 
 fn require_nonce(reported: &str, nonce: &[u8; 32], what: &str) -> Result<()> {
     ensure!(
-        reported.eq_ignore_ascii_case(&hex::encode(nonce)),
+        decode_hex::<32>(reported, what).ok().as_ref() == Some(nonce),
         "{what} nonce is stale or mismatched"
     );
     Ok(())
+}
+
+/// One TD's quote with the evidence that explains it.
+struct Td<'a> {
+    quote: &'a QuoteFields,
+    signing_key: &'a [u8; 32],
+    tls_spki: &'a [u8; 32],
+    info: &'a Info,
+    event_log: &'a EventLog,
+}
+
+/// Bind the TD's key, TLS key and nonce, replay RTMR3, and match its compose
+/// to MRCONFIGID. Returns the runtime events and the compose hash.
+fn verify_td(td: &Td<'_>, nonce: &[u8; 32]) -> Result<(RuntimeEvents, String)> {
+    require_report_data(td.quote, td.signing_key, td.tls_spki, nonce).context("report_data")?;
+    let app_compose = app_compose(td.info)?;
+    let events = replay_rtmr3(td.event_log, &td.quote.rt_mr[3]).context("RTMR3")?;
+    let compose_hash =
+        require_compose(&events, &app_compose, &td.quote.mr_config_id).context("compose")?;
+    Ok((events, compose_hash))
 }
 
 fn require_report_data(
@@ -464,7 +504,7 @@ fn require_image(events: &RuntimeEvents, quote: &QuoteFields) -> Result<()> {
 
 /// Replay RTMR3 from a dstack event log, recomputing every runtime event's
 /// digest from its name and payload rather than trusting the stated digest.
-fn replay_rtmr3(log: &EventLog, quoted: &[u8; 48]) -> Result<RuntimeEvents> {
+fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
     let parsed;
     let entries = match log {
         EventLog::Entries(entries) => entries,
@@ -473,15 +513,11 @@ fn replay_rtmr3(log: &EventLog, quoted: &[u8; 48]) -> Result<RuntimeEvents> {
             &parsed
         }
     };
-    let mut register = [0_u8; 48];
+    let mut register: Register = [0; 48];
     let mut events = RuntimeEvents::default();
     let mut count = 0_usize;
     for entry in entries.iter().filter(|entry| entry.imr == 3) {
-        let digest = event_digest(entry)?;
-        let mut extend = Sha384::new();
-        extend.update(register);
-        extend.update(digest);
-        register = extend.finalize().into();
+        extend(&mut register, &event_digest(entry)?);
         count += 1;
         if entry.event_type == DSTACK_RUNTIME_EVENT {
             let slot = match entry.event.as_str() {
@@ -502,12 +538,9 @@ fn replay_rtmr3(log: &EventLog, quoted: &[u8; 48]) -> Result<RuntimeEvents> {
     Ok(events)
 }
 
-fn event_digest(entry: &EventEntry) -> Result<[u8; 48]> {
+fn event_digest(entry: &EventEntry) -> Result<Register> {
     if entry.event_type != DSTACK_RUNTIME_EVENT {
-        return hex::decode(&entry.digest)
-            .context("event digest is not hex")?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("event digest is not 48 bytes"));
+        return decode_hex(&entry.digest, "event digest");
     }
     let payload = hex::decode(&entry.event_payload).context("runtime event payload is not hex")?;
     let mut hasher = Sha384::new();
@@ -516,10 +549,10 @@ fn event_digest(entry: &EventEntry) -> Result<[u8; 48]> {
     hasher.update(entry.event.as_bytes());
     hasher.update(b":");
     hasher.update(&payload);
-    let digest: [u8; 48] = hasher.finalize().into();
+    let digest: Register = hasher.finalize().into();
     if !entry.digest.is_empty() {
         ensure!(
-            hex::decode(&entry.digest).ok().as_deref() == Some(digest.as_slice()),
+            decode_hex::<48>(&entry.digest, "event digest").ok() == Some(digest),
             "runtime event {} digest does not match its payload",
             entry.event
         );
@@ -546,13 +579,6 @@ fn canonical_json(actions: &[Value]) -> Result<Vec<u8>> {
     }
     let sorted = Value::Array(actions.iter().map(sorted).collect());
     serde_json::to_vec(&sorted).context("encode compose-manager actions")
-}
-
-fn decode_32(value: &str, what: &str) -> Result<[u8; 32]> {
-    hex::decode(value.strip_prefix("0x").unwrap_or(value))
-        .with_context(|| format!("{what} is not hex"))?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("{what} is not 32 bytes"))
 }
 
 #[cfg(test)]

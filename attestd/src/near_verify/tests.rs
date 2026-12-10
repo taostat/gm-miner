@@ -10,7 +10,10 @@ use super::*;
 use crate::attested_pool::MAX_IDLE_AGE;
 use crate::near_verify::e2ee::tests::ModelSide;
 use crate::near_verify::e2ee::FrameKind;
+use crate::near_verify::request::report_request;
 use crate::near_verify::response::tests::{completion, Upstream};
+use axum::http::header::{ACCEPT_ENCODING, AUTHORIZATION, HOST};
+use axum::http::Method;
 
 const TEST_LEAF: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_leaf.der");
 const TEST_KEY: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_leaf_key.pk8");
@@ -463,12 +466,7 @@ impl LocalConnectionFactory {
         &self,
         tls: &TlsConnector,
         ip: Option<IpAddr>,
-    ) -> Result<(
-        SendRequest<Body>,
-        JoinHandle<Result<(), hyper::Error>>,
-        [u8; 32],
-        SocketAddr,
-    )> {
+    ) -> Result<UpstreamConnection> {
         use hyper::service::service_fn;
         use hyper_util::rt::TokioIo;
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -499,8 +497,9 @@ impl LocalConnectionFactory {
         let client = tls
             .connect(ServerName::try_from(GATEWAY_HOST)?, client)
             .await?;
-        let live_spki =
-            tee_evidence::spki_sha256(client.get_ref().1.peer_certificates().unwrap()[0].as_ref())?;
+        let leaf = client.get_ref().1.peer_certificates().unwrap()[0]
+            .clone()
+            .into_owned();
         let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client))
             .await
             .context("start local NEAR HTTP connection")?;
@@ -518,7 +517,12 @@ impl LocalConnectionFactory {
             .unwrap()
             .push(driver.abort_handle());
         let peer = SocketAddr::new(ip.unwrap_or(IpAddr::from([127, 0, 0, 1])), 443);
-        Ok((sender, driver, live_spki, peer))
+        Ok(UpstreamConnection {
+            sender,
+            driver,
+            leaf,
+            peer,
+        })
     }
 
     pub(super) fn quote_fields(&self, raw: &[u8]) -> Result<QuoteFields> {
@@ -677,6 +681,16 @@ async fn requests_that_are_not_exactly_one_target_are_refused_before_any_connect
         request_with(CHAT, &Value::from("not an object")),
         Request::builder()
             .method(Method::POST)
+            .uri(CHAT_COMPLETIONS)
+            .header(SELECTOR_HEADER, CHAT.model)
+            .header(AUTHORIZATION, BEARER)
+            .body(Body::from(format!(
+                "{{\"model\":\"z-ai/glm-5.2\",\"model\":\"{}\"}}",
+                CHAT.model
+            )))
+            .unwrap(),
+        Request::builder()
+            .method(Method::POST)
             .uri(IMAGES_GENERATIONS)
             .header(SELECTOR_HEADER, CHAT.model)
             .header(AUTHORIZATION, BEARER)
@@ -794,6 +808,11 @@ async fn a_retired_model_key_is_reverified_before_the_next_request() {
     let (status, _) = failure(&verifier, inference_request(CHAT)).await;
     assert_eq!(status, StatusCode::CONFLICT);
     complete_inference(&verifier, CHAT).await;
+    assert_eq!(
+        state.drivers.lock().unwrap().len(),
+        1,
+        "refreshed on the pooled connection"
+    );
     assert_eq!(LocalServerState::count(&state.attestations), 2);
     assert_eq!(LocalServerState::count(&state.gpu_checks), 2 * REPLICAS);
     assert_eq!(LocalServerState::count(&state.inferences), 2);
@@ -879,11 +898,6 @@ async fn each_target_uses_its_own_pool_and_key() {
     assert_eq!(LocalServerState::count(&state.gpu_checks), 2 * REPLICAS);
     assert_eq!(verifier.idle_connections(CHAT), 1);
     assert_eq!(verifier.idle_connections(IMAGES), 1);
-    let other = NearTarget {
-        path: IMAGES_GENERATIONS,
-        ..CHAT
-    };
-    assert!(verifier.pool_for(other).is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1187,13 +1201,13 @@ async fn a_receipt_for_other_request_bytes_revokes_the_key() {
 #[tokio::test]
 async fn preflight_verifies_every_replica_without_pooling() {
     let (verifier, state) = local_verifier();
-    verifier.preflight(CHAT).await.unwrap();
+    verifier.preflight(CHAT, None).await.unwrap();
     assert_eq!(verifier.idle_connections(CHAT), 0);
     assert_eq!(LocalServerState::count(&state.completed_drivers), 1);
     assert_eq!(LocalServerState::count(&state.gpu_checks), REPLICAS);
     first_driver_stopped(&state).await;
     verifier
-        .preflight_at(CHAT, "127.0.0.1".parse().unwrap())
+        .preflight(CHAT, Some("127.0.0.1".parse().unwrap()))
         .await
         .unwrap();
     assert_eq!(LocalServerState::count(&state.completed_drivers), 2);
@@ -1203,7 +1217,7 @@ async fn preflight_verifies_every_replica_without_pooling() {
         [None, Some("127.0.0.1".parse().unwrap())]
     );
     *state.fault.lock().unwrap() = EvidenceFault::ModelName;
-    assert!(verifier.preflight(CHAT).await.is_err());
+    assert!(verifier.preflight(CHAT, None).await.is_err());
 }
 
 struct StalledShutdown {
@@ -1274,7 +1288,7 @@ async fn preflight_shutdown_timeout_closes_the_transport() {
 
     let (connection, mut peer, shutdown_started) = connection_with_stalled_shutdown().await;
     let started = Instant::now();
-    finish_preflight(connection).await.unwrap();
+    connection.close(PROVIDER).await.unwrap();
     assert_eq!(started.elapsed(), Duration::from_secs(2));
     timeout(Duration::from_secs(1), shutdown_started.notified())
         .await
@@ -1288,7 +1302,7 @@ async fn cancelling_preflight_shutdown_closes_the_transport() {
     use tokio::io::AsyncReadExt as _;
 
     let (connection, mut peer, shutdown_started) = connection_with_stalled_shutdown().await;
-    let preflight = tokio::spawn(finish_preflight(connection));
+    let preflight = tokio::spawn(async move { connection.close(PROVIDER).await });
     timeout(Duration::from_secs(1), shutdown_started.notified())
         .await
         .unwrap();

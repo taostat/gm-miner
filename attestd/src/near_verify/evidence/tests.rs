@@ -16,7 +16,11 @@ pub(crate) fn quote_fields(quote_hex: &str) -> QuoteFields {
 }
 
 fn report() -> Report {
-    parse_report(REPORT).unwrap()
+    serde_json::from_slice(REPORT).unwrap()
+}
+
+fn replicas() -> Vec<ModelAttestation> {
+    super::replicas(&report().model_attestations).unwrap()
 }
 
 fn nonce() -> [u8; 32] {
@@ -24,7 +28,7 @@ fn nonce() -> [u8; 32] {
 }
 
 fn gateway_spki(report: &Report) -> [u8; 32] {
-    decode_32(&report.gateway_attestation.tls_cert_fingerprint, "spki").unwrap()
+    decode_hex(&report.gateway_attestation.tls_cert_fingerprint, "spki").unwrap()
 }
 
 fn verify(replica: &ModelAttestation) -> Result<VerifiedReplica> {
@@ -70,9 +74,9 @@ fn a_gateway_event_log_that_does_not_replay_fails() {
 
 #[test]
 fn every_served_replica_passes_and_presents_the_same_key() {
-    let report = report();
-    assert_eq!(report.model_attestations.len(), 2);
-    for replica in &report.model_attestations {
+    let replicas = replicas();
+    assert_eq!(replicas.len(), 2);
+    for replica in &replicas {
         let verified = verify(replica).unwrap();
         assert!(verified.key.hex().starts_with(KEY));
         assert!(MODEL_LAUNCHER_COMPOSES.contains(&verified.compose_hash.as_str()));
@@ -86,8 +90,8 @@ fn every_served_replica_passes_and_presents_the_same_key() {
 
 #[test]
 fn a_replica_for_another_model_fails() {
-    let report = report();
-    let replica = &report.model_attestations[0];
+    let replicas = replicas();
+    let replica = &replicas[0];
     let quote = quote_fields(&replica.intel_quote);
     let manager = quote_fields(&replica.compose_manager_attestation.quote);
     let error =
@@ -97,8 +101,8 @@ fn a_replica_for_another_model_fails() {
 
 #[test]
 fn a_replica_bound_to_another_nonce_or_key_fails() {
-    let report = report();
-    let replica = &report.model_attestations[0];
+    let replicas = replicas();
+    let replica = &replicas[0];
     let quote = quote_fields(&replica.intel_quote);
     let manager = quote_fields(&replica.compose_manager_attestation.quote);
     assert!(verify_replica(replica, MODEL, &[3; 32], &quote, &manager).is_err());
@@ -116,8 +120,8 @@ fn a_replica_bound_to_another_nonce_or_key_fails() {
 
 #[test]
 fn an_unreviewed_os_image_or_boot_chain_fails() {
-    let report = report();
-    let replica = &report.model_attestations[0];
+    let replicas = replicas();
+    let replica = &replicas[0];
     let manager = quote_fields(&replica.compose_manager_attestation.quote);
     for register in [1, 2] {
         let mut quote = quote_fields(&replica.intel_quote);
@@ -135,8 +139,8 @@ fn an_unreviewed_os_image_or_boot_chain_fails() {
 
 #[test]
 fn an_unreviewed_launcher_compose_fails() {
-    let report = report();
-    let replica = &report.model_attestations[0];
+    let replicas = replicas();
+    let replica = &replicas[0];
     let mut quote = quote_fields(&replica.intel_quote);
     quote.mr_config_id[1] ^= 1;
     let manager = quote_fields(&replica.compose_manager_attestation.quote);
@@ -146,8 +150,7 @@ fn an_unreviewed_launcher_compose_fails() {
 
 #[test]
 fn tampered_compose_manager_actions_fail() {
-    let report = report();
-    let mut replica = report.model_attestations[0].clone();
+    let mut replica = replicas()[0].clone();
     replica.compose_manager_attestation.actions[0]["file"] = Value::from("prod/other.yaml");
     let error = verify(&replica).unwrap_err();
     assert!(format!("{error:#}").contains("actions_hash"), "{error:#}");
@@ -155,8 +158,8 @@ fn tampered_compose_manager_actions_fail() {
 
 #[test]
 fn a_compose_manager_quote_from_another_td_fails() {
-    let report = report();
-    let replica = &report.model_attestations[0];
+    let replicas = replicas();
+    let replica = &replicas[0];
     let quote = quote_fields(&replica.intel_quote);
     let mut manager = quote_fields(&replica.compose_manager_attestation.quote);
     manager.rt_mr[0][0] ^= 1;
@@ -169,8 +172,8 @@ fn a_compose_manager_quote_from_another_td_fails() {
 
 #[test]
 fn compose_manager_actions_hash_with_sorted_keys_whatever_their_order() {
-    let report = report();
-    let manager = &report.model_attestations[0].compose_manager_attestation;
+    let replicas = replicas();
+    let manager = &replicas[0].compose_manager_attestation;
     let mut reordered = manager.actions.clone();
     for action in &mut reordered {
         let Value::Object(fields) = action else {
@@ -194,7 +197,7 @@ fn compose_manager_actions_hash_with_sorted_keys_whatever_their_order() {
 }
 
 fn outcome(key: &str, passed: bool) -> (String, Result<VerifiedReplica>) {
-    let key_bytes = decode_32(key, "key").unwrap();
+    let key_bytes = decode_hex(key, "key").unwrap();
     let result = if passed {
         Ok(VerifiedReplica {
             key: ModelKey::from_bytes(key_bytes).unwrap(),
@@ -230,8 +233,8 @@ fn a_key_is_used_only_if_every_replica_presenting_it_passed() {
 
 #[test]
 fn gpu_evidence_must_carry_the_fresh_nonce_and_one_architecture() {
-    let report = report();
-    let replica = &report.model_attestations[0];
+    let replicas = replicas();
+    let replica = &replicas[0];
     let (request, gpus) = gpu_request(replica, &nonce()).unwrap();
     assert_eq!(gpus, 1);
     assert_eq!(request["nonce"], NONCE);
@@ -283,4 +286,21 @@ fn a_repeated_identity_event_fails() {
     }
     let error = replay_rtmr3(&EventLog::Entries(entries), &register).unwrap_err();
     assert!(format!("{error:#}").contains("twice"), "{error:#}");
+}
+
+#[test]
+fn of_several_qualifying_keys_the_first_presented_wins() {
+    let (first, second) = (key_hex(1), key_hex(2));
+    let outcomes = [
+        outcome(&second, true),
+        outcome(&first, true),
+        outcome(&second, true),
+    ];
+    assert_eq!(select_key(&outcomes).unwrap().hex(), second);
+    let outcomes = [
+        outcome(&second, false),
+        outcome(&first, true),
+        outcome(&second, true),
+    ];
+    assert_eq!(select_key(&outcomes).unwrap().hex(), first);
 }

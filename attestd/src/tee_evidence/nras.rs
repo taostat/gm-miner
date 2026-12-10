@@ -340,6 +340,23 @@ impl NrasClient {
         serde_json::from_slice(&body).context("decode NVIDIA NRAS response")
     }
 
+    /// Submit GPU evidence and appraise the verdict with [`appraise_v4`] at
+    /// the current time, returning the earliest token expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when NRAS cannot be reached or the verdict fails.
+    pub async fn appraise(
+        &self,
+        request: &Value,
+        jwks: &Jwks,
+        nonce_hex: &str,
+        gpu_count: usize,
+    ) -> Result<u64> {
+        let response = self.attest_v4(request).await?;
+        appraise_v4(&response, jwks, nonce_hex, gpu_count, super::unix_now()?)
+    }
+
     async fn get_bounded(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>> {
         let mut response = request.send().await.context("reach NVIDIA NRAS")?;
         let status = response.status();

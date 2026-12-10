@@ -47,17 +47,16 @@ async fn run() -> Result<()> {
             .into_iter()
             .filter(|target| selected_model.is_none_or(|model| target.model == model))
         {
-            let result = match connect_ip {
-                Some(ip) => verifier.preflight_at(target, ip).await,
-                None => verifier.preflight(target).await,
-            };
-            result.with_context(|| {
-                format!(
-                    "verify NEAR gateway {GATEWAY_HOST} and {} replicas{}",
-                    target.model,
-                    connect_ip.map_or_else(String::new, |ip| format!(" via {ip}"))
-                )
-            })?;
+            verifier
+                .preflight(target, connect_ip)
+                .await
+                .with_context(|| {
+                    format!(
+                        "verify NEAR gateway {GATEWAY_HOST} and {} replicas{}",
+                        target.model,
+                        connect_ip.map_or_else(String::new, |ip| format!(" via {ip}"))
+                    )
+                })?;
             info!(
                 model = target.model,
                 gateway = GATEWAY_HOST,

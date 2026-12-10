@@ -10,11 +10,13 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 
 use crate::near_verify::e2ee::ModelKey;
+use crate::near_verify::NearTarget;
+use crate::tee_evidence::decode_hex;
 
 /// What attestd knows about a request whose receipt it checks.
 #[derive(Clone, Debug)]
 pub struct Expected {
-    pub model: &'static str,
+    pub target: NearTarget,
     pub key: ModelKey,
     pub request_hash: [u8; 32],
 }
@@ -50,31 +52,25 @@ pub fn check(body: &[u8], expected: &Expected) -> Result<Outcome> {
     }
     ensure!(receipt.signing_algo == "ed25519", "receipt is not ed25519");
     ensure!(
-        receipt
-            .signing_address
-            .trim_start_matches("0x")
-            .eq_ignore_ascii_case(&expected.key.hex()),
+        decode_hex::<32>(&receipt.signing_address, "receipt signer")? == expected.key.ed25519(),
         "receipt is signed by {}, not the attested key",
         receipt.signing_address
     );
-    let signature: [u8; 64] = hex::decode(receipt.signature.trim_start_matches("0x"))
-        .context("receipt signature is not hex")?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("receipt signature is not 64 bytes"))?;
+    let signature: [u8; 64] = decode_hex(&receipt.signature, "receipt signature")?;
     VerifyingKey::from_bytes(&expected.key.ed25519())
         .context("attested key")?
         .verify_strict(receipt.text.as_bytes(), &Signature::from_bytes(&signature))
         .context("receipt signature does not verify under the attested key")?;
     let mut parts = receipt.text.rsplitn(3, ':');
     let (_response_hash, request_hash, model) = (parts.next(), parts.next(), parts.next());
+    let target = expected.target.model;
     ensure!(
-        model == Some(expected.model),
-        "receipt names model {model:?}, not {}",
-        expected.model
+        model == Some(target),
+        "receipt names model {model:?}, not {target}"
     );
     ensure!(
-        request_hash
-            .is_some_and(|hash| hash.eq_ignore_ascii_case(&hex::encode(expected.request_hash))),
+        request_hash.and_then(|hash| decode_hex::<32>(hash, "receipt request hash").ok())
+            == Some(expected.request_hash),
         "receipt request hash differs from the envelope attestd sent"
     );
     Ok(Outcome::Verified)
@@ -85,10 +81,11 @@ pub fn check(body: &[u8], expected: &Expected) -> Result<Outcome> {
 mod tests {
     use super::*;
     use crate::near_verify::e2ee::tests::{ModelSide, MODEL};
+    use crate::near_verify::target_for_model;
 
     fn expected(model: &ModelSide) -> Expected {
         Expected {
-            model: MODEL,
+            target: target_for_model(MODEL).unwrap(),
             key: model.key(),
             request_hash: [4; 32],
         }
