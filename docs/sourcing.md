@@ -359,7 +359,10 @@ model for ten minutes, or until the earliest Intel collateral or NVIDIA verdict
 behind them expires if that is sooner, checked on both the monotonic and the
 wall clock. When NEAR answers 421 for a pinned key,
 that key is dropped and the request fails with 503 without being replayed;
-requests still being sealed to it are resealed to a fresh key before dispatch.
+requests still being sealed to it are resealed to a fresh key before dispatch,
+and for the next minute another key that passes is preferred to it. A failed
+replica verification is shared with the requests waiting on it, and the next
+attempt waits five seconds.
 
 Each request is sealed to the verified key with a fresh client key. The outer
 request carries only the model, the ciphertext and, for chat, the stream flag.
@@ -369,7 +372,9 @@ attested model are all that one name. A request whose sealed envelope would
 exceed the gateway's 25 MiB body limit gets 413 before any connection is used.
 
 Only authenticated frames are decrypted and returned. A stream must end with
-the model's signed end frame, and usage is released only with it. Plaintext
+the model's signed end frame, and usage is released only with it. The last
+usage chunk stays held across chunks that generate no tokens, such as a web
+search result or an iteration-limit finish. Plaintext
 events, an unencrypted body, a frame for another request, or a model mismatch
 fail the response. NEAR's unencrypted ids, usage and error bodies are never
 forwarded: an error status passes through with a gm-authored body, a 429 keeps
@@ -391,6 +396,9 @@ Connections follow the shared pool rules:
 - each idle period is limited to 90 seconds;
 - errors, timeouts, cancellations and early body drops close the connection;
 - a connection returns to the pool only after its answer authenticates;
+- complete responses share a 512 MiB buffer budget, counting each response's
+  bytes and half again for its decrypted copy until it is delivered; past it a
+  request gets 503;
 - a request that was never written, or whose connection or key expired or
   key was revoked while it was sealed, is resealed once on a freshly attested
   connection;

@@ -435,3 +435,38 @@ fn the_completion_id_is_ready_at_the_authenticated_end_before_done() {
     assert_eq!(decryptor.id(), Some("chatcmpl-1"));
     assert_eq!(decryptor.feed(done.as_bytes()).unwrap(), b"");
 }
+
+fn agent_chunk(delta: &Value, finish: Option<&str>) -> Value {
+    serde_json::json!({
+        "id": "chatcmpl-1",
+        "model": MODEL,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    })
+}
+
+#[test]
+fn usage_survives_a_tool_result_and_an_iteration_limit_finish() {
+    let (opener, mut upstream) = streamed();
+    let tool = serde_json::json!({"nearai_tool_result": {"status": "ok", "output": "x"}});
+    let events = vec![
+        upstream.event(&content("Hel", 11)),
+        upstream.event(&usage_chunk(11)),
+        upstream.event(&agent_chunk(&tool, None)),
+        upstream.event(&agent_chunk(&serde_json::json!({}), Some("stop"))),
+        upstream.end(),
+    ];
+    let output = run(&events, opener).unwrap();
+    assert!(output.ends_with("data: [DONE]\n\n"), "{output}");
+    assert!(output.contains("\"total_tokens\":11"), "{output}");
+}
+
+#[test]
+fn generated_content_after_the_usage_chunk_withholds_it() {
+    let (opener, mut upstream) = streamed();
+    let events = vec![
+        upstream.event(&usage_chunk(11)),
+        upstream.event(&agent_chunk(&serde_json::json!({"content": "more"}), None)),
+        upstream.end(),
+    ];
+    assert!(run(&events, opener).is_err());
+}

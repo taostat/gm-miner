@@ -44,6 +44,7 @@ enum EvidenceFault {
     GpuVerdict,
     SecondReplicaKeyUnbound,
     SecondReplicaFailsSameKey,
+    SecondReplicaOwnKey,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -267,8 +268,13 @@ impl LocalServerState {
             .to_bytes()
             .to_vec();
         let reply_key = headers["x-client-pub-key"].to_str().unwrap();
-        let opened = self
-            .model
+        let second = ModelSide::new(8);
+        let model = if headers["x-model-pub-key"] == second.key().hex().as_str() {
+            &second
+        } else {
+            &self.model
+        };
+        let opened = model
             .open(&outer, path, reply_key, tee_evidence::unix_now().unwrap())
             .unwrap();
         self.outers.lock().unwrap().push(outer);
@@ -461,13 +467,14 @@ fn evidence_body(state: &LocalServerState, query: &str) -> Vec<u8> {
         .enumerate()
     {
         let second = index == 1;
-        let presented = match (fault, second) {
-            (EvidenceFault::SecondReplicaKeyUnbound, true) => &other,
-            _ => &key,
+        let (presented, bound) = match (fault, second) {
+            (EvidenceFault::SecondReplicaKeyUnbound, true) => (&other, &key),
+            (EvidenceFault::SecondReplicaOwnKey, true) => (&other, &other),
+            _ => (&key, &key),
         };
         let broken = fault == EvidenceFault::ReportData
             || (second && fault == EvidenceFault::SecondReplicaFailsSameKey);
-        rebind_replica(replica, model, (presented, &key, broken), &nonce, fault);
+        rebind_replica(replica, model, (presented, bound, broken), &nonce, fault);
     }
     serde_json::to_vec(&report).unwrap()
 }
@@ -1005,6 +1012,7 @@ async fn rejected_evidence_never_carries_inference_or_enters_the_pool() {
         assert_eq!(verifier.idle_connections(CHAT), 0);
         first_driver_stopped(&state).await;
         *state.fault.lock().unwrap() = EvidenceFault::None;
+        tokio::time::advance(REFRESH_BACKOFF).await;
         complete_inference(&verifier, CHAT).await;
     }
 }
@@ -1843,4 +1851,71 @@ async fn a_key_forgotten_while_sealing_is_resealed_before_dispatch() {
     complete_inference(&verifier, CHAT).await;
     assert_eq!(LocalServerState::count(&state.gpu_checks), 2 * REPLICAS);
     assert_eq!(LocalServerState::count(&state.inferences), 2);
+}
+
+#[tokio::test]
+async fn a_buffered_response_holds_its_budget_until_delivered_and_refuses_beyond_it() {
+    let (mut verifier, state) = local_verifier();
+    verifier.responses = Arc::new(Semaphore::new(1));
+    let response = verifier.forward(inference_request(CHAT)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        verifier.responses.available_permits(),
+        0,
+        "held until delivered"
+    );
+    let (status, body) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("gm_near_busy"), "{body}");
+    response.into_body().collect().await.unwrap();
+    assert_eq!(verifier.responses.available_permits(), 1);
+    complete_inference(&verifier, CHAT).await;
+    assert_eq!(LocalServerState::count(&state.inferences), 3);
+}
+
+#[tokio::test]
+async fn concurrent_requests_share_a_failed_key_verification() {
+    let (verifier, state) = local_verifier();
+    *state.fault.lock().unwrap() = EvidenceFault::GpuVerdict;
+    *state.attestation_delay.lock().unwrap() = Duration::from_millis(50);
+    let (first, second, third) = tokio::join!(
+        failure(&verifier, inference_request(CHAT)),
+        failure(&verifier, inference_request(CHAT)),
+        failure(&verifier, inference_request(CHAT)),
+    );
+    for (status, body) in [first, second, third] {
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    }
+    let full =
+        LocalServerState::count(&state.attestations) - LocalServerState::count(&state.gateway_only);
+    assert_eq!(full, 1, "one replica verification for every waiter");
+}
+
+#[tokio::test]
+async fn a_key_refused_with_421_gives_way_to_another_verified_key() {
+    let (verifier, state) = local_verifier();
+    *state.fault.lock().unwrap() = EvidenceFault::SecondReplicaOwnKey;
+    state.reply_next(Reply::Status(StatusCode::MISDIRECTED_REQUEST, ""));
+    let (status, _) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    complete_inference(&verifier, CHAT).await;
+    let other = ModelSide::new(8).key().hex();
+    assert_eq!(
+        *state.sent_keys.lock().unwrap(),
+        [state.model.key().hex(), other]
+    );
+    assert!(verifier.revoked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_fresh_receipt_connection_past_its_collateral_never_carries_the_credential() {
+    let (verifier, state) = local_verifier();
+    *state.quote_lifetime.lock().unwrap() = Duration::ZERO;
+    let authorization = HeaderValue::from_static(BEARER);
+    let error = verifier
+        .fetch_receipt(CHAT, "chatcmpl-1", &authorization)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("expired"), "{error:#}");
+    assert_eq!(LocalServerState::count(&state.receipts), 0);
 }

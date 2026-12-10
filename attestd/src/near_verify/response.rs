@@ -12,7 +12,6 @@ use std::borrow::Cow;
 
 use anyhow::{bail, ensure, Context, Result};
 use axum::body::Bytes;
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
@@ -29,7 +28,21 @@ struct Checked {
     model: Option<Value>,
     id: Option<String>,
     usage: Option<Value>,
-    choices: Option<Vec<IgnoredAny>>,
+    choices: Option<Vec<Choice>>,
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    #[serde(default)]
+    delta: serde_json::Map<String, Value>,
+}
+
+impl Choice {
+    // The agent loop reports a web-search result, or ends at its iteration
+    // limit, after the final usage chunk without generating tokens.
+    fn generates(&self) -> bool {
+        self.delta.keys().any(|key| key != "nearai_tool_result")
+    }
 }
 
 #[derive(Deserialize)]
@@ -257,13 +270,19 @@ impl Relay {
             );
             self.usage_total = total;
         }
-        let content_free = chunk.choices.is_some_and(|choices| choices.is_empty());
+        let content_free = chunk.choices.as_ref().is_some_and(Vec::is_empty);
         if let (Some(usage), true) = (&chunk.usage, content_free) {
             require_billable(usage)?;
             self.held_usage = Some(payload.to_vec());
             return Ok(());
         }
-        self.held_usage = None;
+        let generates = chunk
+            .choices
+            .as_ref()
+            .is_none_or(|choices| choices.iter().any(Choice::generates));
+        if generates || chunk.usage.is_some() {
+            self.held_usage = None;
+        }
         if chunk.usage.is_none() {
             return emit(output, payload);
         }

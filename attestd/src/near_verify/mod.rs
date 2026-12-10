@@ -18,7 +18,7 @@ mod receipt;
 mod request;
 mod response;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use axum::body::{to_bytes, Body, Bytes};
+use axum::body::{Body, Bytes};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, Request, Response, StatusCode};
 use chrono::DateTime;
@@ -37,7 +37,7 @@ use hyper::client::conn::http1::SendRequest;
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, Instant};
 use tokio_rustls::TlsConnector;
 use tracing::{error, info, warn};
@@ -76,6 +76,12 @@ const MAX_RECEIPT_AUDITS: usize = 4;
 // Bodies at least this large are parsed or sealed off the async workers.
 const OFFLOAD_BYTES: usize = 64 * 1024;
 const MAX_RETRY_AFTER_SECS: u32 = 300;
+// Room for two maximum image responses with their decrypted copies, within a
+// 4 GB CVM shared with the other miner services.
+const RESPONSE_BUDGET_MIB: usize = 512;
+const MIB: usize = 1024 * 1024;
+const REFRESH_BACKOFF: Duration = Duration::from_secs(5);
+const MISROUTE_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct NearTarget {
@@ -136,6 +142,9 @@ struct TargetState {
     /// Bumped whenever the cached key is invalidated, so copies of it already
     /// checked out are not dispatched.
     generation: AtomicU64,
+    /// The last failed replica verification, shared with requests that were
+    /// waiting on it until the backoff passes.
+    failed: Mutex<Option<(Instant, String)>>,
 }
 
 #[derive(Clone)]
@@ -145,8 +154,12 @@ pub struct NearVerifier {
     nras: nras::NrasClient,
     targets: Arc<[TargetState; TARGETS.len()]>,
     revoked: RevokedKeys,
+    /// Keys NEAR answered 421 for, and when; avoided while another key passes.
+    misrouted: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     deployments: &'static deployment::Allowlist,
     audits: Arc<Semaphore>,
+    /// MiB of buffered complete responses and their decryption, process-wide.
+    responses: Arc<Semaphore>,
     receipt_delays: &'static [Duration],
     #[cfg(test)]
     test_factory: Option<Arc<tests::LocalConnectionFactory>>,
@@ -223,8 +236,10 @@ impl NearVerifier {
             nras: nras::NrasClient::new()?,
             targets: Arc::default(),
             revoked: Arc::default(),
+            misrouted: Arc::default(),
             deployments: deployment::compiled()?,
             audits: Arc::new(Semaphore::new(MAX_RECEIPT_AUDITS)),
+            responses: Arc::new(Semaphore::new(RESPONSE_BUDGET_MIB)),
             receipt_delays: &RECEIPT_DELAYS,
             #[cfg(test)]
             test_factory: None,
@@ -241,6 +256,7 @@ impl NearVerifier {
     pub async fn preflight(&self, target: NearTarget, ip: Option<IpAddr>) -> Result<()> {
         *self.state(target).key.lock().await = None;
         self.state(target).generation.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.state(target).failed) = None;
         let (connection, _key) = self.connect_and_attest(target, ip, true).await?;
         connection.close(PROVIDER).await
     }
@@ -298,11 +314,7 @@ impl NearVerifier {
             };
             return Ok(stream_response(state));
         }
-        let bytes = to_bytes(Body::new(sent.response.into_body()), MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|error| {
-                NearError::Transport(anyhow::anyhow!("read NEAR response: {error}"))
-            })?;
+        let (bytes, budget) = self.buffer_response(sent.response.into_body()).await?;
         let connection = sent.connection;
         let opener = sent.opener;
         let audited = sent.audit.is_some();
@@ -319,7 +331,47 @@ impl NearVerifier {
             let _ = answered.send(response_hash);
             self.spawn_receipt_audit(id, (pending, response), prepared.authorization);
         }
-        Ok(json_response(json))
+        Ok(json_response(json, budget))
+    }
+
+    /// Read a complete response, reserving its bytes and roughly half again
+    /// for the decrypted copy from the shared budget as they arrive.
+    async fn buffer_response(
+        &self,
+        mut body: hyper::body::Incoming,
+    ) -> Result<(Bytes, OwnedSemaphorePermit), NearError> {
+        let mut permit = Arc::clone(&self.responses)
+            .try_acquire_owned()
+            .map_err(|_| NearError::Busy)?;
+        let mut buffered = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|error| {
+                NearError::Transport(anyhow::anyhow!("read NEAR response: {error}"))
+            })?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            if buffered.len() + data.len() > MAX_RESPONSE_BYTES {
+                return Err(NearError::Transport(anyhow::anyhow!(
+                    "NEAR response exceeds {MAX_RESPONSE_BYTES} bytes"
+                )));
+            }
+            let len = buffered.len() + data.len();
+            let needed = (len + len / 2).div_ceil(MIB);
+            if let Some(more) = needed
+                .checked_sub(permit.num_permits())
+                .filter(|more| *more > 0)
+            {
+                let more = u32::try_from(more).map_err(|_| NearError::Busy)?;
+                permit.merge(
+                    Arc::clone(&self.responses)
+                        .try_acquire_many_owned(more)
+                        .map_err(|_| NearError::Busy)?,
+                );
+            }
+            buffered.extend_from_slice(&data);
+        }
+        Ok((Bytes::from(buffered), permit))
     }
 
     // Only a request that never reached the wire is sent again, on a freshly
@@ -407,6 +459,7 @@ impl NearVerifier {
                 model = target.model,
                 "NEAR no longer serves the pinned model key; re-attesting"
             );
+            lock(&self.misrouted).insert(key.ed25519(), Instant::now());
             self.forget_key(target, key).await;
         }
         // Read the body so the connection can return to the pool.
@@ -463,7 +516,15 @@ impl NearVerifier {
             }
             connection.retire();
         }
-        let (connection, _key) = self.connect_and_attest(target, None, false).await?;
+        let (mut connection, _key) = self.connect_and_attest(target, None, false).await?;
+        if let Err(error) = wait_for_readiness(&mut connection.sender).await {
+            connection.retire();
+            return Err(error.context("fresh NEAR receipt connection is not ready"));
+        }
+        if !pool.usable(&connection) {
+            connection.retire();
+            bail!("fresh NEAR receipt connection expired or closed before use");
+        }
         Ok(connection)
     }
 
@@ -571,6 +632,7 @@ impl NearVerifier {
             self.state(target).key.try_lock().ok().filter(|slot| {
                 slot.as_ref()
                     .is_none_or(|cached| !self.usable_key(target, cached))
+                    && self.recent_failure(target).is_none()
             })
         } else {
             None
@@ -604,6 +666,9 @@ impl NearVerifier {
         if let Some(cached) = slot.filter(|cached| self.usable_key(target, cached)) {
             return Ok(cached);
         }
+        if let Some(why) = self.recent_failure(target) {
+            bail!("NEAR model key verification failed within the last {REFRESH_BACKOFF:?}: {why}");
+        }
         // The connection's gateway is already attested; only the replicas
         // must be bound to this fresh nonce.
         let nonce = tee_evidence::random_nonce();
@@ -619,7 +684,12 @@ impl NearVerifier {
         nonce: &[u8; 32],
     ) -> Result<CachedKey> {
         *slot = None;
-        let (key, expires_at) = self.verify_replicas(target, report, nonce).await?;
+        let verified = self.verify_replicas(target, report, nonce).await;
+        *lock(&self.state(target).failed) = verified
+            .as_ref()
+            .err()
+            .map(|error| (Instant::now(), format!("{error:#}")));
+        let (key, expires_at) = verified?;
         let evidence_left =
             Duration::from_secs(expires_at.saturating_sub(tee_evidence::unix_now()?));
         let cached = CachedKey {
@@ -660,7 +730,23 @@ impl NearVerifier {
                 }
             }))
             .await;
-        evidence::select_key(&outcomes, |key| !self.is_revoked(key))
+        evidence::select_key(&outcomes, |key| {
+            !self.is_revoked(key) && !self.misrouted_recently(key)
+        })
+        .or_else(|_| evidence::select_key(&outcomes, |key| !self.is_revoked(key)))
+    }
+
+    fn recent_failure(&self, target: NearTarget) -> Option<String> {
+        lock(&self.state(target).failed)
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < REFRESH_BACKOFF)
+            .map(|(_, why)| why.clone())
+    }
+
+    fn misrouted_recently(&self, key: &ModelKey) -> bool {
+        lock(&self.misrouted)
+            .get(&key.ed25519())
+            .is_some_and(|at| at.elapsed() < MISROUTE_WINDOW)
     }
 
     async fn verify_replica(
@@ -968,6 +1054,10 @@ fn stream_response(state: StreamState) -> Response<Body> {
     response
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Run CPU-bound verification off the async workers.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
@@ -988,8 +1078,14 @@ async fn offload<T: Send + 'static>(
     blocking(work).await
 }
 
-fn json_response(json: Bytes) -> Response<Body> {
-    let mut response = Response::new(Body::from(json));
+// The budget is released once the body has been delivered or dropped.
+fn json_response(json: Bytes, budget: OwnedSemaphorePermit) -> Response<Body> {
+    let held = futures_util::stream::poll_fn(move |_| {
+        let _budget = &budget;
+        std::task::Poll::Ready(None)
+    });
+    let body = futures_util::stream::iter([Ok::<_, std::io::Error>(json)]).chain(held);
+    let mut response = Response::new(Body::from_stream(body));
     response
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));

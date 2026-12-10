@@ -26,6 +26,9 @@ pub enum NearError {
     /// next request verifies a fresh one; this one is not replayed.
     #[error("NEAR no longer serves the verified model key; retry")]
     StaleModelKey,
+    /// The shared budget for buffered responses is in use; retry.
+    #[error("the NEAR verifier is buffering its maximum response volume; retry")]
+    Busy,
     /// The gateway or model evidence could not be obtained or failed a check.
     #[error("attestation failed: {0:#}")]
     Attestation(anyhow::Error),
@@ -43,7 +46,7 @@ impl NearError {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::StaleModelKey => StatusCode::SERVICE_UNAVAILABLE,
+            Self::StaleModelKey | Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
             Self::MissingCredential => StatusCode::UNAUTHORIZED,
             Self::Upstream { status, .. }
                 if status.is_client_error() || status.is_server_error() =>
@@ -62,6 +65,7 @@ impl NearError {
             Self::BadRequest(_) => "gm_near_bad_request",
             Self::PayloadTooLarge { .. } => "gm_near_payload_too_large",
             Self::StaleModelKey => "gm_near_stale_model_key",
+            Self::Busy => "gm_near_busy",
             Self::MissingCredential => "gm_near_missing_credential",
             Self::Upstream { .. } => "gm_near_upstream_status",
             Self::Attestation(_) => "gm_near_attestation_failed",
