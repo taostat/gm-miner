@@ -902,7 +902,14 @@ pub fn load() -> Result<Config> {
         return Ok(Config::default());
     }
     let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+    serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "parse {path} — this file holds your provider keys and each worker's node secret \
+             and CVM id, so fix the JSON error below (or restore a backup) rather than \
+             deleting it",
+            path = path.display()
+        )
+    })
 }
 
 /// Persist config to disk, creating the directory if needed.

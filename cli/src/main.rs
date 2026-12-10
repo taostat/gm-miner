@@ -182,18 +182,20 @@ enum Command {
     /// Deploy the miner to Phala Cloud with trust-correct hash verification.
     ///
     /// Reads provider API keys from ~/.gmcli/config.json (set them first
-    /// with `gmcli set-api-keys`), fetches the registry-approved image
-    /// version, builds and pushes the miner image to a public registry,
-    /// submits the compose stack to Phala Cloud, verifies the deployed CVM's
-    /// measured hashes match the registry approval, then registers the
-    /// image automatically.
+    /// with `gmcli set-api-keys`), selects the registry-approved image for
+    /// this gmcli release (no Docker build), submits the compose stack to
+    /// Phala Cloud, verifies the deployed CVM's measured hashes match the
+    /// registry approval, then registers the image automatically.
+    /// `--image-repo` instead builds and pushes your own image, which needs
+    /// Docker and a public registry.
     ///
     /// Authentication uses a Phala Cloud API key — set
     /// `PHALA_API_KEY` / `PHALA_CLOUD_API_KEY`, pass `--phala-api-key`, or
     /// run `phala login` before deploying.
     #[command(after_help = "Examples:\n  \
-        gmcli deploy --image-repo ghcr.io/<owner>/gm-miner\n  \
-        gmcli deploy --image-ref ghcr.io/<owner>/gm-miner@sha256:...")]
+        gmcli deploy\n\n\
+        Advanced (build and push your own image):\n  \
+        gmcli deploy --image-repo ghcr.io/<owner>/gm-miner")]
     Deploy {
         #[command(flatten)]
         flags: Box<DeployFlags>,
@@ -492,10 +494,11 @@ enum Command {
 
     /// Show how your offers rank on price against the eligible field.
     ///
-    /// Buyers route to the cheapest eligible offer, so an offer that is
-    /// eligible but dearer than the field still wins no traffic. Reports your
-    /// rank, the size of the field, and its best/median cost per product —
-    /// plus the products others serve and you do not. No other miner is named.
+    /// Price is one input to routing: depending on the routing strategy, an
+    /// eligible offer dearer than the field is reached later or less often.
+    /// Reports your rank, the size of the field, and its best/median cost per
+    /// product — plus the products others serve and you do not. No other
+    /// miner is named.
     #[command(after_help = "Examples:\n  \
         gmcli pricing\n  \
         gmcli --network testnet pricing")]
