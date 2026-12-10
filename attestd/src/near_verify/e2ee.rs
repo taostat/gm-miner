@@ -37,6 +37,8 @@ const TAG_LEN: usize = 16;
 const EPHEMERAL_LEN: usize = 32;
 /// The largest inner body the model proxy decrypts.
 pub const MAX_INNER_BYTES: usize = 32 * 1024 * 1024;
+/// The gateway's body limit for chat and image generation routes.
+pub const MAX_OUTER_BYTES: usize = 25 * 1024 * 1024;
 
 /// The authenticated kind of a response frame, bound into its AAD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +187,26 @@ fn agree(model_key: &ModelKey) -> Result<([u8; EPHEMERAL_LEN], [u8; 32])> {
 
 /// `{"model":…,"encrypted_request":"<hex blob>"[,"stream":…]}`, written into one
 /// buffer sized up front.
+/// The exact size of the outer body [`seal`] builds for `inner_len` bytes.
+#[must_use]
+pub fn sealed_len(inner_len: usize, envelope: Envelope<'_>) -> usize {
+    let frame = padded_frame_len(
+        REQUEST_FRAME_HEADER.saturating_add(inner_len),
+        REQUEST_PAD_BLOCK,
+    );
+    let blob = (EPHEMERAL_LEN + XNONCE_LEN + TAG_LEN).saturating_add(frame);
+    let model = serde_json::to_string(envelope.model).map_or(usize::MAX, |model| model.len());
+    let stream = match envelope.stream {
+        None => 0,
+        Some(true) => b",\"stream\":true".len(),
+        Some(false) => b",\"stream\":false".len(),
+    };
+    let fixed = b"{\"model\":".len() + b",\"encrypted_request\":\"".len() + b"\"}".len() + stream;
+    blob.saturating_mul(2)
+        .saturating_add(model)
+        .saturating_add(fixed)
+}
+
 fn outer_envelope(envelope: Envelope<'_>, blob: &[&[u8]]) -> Result<Bytes> {
     let blob_len: usize = blob.iter().map(|part| part.len()).sum();
     let mut body = Vec::with_capacity(2 * blob_len + envelope.model.len() + 64);

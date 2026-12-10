@@ -333,18 +333,19 @@ utility and names each model's key-holding proxies. A replica passes only if:
 
 - every action in its log is a known kind, and every deployed or staged
   version is reviewed;
-- its log records no image clean or eviction, which stay refused until they
-  are classified;
 - for each key-holding proxy the log touches, the newest touching action
   brought up a version reviewed to serve the model through that proxy, and
   the log touches at least one.
 
-The engines and routers behind the proxy are recorded in the reference; attestd
-checks the key-holding proxy only.
+Restarts, prunes of stopped containers and unused images, and evictions of a
+model's cached weights do not change which version runs the proxy, so they are
+accepted. The engines and routers behind the proxy are recorded in the
+reference; attestd checks the key-holding proxy only.
 
 The replica list comes from NEAR's attested gateway. The verifier checks every
 replica the gateway reports and uses a key only if every reported replica
-presenting it passes; the completeness of that list is NEAR trust, and NEAR's
+presenting it passes; an incomplete entry fails the key it presents, and an
+entry presenting no readable key fails the report; the completeness of that list is NEAR trust, and NEAR's
 evidence carries no independent replica inventory to compare it with.
 
 NRAS confirms that each submitted GPU is genuine, runs in confidential-computing
@@ -355,7 +356,8 @@ inventory.
 
 A key is used only while it has not been revoked. Verified keys are cached per
 model for ten minutes, or until the earliest Intel collateral or NVIDIA verdict
-behind them expires if that is sooner. When NEAR answers 421 for a pinned key,
+behind them expires if that is sooner, checked on both the monotonic and the
+wall clock. When NEAR answers 421 for a pinned key,
 that key is dropped and the next request verifies a fresh one; the failed
 request is not replayed.
 
@@ -363,7 +365,8 @@ Each request is sealed to the verified key with a fresh client key. The outer
 request carries only the model, the ciphertext and, for chat, the stream flag.
 Its headers are `X-Model-Pub-Key` and `x-no-aliasing: true`. The buyer's body
 must name the same model as the route, and the outer model, inner model and
-attested model are all that one name.
+attested model are all that one name. A request whose sealed envelope would
+exceed the gateway's 25 MiB body limit gets 413 before any connection is used.
 
 Only authenticated frames are decrypted and returned. A stream must end with
 the model's signed end frame, and usage is released only with it. Plaintext
@@ -376,7 +379,7 @@ a `Retry-After` of at most 300 seconds, and a 2xx or 3xx other than 200 becomes
 When a chat's authenticated end arrives, the verifier schedules a fetch of
 NEAR's signed receipt. The receipt names the model and hashes the request and
 response; it names no completion, so it counts as this completion's only when
-one of its hashes matches the bytes the verifier sent or received. If such a
+one of its well-formed hashes matches the bytes the verifier sent or received. If such a
 receipt verifies under the model key and names another model or other request
 bytes, that key is revoked for the process. Any other receipt is logged as
 unverified.

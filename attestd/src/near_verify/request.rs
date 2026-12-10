@@ -3,9 +3,10 @@
 use std::borrow::Cow;
 
 use anyhow::{Context, Result};
-use axum::body::{to_bytes, Body, Bytes};
+use axum::body::{Body, Bytes};
 use axum::http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, HOST};
 use axum::http::{HeaderValue, Method, Request, Uri};
+use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -41,19 +42,41 @@ fn bad(message: String) -> NearError {
 pub(super) async fn prepare(request: Request<Body>) -> Result<Prepared, NearError> {
     let target = select_target(&request)?;
     let authorization = bearer(&request)?;
-    let body = to_bytes(request.into_body(), e2ee::MAX_INNER_BYTES)
+    // Any body past the outer limit is too large however it would seal.
+    let body = match Limited::new(request.into_body(), e2ee::MAX_OUTER_BYTES)
+        .collect()
         .await
-        .map_err(|error| bad(format!("read NEAR request body: {error}")))?;
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) if error.is::<LengthLimitError>() => {
+            return Err(NearError::PayloadTooLarge {
+                size: e2ee::MAX_OUTER_BYTES + 1,
+            })
+        }
+        Err(error) => return Err(bad(format!("read NEAR request body: {error}"))),
+    };
     let admitted = body.clone();
     let stream = offload(body.len(), move || admit(&admitted, target))
         .await
         .map_err(|error| bad(format!("{error:#}")))?;
+    let size = e2ee::sealed_len(body.len(), envelope(target, stream));
+    if size > e2ee::MAX_OUTER_BYTES {
+        return Err(NearError::PayloadTooLarge { size });
+    }
     Ok(Prepared {
         target,
         authorization,
         body,
         stream,
     })
+}
+
+fn envelope(target: NearTarget, stream: bool) -> Envelope<'static> {
+    Envelope {
+        path: target.path,
+        model: target.model,
+        stream: target.chat().then_some(stream),
+    }
 }
 
 fn select_target(request: &Request<Body>) -> Result<NearTarget, NearError> {
@@ -136,11 +159,7 @@ pub(super) async fn sealed_request(
     key: ModelKey,
 ) -> Result<Sealed, NearError> {
     let target = prepared.target;
-    let envelope = Envelope {
-        path: target.path,
-        model: target.model,
-        stream: target.chat().then_some(prepared.stream),
-    };
+    let envelope = envelope(target, prepared.stream);
     let now = tee_evidence::unix_now().map_err(NearError::Attestation)?;
     let body = prepared.body.clone();
     let (sealed, request_hash) = offload(body.len(), move || {

@@ -91,7 +91,6 @@ struct Action<'a> {
     kind: &'a str,
     file: Option<&'a str>,
     sha: Option<&'a str>,
-    container: Option<&'a str>,
     services: Option<BTreeSet<&'a str>>,
 }
 
@@ -113,7 +112,6 @@ impl<'a> Action<'a> {
             kind,
             file: text("file"),
             sha: text("file_sha256"),
-            container: text("container"),
             services,
         })
     }
@@ -266,11 +264,10 @@ impl Allowlist {
                 }
                 Ok(())
             }
-            "compose_down" | "docker_restart" => Ok(()),
-            kind @ ("docker_clean" | "docker_evict") => bail!(
-                "compose-manager {kind} of {:?} is not classified yet",
-                action.container.unwrap_or_default()
-            ),
+            // A clean prunes only stopped containers and unused images and
+            // volumes; an evict deletes one model's cache (its `container` is a
+            // model id) and refuses while that model is served.
+            "compose_down" | "docker_restart" | "docker_clean" | "docker_evict" => Ok(()),
             kind if INERT_ACTIONS.contains(&kind) => Ok(()),
             kind => bail!("compose-manager action {kind} is not understood"),
         }
@@ -421,18 +418,22 @@ mod tests {
     }
 
     #[test]
-    fn removing_any_container_fails_until_classified() {
-        for kind in ["docker_clean", "docker_evict"] {
-            for container in ["certbot-1", "engine", "mystery"] {
-                fails_with(
-                    &[
-                        up(PACK, "a1", None),
-                        json!({"action": kind, "container": container}),
-                    ],
-                    "not classified yet",
-                );
-            }
-        }
+    fn a_prune_does_not_decide_or_fail() {
+        let actions = [
+            up(PACK, "a1", None),
+            json!({"action": "docker_clean", "container": null}),
+        ];
+        assert_eq!(check(&actions).unwrap(), "prod/pack.yaml@a1");
+    }
+
+    #[test]
+    fn a_cache_eviction_names_a_model_and_does_not_decide_or_fail() {
+        let actions = [
+            up(PACK, "a1", None),
+            json!({"action": "docker_evict", "container": MODEL}),
+            json!({"action": "docker_evict", "container": "proxy"}),
+        ];
+        assert_eq!(check(&actions).unwrap(), "prod/pack.yaml@a1");
     }
 
     #[test]

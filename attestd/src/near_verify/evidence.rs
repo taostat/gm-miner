@@ -66,21 +66,44 @@ const MODEL_IMAGES: [MeasuredImage; 2] = [
 
 const DSTACK_RUNTIME_EVENT: u32 = 0x0800_0001;
 
-/// The replicas stay raw until a key refresh needs them.
+/// The replicas stay raw until a key refresh needs them. NEAR omits the list
+/// when it is empty, as in a gateway-only report.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize, Clone))]
 pub struct Report {
     pub gateway_attestation: GatewayAttestation,
-    pub model_attestations: Box<RawValue>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub model_attestations: Option<Box<RawValue>>,
 }
 
-/// Decode a report's model replica entries.
+/// A replica entry and the key it presents; an incomplete entry fails only
+/// that key.
+pub type Presented = (String, Result<ModelAttestation>);
+
+/// Decode a report's model replica entries, each against its presented key.
 ///
 /// # Errors
 ///
-/// Returns an error when they are not NEAR replica attestations.
-pub fn replicas(raw: &RawValue) -> Result<Vec<ModelAttestation>> {
-    serde_json::from_str(raw.get()).context("decode NEAR model replicas")
+/// Returns an error when the report lists no replicas, or when an entry is not
+/// an object presenting a 32-byte hex key it could be attributed to.
+pub fn replicas(raw: Option<&RawValue>) -> Result<Vec<Presented>> {
+    let raw = raw.context("NEAR attestation report lists no model replica")?;
+    let entries: Vec<Map<String, Value>> =
+        serde_json::from_str(raw.get()).context("decode NEAR model replicas")?;
+    let mut presented = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
+        let key = entry
+            .get("signing_public_key")
+            .and_then(Value::as_str)
+            .with_context(|| format!("NEAR replica {index} presents no signing key"))?
+            .to_owned();
+        decode_hex::<32>(&key, "replica signing key")
+            .with_context(|| format!("NEAR replica {index} presents an unreadable key"))?;
+        let replica = serde_json::from_value(Value::Object(entry))
+            .with_context(|| format!("decode NEAR replica {index} presenting {key}"));
+        presented.push((key, replica));
+    }
+    Ok(presented)
 }
 
 #[derive(Debug, Deserialize)]

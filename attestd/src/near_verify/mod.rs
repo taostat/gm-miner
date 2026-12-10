@@ -121,6 +121,8 @@ struct CachedKey {
     key: ModelKey,
     /// Ten minutes after verification, or the evidence's earliest expiry.
     usable_until: Instant,
+    /// The Unix second the earliest Intel collateral or NVIDIA verdict expires.
+    evidence_expires_at: u64,
 }
 
 /// One target's attested connections and its verified model key.
@@ -605,6 +607,7 @@ impl NearVerifier {
         let cached = CachedKey {
             key,
             usable_until: Instant::now() + evidence_left.min(MAX_AGE),
+            evidence_expires_at: expires_at,
         };
         *slot = Some(cached);
         Ok(cached)
@@ -617,19 +620,27 @@ impl NearVerifier {
         nonce: &[u8; 32],
     ) -> Result<(ModelKey, u64)> {
         let raw = report.model_attestations.clone();
-        let replicas = blocking(move || evidence::replicas(&raw)).await?;
+        let replicas = blocking(move || evidence::replicas(raw.as_deref())).await?;
         let jwks = self.nras_keys().await?;
-        let outcomes = futures_util::future::join_all(replicas.into_iter().map(|replica| {
-            let presented = replica.signing_public_key.clone();
-            let instance = replica.info.instance_id.clone();
-            let jwks = jwks.as_ref();
-            async move {
-                let outcome = self.verify_replica(target, replica, nonce, jwks).await;
-                log_replica(target, &instance, &outcome);
-                (presented, outcome)
-            }
-        }))
-        .await;
+        let outcomes =
+            futures_util::future::join_all(replicas.into_iter().map(|(presented, replica)| {
+                let jwks = jwks.as_ref();
+                async move {
+                    let (instance, outcome) = match replica {
+                        Ok(replica) => {
+                            let instance = replica.info.instance_id.clone();
+                            (
+                                instance,
+                                self.verify_replica(target, replica, nonce, jwks).await,
+                            )
+                        }
+                        Err(error) => (String::new(), Err(error)),
+                    };
+                    log_replica(target, &instance, &outcome);
+                    (presented, outcome)
+                }
+            }))
+            .await;
         evidence::select_key(&outcomes, |key| !self.is_revoked(key))
     }
 
@@ -721,8 +732,12 @@ impl NearVerifier {
         .await
     }
 
+    // The wall clock checks the evidence itself; the monotonic clock bounds
+    // the key's age even if the wall clock steps back.
     fn usable_key(&self, cached: &CachedKey) -> bool {
-        Instant::now() < cached.usable_until && !self.is_revoked(&cached.key)
+        Instant::now() < cached.usable_until
+            && tee_evidence::unix_now().is_ok_and(|now| now < cached.evidence_expires_at)
+            && !self.is_revoked(&cached.key)
     }
 
     async fn current_key(&self, target: NearTarget) -> Option<CachedKey> {

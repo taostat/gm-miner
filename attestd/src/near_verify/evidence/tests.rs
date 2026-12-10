@@ -20,7 +20,11 @@ fn report() -> Report {
 }
 
 fn replicas() -> Vec<ModelAttestation> {
-    super::replicas(&report().model_attestations).unwrap()
+    super::replicas(report().model_attestations.as_deref())
+        .unwrap()
+        .into_iter()
+        .map(|(_, replica)| replica.unwrap())
+        .collect()
 }
 
 fn deployments() -> &'static Allowlist {
@@ -458,4 +462,42 @@ fn of_several_qualifying_keys_the_first_presented_wins() {
         outcome(&second, true),
     ];
     assert_eq!(select_key(&outcomes, any).unwrap().0.hex(), first);
+}
+
+fn raw_replicas(entries: &[Value]) -> Box<RawValue> {
+    RawValue::from_string(serde_json::to_string(entries).unwrap()).unwrap()
+}
+
+#[test]
+fn an_incomplete_replica_fails_only_the_key_it_presents() {
+    let raw: Vec<Value> = serde_json::from_str(report().model_attestations.unwrap().get()).unwrap();
+    let mut incomplete = raw[0].clone();
+    incomplete["signing_public_key"] = Value::from(hex::encode([9_u8; 32]));
+    incomplete
+        .as_object_mut()
+        .unwrap()
+        .remove("compose_manager_attestation");
+    let decoded = super::replicas(Some(&raw_replicas(&[raw[0].clone(), incomplete]))).unwrap();
+    assert!(decoded[0].1.is_ok());
+    assert_eq!(decoded[1].0, hex::encode([9_u8; 32]));
+    assert!(decoded[1].1.is_err());
+}
+
+#[test]
+fn a_replica_that_cannot_be_tied_to_a_key_fails_the_report() {
+    let raw: Vec<Value> = serde_json::from_str(report().model_attestations.unwrap().get()).unwrap();
+    for key in [Value::Null, Value::from("not-a-key"), Value::from(7)] {
+        let mut entry = raw[0].clone();
+        entry["signing_public_key"] = key;
+        assert!(super::replicas(Some(&raw_replicas(&[raw[0].clone(), entry]))).is_err());
+    }
+    assert!(super::replicas(None).is_err());
+}
+
+#[test]
+fn a_gateway_only_report_omits_its_replicas() {
+    let mut report: Value = serde_json::from_slice(REPORT).unwrap();
+    report.as_object_mut().unwrap().remove("model_attestations");
+    let report: Report = serde_json::from_value(report).unwrap();
+    assert!(report.model_attestations.is_none());
 }

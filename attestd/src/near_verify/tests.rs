@@ -447,7 +447,7 @@ fn evidence_body(state: &LocalServerState, query: &str) -> Vec<u8> {
     gateway["intel_quote"] = requote(&gateway["intel_quote"], &report_data);
     let Some(model) = model else {
         state.gateway_only.fetch_add(1, Ordering::SeqCst);
-        report["model_attestations"] = Value::Array(Vec::new());
+        report.as_object_mut().unwrap().remove("model_attestations");
         return serde_json::to_vec(&report).unwrap();
     };
     let key = state.model.key().hex();
@@ -1800,4 +1800,26 @@ async fn a_rate_limit_passes_a_bounded_retry_hint_and_no_near_body() {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert!(!String::from_utf8_lossy(&body).contains("near says"));
     }
+}
+
+#[tokio::test]
+async fn a_request_too_large_to_seal_under_the_gateway_limit_is_refused_locally() {
+    for content_len in [13 * 1024 * 1024, 26 * 1024 * 1024] {
+        let (verifier, state) = local_verifier();
+        let mut body = buyer_body(CHAT, false);
+        body["messages"][1]["content"] = Value::from("x".repeat(content_len));
+        let (status, text) = failure(&verifier, request_with(CHAT, &body)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+        assert_eq!(LocalServerState::count(&state.attestations), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_is_reverified_once_its_evidence_expires_by_the_wall_clock() {
+    let (verifier, state) = local_verifier();
+    *state.gpu_verdict_lifetime.lock().unwrap() = Duration::from_secs(1);
+    complete_inference(&verifier, CHAT).await;
+    std::thread::sleep(Duration::from_millis(1_100));
+    complete_inference(&verifier, CHAT).await;
+    assert_eq!(LocalServerState::count(&state.gpu_checks), 2 * REPLICAS);
 }

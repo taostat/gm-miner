@@ -1,7 +1,7 @@
 {
   "compose_repo": "nearai/cvm-compose-files",
   "network": "mainnet",
-  "revision": 1,
+  "revision": 2,
   "schema_version": 1,
   "targets": {
     "Qwen/Qwen3.8-27B": {
@@ -23,6 +23,20 @@
   "versions": {
     "prod/GLM-5.3-Flash-SGL-TP4.yaml": {
       "0158e8cfdf6ada338f1ee67d8d7d45f74c331a10e6fd32a65986a3aff91037e2": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -45,6 +59,20 @@
         }
       },
       "02a021024308f0ca2ab6c7041ea53523d6fe42abb3b70aebacdc93c59ad3b203": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -67,6 +95,20 @@
         }
       },
       "0715afe979aafaff2e3157cc75e8bdd4621e3d165d981301520d10cef66afdc6": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -89,6 +131,20 @@
         }
       },
       "0d95194b320affd6c22b3a716eb76e9a2670ad998c1573be613eef07bb190631": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -111,6 +167,20 @@
         }
       },
       "10a244616ff672237b175b1e59f415569eada2fdbacb2b049a69b5c7f7399467": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -133,6 +203,20 @@
         }
       },
       "1b3624048648694bee0268256eed27e83b4e0d2462692f7dbdc2ff813c7ce4f3": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -155,6 +239,19 @@
         }
       },
       "2878b9c4c6db512a7538dc4e8981fd5acae72cdaace7794509f48161bcce08e3": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -176,6 +273,20 @@
         }
       },
       "2b940307e83baceb8b5a7e85c422f9a2006461af103b8673fc60c1bbeaa62e65": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -198,6 +309,20 @@
         }
       },
       "31b1f00904a447bc672b3434d725f2815d0bc1683632afc8e4f05b4b305b7a02": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -220,6 +345,20 @@
         }
       },
       "434913ff0a4366929dee38efe3d556ffdb50a259bcca84292deada6c8a815c00": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -242,6 +381,20 @@
         }
       },
       "458b50951bfb2c18247be0a9d4b1838eba211f462728e5587472d6a425dd233f": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -264,6 +417,20 @@
         }
       },
       "4afd39283ef5f9df4db7f12aa41f32efe7391b9fff5a669349a918689db18e04": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -286,6 +453,20 @@
         }
       },
       "4d0a1a6f2879147dde3827a53bb21851af12d4231f0435e70bb73fdb7c24b124": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -308,6 +489,20 @@
         }
       },
       "4d1b4f73bd301ac043c22b930042686790490bd13fb9affb7da48920285e6eee": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -330,6 +525,20 @@
         }
       },
       "4eb9f7eac64429d5d2c0be44d1089f956c6d70eeb08dc3f8506ac38e940a1b4f": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -352,6 +561,20 @@
         }
       },
       "51cf1f377421030e234da042552cee704bd49e20eb22b6ee3ed07da92600e03d": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -374,6 +597,20 @@
         }
       },
       "546f7d31b08c44b38ab585fb13f7984e114fc59d942a094aff69561e82d3db0a": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -396,6 +633,20 @@
         }
       },
       "57de80ee1327d2829cdc6e37fb35f909d5db383a9b507a183ea41a64eb38c2e3": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -418,6 +669,20 @@
         }
       },
       "603ff2193dc4a6d61c3f5cd962283a954f5d95521dc2f564ee293b27cd20c271": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -440,6 +705,20 @@
         }
       },
       "64987b452cf5bb5d2342e489469b7a2deca1ac5fddd2dde3e593b8f2fe6198d0": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -462,6 +741,20 @@
         }
       },
       "69102f4c684c2864beb56f6d572699165848dabed1b94ce19015c7c4f7d86f04": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -484,6 +777,20 @@
         }
       },
       "69165b2c007a4d4a10794728be90384fa41b6aa8e7f7acbbb47865eb08ca0fd6": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -506,6 +813,20 @@
         }
       },
       "6d001e2b250658ddd140361111eb93faa0cdae59e730bade792e3cc2adce69a4": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -528,6 +849,20 @@
         }
       },
       "7968dd9f51d4f2a9db2a245e258410186fd80651c318f2e7c6d8f1e406bf508a": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -550,6 +885,20 @@
         }
       },
       "7a4f2c270ab5f04b27ddd86dd600ec19adda55450df9a1a770e8793f2b04cb3b": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -572,6 +921,20 @@
         }
       },
       "7c12e355b7f285ac2032a7e436827f44cdc848e144d6797862fa2e73e3a4602b": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -594,6 +957,21 @@
         }
       },
       "80dbd5fc325b65087e5154beecb9ec0c1007f20b282a462106f92a82c84cb123": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "hicache-hostalloc-probe": "hicache-hostalloc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -617,6 +995,20 @@
         }
       },
       "83704c4726138d094dfafb88f15bba7b2fcb58f300012a009a3df40fc0f4ff23": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -639,6 +1031,20 @@
         }
       },
       "8b623833dc002b74d94c5457c279ef7cef6bf42b30dd2d09879d471fce569d05": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -661,6 +1067,20 @@
         }
       },
       "97ecad06edeeae1414130a1e62b5a08bcb8f23dcf00eb874705deb59f27e0923": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -683,6 +1103,20 @@
         }
       },
       "9beb023d6882dbc4eb3104e56428a2a5042d2b9b64c1775bcfc560950620e39e": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -705,6 +1139,20 @@
         }
       },
       "a224ffc84a6419dac26ad66f3a6dce3977be1ef91ffae7a223a56d3648b0fa00": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -727,6 +1175,20 @@
         }
       },
       "a5077df239b9e20ca06ff488612b092efb08f1b04b394477fc8495ac34af2704": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -749,6 +1211,19 @@
         }
       },
       "b2d8b87cf185ff809f662ce276c2487da852e9903fe5fe0f0dbc3980af49f4ba": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -770,6 +1245,20 @@
         }
       },
       "c783beeb372557159a4d1c229752a2e89edb0bd8a6126affa8cf5e3c5e843230": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -792,6 +1281,20 @@
         }
       },
       "c9b20839a11ddd06c2138f19d21be01a2af1775e014bd3da330b617bdca602fc": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -814,6 +1317,20 @@
         }
       },
       "d021637b365b1a8c625775ea5eeb486967722b1ba4e54076a4db07698dedbe05": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -836,6 +1353,20 @@
         }
       },
       "d1f8d2b05e3281e450a33f34d3359bc30bc61098b62903ea26d0845325db02e2": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -858,6 +1389,20 @@
         }
       },
       "d8a2ce0597ff19d8b93a047fe32a581778abf434e9bcf84ca0345e1c5ebe622e": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -880,6 +1425,19 @@
         }
       },
       "dac8e7bd277ba8f6dbf51201a859374f956e92d2546637e17c73608911e65bf4": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -901,6 +1459,20 @@
         }
       },
       "dbb7df287e922f854d0b2c768715fa97d8f5dbf3d2e7f372da295d3f247b3f10": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -923,6 +1495,20 @@
         }
       },
       "dbd5bdb1fe74d38632b9f5886f1b54d91e134283f58256f064d686367491f7fc": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -945,6 +1531,20 @@
         }
       },
       "ded3d1a6fe79d9bf668a30c19295e1d6b6e7613e5d536b3d4fa7820cf7f7cc6a": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -967,6 +1567,19 @@
         }
       },
       "e063942a0d88eeff6d085beaceb43c0d4c2d2426bc81003aa9fb42839ad39eab": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -988,6 +1601,20 @@
         }
       },
       "e6b93ebc23824722e607719dea69046c20c696f750c5e750470cad395df2e391": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -1010,6 +1637,20 @@
         }
       },
       "f2168df3ef28735b7c90c674a24b34bd4a1a9c87a2be88a7197c547e0532c12a": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -1032,6 +1673,20 @@
         }
       },
       "f600cda7ed3d12f929de7acbec9f55e4d62f614c05e838f3f27b86aa5b481ced": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -1054,6 +1709,20 @@
         }
       },
       "f77b43ed8970ebb34b048206dad488652ea01f755e7daef1a4d0853e6c3efa8c": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-prod-control-r2": "model-sg-glm53-prod-control-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -1076,6 +1745,20 @@
         }
       },
       "f83314a37d6ad8d80fb16a68e4713dc51cc09e1aacde960b80881625166ef0f8": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-vllm-glm53-fp8-tp4-r2": "model-vllm-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -1098,6 +1781,20 @@
         }
       },
       "fd2b0d062106701351700d89a9423dae489d7cdbae25eb1bca2183c293e7d6b1": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "glm53-perception-check": "glm53-perception-check",
+          "glm53-soak-relay": "glm53-soak-relay",
+          "hf-cleanup": "hf-cleanup",
+          "hicache-hcc-probe": "hicache-hcc-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-glm53-fp8-tp4-r1": "model-sg-glm53-fp8-tp4-r1",
+          "model-sg-glm53-fp8-tp4-r2": "model-sg-glm53-fp8-tp4-r2",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-glm53": "proxy-glm53"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -1122,6 +1819,23 @@
     },
     "prod/glm-5.3-flash-vllm-pd2x2.yaml": {
       "1c92e074af96b33f7dd7d12482c79700fd022d515f80860c1d6612c93e6b6e3d": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "engine-egress-probe": "engine-egress-probe",
+          "model-downloader": "model-downloader",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-vllm-glm53-a-decode0": "model-vllm-glm53-a-decode0",
+          "model-vllm-glm53-a-prefill0": "model-vllm-glm53-a-prefill0",
+          "model-vllm-glm53-b-decode0": "model-vllm-glm53-b-decode0",
+          "model-vllm-glm53-b-prefill0": "model-vllm-glm53-b-prefill0",
+          "nginx": "nginx",
+          "otelcol-contrib": "otelcol-contrib",
+          "pd-router-glm53-a": "pd-router-glm53-a",
+          "pd-router-glm53-b": "pd-router-glm53-b",
+          "proxy-glm53": "proxy-glm53",
+          "sidecar-glm53-netns-a": "sidecar-glm53-netns-a",
+          "sidecar-glm53-netns-b": "sidecar-glm53-netns-b"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -1149,6 +1863,58 @@
     },
     "prod/pack-small-models.yaml": {
       "2115f30ae8fa7e5e79f7e37c2ee8467c2db5e2827b2fd498c0fbeea800a3f80f": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "dcgm-privacy-filter": "dcgm-privacy-filter",
+          "dcgm-qwen36-35b-a3b": "dcgm-qwen36-35b-a3b",
+          "dcgm-sage": "dcgm-sage",
+          "dcgm-shared-gpu3": "dcgm-shared-gpu3",
+          "engine-egress-probe": "engine-egress-probe",
+          "glm53-ghost-aggregator": "glm53-ghost-aggregator",
+          "hf-cleanup": "hf-cleanup",
+          "model-downloader": "model-downloader",
+          "model-downloader-flux2": "model-downloader-flux2",
+          "model-downloader-privacy-filter": "model-downloader-privacy-filter",
+          "model-downloader-qwen3-embedding": "model-downloader-qwen3-embedding",
+          "model-downloader-qwen3-reranker": "model-downloader-qwen3-reranker",
+          "model-downloader-qwen36": "model-downloader-qwen36",
+          "model-downloader-qwen38": "model-downloader-qwen38",
+          "model-downloader-qwen3vl": "model-downloader-qwen3vl",
+          "model-downloader-whisper": "model-downloader-whisper",
+          "model-privacy-filter": "model-privacy-filter",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-flux2-klein-4b-tp1": "model-sg-flux2-klein-4b-tp1",
+          "model-sg-glm53-w4afp8-tp2-r1": "model-sg-glm53-w4afp8-tp2-r1",
+          "model-sg-glm53-w4afp8-tp2-r2": "model-sg-glm53-w4afp8-tp2-r2",
+          "model-sg-qwen36-35b-a3b-fp8-tp1-r1": "model-sg-qwen36-35b-a3b-fp8-tp1-r1",
+          "model-sg-qwen38-27b-fp8-tp1-coloc": "model-sg-qwen38-27b-fp8-tp1-coloc",
+          "model-vllm-glm53-a-decode0": "model-vllm-glm53-a-decode0",
+          "model-vllm-glm53-a-prefill0": "model-vllm-glm53-a-prefill0",
+          "model-vllm-qwen3-embedding-0.6b-tp1": "model-vllm-qwen3-embedding-0.6b-tp1",
+          "model-vllm-qwen3-reranker-0.6b-tp1": "model-vllm-qwen3-reranker-0.6b-tp1",
+          "model-vllm-qwen3vl-30b-a3b-fp8-tp1": "model-vllm-qwen3vl-30b-a3b-fp8-tp1",
+          "model-vllm-whisper-large-v3-tp1": "model-vllm-whisper-large-v3-tp1",
+          "nginx": "nginx",
+          "nginx-qwen38": "nginx-qwen38",
+          "otelcol-contrib": "otelcol-contrib",
+          "pd-router-glm53-a": "pd-router-glm53-a",
+          "proxy-flux2-klein-4b": "proxy-flux2-klein-4b",
+          "proxy-glm53": "proxy-glm53",
+          "proxy-privacy-filter": "proxy-privacy-filter",
+          "proxy-qwen3-embedding-0.6b": "proxy-qwen3-embedding-0.6b",
+          "proxy-qwen3-reranker-0.6b": "proxy-qwen3-reranker-0.6b",
+          "proxy-qwen36-35b-a3b": "proxy-qwen36-35b-a3b",
+          "proxy-qwen38-27b": "proxy-qwen38-27b",
+          "proxy-qwen38-27b-abliterated": "proxy-qwen38-27b-abliterated",
+          "proxy-qwen3vl-30b-a3b": "proxy-qwen3vl-30b-a3b",
+          "proxy-whisper-large-v3": "proxy-whisper-large-v3",
+          "qwen38-abliterated-registrar": "qwen38-abliterated-registrar",
+          "qwen38-lora-adapter-downloader": "qwen38-lora-adapter-downloader",
+          "qwen38-registrar": "qwen38-registrar",
+          "sage": "sage",
+          "sage-dstack": "sage-dstack",
+          "sidecar-glm53-netns-a": "sidecar-glm53-netns-a"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -1215,6 +1981,58 @@
         }
       },
       "3de1958fe517193c0b439a234faddc00ed3a1de96b0cefbd0925c5b9d368588b": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "dcgm-privacy-filter": "dcgm-privacy-filter",
+          "dcgm-qwen36-35b-a3b": "dcgm-qwen36-35b-a3b",
+          "dcgm-sage": "dcgm-sage",
+          "dcgm-shared-gpu3": "dcgm-shared-gpu3",
+          "engine-egress-probe": "engine-egress-probe",
+          "glm53-ghost-aggregator": "glm53-ghost-aggregator",
+          "hf-cleanup": "hf-cleanup",
+          "model-downloader": "model-downloader",
+          "model-downloader-flux2": "model-downloader-flux2",
+          "model-downloader-privacy-filter": "model-downloader-privacy-filter",
+          "model-downloader-qwen3-embedding": "model-downloader-qwen3-embedding",
+          "model-downloader-qwen3-reranker": "model-downloader-qwen3-reranker",
+          "model-downloader-qwen36": "model-downloader-qwen36",
+          "model-downloader-qwen38": "model-downloader-qwen38",
+          "model-downloader-qwen3vl": "model-downloader-qwen3vl",
+          "model-downloader-whisper": "model-downloader-whisper",
+          "model-privacy-filter": "model-privacy-filter",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-flux2-klein-4b-tp1": "model-sg-flux2-klein-4b-tp1",
+          "model-sg-glm53-w4afp8-tp2-r1": "model-sg-glm53-w4afp8-tp2-r1",
+          "model-sg-glm53-w4afp8-tp2-r2": "model-sg-glm53-w4afp8-tp2-r2",
+          "model-sg-qwen36-35b-a3b-fp8-tp1-r1": "model-sg-qwen36-35b-a3b-fp8-tp1-r1",
+          "model-sg-qwen38-27b-fp8-tp1-coloc": "model-sg-qwen38-27b-fp8-tp1-coloc",
+          "model-vllm-glm53-a-decode0": "model-vllm-glm53-a-decode0",
+          "model-vllm-glm53-a-prefill0": "model-vllm-glm53-a-prefill0",
+          "model-vllm-qwen3-embedding-0.6b-tp1": "model-vllm-qwen3-embedding-0.6b-tp1",
+          "model-vllm-qwen3-reranker-0.6b-tp1": "model-vllm-qwen3-reranker-0.6b-tp1",
+          "model-vllm-qwen3vl-30b-a3b-fp8-tp1": "model-vllm-qwen3vl-30b-a3b-fp8-tp1",
+          "model-vllm-whisper-large-v3-tp1": "model-vllm-whisper-large-v3-tp1",
+          "nginx": "nginx",
+          "nginx-qwen38": "nginx-qwen38",
+          "otelcol-contrib": "otelcol-contrib",
+          "pd-router-glm53-a": "pd-router-glm53-a",
+          "proxy-flux2-klein-4b": "proxy-flux2-klein-4b",
+          "proxy-glm53": "proxy-glm53",
+          "proxy-privacy-filter": "proxy-privacy-filter",
+          "proxy-qwen3-embedding-0.6b": "proxy-qwen3-embedding-0.6b",
+          "proxy-qwen3-reranker-0.6b": "proxy-qwen3-reranker-0.6b",
+          "proxy-qwen36-35b-a3b": "proxy-qwen36-35b-a3b",
+          "proxy-qwen38-27b": "proxy-qwen38-27b",
+          "proxy-qwen38-27b-abliterated": "proxy-qwen38-27b-abliterated",
+          "proxy-qwen3vl-30b-a3b": "proxy-qwen3vl-30b-a3b",
+          "proxy-whisper-large-v3": "proxy-whisper-large-v3",
+          "qwen38-abliterated-registrar": "qwen38-abliterated-registrar",
+          "qwen38-lora-adapter-downloader": "qwen38-lora-adapter-downloader",
+          "qwen38-registrar": "qwen38-registrar",
+          "sage": "sage",
+          "sage-dstack": "sage-dstack",
+          "sidecar-glm53-netns-a": "sidecar-glm53-netns-a"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -1281,6 +2099,58 @@
         }
       },
       "a08263aadb1e47efa5e4c9750f87a6c8369ae2096fa7a1e50141a0b7f2347111": {
+        "containers": {
+          "dcgm-glm53": "dcgm-glm53",
+          "dcgm-privacy-filter": "dcgm-privacy-filter",
+          "dcgm-qwen36-35b-a3b": "dcgm-qwen36-35b-a3b",
+          "dcgm-sage": "dcgm-sage",
+          "dcgm-shared-gpu3": "dcgm-shared-gpu3",
+          "engine-egress-probe": "engine-egress-probe",
+          "glm53-ghost-aggregator": "glm53-ghost-aggregator",
+          "hf-cleanup": "hf-cleanup",
+          "model-downloader": "model-downloader",
+          "model-downloader-flux2": "model-downloader-flux2",
+          "model-downloader-privacy-filter": "model-downloader-privacy-filter",
+          "model-downloader-qwen3-embedding": "model-downloader-qwen3-embedding",
+          "model-downloader-qwen3-reranker": "model-downloader-qwen3-reranker",
+          "model-downloader-qwen36": "model-downloader-qwen36",
+          "model-downloader-qwen38": "model-downloader-qwen38",
+          "model-downloader-qwen3vl": "model-downloader-qwen3vl",
+          "model-downloader-whisper": "model-downloader-whisper",
+          "model-privacy-filter": "model-privacy-filter",
+          "model-proxy-registrar": "model-proxy-registrar",
+          "model-sg-flux2-klein-4b-tp1": "model-sg-flux2-klein-4b-tp1",
+          "model-sg-glm53-w4afp8-tp2-r1": "model-sg-glm53-w4afp8-tp2-r1",
+          "model-sg-glm53-w4afp8-tp2-r2": "model-sg-glm53-w4afp8-tp2-r2",
+          "model-sg-qwen36-35b-a3b-fp8-tp1-r1": "model-sg-qwen36-35b-a3b-fp8-tp1-r1",
+          "model-sg-qwen38-27b-fp8-tp1-coloc": "model-sg-qwen38-27b-fp8-tp1-coloc",
+          "model-vllm-glm53-a-decode0": "model-vllm-glm53-a-decode0",
+          "model-vllm-glm53-a-prefill0": "model-vllm-glm53-a-prefill0",
+          "model-vllm-qwen3-embedding-0.6b-tp1": "model-vllm-qwen3-embedding-0.6b-tp1",
+          "model-vllm-qwen3-reranker-0.6b-tp1": "model-vllm-qwen3-reranker-0.6b-tp1",
+          "model-vllm-qwen3vl-30b-a3b-fp8-tp1": "model-vllm-qwen3vl-30b-a3b-fp8-tp1",
+          "model-vllm-whisper-large-v3-tp1": "model-vllm-whisper-large-v3-tp1",
+          "nginx": "nginx",
+          "nginx-qwen38": "nginx-qwen38",
+          "otelcol-contrib": "otelcol-contrib",
+          "pd-router-glm53-a": "pd-router-glm53-a",
+          "proxy-flux2-klein-4b": "proxy-flux2-klein-4b",
+          "proxy-glm53": "proxy-glm53",
+          "proxy-privacy-filter": "proxy-privacy-filter",
+          "proxy-qwen3-embedding-0.6b": "proxy-qwen3-embedding-0.6b",
+          "proxy-qwen3-reranker-0.6b": "proxy-qwen3-reranker-0.6b",
+          "proxy-qwen36-35b-a3b": "proxy-qwen36-35b-a3b",
+          "proxy-qwen38-27b": "proxy-qwen38-27b",
+          "proxy-qwen38-27b-abliterated": "proxy-qwen38-27b-abliterated",
+          "proxy-qwen3vl-30b-a3b": "proxy-qwen3vl-30b-a3b",
+          "proxy-whisper-large-v3": "proxy-whisper-large-v3",
+          "qwen38-abliterated-registrar": "qwen38-abliterated-registrar",
+          "qwen38-lora-adapter-downloader": "qwen38-lora-adapter-downloader",
+          "qwen38-registrar": "qwen38-registrar",
+          "sage": "sage",
+          "sage-dstack": "sage-dstack",
+          "sidecar-glm53-netns-a": "sidecar-glm53-netns-a"
+        },
         "kind": "serving",
         "services": [
           "dcgm-glm53",
@@ -1349,6 +2219,19 @@
     },
     "prod/qwen3.8-27b-sglang-tp1.yaml": {
       "d6fa6c19cee16495a8cd155adff9efbe29d81019d3e0213a13fac32e98014dbe": {
+        "containers": {
+          "dcgm-qwen38-abliterated": "dcgm-qwen38-abliterated",
+          "engine-egress-probe": "engine-egress-probe",
+          "model-downloader-qwen38": "model-downloader-qwen38",
+          "model-sg-qwen38-27b-fp8-tp1-lora": "model-sg-qwen38-27b-fp8-tp1-lora",
+          "nginx-qwen38": "nginx-qwen38",
+          "otelcol-contrib": "otelcol-contrib",
+          "proxy-qwen38-27b": "proxy-qwen38-27b",
+          "proxy-qwen38-27b-abliterated": "proxy-qwen38-27b-abliterated",
+          "qwen38-abliterated-registrar": "qwen38-abliterated-registrar",
+          "qwen38-lora-adapter-downloader": "qwen38-lora-adapter-downloader",
+          "qwen38-registrar": "qwen38-registrar"
+        },
         "kind": "serving",
         "services": [
           "dcgm-qwen38-abliterated",
@@ -1372,6 +2255,9 @@
     },
     "prod/util-renew-certificate.yaml": {
       "90ddc9b38b0649d4b0dc015c5e62e4ce3f18cedc33e1ae1ea310f298f3bf704a": {
+        "containers": {
+          "certbot-renew": "certbot-renew"
+        },
         "kind": "utility",
         "services": [
           "certbot-renew"

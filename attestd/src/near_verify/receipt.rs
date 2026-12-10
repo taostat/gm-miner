@@ -97,9 +97,9 @@ pub fn check(body: &[u8], expected: &Expected) -> Result<Outcome> {
         bail!("signed receipt text is not model:request:response");
     };
     let same_request =
-        decode_hex::<32>(request_hash, "receipt request hash").ok() == Some(expected.request_hash);
-    let same_response = decode_hex::<32>(response_hash, "receipt response hash").ok()
-        == Some(expected.response_hash);
+        decode_hex::<32>(request_hash, "receipt request hash")? == expected.request_hash;
+    let same_response =
+        decode_hex::<32>(response_hash, "receipt response hash")? == expected.response_hash;
     ensure!(
         same_request || same_response,
         "receipt hashes match neither the request sent nor the response received; \
@@ -236,5 +236,18 @@ mod tests {
             check(&body, &expected(&model)).unwrap(),
             Outcome::NotModelSigned("gateway".to_owned())
         );
+    }
+
+    #[test]
+    fn a_receipt_with_a_malformed_hash_is_unverified() {
+        let model = ModelSide::new(7);
+        let expected = expected(&model);
+        let malformed_request = format!("{MODEL}:zz:{}", hex::encode([5; 32]));
+        let malformed_response = format!("{MODEL}:{}:zz", hex::encode([4; 32]));
+        for text in [malformed_request, malformed_response] {
+            let body = receipt(&model, &text, "provider_tee");
+            let error = check(&body, &expected).unwrap_err();
+            assert!(format!("{error:#}").contains("hash"), "{error:#}");
+        }
     }
 }

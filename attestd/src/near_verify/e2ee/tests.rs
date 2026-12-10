@@ -405,3 +405,23 @@ fn the_envelope_is_exactly_model_ciphertext_and_stream() {
     assert_eq!(outer["model"], MODEL);
     assert_eq!(outer["stream"], false);
 }
+
+#[test]
+fn the_predicted_outer_size_is_the_sealed_size() {
+    let key = ModelSide::new(7).key();
+    for len in [1, 200, 227, 228, 4_096, 65_537, 1_000_003] {
+        let body = vec![b'x'; len];
+        for stream in [None, Some(true), Some(false)] {
+            let envelope = Envelope {
+                stream,
+                ..envelope(false)
+            };
+            let sealed = seal(&body, &key, envelope, NOW).unwrap();
+            assert_eq!(
+                sealed.body.len(),
+                sealed_len(len, envelope),
+                "{len} {stream:?}"
+            );
+        }
+    }
+}

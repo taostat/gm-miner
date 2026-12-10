@@ -9,6 +9,9 @@ pub enum NearError {
     /// The caller's request is not one this proxy serves.
     #[error("{0}")]
     BadRequest(String),
+    /// The sealed request would exceed the gateway's body limit.
+    #[error("the sealed NEAR request would be {size} bytes; the gateway accepts at most {max}", max = crate::near_verify::e2ee::MAX_OUTER_BYTES)]
+    PayloadTooLarge { size: usize },
     /// Envoy did not inject a NEAR credential.
     #[error("the request carries no NEAR bearer credential")]
     MissingCredential,
@@ -35,6 +38,7 @@ impl NearError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::MissingCredential => StatusCode::UNAUTHORIZED,
             Self::Upstream { status, .. }
                 if status.is_client_error() || status.is_server_error() =>
@@ -51,6 +55,7 @@ impl NearError {
     fn kind(&self) -> &'static str {
         match self {
             Self::BadRequest(_) => "gm_near_bad_request",
+            Self::PayloadTooLarge { .. } => "gm_near_payload_too_large",
             Self::MissingCredential => "gm_near_missing_credential",
             Self::Upstream { .. } => "gm_near_upstream_status",
             Self::Attestation(_) => "gm_near_attestation_failed",
