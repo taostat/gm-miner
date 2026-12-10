@@ -25,6 +25,7 @@ explains the table and how to set each upstream up.
 | `qwen/qwen3-32b-tee` | `chutes/Qwen/Qwen3-32B-TEE` | retired by Chutes (2026-10-28) | `--chutes` |
 | `qwen/qwen3.5-397b-a17b-tee` | `chutes/Qwen/Qwen3.5-397B-A17B-TEE` | `llm.chutes.ai` | `--chutes` |
 | `qwen/qwen3.6-27b-tee` | `chutes/Qwen/Qwen3.6-27B-TEE` | `llm.chutes.ai` | `--chutes` |
+| `qwen/qwen3.8-27b-tee` | `chutes/Qwen/Qwen3.8-27B-TEE` | `llm.chutes.ai` | `--chutes` |
 | `deepseek/deepseek-v3.2-tee` | `chutes/deepseek-ai/DeepSeek-V3.2-TEE` | `llm.chutes.ai` | `--chutes` |
 | `deepseek/deepseek-v4-flash-0731-tee` | `chutes/deepseek-ai/DeepSeek-V4-Flash-0731-TEE` | `llm.chutes.ai` | `--chutes` |
 | `google/gemma-4-31b-turbo-tee` | `chutes/google/gemma-4-31B-turbo-TEE` | `llm.chutes.ai` | `--chutes` |
