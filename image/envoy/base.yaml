@@ -438,6 +438,9 @@ static_resources:
                                 and headers:get(":method") == "POST"
                                 and bare == "/v1/messages"
                             end
+                            if provider == "gemini" then
+                              return headers:get(":method") == "POST"
+                            end
                             if provider ~= "deepinfra" and provider ~= "kubetee" and provider ~= "engy" then
                               return false
                             end
