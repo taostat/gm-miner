@@ -132,8 +132,9 @@ pub(crate) fn non_empty_json_value(value: &Value) -> bool {
 /// Stricter than inspecting the fields, deliberately. Microsoft publishes no
 /// field-level schema for the `RequestResponse` category, so whether it can
 /// carry request bodies for this resource kind is unsettled; a future sink would
-/// arrive as a destination field this verifier does not model; and a *disabled*
-/// setting can be enabled between two polls without ever failing a check.
+/// arrive as a destination field this verifier does not model; and diagnostic
+/// settings provide an export path for request data regardless of their current
+/// enabled state.
 /// Requiring zero settings moots all three.
 ///
 /// This applies to Azure `OpenAI` accounts as well as Foundry ones: an account
@@ -177,8 +178,8 @@ pub(crate) fn assert_no_diagnostic_capture(
         .map_or("<unnamed>", |s| s.name.as_str());
     bail!(
         "{} {scope} has {} diagnostic setting(s) ({}). A gm miner's Azure account must export \
-         nothing: a diagnostic setting is a sink for request data, and a disabled one can be \
-         enabled between two verification polls. Remove them, then redeploy:\n  \
+         nothing: any diagnostic setting is an export path for request data, regardless of its \
+         current enabled state. Remove them, then redeploy:\n  \
          az monitor diagnostic-settings delete --name '{first}' --resource '{resource_id}'\n  \
          az monitor diagnostic-settings list --resource '{resource_id}'   # expect: []",
         provider.label(),
@@ -504,8 +505,7 @@ mod tests {
             .to_string();
         assert!(err.contains("RequestResponse"), "{err}");
 
-        // A DISABLED setting must fail too: the operator can flip it on between
-        // two verification polls without ever failing a check.
+        // Presence alone fails this check, irrespective of the setting's current state.
         let disabled = diagnostics_from_json(
             r#"{"value": [{"name": "dormant", "properties": {
                 "logs": [{"category": "Audit", "enabled": false}],
