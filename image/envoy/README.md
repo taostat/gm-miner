@@ -151,10 +151,23 @@ These apply to every provider route unless its file says otherwise.
   is the legacy open data plane.
 - **Load shedding.** A process-wide token bucket (500 requests per second)
   returns a JSON 429, the saturation signal the gateway and registry act on.
-  `/attestation/info` is exempt. The overload manager's 8192-connection cap
+  `/attestation/info` has its own bucket instead (5 per second, burst 20),
+  so data-plane load never fails a probe and probes never take buyer
+  capacity. Every attestation request needs a fresh quote bound to its own
+  nonce, so attestd also caps concurrent quotes at four and answers 503
+  `attestation_busy` past that. The overload manager's 8192-connection cap
   guards against file-descriptor exhaustion and is sized to fire only in a
   flood. Past it, connections are refused at accept time with no status
-  code.
+  code. The metrics listener has its own 64-connection limit. There is no
+  per-client limit, because all buyer traffic arrives from a few gm gateway
+  addresses.
+- **Connection timeouts.** On the `:8080` listener, a TLS handshake must
+  finish within 10s. A request's headers must arrive within 10s of its first
+  byte. A connection with no request in flight is closed after 600s, which
+  is longer than the gm gateway's 300s pool idle timeout, so the gateway
+  closes its idle connections first. Request bodies and responses have no
+  overall limit, so long streams and large uploads are not cut; only the
+  1800s idle and route timeouts apply.
 - **Error bodies.** Local replies are JSON: 401 for the node key, 421 for an
   unavailable key slot, 429 when rate limited, 501 for an unknown provider,
   and 502 for an upstream that failed before responding. Provider error

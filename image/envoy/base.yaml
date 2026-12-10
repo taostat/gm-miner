@@ -13,7 +13,11 @@ admin:
 ## Connection cap: a file-descriptor backstop, not the saturation signal (that is
 ## the rate limit below). Refuses at accept time with no status code, and is
 ## sized to fire only in a flood. 8192 is under half the container's 65536 fd
-## soft limit (dstack/docker-compose.yaml), per Envoy's sizing guidance.
+## soft limit (dstack/docker-compose.yaml), per Envoy's sizing guidance. The cap
+## is process-wide; the metrics listener has its own smaller limit so it cannot
+## use up the data plane's share. There is no per-client limit: every buyer
+## request reaches this listener from a handful of gm gateway addresses, so a
+## per-address cap would throttle real traffic first.
 overload_manager:
   resource_monitors:
     - name: "envoy.resource_monitors.global_downstream_max_connections"
@@ -30,7 +34,9 @@ static_resources:
           address: 0.0.0.0
           port_value: 8080
       filter_chains:
-        - ## RA-TLS: gm-miner-ratls writes these files before Envoy starts (start.sh).
+        - ## A connection must finish its TLS handshake within 10s or be closed.
+          transport_socket_connect_timeout: 10s
+          ## RA-TLS: gm-miner-ratls writes these files before Envoy starts (start.sh).
           ## No client certificate: callers prove identity with x-gm-node-key; this
           ## context proves the miner's attestation to them.
           transport_socket:
@@ -96,6 +102,14 @@ static_resources:
                 use_remote_address: true
                 ## 1800s, matching the route timeout: see "Route conventions" in README.md.
                 stream_idle_timeout: 1800s
+                ## A request's headers must arrive within 10s of its first byte. Bodies and
+                ## responses are not covered, so long uploads and streams are unaffected.
+                request_headers_timeout: 10s
+                common_http_protocol_options:
+                  ## Close a connection after 600s with no request in flight. Longer than
+                  ## the gm gateway's 300s pool idle timeout, so the gateway closes its own
+                  ## idle connections first and never races this one.
+                  idle_timeout: 600s
                 ## A malformed request fails its own stream, not the whole connection.
                 stream_error_on_invalid_http_message: true
                 http2_protocol_options:
@@ -171,22 +185,26 @@ static_resources:
                             timeout: 10s
                           request_headers_to_remove:
                             - x-gm-upstream-slot
-                          ## Exempt from the rate limit so a saturated miner does not read as down.
+                          ## Its own bucket, separate from the data plane's: a saturated miner
+                          ## does not read as down, and probes cannot use up buyer capacity.
+                          ## Every request mints a fresh quote. The registry probes a worker
+                          ## about twice a minute at most; 5/s with a burst of 20 leaves wide
+                          ## room for it and for auditors.
                           typed_per_filter_config:
                             envoy.filters.http.local_ratelimit:
                               "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
                               stat_prefix: ingress_http_rate_limit_attestation
                               token_bucket:
-                                max_tokens: 1
-                                tokens_per_fill: 1
+                                max_tokens: 20
+                                tokens_per_fill: 5
                                 fill_interval: 1s
                               filter_enabled:
                                 default_value:
-                                  numerator: 0
+                                  numerator: 100
                                   denominator: HUNDRED
                               filter_enforced:
                                 default_value:
-                                  numerator: 0
+                                  numerator: 100
                                   denominator: HUNDRED
 
                         - gm:upstream-routes
@@ -539,7 +557,8 @@ static_resources:
                           end
                   ## The saturation signal: 429 when the process-wide bucket of 500
                   ## requests/s is empty (JSON body via local_reply_config above). Tunable
-                  ## until per-CVM benchmarking refines it; /attestation/info is exempt.
+                  ## until per-CVM benchmarking refines it; /attestation/info has its own
+                  ## bucket on its route.
                   - name: envoy.filters.http.local_ratelimit
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
@@ -573,10 +592,20 @@ static_resources:
           port_value: 9902
       filter_chains:
         - filters:
+            ## A scraper needs one or two connections; 64 keeps this listener from
+            ## taking connections out of the process-wide cap the data plane needs.
+            - name: envoy.filters.network.connection_limit
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.connection_limit.v3.ConnectionLimit
+                stat_prefix: metrics_connection_limit
+                max_connections: 64
             - name: envoy.filters.network.http_connection_manager
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: metrics_http
+                request_headers_timeout: 10s
+                common_http_protocol_options:
+                  idle_timeout: 600s
                 route_config:
                   name: metrics_routes
                   virtual_hosts:

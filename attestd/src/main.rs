@@ -27,7 +27,8 @@ use axum::Router;
 use gm_azure_verify::{spawn_periodic_azure_verification_from_env, verify_azure_config_from_env};
 use gm_miner_attestd::info::AppState;
 use gm_miner_attestd::{
-    attestation_info, validate_miner_id, DstackAttestationProvider, SigningKeypair,
+    attestation_info, validate_miner_id, ConcurrencyLimited, DstackAttestationProvider,
+    SigningKeypair, MAX_CONCURRENT_QUOTES,
 };
 use tokio::sync::oneshot;
 
@@ -108,11 +109,12 @@ async fn run() -> Result<()> {
 
     // Fetch the static CVM attestation fields once at startup.
     tracing::info!("fetching static CVM fields from dstack info");
-    let provider: AppState = Arc::new(
+    let provider: AppState = Arc::new(ConcurrencyLimited::new(
         DstackAttestationProvider::bootstrap(miner_id.clone(), keypair, dstack_socket)
             .await
             .context("bootstrap dstack attestation provider")?,
-    );
+        MAX_CONCURRENT_QUOTES,
+    ));
 
     // Every Azure-backed upstream this worker routes through: Azure OpenAI
     // (`OPENAI_UPSTREAM=azure`) and Claude on Microsoft Foundry

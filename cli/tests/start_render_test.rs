@@ -668,6 +668,97 @@ fn public_attestation_and_legacy_direct_requests_remain_usable() {
         .expect("public attestation");
 }
 
+fn listener<'a>(config: &'a Value, name: &str) -> &'a Value {
+    config["static_resources"]["listeners"]
+        .as_array()
+        .expect("listeners")
+        .iter()
+        .find(|listener| listener["name"] == name)
+        .expect("listener")
+}
+
+fn seconds(duration: &Value) -> u64 {
+    duration
+        .as_str()
+        .and_then(|text| text.strip_suffix('s'))
+        .and_then(|secs| secs.parse().ok())
+        .expect("duration in whole seconds")
+}
+
+/// The gm gateway's miner-client pool idle timeout (`DEFAULT_POOL_IDLE_TIMEOUT` in gm's
+/// `gateway/src/miner_client/mod.rs`). Envoy's idle timeout must exceed it so the gateway
+/// always closes an idle pooled connection before Envoy does.
+const GATEWAY_POOL_IDLE_TIMEOUT_SECS: u64 = 300;
+
+#[test]
+fn ingress_bounds_handshakes_headers_and_idle_connections_but_not_streams() {
+    let parsed = config(&cloud_config("openai"));
+    let chain = &listener(&parsed, "ingress")["filter_chains"][0];
+    assert_eq!(seconds(&chain["transport_socket_connect_timeout"]), 10);
+
+    let hcm = ingress(&parsed);
+    assert_eq!(seconds(&hcm["request_headers_timeout"]), 10);
+    let idle = seconds(&hcm["common_http_protocol_options"]["idle_timeout"]);
+    assert!(
+        idle > GATEWAY_POOL_IDLE_TIMEOUT_SECS,
+        "idle timeout {idle}s must outlast the gateway's pooled connections"
+    );
+    assert_eq!(seconds(&hcm["stream_idle_timeout"]), 1800);
+    // A long generation streams for tens of minutes and an upload can be large; none of
+    // these caps may be set, or they would cut a live request.
+    for field in ["request_timeout", "max_stream_duration"] {
+        assert!(hcm[field].is_null(), "{field} would cut long requests");
+    }
+    for field in ["max_connection_duration", "max_stream_duration"] {
+        assert!(
+            hcm["common_http_protocol_options"][field].is_null(),
+            "{field} would cut long requests"
+        );
+    }
+}
+
+#[test]
+fn metrics_listener_has_its_own_connection_limit_and_timeouts() {
+    let parsed = config(&cloud_config("openai"));
+    let filters = listener(&parsed, "metrics")["filter_chains"][0]["filters"]
+        .as_array()
+        .expect("metrics filters");
+    assert_eq!(filters[0]["name"], "envoy.filters.network.connection_limit");
+    let max = filters[0]["typed_config"]["max_connections"]
+        .as_u64()
+        .expect("max_connections");
+    assert!(
+        (1..=256).contains(&max),
+        "metrics limit {max} must stay small"
+    );
+    let hcm = &filters[1]["typed_config"];
+    assert_eq!(seconds(&hcm["request_headers_timeout"]), 10);
+    assert!(seconds(&hcm["common_http_protocol_options"]["idle_timeout"]) > 0);
+}
+
+#[test]
+fn attestation_route_has_its_own_enforced_rate_limit() {
+    let parsed = config(&cloud_config("openai"));
+    let route = route(&parsed, "", "/attestation/info");
+    assert_eq!(route["route"]["cluster"], "attestd");
+    let limit = &route["typed_per_filter_config"]["envoy.filters.http.local_ratelimit"];
+    for gate in ["filter_enabled", "filter_enforced"] {
+        assert_eq!(limit[gate]["default_value"]["numerator"], 100, "{gate}");
+        assert_eq!(
+            limit[gate]["default_value"]["denominator"], "HUNDRED",
+            "{gate}"
+        );
+    }
+    let bucket = &limit["token_bucket"];
+    assert_eq!(seconds(&bucket["fill_interval"]), 1);
+    // The registry probes a worker at most about twice a minute; the bucket must leave it
+    // wide room while keeping quote generation bounded.
+    let per_second = bucket["tokens_per_fill"].as_u64().expect("tokens_per_fill");
+    let burst = bucket["max_tokens"].as_u64().expect("max_tokens");
+    assert!((1..=10).contains(&per_second), "sustained {per_second}/s");
+    assert!((per_second..=50).contains(&burst), "burst {burst}");
+}
+
 #[test]
 fn direct_routes_preserve_native_paths_and_tls_pins() {
     let (status, _, stderr, rendered) = render_envoy([("GOOGLE_API_KEY", "google-key")]);
