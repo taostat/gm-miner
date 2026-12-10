@@ -206,7 +206,10 @@ pub async fn fetch_inbox(client: &mut RegistryClient, listing: Listing) -> Resul
 
 /// Escape terminal controls (including C1 and bidi controls) as visible text.
 /// Message line breaks are handled separately by the renderer.
-fn escape_controls(text: &str) -> String {
+/// Render registry-supplied strings without allowing terminal controls or
+/// bidi overrides to alter the visible output.
+#[must_use]
+pub fn escape_controls(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars() {
         if ch.is_control()

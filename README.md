@@ -79,7 +79,7 @@ Three steps to a running miner.
    ```
 
    `gmcli init` walks you through hotkey → login → provider keys → deploy → declare products,
-   detecting and skipping anything already done. That's it.
+   then offers optional payout-address setup. It skips lifecycle steps already done. That's it.
 
 ## Manual setup (advanced)
 
@@ -439,7 +439,7 @@ discard it with `--keep-cvm` and check `phala cvms list` for a CVM under that na
 
 | Command | Description |
 |---|---|
-| `gmcli init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products |
+| `gmcli init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products → optional payout address |
 | `gmcli login` | Device-code OAuth login; stores credentials in `~/.gmcli/config.json` |
 | `gmcli register-hotkey` | Record the serving hotkey (`--hotkey-ss58` or assisted via btcli) |
 | `gmcli deploy` | Full deploy: fetch approved image, launch Phala CVM, verify hashes, register worker |
@@ -457,6 +457,9 @@ discard it with `--keep-cvm` and check `phala cvms list` for a CVM under that na
 | `gmcli notifications confirm <code>` | Verify the channel with its six-digit code (expires after 15 minutes) |
 | `gmcli notifications status` | Channel fingerprint, verification/expiry state and delivery health, including auto-disable |
 | `gmcli notifications off` | Remove the notification channel |
+| `gmcli payout-address set <0x…>` | Request a coldkey challenge for a Base USDC address and print the exact `btcli wallet sign` command; gmcli never signs |
+| `gmcli payout-address confirm <signature>` | Submit the coldkey signature returned by `btcli wallet sign` |
+| `gmcli payout-address show` | Show the current payout address, any pending challenge and history |
 | `gmcli doctor` | Preflight checklist (network, login, keys, Phala CLI + key, hotkey) |
 | `gmcli check-streaming` | Probe streaming through one selected worker: its verified provider/model coverage, including each offered sourcing route and upstream key slot |
 | `gmcli update` | Upgrade gmcli in place to the latest release (no login required) |

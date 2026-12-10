@@ -10,7 +10,7 @@ declaration, and price management.
 ## Layout
 
 - `cli/src/main.rs` — clap surface plus the `dispatch` / `dispatch_worker` routers; pure coordination, no logic
-- `cli/src/commands/` — one module per subcommand handler (`deploy`, `products`, `pricing`, `sources`, `hotkey`, `doctor`, `wizard`, `keys`, `earnings`, `notifications`, `fun`) plus `persist` (config/token persistence) and the shared `status_error`/`me_error` helpers in `commands/mod.rs`
+- `cli/src/commands/` — one module per subcommand handler (`deploy`, `products`, `pricing`, `sources`, `hotkey`, `doctor`, `wizard`, `keys`, `earnings`, `notifications`, `payout_address`, `fun`) plus `persist` (config/token persistence) and the shared `status_error`/`me_error` helpers in `commands/mod.rs`
 - `cli/src/lib.rs` — module declarations; re-exports for binary and tests
 - `cli/src/auth.rs` — Taostats device-code OAuth2 flow
 - `cli/src/client.rs` — `RegistryClient`: typed HTTP wrappers for registry endpoints
@@ -26,7 +26,7 @@ declaration, and price management.
 - `cli/src/notifications.rs` — the pull inbox: `fetch_inbox` (validates descending IDs/cursors; one page or `--all` up to `ALL_CAP`, with actionable unreachable/404 errors) and `render_inbox` (escapes terminal controls and wraps to terminal width, capped at 78 columns)
 - `cli/src/notifications/channel.rs` — channel set/confirm/status/off through the same authenticated registry client; URL and code stay in request bodies, never config or command output. Stdin (`set -`) keeps the URL out of shell history. Status uses typed fields and errors print the registry's `error`, `reason`, and `message`, with terminal controls escaped. Raw response bodies and serde diagnostics are not printed. Channel commands share authentication, tracing, network selection, unreachable-registry context, and UTC formatting with the rest of the CLI.
 - `cli/src/table.rs` — `render(headers, rows)`: the one text table, every column sized to its own widest cell. `status`, `pricing` and `sources` all go through it
-- `cli/src/types.rs` — shared types: `Provider`, `Product`, `RetailDimensions` (the full per-dimension price vector), `MinerStatus`, and the worker request/response shapes (`WorkerCreateRequest`, `WorkerEntry`, `WorkerListResponse`)
+- `cli/src/types.rs` — shared types: `Provider`, `Product`, `RetailDimensions` (the full per-dimension price vector), `MinerStatus`, payout-address challenge/status wire shapes, and worker request/response shapes (`WorkerCreateRequest`, `WorkerEntry`, `WorkerListResponse`)
 - `azure-verify/` — `gm-azure-verify`: the Azure owner-capture checks and account change-history verification, shared by `attestd` (fail-closed boot gate + periodic re-verification) and `gmcli doctor` (preflight). One crate on purpose: a doctor that promised a PASS the boot gate then refused would be worse than no preflight. `AzureVerifier::verify_target` is the gate's pass/fail; `audit_target` is the same sweep collecting every finding for doctor to print
 - `attestd/src/kubetee_verify/` — `gm-kubetee-verify-proxy` (127.0.0.1:8084): a pool of keep-alive TLS 1.3 connections to `llm.kubetee.ai` (`kubetee_verify/pool.rs`), each attested before use with a nonce-bound quote verified on that connection (`kubetee.attestation.v1` keyset naming the session leaf's key and unexpired, `report_data = SHA-256(v1 statement) || 0^32`; a response without the v1 fields fails closed; DCAP `UpToDate`, debug off, CC event log replayed to RTMR0-3 via `attestd/src/eventlog.rs`, TLS-possession signature against the session leaf), one request in flight per connection, renewed after 10 minutes or 100 requests, retired on any error. A chat request is never retried. `TARGETS` is the closed model list; the Lua gate in `image/envoy/base.yaml` repeats it and a render test drives that gate with `TARGETS`. Shares connect/retry/502 plumbing with the NEAR verifier through `attestd/src/upstream_proxy.rs`
   On `POST /v1/chat/completions`, it maps exactly one `x-gm-session-id` to
@@ -60,7 +60,7 @@ cargo test -p gmcli
 
 | Command | Purpose |
 |---|---|
-| `init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products, skipping steps already done |
+| `init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products, then offer optional payout-address setup; skips lifecycle steps already done |
 | `set-api-keys` | Persist provider API keys (Anthropic, OpenAI, Google, Chutes, Z.ai, Moonshot, DeepInfra, KubeTEE, Engy, Moonmath) and cloud-upstream selectors (Bedrock, Microsoft Foundry, Azure OpenAI) to `~/.gmcli/config.json` |
 | `deploy` | Full trust-correct deploy: build/push image + Phala Cloud deploy + hash verification + image registration |
 | `login` | Device-code OAuth flow; stores access token in config |
@@ -77,6 +77,7 @@ cargo test -p gmcli
 | `earnings` | Read the hotkey's neuron row from the subnet metagraph (via btcli) and report UID, stake, and per-tempo emission |
 | `notifications list` | Print the hotkey's notifications from `GET /miners/me/notifications/messages`, newest first with UTC times; `--limit` (1-100, default 20) and `--before <id>`, or `--all` (capped at the newest 1000). Needs no notification channel |
 | `notifications set/confirm/status/off` | Manage the hotkey's channel through `/miners/me/notifications`; `set <apprise-url> [--digest]` sends a code (`set -` reads stdin), `confirm <code>` verifies six digits, `status` shows delivery health, and `off` removes the channel. Uses the sticky network and miner JWT |
+| `payout-address set/confirm/show` | Capture the miner's coldkey-authorised Base USDC address through `/miners/me/payout-address`; `set <0x…>` prints the registry-normalised address, coldkey and exact `btcli wallet sign` command, `confirm <signature>` submits the signature, and `show` renders current/pending/history. gmcli never signs or invokes btcli to sign |
 | `update` | Replace this binary with the latest GitHub release via `axoupdater`, reading the install receipt cargo-dist's shell installer wrote. Takes no config and no token — a stale CLI is often a stale login too |
 | `worker add/list/remove` | Manage the data-plane workers (Phala CVMs) attached to the hotkey |
 | `publish-image-version` | Publish the rendered `app_compose` string, its `compose_hash`, and the pinned `os_image_hash` to the registry (release pipeline, requires the registry admin key) |
