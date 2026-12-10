@@ -81,7 +81,7 @@ fn a_gateway_event_log_that_does_not_replay_fails() {
 }
 
 #[test]
-fn the_served_replicas_pass_only_where_their_log_is_reviewed() {
+fn the_served_replicas_pass_with_the_compiled_allow_list() {
     let replicas = replicas();
     assert_eq!(replicas.len(), 2);
     let verified = verify(&replicas[1]).unwrap();
@@ -94,10 +94,33 @@ fn the_served_replicas_pass_only_where_their_log_is_reviewed() {
         "{}",
         verified.deployed
     );
-    // a8a25 ran prod/rotate-compose-manager-token.yaml, which mounts the
-    // Docker socket and so is not reviewed.
-    let error = verify(&replicas[0]).unwrap_err();
-    assert!(format!("{error:#}").contains("unreviewed"), "{error:#}");
+    // a8a25 ran prod/rotate-compose-manager-token.yaml, an approved utility.
+    let verified = verify(&replicas[0]).unwrap();
+    assert!(verified.key.hex().starts_with(KEY));
+}
+
+#[test]
+fn a_replica_that_ran_an_unapproved_privileged_utility_fails() {
+    let mut list: Value = serde_json::from_str(super::super::deployment::ALLOWLIST).unwrap();
+    list["versions"]
+        .as_object_mut()
+        .unwrap()
+        .remove("prod/rotate-compose-manager-token.yaml")
+        .unwrap();
+    let deployments = Allowlist::parse(&list.to_string()).unwrap();
+    let replica = &replicas()[0];
+    let error = verify_replica(
+        replica,
+        (MODEL, &deployments, &MODEL_KEYS),
+        &nonce(),
+        &quote_fields(&replica.intel_quote),
+        &quote_fields(&replica.compose_manager_attestation.quote),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unreviewed prod/rotate-compose-manager-token.yaml"),
+        "{error:#}"
+    );
 }
 
 #[test]
@@ -518,19 +541,14 @@ fn a_gateway_only_report_omits_its_replicas() {
     assert!(report.model_attestations.is_none());
 }
 
-// When Mark decides on the privileged utilities, re-emit the allow-list and
-// update this to the outcome it gives.
 #[test]
-fn the_captured_qwen_report_fails_closed_with_the_compiled_allow_list() {
+fn the_captured_qwen_report_yields_the_pinned_key() {
     let outcomes: Vec<_> = replicas()
         .iter()
         .map(|replica| (replica.signing_public_key.clone(), verify(replica)))
         .collect();
-    let error = select_key(&outcomes, MODEL_KEYS[0].1).unwrap_err();
-    assert!(
-        format!("{error:#}").contains("unreviewed prod/rotate-compose-manager-token.yaml"),
-        "{error:#}"
-    );
+    let (key, _) = select_key(&outcomes, MODEL_KEYS[0].1).unwrap();
+    assert_eq!(key.hex(), MODEL_KEYS[0].1);
 }
 
 fn runtime_event(name: &str, payload: &str) -> EventEntry {

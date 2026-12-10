@@ -1,7 +1,7 @@
 {
   "compose_repo": "nearai/cvm-compose-files",
   "network": "mainnet",
-  "revision": 2,
+  "revision": 3,
   "schema_version": 1,
   "targets": {
     "Qwen/Qwen3.8-27B": {
@@ -2251,6 +2251,28 @@
             "proxy-qwen38-27b"
           ]
         }
+      }
+    },
+    "prod/rotate-compose-manager-token.yaml": {
+      "3154095bde664e261c18e034f2c74419014559583e260799f1528fd9bb016371": {
+        "containers": {
+          "rotate-token": "rotate-token"
+        },
+        "kind": "utility",
+        "services": [
+          "rotate-token"
+        ]
+      }
+    },
+    "prod/sage-pull.yaml": {
+      "f51ae989d8d8159b383a3a9b2f513b5ab894cb29fa6d2017fb1411c4fbe08b9b": {
+        "containers": {
+          "sage-pull": "sage-pull"
+        },
+        "kind": "utility",
+        "services": [
+          "sage-pull"
+        ]
       }
     },
     "prod/util-renew-certificate.yaml": {

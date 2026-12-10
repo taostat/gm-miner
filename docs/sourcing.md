@@ -348,7 +348,9 @@ signed deployment pipeline: a cosign-checked compose-manager deploys the model
 services after boot and records each action in a log that its quote binds. gm
 checks that log against a reviewed allow-list. The action log is not measured
 into RTMR3, and any container with access to `dstack.sock` can request a
-quote, so the check is a monitor for drift in NEAR's deployments.
+quote, so the check is a monitor for drift in NEAR's deployments. NEAR records
+a deploy before it runs and never records the outcome, so a failed rollout can
+leave the previous proxy serving.
 
 `attestd/references/near/compose-allowlist.json` is emitted offline by
 gm-provider-audit from the reviewed compose files and compiled into the image
