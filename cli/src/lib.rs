@@ -11,6 +11,7 @@ pub mod config;
 pub mod dependency;
 pub mod deploy;
 pub mod earnings;
+pub mod env_rules;
 pub mod envoy_render;
 pub mod image;
 pub mod image_version;
