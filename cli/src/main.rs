@@ -655,9 +655,9 @@ pub(crate) struct DeployFlags {
     #[arg(long, default_value = "gm-miner-1")]
     pub(crate) app_name: String,
 
-    /// Staging directory for the rendered compose + env files (the full
-    /// path used verbatim). Defaults to `dist/<app_name>` relative to
-    /// the current directory.
+    /// Staging directory for the rendered compose and pre-launch files (the
+    /// full path used verbatim). Defaults to `dist/<app_name>` relative to
+    /// the current directory. The secrets env file is never written here.
     #[arg(long)]
     pub(crate) dist_dir: Option<std::path::PathBuf>,
 

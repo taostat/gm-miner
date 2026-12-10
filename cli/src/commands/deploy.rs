@@ -1434,6 +1434,9 @@ pub(crate) async fn cmd_worker_remove(cfg: Config, id: &str, cvm: CvmTeardown) -
 
     let mut client = RegistryClient::new(cfg);
     let hotkey = fetch_hotkey(&mut client).await?;
+    if let Some(app_id) = app_id.as_deref() {
+        ensure_registered_worker_runs_on(&mut client, &hotkey, &worker_id, app_id).await?;
+    }
     let path = format!("/miners/{hotkey}/workers/{worker_id}");
     let resp = client
         .delete(&path)
@@ -1477,6 +1480,53 @@ pub(crate) async fn cmd_worker_remove(cfg: Config, id: &str, cvm: CvmTeardown) -
             }
         }
     }
+}
+
+/// Refuse to remove `worker_id` when the registry now serves it from a CVM
+/// other than `app_id`, the one gmcli tracked for it.
+///
+/// The local `worker_id → app_id` pairing goes stale whenever the registry's
+/// row moves to another CVM without this config hearing about it (a redeploy
+/// from another machine, `register-image --app-id`, a failed record save).
+/// Acting on the stale pairing would deregister the worker that is serving
+/// now and delete the idle CVM, leaving the serving CVM running unregistered.
+/// A worker the registry no longer lists has nothing to compare and is left
+/// to the DELETE, as before.
+async fn ensure_registered_worker_runs_on(
+    client: &mut RegistryClient,
+    hotkey: &str,
+    worker_id: &str,
+    app_id: &str,
+) -> Result<()> {
+    let path = format!("/miners/{hotkey}/workers");
+    let resp = client
+        .get(&path)
+        .await
+        .with_context(|| format!("GET {path}"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    if !status.is_success() {
+        bail!(
+            "could not read your registered workers ({status}) to confirm worker {worker_id} \
+             still runs on CVM {app_id}; nothing was deregistered or deleted. Retry shortly."
+        );
+    }
+    let list: WorkerListResponse = resp.json().await.context("parse worker list response")?;
+    let Some(entry) = list.workers.iter().find(|w| w.worker_id == worker_id) else {
+        return Ok(());
+    };
+    if gm_miner_cli::workers::endpoint_serves_cvm(&entry.endpoint, app_id) {
+        return Ok(());
+    }
+    bail!(
+        "{}\n  Nothing was deregistered or deleted: removing it now would take down the \
+         worker serving that endpoint and delete a different CVM. Run `gmcli worker list` to \
+         compare. If CVM {app_id} is no longer in use, delete it directly with \
+         `phala cvms delete {app_id}`.",
+        gm_miner_cli::workers::endpoint_mismatch(worker_id, &entry.endpoint, app_id)
+    )
 }
 
 /// Fail before anything changes when the CVM delete could not run: no `phala`

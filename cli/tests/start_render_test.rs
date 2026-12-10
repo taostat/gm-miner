@@ -1546,6 +1546,63 @@ fn deepinfra_video_posts_strip_retry_headers() {
 }
 
 #[test]
+fn gemini_posts_strip_retry_headers_and_reads_keep_them() {
+    let (status, _, stderr, rendered) = render_envoy([("GOOGLE_API_KEY", "google-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    let slot = gm_miner_cli::slots::derive_slot_id("gemini", "google-key", "test-node-secret-0001")
+        .expect("Gemini slot");
+    for (method, path, stripped) in [
+        (
+            "POST",
+            "/v1beta/models/gemini-3.1-flash-image:generateContent",
+            true,
+        ),
+        (
+            "POST",
+            "/v1beta/models/gemini-3.6-flash:streamGenerateContent?alt=sse",
+            true,
+        ),
+        ("POST", "/v1beta/openai/chat/completions", true),
+        ("GET", "/v1beta/models", false),
+    ] {
+        let lua = run_request(
+            &rendered,
+            &[
+                (":method", method),
+                (":path", path),
+                ("x-gm-provider", "gemini"),
+                ("x-gm-node-key", "test-node-secret-0001"),
+                ("x-gm-upstream-slot", &slot),
+                ("x-envoy-retry-on", "5xx"),
+                ("x-envoy-max-retries", "4"),
+            ],
+            &[("GM_GEMINI_KEY_SLOT_1", "google-key")],
+        );
+        assert_eq!(
+            lua.globals()
+                .get::<Option<String>>("response_status")
+                .expect("status"),
+            None,
+            "{method} {path} should reach its route"
+        );
+        let headers = lua
+            .globals()
+            .get::<mlua::Table>("input_headers")
+            .expect("headers");
+        for name in ["x-envoy-retry-on", "x-envoy-max-retries"] {
+            assert_eq!(
+                headers
+                    .get::<Option<String>>(name)
+                    .expect("retry header")
+                    .is_none(),
+                stripped,
+                "{method} {path} {name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn deepinfra_video_requests_use_the_pinned_account_for_create_poll_and_content() {
     let (status, _, stderr, rendered) =
         render_envoy([("DEEPINFRA_API_KEY", "first-key;second-key")]);
