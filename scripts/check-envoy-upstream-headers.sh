@@ -58,7 +58,8 @@ class Recorder(BaseHTTPRequestHandler):
         log.write(json.dumps({"path": self.path, "headers": headers}) + "\n")
         log.flush()
         body = b'{"ok":true}'
-        self.send_response(200)
+        # A retryable failure makes a replay visible in the request count.
+        self.send_response(503 if self.path.startswith("/v1/openai/images/") else 200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
@@ -158,6 +159,7 @@ send() {
       -H 'traceparent: 00-00000000000000000000000000000001-0000000000000001-00' \
       -H 'cookie: session=1' -H 'openai-organization: org-1' \
       -H 'x-forwarded-for: 192.0.2.1' -H 'x-request-id: caller' \
+      -H 'x-envoy-retry-on: 5xx' -H 'x-envoy-max-retries: 3' \
       -H 'x-envoy-original-path: /other' -d '{}')"
     [[ "${code}" == "${expected}" ]] ||
       die "${variant}: ${provider} ${path} ${proto} answered ${code}, expected ${expected}"
@@ -171,6 +173,10 @@ send direct openai /v1/responses 200
 send direct zai /v1/chat/completions 200
 send direct anthropic /v1/messages 200
 send direct deepinfra /v1/inference/black-forest-labs/FLUX.1-dev 200
+send direct deepinfra /v1/images/generations 503
+send direct deepinfra '/v1/images/generations?client=a%20b' 503
+send direct deepinfra '/v1/images/generations/?client=test' 503
+send direct openai /v1/images/generations 200
 send direct zai /v1/../../refused 400
 send direct deepinfra /v1/./inference/refused 400
 send direct anthropic /v1//refused 400
@@ -188,13 +194,17 @@ send clouds anthropic /v1/messages 200
 python3 -I - "${WORK}/upstream.jsonl" <<'PY'
 import json, sys
 
-# One row per `send ... 200` above, in order; each was sent over h1 and h2.
+# One row per forwarded request above, in order, over both h1 and h2.
 expected = [
     ("/v1/responses", "api.openai.com", "authorization", "Bearer o"),
     ("/api/paas/v4/chat/completions", "api.z.ai", "authorization", "Bearer z"),
     ("/v1/messages", "api.anthropic.com", "x-api-key", "a"),
     ("/v1/inference/black-forest-labs/FLUX.1-dev", "api.deepinfra.com", "authorization",
      "Bearer d"),
+    ("/v1/openai/images/generations", "api.deepinfra.com", "authorization", "Bearer d"),
+    ("/v1/openai/images/generations?client=a%20b", "api.deepinfra.com", "authorization", "Bearer d"),
+    ("/v1/openai/images/generations?client=test", "api.deepinfra.com", "authorization", "Bearer d"),
+    ("/v1/images/generations", "api.openai.com", "authorization", "Bearer o"),
     ("/openai/v1/chat/completions", "gm-resource.openai.azure.com", "api-key", "az"),
     ("/anthropic/v1/messages", "gm-resource.services.ai.azure.com", "x-api-key", "f"),
 ]

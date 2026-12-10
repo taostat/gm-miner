@@ -110,13 +110,16 @@ These apply to every provider route unless its file says otherwise.
   requests can be billable even when no response reaches the buyer. The route
   also strips caller-supplied retry headers, and the adapter disables its HTTP
   transport retry policy.
-- **No retry** on non-idempotent paths (DeepInfra `/v1/inference/`, KubeTEE
-  image generation, Engy `/v2/video_generation`, and DeepInfra's `/v1/videos`
-  and `/v1/videos/` routes),
+- **No retry** on non-idempotent paths (DeepInfra `/v1/inference/` and
+  `POST /v1/images/generations`, KubeTEE image generation,
+  Engy `/v2/video_generation`, and DeepInfra's `/v1/videos` and
+  `/v1/videos/` routes),
   on the loopback NEAR, Chutes-verifier, KubeTEE-verifier
   and attestation routes (a retry would mask a local failure), or on
   benchmark (it would distort the measurement). Caller-supplied `x-envoy-retry-*`
   headers never reach the router (see the header list above).
+  The DeepInfra image POST has a 300s timeout. Either trailing-slash spelling
+  rewrites to `/v1/openai/images/generations` with the query preserved.
 - **Gemini POSTs retry only on `connect-failure,refused-stream`.** Generation,
   including image generation, can be billed once it reaches Google, so a POST
   is retried only when the request was never processed. Gemini GETs keep the
@@ -165,9 +168,9 @@ These apply to every provider route unless its file says otherwise.
   finish within 10s. A request's headers must arrive within 10s of its first
   byte. A connection with no request in flight is closed after 600s, which
   is longer than the gm gateway's 300s pool idle timeout, so the gateway
-  closes its idle connections first. Request bodies and responses have no
-  overall limit, so long streams and large uploads are not cut; only the
-  1800s idle and route timeouts apply.
+  closes its idle connections first. The stream idle timeout is 1800s. Once
+  Envoy receives the complete request body, the DeepInfra OpenAI-compatible
+  image route allows 300s for the upstream response to finish.
 - **Error bodies.** Local replies are JSON: 401 for the node key, 421 for an
   unavailable key slot, 429 when rate limited, 501 for an unknown provider,
   and 502 for an upstream that failed before responding. Provider error

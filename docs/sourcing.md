@@ -84,6 +84,7 @@ explains the table and how to set each upstream up.
 | `zai/glm-5.3-flash-tee` | `near/z-ai/glm-5.3-flash` | `glm-5-3-flash.completions.near.ai` | `--near` |
 | `bfl/flux.2-klein-4b` | `near/black-forest-labs/FLUX.2-klein-4B` | `flux2-klein.completions.near.ai` | `--near` |
 | `bfl/flux.2-klein-4b` | `deepinfra/black-forest-labs/FLUX-2-klein-4b` | `api.deepinfra.com` | `--deepinfra` |
+| `bytedance/seedream-5.5` | `deepinfra/ByteDance/Seedream-5.5` | `api.deepinfra.com` | `--deepinfra` |
 
 Source pairs that differ from their buyer are absent from the public catalog:
 they are dispatch targets, not products a buyer can request by name. The
@@ -477,6 +478,14 @@ selection, request/response adaptation and pricing; the miner forwards the body
 unchanged using the selected credential slot. Native image offers require a
 newly built and approved image carrying this feature. Historical approved images
 are not relabelled. Ordinary DeepInfra chat retains the OpenAI path rewrite.
+
+### DeepInfra OpenAI-compatible image transport
+
+The `deepinfra-openai-images` image feature routes `POST /v1/images/generations`
+to `api.deepinfra.com/v1/openai/images/generations` without retries. GM supplies
+`ByteDance/Seedream-5.5` in the request body. To serve `bytedance/seedream-5.5`,
+deploy an approved worker image carrying this feature. Check `gmcli sources`
+for the published route and worker eligibility.
 
 ### DeepInfra GLM-5.3 and Flash
 
