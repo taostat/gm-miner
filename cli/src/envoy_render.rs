@@ -46,6 +46,10 @@ const GM_INTERNAL_HEADERS: [&str; 7] = [
     "x-gm-session-id",
 ];
 
+/// Envoy's route match needs `x-forwarded-proto`, so the Lua filter keeps it
+/// and every upstream route drops it instead.
+const ROUTE_STRIPPED_HEADERS: [&str; 1] = ["x-forwarded-proto"];
+
 /// Key-slot settings for one upstream, rendered into the Lua `slot_config`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -274,7 +278,10 @@ fn add_internal_header_strip(route: &mut Value, provider: &str) -> Result<()> {
             .and_then(|matched| matched.get("path"))
             .and_then(Value::as_str)
             == Some("/v1/chat/completions");
-    for header in GM_INTERNAL_HEADERS {
+    for header in GM_INTERNAL_HEADERS
+        .into_iter()
+        .chain(ROUTE_STRIPPED_HEADERS)
+    {
         if keep_kubetee_chat_session && header == "x-gm-session-id" {
             continue;
         }
@@ -498,6 +505,7 @@ clusters:
                     .into_iter()
                     .filter(|h| *h != "x-gm-provider"),
             )
+            .chain(["x-forwarded-proto"])
             .collect();
         assert_eq!(*removed, serde_json::json!(expected));
         assert_eq!(out["clusters"][0]["host"], "api.acme.test");

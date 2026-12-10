@@ -1546,24 +1546,22 @@ fn deepinfra_video_posts_strip_retry_headers() {
 }
 
 #[test]
-fn gemini_posts_strip_retry_headers_and_reads_keep_them() {
+fn gemini_requests_never_pass_caller_retry_headers() {
     let (status, _, stderr, rendered) = render_envoy([("GOOGLE_API_KEY", "google-key")]);
     assert!(status.success(), "render failed: {stderr}");
     let slot = gm_miner_cli::slots::derive_slot_id("gemini", "google-key", "test-node-secret-0001")
         .expect("Gemini slot");
-    for (method, path, stripped) in [
+    for (method, path) in [
         (
             "POST",
             "/v1beta/models/gemini-3.1-flash-image:generateContent",
-            true,
         ),
         (
             "POST",
             "/v1beta/models/gemini-3.6-flash:streamGenerateContent?alt=sse",
-            true,
         ),
-        ("POST", "/v1beta/openai/chat/completions", true),
-        ("GET", "/v1beta/models", false),
+        ("POST", "/v1beta/openai/chat/completions"),
+        ("GET", "/v1beta/models"),
     ] {
         let lua = run_request(
             &rendered,
@@ -1590,13 +1588,12 @@ fn gemini_posts_strip_retry_headers_and_reads_keep_them() {
             .get::<mlua::Table>("input_headers")
             .expect("headers");
         for name in ["x-envoy-retry-on", "x-envoy-max-retries"] {
-            assert_eq!(
+            assert!(
                 headers
                     .get::<Option<String>>(name)
                     .expect("retry header")
                     .is_none(),
-                stripped,
-                "{method} {path} {name}"
+                "{method} {path} retained {name}"
             );
         }
     }
@@ -2226,4 +2223,132 @@ fn ordinary_requests_are_not_marked_for_the_verifier() {
         .get::<Option<bool>>("chutes_verifier")
         .expect("marker")
         .is_none());
+}
+
+fn direct_openai_request(rendered: &str, path: &str, extra: &[(&str, &str)]) -> Lua {
+    let slot = gm_miner_cli::slots::derive_slot_id("openai", "key-one", "test-node-secret-0001")
+        .expect("slot");
+    let mut headers = vec![
+        (":path", path),
+        (":method", "POST"),
+        ("x-gm-provider", "openai"),
+        ("x-gm-node-key", "test-node-secret-0001"),
+        ("x-gm-upstream-slot", slot.as_str()),
+    ];
+    headers.extend_from_slice(extra);
+    run_request(rendered, &headers, &[("GM_OPENAI_KEY_SLOT_1", "key-one")])
+}
+
+#[test]
+fn upstreams_receive_only_the_headers_providers_need() {
+    let (status, _, stderr, rendered) = render_envoy([("OPENAI_API_KEY", "key-one")]);
+    assert!(status.success(), "render failed: {stderr}");
+    let lua = direct_openai_request(
+        &rendered,
+        "/v1/messages",
+        &[
+            ("content-type", "application/json"),
+            ("accept", "text/event-stream"),
+            ("accept-encoding", "gzip"),
+            ("user-agent", "gateway"),
+            ("anthropic-version", "2023-06-01"),
+            ("anthropic-beta", "one"),
+            ("anthropic-beta", "two"),
+            ("traceparent", "00-0-0-00"),
+            ("cookie", "session=1"),
+            ("openai-organization", "org"),
+            ("x-forwarded-for", "10.0.0.1"),
+            ("x-forwarded-proto", "https"),
+            ("x-envoy-external-address", "10.0.0.1"),
+            ("x-request-id", "envoy-generated"),
+            ("x-envoy-original-path", "/elsewhere"),
+            ("x-amzn-trace-id", "trace"),
+        ],
+    );
+    lua.load(
+        r#"
+        assert(response_status == nil)
+        local expected = {
+          [":path"] = true, [":method"] = true, ["x-gm-provider"] = true,
+          ["content-type"] = true, ["accept"] = true, ["accept-encoding"] = true,
+          ["user-agent"] = true, ["anthropic-version"] = true,
+          ["anthropic-beta"] = true, ["traceparent"] = true,
+          ["x-forwarded-proto"] = true, ["authorization"] = true,
+        }
+        for name in pairs(input_headers) do
+          assert(expected[name], "forwarded unexpected header " .. name)
+        end
+        for name in pairs(expected) do
+          assert(input_headers[name] ~= nil, "dropped required header " .. name)
+        end
+        assert(#input_headers["anthropic-beta"] == 2)
+        assert(input_headers.authorization == "Bearer key-one")
+    "#,
+    )
+    .exec()
+    .expect("forwarded header set");
+}
+
+#[test]
+fn paths_with_dot_or_empty_segments_or_encoded_separators_are_refused() {
+    let (status, _, stderr, rendered) = render_envoy([("OPENAI_API_KEY", "key-one")]);
+    assert!(status.success(), "render failed: {stderr}");
+    for path in [
+        "/v1/../admin",
+        "/v1/..",
+        "/v1/./inference/x",
+        "/v1/.",
+        "/../v1/messages",
+        "/v1//messages",
+        "//v1/messages",
+        "/v1/%2e%2e/admin",
+        "/v1/%2E./admin",
+        "/v1/inference%2fx",
+        "/v1/inference%2Fx",
+        "/v1/inference%5cx",
+        "/v1\\..\\admin",
+        "v1/messages",
+        "",
+    ] {
+        let lua = direct_openai_request(&rendered, path, &[]);
+        assert_eq!(
+            lua.globals()
+                .get::<Option<String>>("response_status")
+                .expect("status")
+                .as_deref(),
+            Some("400"),
+            "{path:?} must be refused"
+        );
+        let body: String = lua.globals().get("response_body_text").expect("body");
+        assert!(
+            body.contains("unsupported request path"),
+            "{path:?}: {body}"
+        );
+    }
+}
+
+#[test]
+fn provider_paths_in_use_pass_the_path_check() {
+    let (status, _, stderr, rendered) = render_envoy([("OPENAI_API_KEY", "key-one")]);
+    assert!(status.success(), "render failed: {stderr}");
+    for path in [
+        "/v1/responses",
+        "/v1/chat/completions?x=..&y=%2F//",
+        "/v1/inference/black-forest-labs/FLUX.1-dev",
+        "/v1/inference/zai-org/GLM-5.2",
+        "/v1beta/models/gemini-3.1-pro:streamGenerateContent?alt=sse",
+        "/v1/videos/video_abc.123",
+        "/v2/query/video_generation/task-1",
+        "/v1/models/..hidden.../x",
+        "/v1/",
+    ] {
+        let lua = direct_openai_request(&rendered, path, &[]);
+        assert_eq!(
+            lua.globals()
+                .get::<Option<String>>("response_status")
+                .expect("status"),
+            None,
+            "{path:?} must be accepted"
+        );
+    }
 }

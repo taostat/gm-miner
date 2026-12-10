@@ -241,18 +241,38 @@ static_resources:
                                 json_escape(slot_id) .. "\"}}")
                           end
 
-                          local function strip_inbound_auth(headers)
-                            headers:remove("authorization")
-                            headers:remove("x-api-key")
-                            headers:remove("x-goog-api-key")
-                            headers:remove("api-key")
-                          end
+                          -- The only caller headers an upstream receives, besides pseudo-headers
+                          -- and the x-gm-* set strip_internal_headers handles. Everything else,
+                          -- including caller credentials, cookies and the HCM's forwarding
+                          -- headers, is dropped. traceparent carries the gateway's unsampled
+                          -- trace context for Anthropic; user-agent stays because CDN-fronted
+                          -- providers may refuse requests without one. Route matching needs
+                          -- x-forwarded-proto, so each upstream route removes it instead.
+                          local forwarded_headers = {
+                            ["content-type"] = true,
+                            ["content-length"] = true,
+                            ["transfer-encoding"] = true,
+                            ["accept"] = true,
+                            ["accept-encoding"] = true,
+                            ["user-agent"] = true,
+                            ["anthropic-version"] = true,
+                            ["anthropic-beta"] = true,
+                            ["traceparent"] = true,
+                            ["x-forwarded-proto"] = true,
+                          }
 
-                          local function strip_retry_headers(headers)
-                            headers:remove("x-envoy-retry-on")
-                            headers:remove("x-envoy-retry-grpc-on")
-                            headers:remove("x-envoy-max-retries")
-                            headers:remove("x-envoy-hedge-on-per-try-timeout")
+                          local function keep_forwarded_headers(headers)
+                            -- Envoy forbids header mutation during iteration.
+                            local names = {}
+                            for name in pairs(headers) do
+                              if name:sub(1, 1) ~= ":" and name:sub(1, 5) ~= "x-gm-"
+                                and not forwarded_headers[name] then
+                                names[#names + 1] = name
+                              end
+                            end
+                            for _, name in ipairs(names) do
+                              headers:remove(name)
+                            end
                           end
 
                           local function strip_internal_headers(headers, provider, bare)
@@ -298,7 +318,7 @@ static_resources:
                             return os.getenv(name)
                           end
 
-                          -- Callers must strip_inbound_auth(headers)
+                          -- Callers must keep_forwarded_headers(headers)
                           -- first; this add relies on the auth headers
                           -- already being gone.
                           local function set_direct_auth(headers, cfg, key)
@@ -431,31 +451,6 @@ static_resources:
                             metadata:set("gm.access_log", "authenticated", true)
                           end
 
-                          local function non_replayable_request(headers, provider, bare)
-                            if provider == "anthropic" then
-                              local cfg = slot_config[provider]
-                              return cfg ~= nil and cfg.no_retry
-                                and headers:get(":method") == "POST"
-                                and bare == "/v1/messages"
-                            end
-                            if provider == "gemini" then
-                              return headers:get(":method") == "POST"
-                            end
-                            if provider ~= "deepinfra" and provider ~= "kubetee" and provider ~= "engy" then
-                              return false
-                            end
-                            if bare == "/v1/videos" or bare:sub(1, 11) == "/v1/videos/" then
-                              return headers:get(":method") == "POST"
-                            end
-                            if provider == "engy" and bare == "/v2/video_generation" then
-                              return headers:get(":method") == "POST"
-                            end
-                            if provider == "deepinfra" then
-                              return bare:sub(1, 14) == "/v1/inference/"
-                            end
-                            return bare == "/v1/images/generations"
-                          end
-
                           -- These selectors must agree with each verifier's closed model list.
                           local verified_models = {
                             near = {
@@ -500,6 +495,23 @@ static_resources:
                             return true
                           end
 
+                          -- Gateway paths never hold dot segments, empty segments, backslashes or
+                          -- encoded dots and slashes. Refusing them keeps a prefix match and its
+                          -- rewrite from reaching a different upstream path.
+                          local function path_accepted(handle, bare)
+                            local lower = bare:lower()
+                            local plain = bare:sub(1, 1) == "/"
+                              and not bare:find("\\", 1, true)
+                              and not bare:find("//", 1, true)
+                              and not (bare .. "/"):find("/%.%.?/")
+                              and not lower:find("%%2[ef]")
+                              and not lower:find("%%5c")
+                            if not plain then
+                              reject(handle, "400", "unsupported request path")
+                            end
+                            return plain
+                          end
+
                           function envoy_on_request(handle)
                             local headers = handle:headers()
                             local path = headers:get(":path") or ""
@@ -512,11 +524,11 @@ static_resources:
                               return
                             end
                             record_access_metadata(handle, headers)
-                            strip_inbound_auth(headers)
-                            local provider = headers:get("x-gm-provider")
-                            if non_replayable_request(headers, provider, bare) then
-                              strip_retry_headers(headers)
+                            if not path_accepted(handle, bare) then
+                              return
                             end
+                            keep_forwarded_headers(headers)
+                            local provider = headers:get("x-gm-provider")
                             if not upstream_selector_accepted(handle, headers, provider, bare) then
                               return
                             end
@@ -544,10 +556,12 @@ static_resources:
                         default_value:
                           numerator: 100
                           denominator: HUNDRED
-                  ## The router filter terminates the chain.
+                  ## The router filter terminates the chain. No x-envoy-* request
+                  ## headers (attempt count, expected timeout) go upstream.
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                      suppress_envoy_headers: true
 
     ## Metrics: only /stats/prometheus, proxied to the loopback admin port and
     ## gated on x-gm-node-key (skipped when the secret is unset). Every other

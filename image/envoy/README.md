@@ -32,14 +32,28 @@ Docker after changing anything here.
    `x-gm-provider` value.
 3. **Header strip.** Every upstream route gets the gm-internal headers
    (`x-gm-request-id`, `x-gm-gateway-sig`, `x-gm-product`, `x-gm-node-key`,
-   `x-gm-provider`, `x-gm-upstream-slot`, `x-gm-session-id`) appended to its
-   `request_headers_to_remove`. The exact KubeTEE chat route keeps
+   `x-gm-provider`, `x-gm-upstream-slot`, `x-gm-session-id`) and
+   `x-forwarded-proto` appended to its `request_headers_to_remove`. The exact KubeTEE chat route keeps
    `x-gm-session-id` for the loopback verifier; every other route removes it.
    Lua also strips `x-gm-session-id` for every provider except KubeTEE. The
    verifier maps one chat value of exactly 64 lowercase hexadecimal characters
    (`[0-9a-f]{64}`) to `x-litellm-session-id` after stripping all caller-supplied
    `x-litellm-*` headers. Upstream files list only the extra headers a route
    removes.
+
+   Before routing, the Lua filter drops every caller header except
+   `content-type`, `content-length`, `transfer-encoding`, `accept`,
+   `accept-encoding`, `user-agent`, `anthropic-version`, `anthropic-beta`,
+   `traceparent`, `x-forwarded-proto` and the `x-gm-*` set above. Route
+   matching needs `x-forwarded-proto`, so the route removes it. The router
+   sets `suppress_envoy_headers`, so no `x-envoy-*` header goes upstream. A
+   header a provider newly needs from the gateway must be added to
+   `forwarded_headers` in `base.yaml`; `scripts/check-envoy-upstream-headers.sh`
+   records what an upstream receives through the pinned Envoy.
+
+   The Lua filter refuses, with 400, a path that does not start with `/` or
+   that holds a `.` or `..` segment, an empty segment, a backslash, or an
+   encoded `.`, `/` or `\`.
 4. **Slot config.** The Lua filter's `slot_config` table is generated from
    each upstream's `slots` block plus the `GM_<PROVIDER>_SLOT_IDS` variable
    that `gmcli slot-env` exported.
@@ -101,8 +115,8 @@ These apply to every provider route unless its file says otherwise.
   and `/v1/videos/` routes),
   on the loopback NEAR, Chutes-verifier, KubeTEE-verifier
   and attestation routes (a retry would mask a local failure), or on
-  benchmark (it would distort the measurement). The Lua filter also strips caller-supplied `x-envoy-retry-*`
-  headers on native inference, image generation, video and Gemini POSTs.
+  benchmark (it would distort the measurement). Caller-supplied `x-envoy-retry-*`
+  headers never reach the router (see the header list above).
 - **Gemini POSTs retry only on `connect-failure,refused-stream`.** Generation,
   including image generation, can be billed once it reaches Google, so a POST
   is retried only when the request was never processed. Gemini GETs keep the
