@@ -262,13 +262,13 @@ static_resources:
                             -- loopback verifiers, KubeTEE's session id for chat,
                             -- Chutes' selector and ordinary marker,
                             -- and the execution policy plus model-binding revision only
-                            -- on the exact guarded loopback adapter route. The adapter
-                            -- builds the fixed upstream request itself.
+                            -- on the exact guarded Bedrock adapter routes. The adapters
+                            -- build the fixed upstream request themselves.
                             local cfg = slot_config[provider]
-                            local keep_execution_policy = provider == "anthropic"
-                              and cfg ~= nil and cfg.no_retry
+                            local keep_execution_policy = cfg ~= nil and cfg.no_retry
                               and headers:get(":method") == "POST"
-                              and headers:get(":path") == "/v1/messages"
+                              and (provider == "anthropic" and headers:get(":path") == "/v1/messages"
+                                or provider == "amazon" and headers:get(":path") == "/v1/chat/completions")
                             local names = {}
                             for name in pairs(headers) do
                               if name:sub(1, 5) == "x-gm-"
@@ -432,11 +432,12 @@ static_resources:
                           end
 
                           local function non_replayable_request(headers, provider, bare)
-                            if provider == "anthropic" then
+                            if provider == "anthropic" or provider == "amazon" then
                               local cfg = slot_config[provider]
+                              local path = provider == "anthropic" and "/v1/messages" or "/v1/chat/completions"
                               return cfg ~= nil and cfg.no_retry
                                 and headers:get(":method") == "POST"
-                                and bare == "/v1/messages"
+                                and bare == path
                             end
                             if provider ~= "deepinfra" and provider ~= "kubetee" and provider ~= "engy" then
                               return false

@@ -40,6 +40,10 @@ pub enum Charset {
     RegistryHost,
     /// ASCII letters, digits and `.`, `_`, `@`, `+`, `-`.
     RegistryUser,
+    /// Uppercase ASCII letters and digits: an AWS access key ID.
+    AwsAccessKeyId,
+    /// ASCII letters, digits, `+` and `/`: an AWS secret access key.
+    AwsSecretKey,
 }
 
 impl Charset {
@@ -60,6 +64,8 @@ impl Charset {
             Self::NodeSecret => alnum || "_-".contains(ch),
             Self::RegistryHost => alnum || ".:-".contains(ch),
             Self::RegistryUser => alnum || "._@+-".contains(ch),
+            Self::AwsAccessKeyId => ch.is_ascii_uppercase() || ch.is_ascii_digit(),
+            Self::AwsSecretKey => alnum || "+/".contains(ch),
         }
     }
 
@@ -77,6 +83,8 @@ impl Charset {
             Self::NodeSecret => "letters, digits, '_' and '-'",
             Self::RegistryHost => "letters, digits, '.', ':' and '-'",
             Self::RegistryUser => "letters, digits and . _ @ + -",
+            Self::AwsAccessKeyId => "uppercase letters and digits",
+            Self::AwsSecretKey => "letters, digits, '+' and '/'",
         }
     }
 }
@@ -123,11 +131,22 @@ const SECRET_MAX: usize = 1024;
 const BEDROCK_KEY_MAX: usize = 8192;
 
 /// Every variable the deploy env file can carry, and what its value may be.
-pub const ENV_VALUE_RULES: [EnvValueRule; 33] = [
+pub const ENV_VALUE_RULES: [EnvValueRule; 35] = [
     rule("ANTHROPIC_API_KEY", Charset::CredentialList, KEYS_MAX),
     rule("ANTHROPIC_UPSTREAM", Charset::Selector, 16),
     rule("BEDROCK_REGION", Charset::Region, 32),
     rule("BEDROCK_API_KEY", Charset::Credential, BEDROCK_KEY_MAX),
+    // AWS bounds access key IDs to 16–128 characters; IAM user secrets are 40.
+    rule(
+        "BEDROCK_RUNTIME_ACCESS_KEY_ID",
+        Charset::AwsAccessKeyId,
+        128,
+    ),
+    rule(
+        "BEDROCK_RUNTIME_SECRET_ACCESS_KEY",
+        Charset::AwsSecretKey,
+        128,
+    ),
     rule("AZURE_FOUNDRY_ENDPOINT", Charset::Url, 256),
     rule("AZURE_FOUNDRY_API_KEY", Charset::Credential, SECRET_MAX),
     rule("AZURE_FOUNDRY_TENANT_ID", Charset::AzureId, 128),
@@ -272,6 +291,14 @@ mod tests {
             ("MOONMATH_API_KEY", "sk-AbCdEf0123456789"),
             // Bedrock API keys: `ABSK` then base64 (`+`, `/`, `=`).
             ("BEDROCK_API_KEY", "ABSKQmVkcm9jaw+/AbC=="),
+            // AWS IAM access keys: `AKIA` then 16 uppercase alphanumerics, and
+            // a 40-character base64 secret (`+`, `/`).
+            ("BEDROCK_RUNTIME_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "BEDROCK_RUNTIME_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+            ("BEDROCK_RUNTIME_SECRET_ACCESS_KEY", "AbC+dEf/0123"),
             // Azure OpenAI and Foundry keys: 32 hex or 84 alphanumerics.
             ("AZURE_OPENAI_API_KEY", "0123456789abcdef0123456789ABCDEF"),
             ("AZURE_FOUNDRY_API_KEY", &"Ab0".repeat(28)),
@@ -365,6 +392,14 @@ mod tests {
             ("GM_NODE_SECRET", "0123456789abcdef.0123"),
             ("DSTACK_DOCKER_REGISTRY", "ghcr.io/org"),
             ("DSTACK_DOCKER_USERNAME", "miner:bot"),
+            ("BEDROCK_RUNTIME_ACCESS_KEY_ID", "akiaiosfodnn7example"),
+            ("BEDROCK_RUNTIME_ACCESS_KEY_ID", "AKIA-IOSFODNN7"),
+            ("BEDROCK_RUNTIME_ACCESS_KEY_ID", "AKIA_IOSFODNN7"),
+            ("BEDROCK_RUNTIME_ACCESS_KEY_ID", &"A".repeat(129)),
+            ("BEDROCK_RUNTIME_SECRET_ACCESS_KEY", "wJalrXUtnFEMI=K7MDENG"),
+            ("BEDROCK_RUNTIME_SECRET_ACCESS_KEY", "wJalrXUtnFEMI-K7MDENG"),
+            ("BEDROCK_RUNTIME_SECRET_ACCESS_KEY", "wJalr;XUtnFEMI"),
+            ("BEDROCK_RUNTIME_SECRET_ACCESS_KEY", &"a".repeat(129)),
         ] {
             assert!(
                 check_env_value(name, value).is_err(),

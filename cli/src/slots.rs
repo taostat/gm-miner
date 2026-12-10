@@ -118,7 +118,8 @@ fn add_provider_slots(
 /// provider; the cloud key is single-slot while direct providers retain their
 /// existing semicolon-separated behavior. Bedrock model admission comes from
 /// the network-selected registry binding snapshot and uses the Anthropic
-/// provider namespace with the measured adapter.
+/// provider namespace with the measured adapter. Configured Bedrock Runtime
+/// credentials add one `amazon` slot derived from the secret access key.
 ///
 /// # Errors
 /// Returns an error when a cloud-backend key contains `;`, or when any direct
@@ -160,6 +161,18 @@ pub fn provider_slots_for_keys(
             &mut slots,
             "openai",
             keys.azure_openai_api_key.as_deref(),
+            node_secret,
+        )?;
+    }
+    if keys
+        .bedrock_runtime_access_key_id
+        .as_deref()
+        .is_some_and(|id| !trim_ascii(id).is_empty())
+    {
+        add_provider_slots(
+            &mut slots,
+            "amazon",
+            keys.bedrock_runtime_secret_access_key.as_deref(),
             node_secret,
         )?;
     }
@@ -320,6 +333,25 @@ mod tests {
         let slots = provider_slots_for_keys(&keys, SECRET).expect("Bedrock slot");
         let expected = derive_slot_id("anthropic", "bedrock-key", SECRET).expect("slot id");
         assert_eq!(slots["anthropic"], [expected]);
+    }
+
+    #[test]
+    fn bedrock_runtime_credentials_advertise_one_amazon_slot() {
+        let keys = ProviderKeys {
+            bedrock_runtime_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".to_owned()),
+            bedrock_runtime_secret_access_key: Some("runtime/secret+key".to_owned()),
+            ..ProviderKeys::default()
+        };
+        let slots = provider_slots_for_keys(&keys, SECRET).expect("runtime slot");
+        let expected = derive_slot_id("amazon", "runtime/secret+key", SECRET).expect("slot id");
+        assert_eq!(slots["amazon"], [expected]);
+
+        let secret_only = ProviderKeys {
+            bedrock_runtime_secret_access_key: Some("runtime/secret+key".to_owned()),
+            ..ProviderKeys::default()
+        };
+        let slots = provider_slots_for_keys(&secret_only, SECRET).expect("no runtime slot");
+        assert!(!slots.contains_key("amazon"));
     }
 
     #[test]

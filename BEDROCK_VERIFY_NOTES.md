@@ -145,6 +145,20 @@ CloudTrail name `DeleteOrganizationDataRetentionStorage` and any
 organization-level retention-storage delete operation remain UNVERIFIED and are
 not queried.
 
+## In-image checks
+
+When `BEDROCK_RUNTIME_ACCESS_KEY_ID` and `BEDROCK_RUNTIME_SECRET_ACCESS_KEY` are
+set, the miner image runs `gm-bedrock-runtime-proxy` on `127.0.0.1:8086`. The
+image advertises the `bedrock-runtime-bindings-v1` feature, and the registry
+admits `amazon` routes only for workers whose approved image carries it.
+
+For each region named by a registry binding, the adapter runs the account
+checks above before serving that region and answers HTTP 503 for it until they
+pass. A region whose first check fails stays refused; Bedrock Mantle and every
+other route keep serving. Once a region has served, the checks repeat on a fast
+and a full schedule. A failed or stale check after that point stops the
+adapter, and `start.sh` stops the container with it.
+
 ## Doctor inference probe
 
 Run `gmcli doctor` after configuring the access key and account settings. The

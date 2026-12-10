@@ -11,7 +11,7 @@ use gm_miner_attestd::bedrock_runtime::{serve, BedrockRuntimeState, BEDROCK_RUNT
 use gm_miner_attestd::bedrock_runtime_verify::{
     run_periodic_verification, BedrockVerificationSettings, FatalVerificationReason,
 };
-use tokio::{net::TcpListener, runtime::Builder, sync::mpsc};
+use tokio::{net::TcpListener, runtime::Builder, sync::mpsc, task::JoinHandle};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -52,40 +52,121 @@ async fn run() -> Result<ExitCode> {
         bind_addr = BEDROCK_RUNTIME_BIND_ADDR,
         "Bedrock Runtime adapter listening"
     );
-    let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
+    let (fatal_tx, fatal_rx) = tokio::sync::mpsc::unbounded_channel();
     let verification_state = state.clone();
-    let mut verification_task = tokio::spawn(async move {
+    let verification_task = tokio::spawn(async move {
         run_periodic_verification(verification_state, verifier, settings, fatal_tx).await;
     });
-    let server = serve(listener, state);
+    supervise(serve(listener, state), verification_task, fatal_rx).await
+}
+
+/// Whether a verification failure stops the adapter.
+///
+/// A region that never passed its first sweep has served nothing: its gate
+/// stays closed, so its requests are refused while the rest of the miner keeps
+/// serving. Any failure after a region passed stops the adapter, which stops
+/// the container.
+const fn stops_adapter(reason: FatalVerificationReason) -> bool {
+    !matches!(reason, FatalVerificationReason::AdmissionDefinitive)
+}
+
+async fn supervise<S, E>(
+    server: S,
+    mut verification_task: JoinHandle<()>,
+    mut fatal_rx: mpsc::UnboundedReceiver<FatalVerificationReason>,
+) -> Result<ExitCode>
+where
+    S: Future<Output = Result<(), E>>,
+    E: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static,
+{
     tokio::pin!(server);
-    tokio::select! {
-        reason = fatal_rx.recv() => {
-            let reason = reason.unwrap_or(FatalVerificationReason::SupervisorStopped);
-            tracing::error!(reason = reason.message(), "Bedrock Runtime verification is fatal");
-            verification_task.abort();
-            Ok(ExitCode::FAILURE)
-        }
-        result = &mut server => {
-            verification_task.abort();
-            result.map_err(anyhow::Error::msg)
-                .context("serve Bedrock Runtime adapter")?;
-            Ok(ExitCode::SUCCESS)
-        }
-        result = &mut verification_task => {
-            match result {
-                Ok(()) => anyhow::bail!("Bedrock Runtime verification supervisor stopped"),
-                Err(_) => anyhow::bail!("Bedrock Runtime verification supervisor failed"),
+    loop {
+        tokio::select! {
+            reason = fatal_rx.recv() => {
+                let reason = reason.unwrap_or(FatalVerificationReason::SupervisorStopped);
+                if !stops_adapter(reason) {
+                    tracing::error!(
+                        reason = reason.message(),
+                        "Bedrock Runtime region failed admission; its requests stay refused"
+                    );
+                    continue;
+                }
+                tracing::error!(reason = reason.message(), "Bedrock Runtime verification is fatal");
+                verification_task.abort();
+                return Ok(ExitCode::FAILURE);
+            }
+            result = &mut server => {
+                verification_task.abort();
+                result.map_err(anyhow::Error::msg).context("serve Bedrock Runtime adapter")?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            result = &mut verification_task => {
+                match result {
+                    Ok(()) => anyhow::bail!("Bedrock Runtime verification supervisor stopped"),
+                    Err(_) => anyhow::bail!("Bedrock Runtime verification supervisor failed"),
+                }
             }
         }
     }
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "tests fail hard on unexpected results")]
 mod tests {
     use std::{sync::mpsc, thread};
 
     use super::*;
+
+    fn pending_verification() -> JoinHandle<()> {
+        tokio::spawn(std::future::pending())
+    }
+
+    #[tokio::test]
+    async fn a_region_refused_at_admission_keeps_the_adapter_serving() {
+        let (fatal_tx, fatal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = async move {
+            let _ = stop_rx.await;
+            Ok::<(), &'static str>(())
+        };
+        let supervisor = tokio::spawn(supervise(server, pending_verification(), fatal_rx));
+        fatal_tx
+            .send(FatalVerificationReason::AdmissionDefinitive)
+            .expect("send admission failure");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !supervisor.is_finished(),
+            "admission failure stopped the adapter"
+        );
+        let _ = stop_tx.send(());
+        let code = supervisor.await.expect("supervisor").expect("clean stop");
+        assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_admission_stops_the_adapter() {
+        for reason in [
+            FatalVerificationReason::FastDefinitive,
+            FatalVerificationReason::FullDefinitive,
+            FatalVerificationReason::FastStale,
+            FatalVerificationReason::FullStale,
+            FatalVerificationReason::SupervisorStopped,
+        ] {
+            let (fatal_tx, fatal_rx) = tokio::sync::mpsc::unbounded_channel();
+            let server = std::future::pending::<Result<(), &'static str>>();
+            let supervisor = tokio::spawn(supervise(server, pending_verification(), fatal_rx));
+            fatal_tx
+                .send(FatalVerificationReason::AdmissionDefinitive)
+                .expect("send admission failure");
+            fatal_tx.send(reason).expect("send later failure");
+            let code = tokio::time::timeout(Duration::from_secs(5), supervisor)
+                .await
+                .expect("adapter stops")
+                .expect("supervisor")
+                .expect("exit code");
+            assert_eq!(code, ExitCode::FAILURE, "{reason:?}");
+        }
+    }
 
     #[test]
     fn runtime_exit_does_not_wait_for_blocking_tasks() {

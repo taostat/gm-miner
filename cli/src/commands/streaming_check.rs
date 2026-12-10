@@ -1054,6 +1054,7 @@ fn fallback_model(provider: &Provider) -> &'static str {
         // over kimi; flash is probed once declared (see #185 / sources).
         Provider::Kubetee => "z-ai/glm-5.2",
         Provider::Near => "Qwen/Qwen3.8-27B",
+        Provider::Amazon => "ergo-1.0",
         Provider::Benchmark => "benchmark",
     }
 }
@@ -1087,6 +1088,7 @@ fn build_probe(provider: Provider, model: &ProbeModel, slot: Option<String>) -> 
         | Provider::Engy
         | Provider::Moonmath
         | Provider::Near
+        | Provider::Amazon
         | Provider::Benchmark => {
             openai_compatible_probe(provider, model, slot, "/v1/chat/completions")
         }

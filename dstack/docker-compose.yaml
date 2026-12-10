@@ -72,6 +72,8 @@ services:
       - ANTHROPIC_UPSTREAM
       - BEDROCK_REGION
       - BEDROCK_API_KEY
+      - BEDROCK_RUNTIME_ACCESS_KEY_ID
+      - BEDROCK_RUNTIME_SECRET_ACCESS_KEY
       ## Microsoft Foundry (Claude on Azure) — data-plane endpoint/key plus
       ## the read-only Entra service principal `attestd` uses to verify the
       ## account carries no owner-capture controls. Required when
