@@ -115,7 +115,7 @@ image route are the only eligible KubeTEE workers. Older miner images use a
 retrying catch-all route, which can replay a paid generation after a reset.
 After the updated image is deployed and older workers are excluded, activate
 the KubeTEE registry route and miners can declare it with
-`gmcli declare-product --provider kubetee --model black-forest-labs/flux.2-klein-4b`.
+`gmcli declare-product --provider kubetee --model black-forest-labs/flux.2-klein-4b --discount-pct <pct>`.
 
 ### Gemini image products
 
@@ -440,8 +440,9 @@ and only one of them will be routed. In rough order of frequency:
   one of them to put the provider in the probe set; the causes below then decide
   whether the counts actually rise. This does **not** apply once the provider has
   an offer — from then on work through the causes below instead.
-- The key is not set, or was set after your last deploy — run `gmcli set-api-keys`
-  then `gmcli deploy`.
+- The key is not set, or was set after your last deploy — run `gmcli set-api-keys`,
+  then replace the worker's CVM as described in
+  [Updating a running worker](../README.md#updating-a-running-worker).
 - The worker has not been probed since it came up. Wait a cycle and re-check.
 - The worker is on an image version the registry no longer approves — `gmcli
   worker list` shows each worker's status, last attestation, and image version

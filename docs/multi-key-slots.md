@@ -21,7 +21,7 @@ more than 8 entries for a provider fail fast. Repeated keys are de-duplicated
 while preserving the first occurrence order.
 
 Cloud backends are single-slot in this release: do not use semicolons in
-`BEDROCK_API_KEY` or `AZURE_OPENAI_API_KEY`.
+`BEDROCK_API_KEY`, `AZURE_OPENAI_API_KEY` or `AZURE_FOUNDRY_API_KEY`.
 
 Upgrade order: the registry must support slot metadata before this CLI
 version registers workers — a pre-slot registry rejects the registration

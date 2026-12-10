@@ -4,8 +4,10 @@
     reason = "integration tests intentionally fail hard on unexpected command output"
 )]
 
+mod common;
+
+use common::{executable, write_test_env};
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -15,12 +17,6 @@ fn repo_root() -> PathBuf {
         .parent()
         .expect("cli crate must live under repo root")
         .to_owned()
-}
-
-fn executable(path: &Path, body: &str) {
-    fs::write(path, body).expect("write mock executable");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .expect("make mock executable runnable");
 }
 
 /// A service mock: records its start and its SIGTERM. With
@@ -71,26 +67,35 @@ fn runtime(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
     ] {
         executable(&bin.join(name), &service(name));
     }
+    let exit_vars: Vec<(String, String)> = exits
+        .iter()
+        .map(|(name, status)| {
+            (
+                format!(
+                    "GM_TEST_{}_EXIT",
+                    name.to_ascii_uppercase().replace('-', "_")
+                ),
+                status.to_string(),
+            )
+        })
+        .collect();
+    let mut settings = vec![("GM_TEST_MARKERS", markers.display().to_string())];
+    settings.extend(
+        exit_vars
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.clone())),
+    );
+    write_test_env(&bin, &settings);
     let mut command = Command::new("bash");
     command
         .arg(repo_root().join("image/start.sh"))
         .env_clear()
         .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
-        .env("GM_TEST_MARKERS", &markers)
         .env("GM_ENVOY_TEMPLATE_DIR", repo_root().join("image/envoy"))
         .env("GM_RENDERED_CONFIG", root.join("envoy.yaml"))
         .env("GMCLI_BIN", env!("CARGO_BIN_EXE_gmcli"))
         .env("GM_NETWORK", "testnet")
         .envs(keys.iter().copied());
-    for (name, status) in exits {
-        command.env(
-            format!(
-                "GM_TEST_{}_EXIT",
-                name.to_ascii_uppercase().replace('-', "_")
-            ),
-            status.to_string(),
-        );
-    }
     Runtime { markers, command }
 }
 
