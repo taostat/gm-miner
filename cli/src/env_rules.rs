@@ -165,15 +165,24 @@ pub const ENV_VALUE_RULES: [EnvValueRule; 33] = [
     rule("DSTACK_DOCKER_PASSWORD", Charset::Credential, SECRET_MAX),
 ];
 
-/// Check `value` against the rule for `name`.
+/// Check `value` against the rule for `name` and return the form to write.
+///
+/// On a variable that accepts several keys, ASCII spaces directly around
+/// each `;` are dropped first, so a saved `sk-a; sk-b` is written as
+/// `sk-a;sk-b`. Every other value is checked exactly as given.
 ///
 /// # Errors
 /// Returns an error naming `name`, and never quoting `value`, when the value
 /// is too short, too long or holds a character outside the variable's
 /// charset, or when `name` has no rule.
-pub fn check_env_value(name: &str, value: &str) -> Result<()> {
+pub fn env_value_to_write(name: &str, value: &str) -> Result<String> {
     let Some(rule) = ENV_VALUE_RULES.iter().find(|rule| rule.name == name) else {
         bail!("{name} has no value rule; add it to ENV_VALUE_RULES");
+    };
+    let value = if rule.charset == Charset::CredentialList {
+        trim_spaces_around_separators(value)
+    } else {
+        value.to_owned()
     };
     if value.len() < rule.min_len || value.len() > rule.max_len {
         bail!(
@@ -184,13 +193,48 @@ pub fn check_env_value(name: &str, value: &str) -> Result<()> {
         );
     }
     if let Some(position) = value.chars().position(|ch| !rule.charset.allows(ch)) {
+        if rule.charset == Charset::ResourceGroup && !value.is_ascii() {
+            bail!(
+                "{name} contains a non-ASCII character at position {}; use a resource group \
+                 whose name is ASCII only ({})",
+                position + 1,
+                rule.charset.describe()
+            );
+        }
         bail!(
             "{name} has a character it may not contain at position {}; set it again using only {}",
             position + 1,
             rule.charset.describe()
         );
     }
-    Ok(())
+    Ok(value)
+}
+
+/// [`env_value_to_write`] without the value.
+///
+/// # Errors
+/// As [`env_value_to_write`].
+pub fn check_env_value(name: &str, value: &str) -> Result<()> {
+    env_value_to_write(name, value).map(drop)
+}
+
+/// Drop ASCII spaces directly before or after each [`KEY_SEPARATOR`], and
+/// nothing else.
+fn trim_spaces_around_separators(value: &str) -> String {
+    let segments: Vec<&str> = value.split(KEY_SEPARATOR).collect();
+    let last = segments.len() - 1;
+    let mut trimmed = Vec::with_capacity(segments.len());
+    for (index, segment) in segments.into_iter().enumerate() {
+        let mut segment = segment;
+        if index > 0 {
+            segment = segment.trim_start_matches(' ');
+        }
+        if index < last {
+            segment = segment.trim_end_matches(' ');
+        }
+        trimmed.push(segment);
+    }
+    trimmed.join(&KEY_SEPARATOR.to_string())
 }
 
 #[cfg(test)]
@@ -206,16 +250,33 @@ mod tests {
     #[test]
     fn provider_key_shapes_are_accepted() {
         for (name, value) in [
+            // Anthropic: `sk-ant-api03-` then base64url (`-`, `_`).
             ("ANTHROPIC_API_KEY", "sk-ant-api03-AbC_dEf-123"),
+            // OpenAI project keys: `sk-proj-` then base64url (`-`, `_`).
             ("OPENAI_API_KEY", "sk-proj-AbC123_dEf-456"),
-            ("GOOGLE_API_KEY", "AIzaSyAbC123_dEf-456"),
+            // Google API keys: `AIza` then 35 of `[0-9A-Za-z_-]`.
+            ("GOOGLE_API_KEY", "AIzaSyA-0123456789_abcdefghijklmnopq"),
+            // Chutes: `cpk_` then dot-separated hex/alphanumeric parts.
             ("CHUTES_API_KEY", "cpk_0123abcd.4567efgh.ijkl"),
-            ("DEEPINFRA_API_KEY", "AbCdEf0123456789"),
-            // Bedrock API keys are base64 and carry `+`, `/` and `=`.
+            // DeepInfra: alphanumeric, `-` in the observed shape.
+            ("DEEPINFRA_API_KEY", "AbCdEf0123-456789"),
+            // Moonshot: `sk-` then alphanumerics.
+            ("MOONSHOT_API_KEY", "sk-AbCdEf0123456789"),
+            // Z.ai: `<id>.<secret>`.
+            ("ZAI_API_KEY", "0123abcd.EfGh4567"),
+            // KubeTEE and NEAR: alphanumerics with `-` in the observed shape.
+            ("KUBETEE_API_KEY", "kt-AbCdEf0123456789"),
+            ("NEAR_API_KEY", "sk-AbCdEf0123456789"),
+            // Engy and Moonmath: OpenAI-style bearer tokens.
+            ("ENGY_API_KEY", "sk-AbCdEf0123456789"),
+            ("MOONMATH_API_KEY", "sk-AbCdEf0123456789"),
+            // Bedrock API keys: `ABSK` then base64 (`+`, `/`, `=`).
             ("BEDROCK_API_KEY", "ABSKQmVkcm9jaw+/AbC=="),
+            // Azure OpenAI and Foundry keys: 32 hex or 84 alphanumerics.
+            ("AZURE_OPENAI_API_KEY", "0123456789abcdef0123456789ABCDEF"),
+            ("AZURE_FOUNDRY_API_KEY", &"Ab0".repeat(28)),
             // Microsoft Entra client secrets carry `~`, `.`, `_` and `-`.
             ("AZURE_CLIENT_SECRET", "Abc8Q~dEf.gHi_jKl-mNo"),
-            ("ZAI_API_KEY", "0123abcd.EfGh4567"),
             ("OPENAI_API_KEY", "sk-first;sk-second"),
             ("DSTACK_DOCKER_PASSWORD", "ghp_AbC123dEf456"),
             (
@@ -324,6 +385,42 @@ mod tests {
         assert!(key.len() > 1600);
         assert!(check_env_value("BEDROCK_API_KEY", &key).is_ok());
         assert!(check_env_value("BEDROCK_API_KEY", &"a".repeat(BEDROCK_KEY_MAX + 1)).is_err());
+    }
+
+    #[test]
+    fn spaces_around_key_separators_are_dropped_and_nothing_else() {
+        let written = |value: &str| env_value_to_write("OPENAI_API_KEY", value);
+        assert_eq!(written("sk-a; sk-b").expect("normalised"), "sk-a;sk-b");
+        assert_eq!(
+            written("sk-a  ;  sk-b;sk-c").expect("normalised"),
+            "sk-a;sk-b;sk-c"
+        );
+        assert!(
+            written(" sk-a;sk-b").is_err(),
+            "leading space is not next to ';'"
+        );
+        assert!(
+            written("sk-a;sk-b ").is_err(),
+            "trailing space is not next to ';'"
+        );
+        assert!(written("sk-a;\tsk-b").is_err(), "only spaces are dropped");
+        assert!(
+            written("sk a;sk-b").is_err(),
+            "a space inside a key stays refused"
+        );
+        assert!(
+            env_value_to_write("BEDROCK_API_KEY", "key-a; key-b").is_err(),
+            "single-secret variables are not normalised"
+        );
+    }
+
+    #[test]
+    fn non_ascii_resource_groups_are_refused_with_the_fix() {
+        let error = check_env_value("AZURE_RESOURCE_GROUP", "rg-\u{e9}quipe")
+            .expect_err("non-ASCII")
+            .to_string();
+        assert!(error.contains("ASCII only"), "{error}");
+        assert!(!error.contains("quipe"), "{error}");
     }
 
     #[test]

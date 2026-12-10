@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::ProviderKeys;
 use crate::deploy::registry_auth::RegistryCredentials;
-use crate::env_rules::check_env_value;
+use crate::env_rules::{check_env_value, env_value_to_write};
 
 /// The compose template, bundled at compile time from
 /// `dstack/docker-compose.yaml` relative to the workspace root.
@@ -62,11 +62,10 @@ pub fn render_env_file(
 
     let mut lines = String::new();
     for (name, value) in entries {
-        let value = value.unwrap_or("");
-        check_env_value(name, value)?;
+        let value = env_value_to_write(name, value.unwrap_or(""))?;
         lines.push_str(name);
         lines.push('=');
-        lines.push_str(value);
+        lines.push_str(&value);
         lines.push('\n');
     }
     Ok(lines)
@@ -350,7 +349,7 @@ mod tests {
     #[test]
     fn render_env_file_preserves_semicolon_multikey_values() {
         let keys = ProviderKeys {
-            anthropic: Some("sk-ant-a;sk-ant-b".to_owned()),
+            anthropic: Some("sk-ant-a; sk-ant-b".to_owned()),
             openai: Some("sk-a;sk-b".to_owned()),
             ..ProviderKeys::default()
         };
@@ -613,6 +612,7 @@ mod tests {
             |keys, value| keys.azure_resource_group = Some(value),
             |keys, value| keys.anthropic_upstream = Some(value),
         ];
+        let separator_spaces = regex::Regex::new(" *; *").expect("pattern");
         for place in placements {
             let mut accepted = 0;
             let mut refused = 0;
@@ -628,10 +628,20 @@ mod tests {
                     continue;
                 };
                 accepted += 1;
+                // GOOGLE_API_KEY takes several keys, so it is written with
+                // the spaces around each `;` dropped.
                 let expected: Vec<(String, String)> = provider_envs(&keys)
                     .into_iter()
                     .chain([("GM_NODE_SECRET", Some("node-secret-0001"))])
-                    .map(|(name, value)| (name.to_owned(), value.unwrap_or("").to_owned()))
+                    .map(|(name, value)| {
+                        let value = value.unwrap_or("");
+                        let value = if name == "GOOGLE_API_KEY" {
+                            separator_spaces.replace_all(value, ";").into_owned()
+                        } else {
+                            value.to_owned()
+                        };
+                        (name.to_owned(), value)
+                    })
                     .collect();
                 assert_eq!(phala_parse(&body), expected, "value {value:?}");
             }
