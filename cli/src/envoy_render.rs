@@ -3,7 +3,7 @@
 //! `base.yaml` holds everything shared: the listeners, the attestation route,
 //! the catch-all, the loopback clusters and the data-plane Lua filter. Each
 //! file in `upstreams/` holds one upstream's routes, clusters and key-slot
-//! settings. See `image/envoy/upstreams/README.md` for the file format.
+//! settings. See `image/envoy/README.md` for the file format.
 //!
 //! Rendering runs inside the TEE at container start (`start.sh` calls the
 //! hidden `gmcli render-envoy`), in three steps:

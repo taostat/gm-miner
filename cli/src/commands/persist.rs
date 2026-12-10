@@ -368,8 +368,7 @@ pub(crate) async fn cmd_login(
     // hard error matches the other commands' behaviour and prevents
     // a normal re-login from silently wiping an operator's existing
     // mainnet/testnet tokens.
-    let mut cfg =
-        config::load().context("load gmcli config (delete ~/.gmcli/config.json if corrupted)")?;
+    let mut cfg = config::load().context("load gmcli config")?;
 
     // An explicit --network/--testnet selects (and sticks) the network this
     // login targets; otherwise the stored sticky selection is kept so a
