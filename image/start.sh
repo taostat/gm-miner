@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # gm miner container entrypoint.
 #
-# Startup runs the required one-shot gates, then launches the required
-# co-located long-running processes:
+# Startup checks the environment (`gmcli start-env`, below), runs the required
+# one-shot gates, then launches the required co-located long-running processes:
 #
 #   0. gm-miner-attestd --verify-azure-once (one-shot, Azure only) —
 #      verifies the configured Azure OpenAI account owner-capture
@@ -58,6 +58,15 @@
 # status, so a genuine crash is diagnosable from `phala logs`.
 
 set -euo pipefail
+
+# Every variable is checked before anything reads it. The image entrypoint is
+# `gmcli start-env -- start.sh --env-checked`; started any other way, the
+# script hands itself to the same gate. `gmcli start-env` refuses a compose
+# variable outside its charset and length rule (cli/src/env_rules.rs),
+# and runs this script with only those variables and the image's own.
+if [[ "${1:-}" != "--env-checked" ]]; then
+  exec "${GMCLI_BIN:-gmcli}" start-env -- "${BASH}" "${BASH_SOURCE[0]}" --env-checked
+fi
 
 log() { printf '[start] %s\n' "$*" >&2; }
 
@@ -208,7 +217,7 @@ case "${ANTHROPIC_UPSTREAM}" in
     fi
     require_single_slot BEDROCK_API_KEY "${BEDROCK_API_KEY}" "ANTHROPIC_UPSTREAM=bedrock"
     if [[ "${BEDROCK_REGION}" != "us-east-1" ]]; then
-      log "error: Bedrock Mantle Messages is qualified only in us-east-1"
+      log "error: BEDROCK_REGION: Bedrock Mantle Messages is qualified only in us-east-1"
       exit 1
     fi
     # Envoy only reaches the loopback adapter. The adapter pins the Mantle

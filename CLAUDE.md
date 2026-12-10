@@ -35,6 +35,7 @@ declaration, and price management.
   characters (`[0-9a-f]{64}`). It strips the input header and caller-supplied
   `x-litellm-*`; malformed or duplicate IDs are ignored. Models and image
   requests do not receive the session header.
+- `cli/src/start_env.rs` — hidden `gmcli start-env`, the image entrypoint: checks every compose variable against its `env_rules::ENV_VALUE_RULES` row (exact value, empty means unset; `GM_NETWORK` must be `mainnet`/`testnet`), refuses to start on any failure, and execs `start.sh --env-checked` with only those variables plus `RUNTIME_ENV`; everything else is dropped. `start.sh` re-execs itself through the gate when started without `--env-checked`. `cli/tests/start_env_test.rs` drives every compose variable with hostile values through the start path
 - `image/` — the miner container image (Dockerfile, `start.sh`, and `envoy/`: `base.yaml` plus one `upstreams/<provider>[.<variant>].yaml` per upstream — see `image/envoy/README.md`)
 - `cli/src/envoy_render.rs` — hidden `gmcli render-envoy`: assembles the Envoy config inside the TEE at start (token fill, route/cluster splice, generated Lua `slot_config`); writes JSON so no scalar is retyped. `scripts/validate-envoy.sh` (CI job `envoy-validate`) loads every rendered variant into the pinned Envoy image with `--mode validate`
 - `dstack/` — the compose template `gmcli deploy` renders and submits to Phala Cloud

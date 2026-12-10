@@ -4,8 +4,10 @@
     reason = "integration tests intentionally fail hard on unexpected command output"
 )]
 
+mod common;
+
+use common::{executable, write_test_env};
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -14,12 +16,6 @@ fn repo_root() -> PathBuf {
         .parent()
         .expect("cli crate must live under repo root")
         .to_owned()
-}
-
-fn executable(path: &Path, body: &str) {
-    fs::write(path, body).expect("write mock executable");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .expect("make mock executable runnable");
 }
 
 fn run_start(
@@ -74,25 +70,29 @@ exec sleep 30
 "#,
     );
 
+    let mut settings = vec![
+        ("GM_TEST_MARKERS", markers.display().to_string()),
+        ("GM_TEST_PREFLIGHT_EXIT", preflight_exit.to_string()),
+    ];
+    if let Some(exit) = runtime_exit {
+        settings.push(("GM_TEST_RUNTIME_EXIT", exit.to_string()));
+    }
+    if let Some(exit) = envoy_exit {
+        settings.push(("GM_TEST_ENVOY_EXIT", exit.to_string()));
+    }
+    write_test_env(&bin, &settings);
+
     let rendered = root.join("envoy.yaml");
     let mut command = Command::new("bash");
     command
         .arg(repo_root().join("image/start.sh"))
         .env_clear()
         .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
-        .env("GM_TEST_MARKERS", &markers)
-        .env("GM_TEST_PREFLIGHT_EXIT", preflight_exit.to_string())
         .env("GM_ENVOY_TEMPLATE_DIR", repo_root().join("image/envoy"))
         .env("GM_RENDERED_CONFIG", rendered)
         .env("GMCLI_BIN", env!("CARGO_BIN_EXE_gmcli"))
         .env("GM_NETWORK", "testnet")
         .env("NEAR_API_KEY", "test-key");
-    if let Some(exit) = runtime_exit {
-        command.env("GM_TEST_RUNTIME_EXIT", exit.to_string());
-    }
-    if let Some(exit) = envoy_exit {
-        command.env("GM_TEST_ENVOY_EXIT", exit.to_string());
-    }
     let output = command.output().expect("run start.sh with mocked services");
     (output, markers)
 }

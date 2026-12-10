@@ -22,6 +22,7 @@ pub mod phala;
 pub mod pricing;
 pub mod register_hotkey;
 pub mod slots;
+pub mod start_env;
 pub mod table;
 pub mod terms;
 pub mod types;

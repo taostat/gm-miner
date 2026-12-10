@@ -168,6 +168,8 @@ EXPOSE 9902
 ## and write access to /tmp (world-writable) for the RA-TLS PEM files.
 USER envoy
 
-## start.sh provisions the RA-TLS cert, launches the attestation server
-## in the background, then runs envoy.
-ENTRYPOINT ["/usr/local/bin/start.sh"]
+## gmcli start-env checks every compose variable against its value rule and
+## runs start.sh with only those and the image's own, so bash never starts
+## with anything else. start.sh provisions the RA-TLS cert, launches the
+## attestation server in the background, then runs envoy.
+ENTRYPOINT ["/usr/local/bin/gmcli", "start-env", "--", "/usr/local/bin/start.sh", "--env-checked"]

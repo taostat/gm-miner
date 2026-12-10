@@ -256,6 +256,15 @@ enum Command {
         env_var: String,
     },
 
+    /// Check the container environment, then run the entrypoint with only the
+    /// checked variables and the image's own.
+    #[command(hide = true)]
+    StartEnv {
+        /// The entrypoint and its arguments.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+
     /// Render the Envoy config from the base template and upstream files.
     #[command(hide = true)]
     RenderEnvoy {
@@ -962,6 +971,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             cmd_publish_image_version(&context.config()?, *flags).await
         }
         Command::SlotEnv { provider, env_var } => cmd_slot_env(&provider, &env_var),
+        Command::StartEnv { command } => cmd_start_env(&command),
         Command::RenderEnvoy {
             template_dir,
             out,
@@ -1056,6 +1066,30 @@ fn cmd_slot_env(provider: &Provider, env_var: &str) -> Result<()> {
         gm_miner_cli::slots::render_slot_env_exports(provider.as_str(), &raw, &node_secret)?
     );
     Ok(())
+}
+
+/// Replace this process with `command`, run with only the variables
+/// [`check_start_env`](gm_miner_cli::start_env::check_start_env) keeps.
+fn cmd_start_env(command: &[std::ffi::OsString]) -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
+
+    let checked = gm_miner_cli::start_env::check_start_env(std::env::vars_os())?;
+    if !checked.dropped.is_empty() {
+        eprintln!(
+            "[start-env] not passing {} variable(s) the miner does not read: {}",
+            checked.dropped.len(),
+            checked.dropped.join(", ")
+        );
+    }
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("start-env needs a command to run"))?;
+    let error = std::process::Command::new(program)
+        .args(args)
+        .env_clear()
+        .envs(checked.kept)
+        .exec();
+    Err(anyhow::Error::new(error).context(format!("run {}", program.to_string_lossy())))
 }
 
 fn parse_selection(raw: &str) -> Result<(String, String), String> {
