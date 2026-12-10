@@ -3,6 +3,27 @@ slots:
   auth_header: x-goog-api-key
 
 routes:
+  ##  Every Gemini POST (generateContent, streamGenerateContent, the
+  ##  OpenAI-compatible surface, image generation) may be billed once it
+  ##  reaches Google, so it is sent at most once. Only failures that
+  ##  guarantee the request was never processed are retried: no
+  ##  connection, or an HTTP/2 REFUSED_STREAM.
+  - match:
+      prefix: "/"
+      headers:
+        - name: ":method"
+          string_match:
+            exact: "POST"
+        - name: "x-gm-provider"
+          string_match:
+            exact: "gemini"
+    route:
+      cluster: gemini
+      host_rewrite_literal: generativelanguage.googleapis.com
+      timeout: 1800s
+      retry_policy:
+        retry_on: "connect-failure,refused-stream"
+        num_retries: 1
   - match:
       prefix: "/"
       headers:

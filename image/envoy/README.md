@@ -102,7 +102,11 @@ These apply to every provider route unless its file says otherwise.
   on the loopback NEAR, Chutes-verifier, KubeTEE-verifier
   and attestation routes (a retry would mask a local failure), or on
   benchmark (it would distort the measurement). The Lua filter also strips caller-supplied `x-envoy-retry-*`
-  headers on native inference, image generation, and video POSTs. Engy video
+  headers on native inference, image generation, video and Gemini POSTs.
+- **Gemini POSTs retry only on `connect-failure,refused-stream`.** Generation,
+  including image generation, can be billed once it reaches Google, so a POST
+  is retried only when the request was never processed. Gemini GETs keep the
+  default policy. Engy video
   admission requires the `engy-video-v2` approved image feature.
 - **HTTP/2 upstream clusters cap each connection at 32 streams and send a
   keepalive PING about every 30s** (10s timeout). A dropped connection then
