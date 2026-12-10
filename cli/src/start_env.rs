@@ -160,9 +160,12 @@ mod tests {
         ])
     }
 
-    fn refusal(extra: &[(&str, &str)]) -> String {
+    /// The baseline with each of `replace` set to its value, replacing any
+    /// baseline entry of that name so a refusal comes from the value alone.
+    fn refusal(replace: &[(&str, &str)]) -> String {
         let mut env = baseline();
-        env.extend(vars(extra));
+        env.retain(|(name, _)| replace.iter().all(|(replaced, _)| name != replaced));
+        env.extend(vars(replace));
         check_start_env(env).expect_err("refused").to_string()
     }
 
@@ -199,6 +202,7 @@ mod tests {
             let error = refusal(&[(name, "x$(touch /tmp/canary)")]);
             assert!(error.contains(name), "{name}: {error}");
             assert!(!error.contains("canary"), "{name}: {error}");
+            assert!(!error.contains("more than once"), "{name}: {error}");
         }
     }
 
@@ -233,6 +237,51 @@ mod tests {
             error.contains("GOOGLE_API_KEY has spaces next to ';'"),
             "{error}"
         );
+    }
+
+    /// Everything `gmcli deploy` writes into the env file passes the gate
+    /// unchanged, including a saved key list with spaces around `;`.
+    #[test]
+    fn the_deploy_env_file_passes_the_start_gate() {
+        let guid = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+        let keys = crate::config::ProviderKeys {
+            anthropic: Some("sk-ant-api03-AbC_dEf-123".to_owned()),
+            anthropic_upstream: Some("foundry".to_owned()),
+            bedrock_region: Some("us-east-1".to_owned()),
+            bedrock_api_key: Some("ABSKQmVkcm9jaw+/AbC==".to_owned()),
+            azure_foundry_endpoint: Some("https://acct.services.ai.azure.com/".to_owned()),
+            azure_foundry_api_key: Some("foundrykey0123".to_owned()),
+            azure_foundry_tenant_id: Some("contoso.onmicrosoft.com".to_owned()),
+            azure_foundry_subscription_id: Some(guid.to_owned()),
+            azure_foundry_resource_group: Some("rg_gm.miner-(east)".to_owned()),
+            azure_foundry_client_id: Some(guid.to_owned()),
+            azure_foundry_client_secret: Some("Abc8Q~dEf.gHi_jKl-mNo".to_owned()),
+            openai: Some("sk-one; sk-two ;sk-three".to_owned()),
+            openai_upstream: Some("azure".to_owned()),
+            azure_openai_endpoint: Some("https://acct.openai.azure.com/".to_owned()),
+            azure_openai_api_key: Some("azurekey0123".to_owned()),
+            azure_tenant_id: Some(guid.to_owned()),
+            azure_subscription_id: Some(guid.to_owned()),
+            azure_resource_group: Some("rg".to_owned()),
+            azure_client_id: Some(guid.to_owned()),
+            azure_client_secret: Some("Abc8Q~dEf".to_owned()),
+            google: Some("AIzaSyA-0123456789_abcdefghijklmnopq".to_owned()),
+            chutes: Some("cpk_0123abcd.4567efgh.ijkl".to_owned()),
+            zai: Some("0123abcd.EfGh4567".to_owned()),
+            ..crate::config::ProviderKeys::default()
+        };
+        let file = crate::deploy::render_env_file(&keys, SECRET, None).expect("deploy env file");
+        let mut env = vars(&[("PATH", "/usr/bin"), ("GM_NETWORK", "testnet")]);
+        for line in file.lines() {
+            let (name, value) = line.split_once('=').expect("NAME=value line");
+            env.push((OsString::from(name), OsString::from(value)));
+        }
+        assert!(
+            file.contains("OPENAI_API_KEY=sk-one;sk-two;sk-three\n"),
+            "{file}"
+        );
+        let checked = check_start_env(env.clone()).expect("the deploy env file passes");
+        assert_eq!(checked.kept, env);
     }
 
     #[test]
@@ -275,13 +324,16 @@ mod tests {
 
     #[test]
     fn a_repeated_variable_is_refused() {
-        let error = refusal(&[("OPENAI_API_KEY", "sk-three")]);
-        assert!(
-            error.contains("OPENAI_API_KEY is set more than once"),
-            "{error}"
-        );
-        let error = refusal(&[("PATH", "/tmp")]);
-        assert!(error.contains("PATH is set more than once"), "{error}");
+        for (name, value) in [("OPENAI_API_KEY", "sk-three"), ("PATH", "/tmp")] {
+            let mut env = baseline();
+            env.extend(vars(&[(name, value)]));
+            let error = check_start_env(env).expect_err("refused").to_string();
+            assert!(
+                error.contains(&format!("{name} is set more than once")),
+                "{error}"
+            );
+            assert!(!error.contains("character"), "{error}");
+        }
     }
 
     #[test]

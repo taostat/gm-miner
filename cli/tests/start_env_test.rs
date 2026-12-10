@@ -364,6 +364,28 @@ fn the_entrypoint_runs_with_only_checked_and_image_variables() {
     }
 }
 
+/// A value can be inert in the rendered config yet still wrong: a key is read
+/// per request with `os.getenv`, so a control byte in it would only surface
+/// as failed requests. The gate refuses it for every compose variable.
+#[test]
+fn control_bytes_are_refused_for_every_compose_variable() {
+    for name in COMPOSE_ENV {
+        for value in ["x\u{1}y", "x\ry", "x\u{7f}y", "x\u{1b}[31m"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_gmcli"))
+                .args(["start-env", "--", "/usr/bin/true"])
+                .env_clear()
+                .env("PATH", "/bin:/usr/bin")
+                .env("GM_NETWORK", "testnet")
+                .env(name, value)
+                .output()
+                .expect("run start-env");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{name}={value:?} was accepted");
+            assert!(stderr.contains(name), "{name}: {stderr}");
+        }
+    }
+}
+
 #[test]
 fn a_refused_value_runs_nothing() {
     let dir = tempfile::tempdir().expect("work dir");
