@@ -191,8 +191,17 @@ fn check_attested_body(body: &[u8], row: &EvidenceRow, nonce_hex: &str) -> Resul
         body.get("nonce").and_then(Value::as_str) == Some(nonce_hex),
         "attested body carries a different nonce"
     );
+    // Older sek8s proxies name the quote `tdx_quote`, newer ones `quote`;
+    // every one the body carries must be the row's.
+    let quotes = ["/evidence/tdx_quote", "/evidence/quote"]
+        .into_iter()
+        .filter_map(|pointer| body.pointer(pointer))
+        .collect::<Vec<_>>();
     ensure!(
-        body.pointer("/evidence/tdx_quote").and_then(Value::as_str) == Some(row.quote.as_str()),
+        !quotes.is_empty()
+            && quotes
+                .iter()
+                .all(|quote| quote.as_str() == Some(row.quote.as_str())),
         "attested body carries a different TDX quote"
     );
     // sek8s serialises the GPU evidence as a JSON string inside the body.
@@ -288,6 +297,38 @@ mod tests {
         unsigned.signature = None;
         for tampered in [signature, body, quote, unsigned] {
             assert!(verify_signed_row(&tampered, NONCE).is_err());
+        }
+    }
+
+    fn body_with(evidence: &Value) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"evidence": evidence, "nonce": NONCE})).unwrap()
+    }
+
+    #[test]
+    fn the_attested_quote_may_be_named_tdx_quote_or_quote() {
+        for evidence in [
+            serde_json::json!({"tdx_quote": "BAA=", "nvtrust_evidence": "[]"}),
+            serde_json::json!({"quote": "BAA=", "nvtrust_evidence": "[]"}),
+            serde_json::json!({"tdx_quote": "BAA=", "quote": "BAA=", "nvtrust_evidence": "[]"}),
+        ] {
+            check_attested_body(&body_with(&evidence), &row(), NONCE).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_attested_quote_must_be_the_rows() {
+        for evidence in [
+            serde_json::json!({"quote": "BAE=", "nvtrust_evidence": "[]"}),
+            serde_json::json!({"tdx_quote": "BAA=", "quote": "BAE=", "nvtrust_evidence": "[]"}),
+            serde_json::json!({"tdx_quote": "BAE=", "quote": "BAA=", "nvtrust_evidence": "[]"}),
+            serde_json::json!({"quote": ["BAA="], "nvtrust_evidence": "[]"}),
+            serde_json::json!({"nvtrust_evidence": "[]"}),
+        ] {
+            let error = check_attested_body(&body_with(&evidence), &row(), NONCE).unwrap_err();
+            assert!(
+                error.to_string().contains("TDX quote"),
+                "{evidence}: {error:#}"
+            );
         }
     }
 
