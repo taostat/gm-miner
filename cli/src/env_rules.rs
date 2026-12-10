@@ -118,12 +118,16 @@ const KEYS_MAX: usize = 4096;
 /// Room for one cloud secret.
 const SECRET_MAX: usize = 1024;
 
+/// Room for a short-term Bedrock API key: base64 of a presigned URL that
+/// carries an STS session token.
+const BEDROCK_KEY_MAX: usize = 8192;
+
 /// Every variable the deploy env file can carry, and what its value may be.
 pub const ENV_VALUE_RULES: [EnvValueRule; 33] = [
     rule("ANTHROPIC_API_KEY", Charset::CredentialList, KEYS_MAX),
     rule("ANTHROPIC_UPSTREAM", Charset::Selector, 16),
     rule("BEDROCK_REGION", Charset::Region, 32),
-    rule("BEDROCK_API_KEY", Charset::Credential, SECRET_MAX),
+    rule("BEDROCK_API_KEY", Charset::Credential, BEDROCK_KEY_MAX),
     rule("AZURE_FOUNDRY_ENDPOINT", Charset::Url, 256),
     rule("AZURE_FOUNDRY_API_KEY", Charset::Credential, SECRET_MAX),
     rule("AZURE_FOUNDRY_TENANT_ID", Charset::AzureId, 128),
@@ -306,6 +310,20 @@ mod tests {
                 "{name} accepted {value:?}"
             );
         }
+    }
+
+    /// A short-term Bedrock API key is `bedrock-api-key-` plus base64 of a
+    /// presigned URL whose query carries the STS session token, so it runs
+    /// well past a thousand characters.
+    #[test]
+    fn short_term_bedrock_keys_fit() {
+        let key = format!(
+            "bedrock-api-key-{}=",
+            "QWxhZGRpbjpvcGVuIHNlc2FtZQ+/".repeat(60)
+        );
+        assert!(key.len() > 1600);
+        assert!(check_env_value("BEDROCK_API_KEY", &key).is_ok());
+        assert!(check_env_value("BEDROCK_API_KEY", &"a".repeat(BEDROCK_KEY_MAX + 1)).is_err());
     }
 
     #[test]

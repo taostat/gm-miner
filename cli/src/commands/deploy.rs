@@ -790,8 +790,9 @@ async fn deploy_preflight<'a>(
              or configure --anthropic-upstream bedrock / --openai-upstream azure) first"
         )
     })?;
-    keys.validate_upstreams()?;
+    // Charset first: its errors name the variable and never echo the value.
     gm_miner_cli::deploy::check_provider_env_values(keys)?;
+    keys.validate_upstreams()?;
     Ok(keys)
 }
 
@@ -2116,6 +2117,7 @@ mod tests {
         cfg.provider_keys = Some(ProviderKeys {
             anthropic: Some("sk-ant-valid".to_owned()),
             openai: Some("sk-secret value".to_owned()),
+            openai_upstream: Some("sk-secret upstream".to_owned()),
             ..Default::default()
         });
         let mut client = RegistryClient::new(cfg.clone());
@@ -2136,7 +2138,10 @@ mod tests {
         .expect_err("an out-of-rule key stops the deploy");
 
         let message = format!("{error:#}");
-        assert!(message.contains("OPENAI_API_KEY"), "{message}");
+        assert!(
+            message.contains("OPENAI_API_KEY") || message.contains("OPENAI_UPSTREAM"),
+            "{message}"
+        );
         assert!(!message.contains("sk-secret"), "{message}");
         let requests = server.received_requests().await.unwrap_or_default();
         assert!(
