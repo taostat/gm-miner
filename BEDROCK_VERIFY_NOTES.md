@@ -154,10 +154,13 @@ admits `amazon` routes only for workers whose approved image carries it.
 
 For each region named by a registry binding, the adapter runs the account
 checks above before serving that region and answers HTTP 503 for it until they
-pass. A region whose first check fails stays refused; Bedrock Mantle and every
-other route keep serving. Once a region has served, the checks repeat on a fast
-and a full schedule. A failed or stale check after that point stops the
-adapter, and `start.sh` stops the container with it.
+pass. The checks run on a fast schedule (every 15 seconds) and a full schedule
+(every 240 seconds); a region is admitted once both have passed, and serves
+only while both results are fresh. A region that fails before admission stays
+refused; Bedrock Mantle and every other route keep serving. After admission, a
+check that reports a finding, or evidence that goes stale because the checks
+cannot complete (a transient error is retried until then), stops the adapter,
+and `start.sh` stops the container with it.
 
 ## Doctor inference probe
 

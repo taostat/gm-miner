@@ -970,10 +970,20 @@ async fn send_fatal_if_region_is_served(
     reason: FatalVerificationReason,
 ) {
     state
-        .report_fatal_if_region_is_served(region, || {
-            let _ = fatal_tx.send(reason);
+        .report_fatal_if_region_is_served(region, |admitted| {
+            let _ = fatal_tx.send(served_reason(admitted, reason));
         })
         .await;
+}
+
+/// A region that never passed both tiers has served nothing, so any failure
+/// there refuses only that region.
+const fn served_reason(admitted: bool, reason: FatalVerificationReason) -> FatalVerificationReason {
+    if admitted {
+        reason
+    } else {
+        FatalVerificationReason::AdmissionDefinitive
+    }
 }
 
 async fn verify_full_region(
@@ -1072,6 +1082,22 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn failures_before_admission_refuse_only_their_region() {
+        for reason in [
+            FatalVerificationReason::FastDefinitive,
+            FatalVerificationReason::FullDefinitive,
+            FatalVerificationReason::FastStale,
+            FatalVerificationReason::FullStale,
+        ] {
+            assert_eq!(
+                served_reason(false, reason),
+                FatalVerificationReason::AdmissionDefinitive
+            );
+            assert_eq!(served_reason(true, reason), reason);
+        }
+    }
 
     fn short_settings() -> BedrockVerificationSettings {
         BedrockVerificationSettings {

@@ -24,8 +24,8 @@ unchanged; other buyer headers are not forwarded. The adapter supplies the worke
 and fixed protocol headers. Bedrock Runtime serves `amazon` Chat Completions models listed in
 the network-selected registry binding snapshot through a separate measured adapter; it requires
 the `bedrock-runtime-bindings-v1` approved image feature. The adapter refuses a region until
-that region's account checks pass, and a check that fails after the region has served stops the
-container. Older images and unadmitted models remain
+that region's account checks pass, and a finding or stale evidence after the region was admitted
+stops the container. Older images and unadmitted models remain
 unavailable. Direct Anthropic/OpenAI routes use
 verified key slots enforced by the miner runtime. The `gmcli` tool
 handles the full operator lifecycle from your laptop.
@@ -229,8 +229,8 @@ gmcli set-api-keys \
 ```
 
 The image starts the Runtime adapter beside every other route. A region whose first account
-check fails stays refused (HTTP 503) while the rest of the miner keeps serving; a check that
-fails after the region has served stops the container. See
+check fails stays refused (HTTP 503) while the rest of the miner keeps serving; a finding or
+stale evidence after the region was admitted stops the container. See
 [Bedrock verifier operator requirements](BEDROCK_VERIFY_NOTES.md).
 Azure OpenAI and Foundry each accept exactly one HMAC slot derived from their single cloud key;
 all other slot ids return 421. Cloud keys cannot contain semicolons.

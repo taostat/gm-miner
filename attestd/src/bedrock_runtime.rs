@@ -202,8 +202,12 @@ impl VerificationGate {
         times.full_admitted = true;
     }
 
-    fn clear_region(&mut self, region: &str) {
-        self.regions.remove(region);
+    /// Remove the region's evidence and return whether both tiers had ever
+    /// passed for it, that is, whether it was admitted to serve.
+    fn clear_region(&mut self, region: &str) -> bool {
+        self.regions
+            .remove(region)
+            .is_some_and(|times| times.fast_admitted && times.full_admitted)
     }
 
     #[cfg(test)]
@@ -426,13 +430,15 @@ impl BedrockRuntimeState {
             .mark_full_verified(region, at, selectors);
     }
 
+    /// Close `region` and, when the current bindings name it, call `report`
+    /// with whether the region had been admitted to serve.
     pub(crate) async fn report_fatal_if_region_is_served(
         &self,
         region: &str,
-        report: impl FnOnce(),
+        report: impl FnOnce(bool),
     ) {
         let mut shared = self.shared.write().await;
-        shared.verification_gate.clear_region(region);
+        let admitted = shared.verification_gate.clear_region(region);
         let is_served = shared.bindings.current.as_ref().is_some_and(|cached| {
             cached
                 .snapshot
@@ -441,7 +447,7 @@ impl BedrockRuntimeState {
                 .any(|binding| binding.verify_regions.iter().any(|value| value == region))
         });
         if is_served {
-            report();
+            report(admitted);
         }
     }
 
@@ -2020,6 +2026,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fatal_report_says_whether_the_region_was_ever_admitted() {
+        let upstream = MockServer::start().await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        state.mark_fast_verified(REGION, TokioInstant::now()).await;
+        let mut reported = None;
+        state
+            .report_fatal_if_region_is_served(REGION, |admitted| reported = Some(admitted))
+            .await;
+        assert_eq!(reported, Some(false), "fast tier alone is not admission");
+
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        state
+            .report_fatal_if_region_is_served(REGION, |admitted| reported = Some(admitted))
+            .await;
+        assert_eq!(reported, Some(true));
+
+        state
+            .report_fatal_if_region_is_served(REGION, |admitted| reported = Some(admitted))
+            .await;
+        assert_eq!(reported, Some(false), "a cleared region starts over");
+    }
+
+    #[tokio::test]
     async fn fast_definitive_fatal_closes_an_admitted_region_before_the_receiver_acts() {
         let upstream = MockServer::start().await;
         mount_response(
@@ -2040,7 +2069,8 @@ mod tests {
         let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::unbounded_channel();
 
         state
-            .report_fatal_if_region_is_served(REGION, || {
+            .report_fatal_if_region_is_served(REGION, |admitted| {
+                assert!(admitted);
                 let _ = fatal_tx
                     .send(crate::bedrock_runtime_verify::FatalVerificationReason::FastDefinitive);
             })
