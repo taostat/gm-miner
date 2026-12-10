@@ -18,14 +18,14 @@ mod receipt;
 mod request;
 mod response;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use axum::body::{Body, Bytes};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, Request, Response, StatusCode};
@@ -81,7 +81,6 @@ const MAX_RETRY_AFTER_SECS: u32 = 300;
 const BUDGET_MIB: usize = 512;
 const MIB: usize = 1024 * 1024;
 const REFRESH_BACKOFF: Duration = Duration::from_secs(5);
-const MISROUTE_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct NearTarget {
@@ -163,8 +162,6 @@ pub struct NearVerifier {
     nras: nras::NrasClient,
     targets: Arc<[TargetState; TARGETS.len()]>,
     revoked: RevokedKeys,
-    /// Keys NEAR answered 421 for, and when; avoided while another key passes.
-    misrouted: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     deployments: &'static deployment::Allowlist,
     model_keys: &'static evidence::ModelKeys,
     audits: Arc<Semaphore>,
@@ -247,7 +244,6 @@ impl NearVerifier {
             nras: nras::NrasClient::new()?,
             targets: Arc::default(),
             revoked: Arc::default(),
-            misrouted: Arc::default(),
             deployments: deployment::compiled()?,
             model_keys: &evidence::MODEL_KEYS,
             audits: Arc::new(Semaphore::new(MAX_RECEIPT_AUDITS)),
@@ -262,7 +258,7 @@ impl NearVerifier {
     /// sending inference. `ip` pins the TCP peer; TLS SNI, HTTP Host and every
     /// attestation binding still use the compiled gateway identity.
     ///
-    /// Succeeds when a key qualifies: every listed replica presenting it
+    /// Succeeds when the pinned key qualifies: every listed replica presenting it
     /// passed. The tally shows whether replicas presenting other keys failed.
     ///
     /// # Errors
@@ -472,7 +468,6 @@ impl NearVerifier {
                 model = target.model,
                 "NEAR no longer serves the pinned model key; re-attesting"
             );
-            lock(&self.misrouted).insert(key.ed25519(), Instant::now());
             self.forget_key(target, key).await;
         }
         // Read the body so the connection can return to the pool.
@@ -756,10 +751,13 @@ impl NearVerifier {
                 .filter(|(_, outcome)| outcome.is_ok())
                 .count(),
         };
-        evidence::select_key(&outcomes, |key| {
-            !self.is_revoked(key) && !self.misrouted_recently(key)
-        })
-        .or_else(|_| evidence::select_key(&outcomes, |key| !self.is_revoked(key)))
+        let pinned = evidence::pinned_key(self.model_keys, target.model)?;
+        let (key, expires_at) = evidence::select_key(&outcomes, pinned)?;
+        ensure!(
+            !self.is_revoked(&key),
+            "NEAR model key {pinned} was revoked"
+        );
+        Ok((key, expires_at))
     }
 
     /// A replica verification that failed within the backoff fails again
@@ -780,12 +778,6 @@ impl NearVerifier {
             .as_ref()
             .filter(|(at, _)| at.elapsed() < REFRESH_BACKOFF)
             .map(|(_, why)| why.clone())
-    }
-
-    fn misrouted_recently(&self, key: &ModelKey) -> bool {
-        lock(&self.misrouted)
-            .get(&key.ed25519())
-            .is_some_and(|at| at.elapsed() < MISROUTE_WINDOW)
     }
 
     async fn verify_replica(

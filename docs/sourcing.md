@@ -359,10 +359,11 @@ accepted. The engines and routers behind the proxy are recorded in the
 reference; attestd checks the key-holding proxy only.
 
 The replica list comes from NEAR's attested gateway. The verifier checks every
-replica the gateway reports and uses a key only if every reported replica
-presenting it passes; an incomplete entry fails the key it presents, and an
-entry presenting no readable key fails the report; the completeness of that list is NEAR trust, and NEAR's
-evidence carries no independent replica inventory to compare it with.
+replica the gateway reports and uses the model's pinned key only if every
+reported replica presenting it passes. A replica presenting another key, or an
+incomplete entry, fails only itself; an entry presenting no readable key fails
+the report. The completeness of that list is NEAR trust, and NEAR's evidence
+carries no independent replica inventory to compare it with.
 
 NRAS confirms that each submitted GPU is genuine, runs in confidential-computing
 mode, meets NVIDIA's policy and answered this nonce. The binding of those GPUs
@@ -373,10 +374,9 @@ inventory.
 A key is used only while it has not been revoked. Verified keys are cached per
 model for ten minutes, or until the earliest Intel collateral or NVIDIA verdict
 behind them expires if that is sooner, checked on both the monotonic and the
-wall clock. When NEAR answers 421 for a pinned key,
-that key is dropped and the request fails with 503 without being replayed;
-requests still being sealed to it are resealed to a fresh key before dispatch,
-and for the next minute another key that passes is preferred to it. A failed
+wall clock. When NEAR answers 421 for the pinned key, the verified key is
+dropped and the request fails with 503 without being replayed; requests still
+being sealed to it are resealed after the key is verified again. A failed
 replica verification is shared with the requests waiting on it, and for five
 seconds new requests fail with it without connecting.
 
@@ -440,10 +440,20 @@ and `near/z-ai/glm-5.3-flash`, and `POST /v1/images/generations` for
 capability check is answered locally from that compiled list. The registry's
 one-token balance check takes the full encrypted path.
 
-The model list, model keys, gateway identity and every pinned measurement are compiled into
-the measured miner image. When NEAR redeploys its launcher or OS image,
-requests fail closed until a new image with the reviewed values is built and
+The model list, model keys, gateway identity and every pinned measurement are
+compiled into the measured miner image. When NEAR redeploys its launcher or OS
+image, requests fail closed until a new image with the reviewed values is built and
 approved through the registry image-approval process.
+
+A model key changes only when NEAR rotates its KMS root or the launcher app id,
+both pinned, so the same change already fails every request closed at the
+key-provider or app-id check. To re-derive the keys, review and pin the new KMS
+root or app id, then run `gm-near-verify-proxy --verify-once --model M` for each
+model. Each rejection names the key the replica presents ("replica key K is not
+NEAR's key for M"). Every replica of a model must present the same key. Pin
+that key in `MODEL_KEYS` (`attestd/src/near_verify/evidence.rs`), run
+`--verify-once` again until each model verifies, and build and approve the new
+image the same way.
 
 ### Chutes TEE verification
 

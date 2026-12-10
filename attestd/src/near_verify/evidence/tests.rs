@@ -386,19 +386,28 @@ fn key_hex(seed: u8) -> String {
 }
 
 #[test]
-fn a_key_is_used_only_if_every_replica_presenting_it_passed() {
-    let (first, second) = (key_hex(1), key_hex(2));
-    let (selected, _) = select_key(&[outcome(&first, true), outcome(&first, true)], any).unwrap();
-    assert_eq!(selected.hex(), first);
+fn the_pinned_key_is_used_only_if_every_replica_presenting_it_passed() {
+    let (pinned, other) = (key_hex(1), key_hex(2));
+    let (selected, _) =
+        select_key(&[outcome(&pinned, true), outcome(&pinned, true)], &pinned).unwrap();
+    assert_eq!(selected.hex(), pinned);
     assert!(select_key(
-        &[outcome(&first, true), outcome(&first.to_uppercase(), false)],
-        any
+        &[
+            outcome(&pinned, true),
+            outcome(&pinned.to_uppercase(), false)
+        ],
+        &pinned
     )
     .is_err());
-    let (selected, _) = select_key(&[outcome(&first, false), outcome(&second, true)], any).unwrap();
-    assert_eq!(selected.hex(), second);
-    assert!(select_key(&[], any).is_err());
-    assert!(select_key(&[outcome(&first, false)], any).is_err());
+    let (selected, _) =
+        select_key(&[outcome(&other, false), outcome(&pinned, true)], &pinned).unwrap();
+    assert_eq!(
+        selected.hex(),
+        pinned,
+        "another key's replica fails only itself"
+    );
+    assert!(select_key(&[], &pinned).is_err());
+    assert!(select_key(&[outcome(&other, false)], &pinned).is_err());
 }
 
 #[test]
@@ -458,54 +467,17 @@ fn a_repeated_identity_event_fails() {
     assert!(format!("{error:#}").contains("twice"), "{error:#}");
 }
 
-fn any(_: &ModelKey) -> bool {
-    true
-}
-
 #[test]
 fn a_key_lasts_only_as_long_as_the_earliest_evidence_behind_it() {
-    let (first, second) = (key_hex(1), key_hex(2));
-    let expiring = |key: &str, at: u64| {
-        let (presented, mut outcome) = outcome(key, true);
+    let pinned = key_hex(1);
+    let expiring = |at: u64| {
+        let (presented, mut outcome) = outcome(&pinned, true);
         outcome.as_mut().unwrap().expires_at = at;
         (presented, outcome)
     };
-    let outcomes = [
-        expiring(&first, 500),
-        expiring(&second, 100),
-        expiring(&first, 300),
-    ];
-    let (selected, expires_at) = select_key(&outcomes, any).unwrap();
-    assert_eq!((selected.hex(), expires_at), (first, 300));
-}
-
-#[test]
-fn a_revoked_key_gives_way_to_the_next_qualifying_one() {
-    let (first, second) = (key_hex(1), key_hex(2));
-    let outcomes = [outcome(&first, true), outcome(&second, true)];
-    let (revoked, _) = select_key(&outcomes, any).unwrap();
-    assert_eq!(revoked.hex(), first);
-    let (selected, _) = select_key(&outcomes, |key| *key != revoked).unwrap();
-    assert_eq!(selected.hex(), second);
-    let error = select_key(&outcomes[..1], |key| *key != revoked).unwrap_err();
-    assert!(format!("{error:#}").contains("revoked"), "{error:#}");
-}
-
-#[test]
-fn of_several_qualifying_keys_the_first_presented_wins() {
-    let (first, second) = (key_hex(1), key_hex(2));
-    let outcomes = [
-        outcome(&second, true),
-        outcome(&first, true),
-        outcome(&second, true),
-    ];
-    assert_eq!(select_key(&outcomes, any).unwrap().0.hex(), second);
-    let outcomes = [
-        outcome(&second, false),
-        outcome(&first, true),
-        outcome(&second, true),
-    ];
-    assert_eq!(select_key(&outcomes, any).unwrap().0.hex(), first);
+    let outcomes = [expiring(500), expiring(100), expiring(300)];
+    let (selected, expires_at) = select_key(&outcomes, &pinned).unwrap();
+    assert_eq!((selected.hex(), expires_at), (pinned, 100));
 }
 
 fn raw_replicas(entries: &[Value]) -> Box<RawValue> {
@@ -554,7 +526,7 @@ fn the_captured_qwen_report_fails_closed_with_the_compiled_allow_list() {
         .iter()
         .map(|replica| (replica.signing_public_key.clone(), verify(replica)))
         .collect();
-    let error = select_key(&outcomes, |_| true).unwrap_err();
+    let error = select_key(&outcomes, MODEL_KEYS[0].1).unwrap_err();
     assert!(
         format!("{error:#}").contains("unreviewed prod/rotate-compose-manager-token.yaml"),
         "{error:#}"

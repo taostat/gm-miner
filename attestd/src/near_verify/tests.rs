@@ -268,13 +268,8 @@ impl LocalServerState {
             .to_bytes()
             .to_vec();
         let reply_key = headers["x-client-pub-key"].to_str().unwrap();
-        let second = ModelSide::new(8);
-        let model = if headers["x-model-pub-key"] == second.key().hex().as_str() {
-            &second
-        } else {
-            &self.model
-        };
-        let opened = model
+        let opened = self
+            .model
             .open(&outer, path, reply_key, tee_evidence::unix_now().unwrap())
             .unwrap();
         self.outers.lock().unwrap().push(outer);
@@ -668,16 +663,10 @@ const UNREVIEWED_FILES: [&str; 2] = [
 
 // The captured TDs serve Qwen and stand in for every target here: each
 // target gets Qwen's reviewed deployment from the compiled allow-list.
-// Every local replica key, seeds 7 and 8, is pinned for every target.
+// The local model's key, seed 7, is pinned for every target.
 static LOCAL_MODEL_KEYS: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
-    let mut keys = Vec::new();
-    for target in TARGETS {
-        for seed in [7, 8] {
-            let hex: &'static str = ModelSide::new(seed).key().hex().leak();
-            keys.push((target.model, hex));
-        }
-    }
-    keys
+    let hex: &'static str = ModelSide::new(7).key().hex().leak();
+    TARGETS.iter().map(|target| (target.model, hex)).collect()
 });
 
 static LOCAL_DEPLOYMENTS: LazyLock<deployment::Allowlist> = LazyLock::new(|| {
@@ -1877,12 +1866,12 @@ async fn only_an_exhausted_near_account_reads_as_a_drain() {
 // proxy relabelled by the gateway, is never sealed to.
 #[tokio::test]
 async fn a_key_not_pinned_to_the_model_fails_closed_before_sealing() {
-    static OTHER_MODEL_ONLY: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
-        let hex: &'static str = ModelSide::new(7).key().hex().leak();
-        vec![(TARGETS[0].model, hex)]
+    static ANOTHER_KEY: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
+        let hex: &'static str = ModelSide::new(8).key().hex().leak();
+        vec![(CHAT.model, hex)]
     });
     let (mut verifier, state) = local_verifier();
-    verifier.model_keys = &OTHER_MODEL_ONLY;
+    verifier.model_keys = &ANOTHER_KEY;
     let (status, text) = failure(&verifier, inference_request(CHAT)).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
     assert!(text.contains("is not NEAR's key for"), "{text}");
@@ -2008,19 +1997,18 @@ async fn concurrent_requests_share_a_failed_key_verification() {
 }
 
 #[tokio::test]
-async fn a_key_refused_with_421_gives_way_to_another_verified_key() {
+async fn a_replica_presenting_another_key_fails_only_itself() {
     let (verifier, state) = local_verifier();
     *state.fault.lock().unwrap() = EvidenceFault::SecondReplicaOwnKey;
-    state.reply_next(Reply::Status(StatusCode::MISDIRECTED_REQUEST, ""));
-    let (status, _) = failure(&verifier, inference_request(CHAT)).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     complete_inference(&verifier, CHAT).await;
-    let other = ModelSide::new(8).key().hex();
+    assert_eq!(*state.sent_keys.lock().unwrap(), [state.model.key().hex()]);
     assert_eq!(
-        *state.sent_keys.lock().unwrap(),
-        [state.model.key().hex(), other]
+        *verifier.state(CHAT).tally.lock().unwrap(),
+        ReplicaTally {
+            listed: REPLICAS,
+            verified: REPLICAS - 1
+        }
     );
-    assert!(verifier.revoked.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

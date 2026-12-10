@@ -9,8 +9,6 @@
 //! GPUs. The list itself comes from the attested gateway and is NEAR's to
 //! complete.
 
-use std::collections::BTreeMap;
-
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -98,8 +96,20 @@ pub const MODEL_KEYS: [(&str, &str); 3] = [
     ),
 ];
 
-/// Pinned model keys as `(model, hex key)` pairs.
+/// Pinned model keys as `(model, hex key)` pairs, one per model.
 pub type ModelKeys = [(&'static str, &'static str)];
+
+/// The key pinned for `model`.
+///
+/// # Errors
+///
+/// Returns an error when `model` has no pinned key.
+pub fn pinned_key<'a>(keys: &'a ModelKeys, model: &str) -> Result<&'a str> {
+    keys.iter()
+        .find(|(pinned, _)| *pinned == model)
+        .map(|(_, hex)| *hex)
+        .with_context(|| format!("no NEAR model key is pinned for {model}"))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -398,67 +408,48 @@ pub fn gpu_request(replica: &ModelAttestation, nonce: &[u8; 32]) -> Result<(Valu
     Ok((request, evidence.len()))
 }
 
-/// Every replica presenting one key: whether all passed, the first that did,
-/// and the earliest evidence expiry among those that did.
-struct Candidate {
-    all_passed: bool,
-    first: Option<(usize, ModelKey)>,
-    expires_at: u64,
-}
-
-/// The key to encrypt to: an `eligible` one that at least one listed replica
-/// presents and every listed replica presenting it passed. Returns it with the
-/// earliest evidence expiry among those replicas.
+/// The model's pinned key, if at least one listed replica presents it and
+/// every listed replica presenting it passed. Returns it with the earliest
+/// evidence expiry among those replicas. A replica presenting another key
+/// fails only itself.
 ///
 /// # Errors
 ///
-/// Returns an error when no key qualifies.
+/// Returns an error when the pinned key does not qualify.
 pub fn select_key(
     outcomes: &[(String, Result<VerifiedReplica>)],
-    eligible: impl Fn(&ModelKey) -> bool,
+    pinned: &str,
 ) -> Result<(ModelKey, u64)> {
-    let mut keys: BTreeMap<String, Candidate> = BTreeMap::new();
+    let mut key = None;
+    let mut expires_at = u64::MAX;
+    let mut pinned_failed = false;
     let mut failures = Vec::new();
-    for (index, (presented, outcome)) in outcomes.iter().enumerate() {
-        let normalized = presented
+    for (presented, outcome) in outcomes {
+        let presents_pinned = presented
             .strip_prefix("0x")
             .unwrap_or(presented)
-            .to_ascii_lowercase();
-        let candidate = keys.entry(normalized).or_insert(Candidate {
-            all_passed: true,
-            first: None,
-            expires_at: u64::MAX,
-        });
+            .eq_ignore_ascii_case(pinned);
         match outcome {
-            Ok(replica) if eligible(&replica.key) => {
-                candidate.first.get_or_insert((index, replica.key));
-                candidate.expires_at = candidate.expires_at.min(replica.expires_at);
-            }
             Ok(replica) => {
-                candidate.all_passed = false;
-                failures.push(format!("key {} was revoked", replica.key.hex()));
+                key = Some(replica.key);
+                expires_at = expires_at.min(replica.expires_at);
             }
             Err(error) => {
-                candidate.all_passed = false;
+                pinned_failed |= presents_pinned;
                 failures.push(format!("{error:#}"));
             }
         }
     }
-    let chosen = keys
-        .into_values()
-        .filter(|candidate| candidate.all_passed)
-        .filter_map(|candidate| candidate.first.map(|first| (first, candidate.expires_at)))
-        .min_by_key(|((index, _), _)| *index);
-    if let Some(((_, key), expires_at)) = chosen {
-        return Ok((key, expires_at));
-    }
     if outcomes.is_empty() {
         bail!("NEAR attestation report lists no model replica");
     }
-    bail!(
-        "no NEAR model key passed on every replica presenting it: {}",
-        failures.join("; ")
-    )
+    match key {
+        Some(key) if !pinned_failed => Ok((key, expires_at)),
+        _ => bail!(
+            "NEAR model key {pinned} did not pass on every replica presenting it: {}",
+            failures.join("; ")
+        ),
+    }
 }
 
 fn verify_compose_manager(
