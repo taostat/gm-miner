@@ -318,19 +318,20 @@ hold the model key and serve the model are deployed after boot and recorded
 in the manager's action log, whose hash the manager's quote binds.
 `attestd/references/near/compose-allowlist.json` is emitted offline by
 gm-provider-audit from the reviewed compose files. It lists each reviewed
-compose version as serving or utility (inert by content), each serving
-version's chain of services for every model it serves, and each model's
-key-holding proxies. A replica passes only if:
+compose version as serving or utility (inert by content), the services each
+serving version runs for every model, and each model's key-holding proxies.
+A replica passes only if:
 
 - every action in its log is a known kind, and every deployed or staged
   version is reviewed;
 - no image clean or eviction can remove a serving container;
-- the newest action touching a key holder brought up a version serving the
-  model, and the newest action touching each service of that version's chain
-  brought up a version serving the model through that service.
+- the newest action touching the model's key-holding proxy brought up a
+  version reviewed to serve the model through that proxy.
 
-A chain service stopped since, or with no deployment left in the log, fails
-the replica. The allow-list is compiled into the image like the other pins.
+A key holder stopped since, or with no deployment left in the log, fails the
+replica. The services behind the proxy, the inference engines and routers,
+are NEAR's deployment: the allow-list records them, and attestd does not
+check them. The allow-list is compiled into the image like the other pins.
 
 GPU evidence is trusted to NEAR. NRAS proves that each submitted GPU is
 genuine, runs in confidential-computing mode, meets NVIDIA's policy and

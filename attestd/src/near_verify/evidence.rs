@@ -185,7 +185,7 @@ pub struct VerifiedReplica {
     pub key: ModelKey,
     pub instance_id: String,
     pub compose_hash: String,
-    /// The reviewed versions that deployed the model's serving services.
+    /// The reviewed version that deployed the model's key-holding proxy.
     pub deployed: String,
     /// Unix second the earliest evidence behind it expires; the caller
     /// narrows it as it appraises collateral and GPU evidence.
@@ -424,7 +424,6 @@ fn verify_compose_manager(
         "compose-manager RTMR3 records another instance than the replica's {instance_id}"
     );
     let deployed = deployments.check(&manager.actions, model)?;
-    let deployed = deployed.into_iter().collect::<Vec<_>>().join(", ");
     Ok(format!(
         "{deployed} (allow-list revision {})",
         deployments.revision()

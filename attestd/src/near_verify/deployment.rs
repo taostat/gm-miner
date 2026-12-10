@@ -4,7 +4,8 @@
 //! hold the model key and run the model are deployed after boot and recorded
 //! in the manager's quote-authenticated action log. That log is checked
 //! against an allow-list emitted offline by gm-provider-audit from the
-//! reviewed compose files.
+//! reviewed compose files: the key-holding proxy must come from a version
+//! reviewed to serve the model.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -163,18 +164,17 @@ impl Allowlist {
     }
 
     /// Check a replica's action log for `model`, and return the reviewed
-    /// versions that last deployed its serving chain.
+    /// version that last deployed its key-holding proxy.
     ///
     /// Every recorded action must be known and every deployed or staged
-    /// version reviewed. The newest action touching a key holder must deploy
-    /// a version serving `model`, and the newest action touching each service
-    /// of that version's chain must deploy a version serving `model` through
-    /// that service.
+    /// version reviewed. The newest action touching a key holder must bring
+    /// up a version that serves `model` through that key holder. The rest of
+    /// the serving chain is NEAR's deployment, not checked here.
     ///
     /// # Errors
     ///
-    /// Returns an error naming the first action or service that fails.
-    pub fn check(&self, actions: &[Value], model: &str) -> Result<BTreeSet<String>> {
+    /// Returns an error naming the first action that fails.
+    pub fn check(&self, actions: &[Value], model: &str) -> Result<String> {
         let target = self
             .targets
             .get(model)
@@ -186,31 +186,20 @@ impl Allowlist {
         for action in &actions {
             self.check_action(action)?;
         }
-        let holder = actions
+        let latest = actions
             .iter()
             .rev()
             .find(|action| target.key_holders.iter().any(|s| self.touches(action, s)))
             .with_context(|| format!("no retained action deployed a {model} key holder"))?;
-        let (path, sha, version) = self.deployed(holder, "a key holder")?;
-        let chain = version
-            .serving
-            .get(model)
-            .with_context(|| format!("{path}@{sha} does not serve {model}"))?;
-        let mut deployed = BTreeSet::from([format!("{path}@{sha}")]);
-        for service in chain {
-            let action = actions
+        let (path, sha, version) = self.deployed(latest, "the key holder")?;
+        ensure!(
+            target
+                .key_holders
                 .iter()
-                .rev()
-                .find(|action| self.touches(action, service))
-                .with_context(|| format!("no retained action deployed {service} for {model}"))?;
-            let (path, sha, version) = self.deployed(action, service)?;
-            ensure!(
-                version.serves(model, service),
-                "{service} was last deployed by {path}@{sha}, which does not serve {model} through it"
-            );
-            deployed.insert(format!("{path}@{sha}"));
-        }
-        Ok(deployed)
+                .any(|holder| version.serves(model, holder)),
+            "{path}@{sha} does not serve {model} through a key holder"
+        );
+        Ok(format!("{path}@{sha}"))
     }
 
     fn all_versions(&self) -> impl Iterator<Item = (&str, &str, &Version)> {
@@ -411,7 +400,7 @@ mod tests {
         json!({"action": "compose_down", "file": path, "services": services})
     }
 
-    fn check(actions: &[Value]) -> Result<BTreeSet<String>> {
+    fn check(actions: &[Value]) -> Result<String> {
         list().check(actions, MODEL)
     }
 
@@ -421,27 +410,22 @@ mod tests {
     }
 
     #[test]
-    fn the_key_holders_version_names_the_chain_and_each_link_is_checked() {
+    fn the_newest_deployment_of_the_key_holder_decides() {
         let actions = [
-            up(PACK, "c3", None),
-            up(PACK, "a1", Some(&["engine"])),
-            up(PACK, "b2", Some(&["proxy"])),
+            up(PACK, "d4", None),
+            up(PACK, "a1", Some(&["proxy"])),
+            up(PACK, "d4", Some(&["engine"])),
             up("prod/util.yaml", "u1", None),
         ];
-        let deployed = check(&actions).unwrap();
-        assert_eq!(
-            deployed.into_iter().collect::<Vec<_>>(),
-            ["prod/pack.yaml@a1", "prod/pack.yaml@b2"]
-        );
+        assert_eq!(check(&actions).unwrap(), "prod/pack.yaml@a1");
     }
 
     #[test]
-    fn a_chain_link_from_a_version_that_does_not_serve_it_fails() {
+    fn a_key_holder_from_a_version_that_does_not_serve_the_model_fails() {
         fails_with(
-            &[up(PACK, "a1", None), up(PACK, "d4", Some(&["engine"]))],
+            &[up(PACK, "a1", None), up(PACK, "d4", Some(&["proxy"]))],
             "does not serve",
         );
-        fails_with(&[up(PACK, "d4", None)], "does not serve Qwen");
     }
 
     #[test]
@@ -471,9 +455,9 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_chain_service_fails() {
+    fn a_stopped_key_holder_fails() {
         fails_with(
-            &[up(PACK, "a1", None), down(PACK, Some(&["engine"]))],
+            &[up(PACK, "a1", None), down(PACK, Some(&["proxy"]))],
             "stopped",
         );
         fails_with(
@@ -483,11 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_service_with_no_retained_deployment_fails() {
-        fails_with(
-            &[up(PACK, "a1", Some(&["proxy"]))],
-            "no retained action deployed engine",
-        );
+    fn a_key_holder_with_no_retained_deployment_fails() {
         fails_with(&[up(PACK, "a1", Some(&["engine"]))], "key holder");
     }
 
