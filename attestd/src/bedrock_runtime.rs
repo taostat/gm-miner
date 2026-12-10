@@ -2157,7 +2157,7 @@ mod tests {
         state.set_region_fresh(REGION, TokioInstant::now()).await;
         let refresh = Arc::new(tokio::sync::Notify::new());
         let mut hook =
-            crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, &refresh);
+            crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, Some(&refresh));
         hook().await;
         assert!(!state
             .shared
@@ -2171,13 +2171,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_full_tier_hook_closes_the_region_without_waking_itself() {
+        let upstream = MockServer::start().await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        let mut hook = crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, None);
+        hook().await;
+        assert!(!state
+            .shared
+            .read()
+            .await
+            .verification_gate
+            .region_is_fresh(REGION, TokioInstant::now()));
+    }
+
+    #[tokio::test]
     async fn an_incomplete_report_mid_sweep_closes_the_region() {
         let upstream = MockServer::start().await;
         let state = test_state(&upstream, vec![runtime_row()]);
         state.set_region_fresh(REGION, TokioInstant::now()).await;
         let refresh = Arc::new(tokio::sync::Notify::new());
         let report = crate::bedrock_runtime_verify::incomplete_reporter(
-            crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, &refresh),
+            crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, Some(&refresh)),
         );
         report();
         tokio::time::timeout(Duration::from_millis(500), refresh.notified())

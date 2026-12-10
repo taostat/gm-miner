@@ -872,14 +872,22 @@ async fn run_region_verification(
     let counters = Arc::new(FailureCounters::default());
     let (fast_observation_tx, fast_observation_rx) = watch::channel(None);
 
-    let suspend = suspend_on_transient(&state, &region, &full_refresh);
-    let report_incomplete = incomplete_reporter(suspend.clone());
+    let fast_suspend = suspend_on_transient(
+        &state,
+        &region,
+        sweep_requested_by(VerificationTier::Fast, &full_refresh),
+    );
+    let full_suspend = suspend_on_transient(
+        &state,
+        &region,
+        sweep_requested_by(VerificationTier::Full, &full_refresh),
+    );
 
     let fast_state = state.clone();
     let fast_region = region.clone();
     let fast_verifier = Arc::clone(&verifier);
     let fast_credentials = Arc::clone(&credentials);
-    let fast_incomplete = Arc::clone(&report_incomplete);
+    let fast_incomplete = incomplete_reporter(fast_suspend.clone());
     let fast_check = move || {
         let verifier = Arc::clone(&fast_verifier);
         let credentials = Arc::clone(&fast_credentials);
@@ -913,13 +921,14 @@ async fn run_region_verification(
     let full_verifier = Arc::clone(&verifier);
     let full_credentials = Arc::clone(&credentials);
     let full_history_lock = Arc::clone(&history_lock);
+    let full_incomplete = incomplete_reporter(full_suspend.clone());
     let full_check = move || {
         let state = full_state.clone();
         let verifier = Arc::clone(&full_verifier);
         let credentials = Arc::clone(&full_credentials);
         let history_lock = Arc::clone(&full_history_lock);
         let region = full_region.clone();
-        let on_incomplete = Arc::clone(&report_incomplete);
+        let on_incomplete = Arc::clone(&full_incomplete);
         async move {
             verify_full_region(
                 &state,
@@ -949,9 +958,6 @@ async fn run_region_verification(
         let fatal_tx = full_report_tx.clone();
         async move { send_fatal_if_region_is_served(&state, &region, &fatal_tx, reason).await }
     };
-
-    let fast_suspend = suspend.clone();
-    let full_suspend = suspend;
 
     let fast_loop = run_verification_tier_with(
         VerificationTier::Fast,
@@ -989,22 +995,34 @@ async fn run_region_verification(
 /// The hook each tier calls on a transient error: close the region until
 /// both tiers pass again, and ask the full sweep to run now so the region is
 /// not held for the sweep's whole interval.
+/// The fast tier asks for a full sweep when it closes the region. The full
+/// tier does not wake itself: a stored wake-up would cut short its own retry
+/// backoff and turn a persistent failure into back-to-back sweeps.
+fn sweep_requested_by(tier: VerificationTier, full_refresh: &Arc<Notify>) -> Option<&Arc<Notify>> {
+    match tier {
+        VerificationTier::Fast => Some(full_refresh),
+        VerificationTier::Full => None,
+    }
+}
+
 pub(crate) fn suspend_on_transient(
     state: &BedrockRuntimeState,
     region: &str,
-    full_refresh: &Arc<Notify>,
+    full_refresh: Option<&Arc<Notify>>,
 ) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Clone + Send {
     let state = state.clone();
     let region = region.to_owned();
-    let full_refresh = Arc::clone(full_refresh);
+    let full_refresh = full_refresh.map(Arc::clone);
     move || {
         let at = Instant::now();
         let state = state.clone();
         let region = region.clone();
-        let full_refresh = Arc::clone(&full_refresh);
+        let full_refresh = full_refresh.clone();
         Box::pin(async move {
             state.suspend_region(&region, at).await;
-            full_refresh.notify_one();
+            if let Some(full_refresh) = full_refresh {
+                full_refresh.notify_one();
+            }
         })
     }
 }
@@ -1472,6 +1490,13 @@ mod tests {
         gate.mark_full_verified("us-east-1", verified_at, &verified_selectors);
         assert!(gate.region_is_fresh_for_selector("us-east-1", "selector-old", Instant::now()));
         assert!(!gate.region_is_fresh_for_selector("us-east-1", "selector-new", Instant::now()));
+    }
+
+    #[test]
+    fn only_the_fast_tier_wakes_the_full_sweep() {
+        let refresh = Arc::new(Notify::new());
+        assert!(sweep_requested_by(VerificationTier::Fast, &refresh).is_some());
+        assert!(sweep_requested_by(VerificationTier::Full, &refresh).is_none());
     }
 
     #[tokio::test(start_paused = true)]

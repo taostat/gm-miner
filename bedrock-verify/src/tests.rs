@@ -1588,6 +1588,15 @@ async fn a_header_denial_is_definitive_whatever_the_body_or_status() {
             .insert_header("x-amzn-ErrorType", "AccessDeniedException")
             .set_body_json(json!({})),
         ResponseTemplate::new(200).set_body_json(json!({"__type":"AccessDeniedException"})),
+        ResponseTemplate::new(503)
+            .insert_header(
+                "x-amzn-ErrorType",
+                "com.amazonaws.bedrock#AccessDeniedException:http://internal/",
+            )
+            .set_body_json(json!({})),
+        ResponseTemplate::new(503).set_body_json(json!({
+            "__type":"com.amazonaws.bedrock#AccessDeniedException:http://internal/"
+        })),
     ] {
         let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
         put_override(&fixture, "GET /logging/modelinvocations", response);

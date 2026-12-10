@@ -1403,7 +1403,7 @@ impl PendingResponse {
 /// Known from the status line and headers alone, before any body is read, so
 /// a body that fails to arrive cannot turn the denial into a retryable error.
 fn is_definitive_denial(status: StatusCode, error_type: Option<&str>) -> bool {
-    is_permission_denial(status, error_type.and_then(error_type_code).as_deref(), &[])
+    is_permission_denial(status, error_type.and_then(aws_error_code).as_deref(), &[])
 }
 
 struct AwsRequest<'a> {
@@ -1485,7 +1485,8 @@ fn http_error(
         std::str::from_utf8(body)
             .ok()
             .and_then(|text| xml_tag(text, "Code"))
-            .map(|code| vec![error_body_code(&code)])
+            .and_then(|code| aws_error_code(&code))
+            .map(|code| vec![code])
             .unwrap_or_default()
     } else {
         json_body
@@ -1493,7 +1494,7 @@ fn http_error(
             .map_or_else(Vec::new, error_body_codes_from_json)
     };
     let code = error_type
-        .and_then(error_type_code)
+        .and_then(aws_error_code)
         .or_else(|| body_codes.first().cloned());
     let decodable = if xml {
         !body_codes.is_empty()
@@ -1504,10 +1505,11 @@ fn http_error(
     VerificationError::status(status, code, body_codes, decodable, body_is_object)
 }
 
-fn error_type_code(error_type: &str) -> Option<String> {
-    let code = error_type
-        .split_once(':')
-        .map_or(error_type, |(code, _)| code);
+/// The bare AWS error code. Header and body may each carry a namespace
+/// prefix (`com.amazonaws.bedrock#`) and a `:`-separated suffix.
+fn aws_error_code(raw: &str) -> Option<String> {
+    let code = raw.split_once(':').map_or(raw, |(code, _)| code);
+    let code = code.rsplit_once('#').map_or(code, |(_, code)| code).trim();
     (!code.is_empty()).then(|| code.to_owned())
 }
 
@@ -1518,14 +1520,8 @@ fn error_body_codes_from_json(value: &Value) -> Vec<String> {
     ["Code", "code", "__type"]
         .into_iter()
         .filter_map(|key| object.get(key).and_then(Value::as_str))
-        .map(error_body_code)
+        .filter_map(aws_error_code)
         .collect()
-}
-
-fn error_body_code(code: &str) -> String {
-    code.rsplit_once('#')
-        .map_or(code, |(_, code)| code)
-        .to_owned()
 }
 
 fn unknown_keys<'a>(object: &'a serde_json::Map<String, Value>, known: &[&str]) -> Option<&'a str> {
