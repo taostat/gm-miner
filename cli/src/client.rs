@@ -146,15 +146,16 @@ fn is_loopback(url: &reqwest::Url) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Parse a registry base URL that will receive credentials, requiring `https`
-/// (plain `http` only to a loopback host, for local registries and tests).
+/// Parse a URL that will receive credentials (a registry base URL or an OAuth
+/// endpoint), requiring `https` (plain `http` only to a loopback host, for
+/// local registries and tests).
 ///
 /// # Errors
 /// Returns an error when the URL does not parse, has no host, or uses any
 /// scheme other than `https` for a non-loopback host.
-pub fn require_secure_registry_url(api_url: &str) -> Result<reqwest::Url> {
-    let url = reqwest::Url::parse(api_url)
-        .with_context(|| format!("registry URL {api_url:?} is not a valid URL"))?;
+pub fn require_secure_credential_url(api_url: &str) -> Result<reqwest::Url> {
+    let url =
+        reqwest::Url::parse(api_url).with_context(|| format!("{api_url:?} is not a valid URL"))?;
     let secure = match url.scheme() {
         "https" => url.host().is_some(),
         "http" => is_loopback(&url),
@@ -162,7 +163,7 @@ pub fn require_secure_registry_url(api_url: &str) -> Result<reqwest::Url> {
     };
     if !secure {
         bail!(
-            "refusing to send credentials to registry URL {api_url}: it must use https \
+            "refusing to send credentials to {api_url}: it must use https \
              (plain http is allowed only for localhost)"
         );
     }
@@ -180,7 +181,7 @@ pub fn require_secure_registry_url(api_url: &str) -> Result<reqwest::Url> {
 /// Returns an actionable error when `api_url` is insecure or is a different
 /// origin (scheme, host and port) from the registry the tokens belong to.
 pub fn ensure_credentials_may_go_to(config: &Config, api_url: &str) -> Result<()> {
-    let target = require_secure_registry_url(api_url)?;
+    let target = require_secure_credential_url(api_url)?;
     let issued = config.credential_registry_url();
     let issued_origin = reqwest::Url::parse(&issued).map(|url| url.origin()).ok();
     if issued_origin.as_ref() != Some(&target.origin()) {
@@ -217,9 +218,16 @@ pub async fn get_auth_config(api_url: &str) -> Result<AuthConfig> {
         bail!("GET /auth/config failed ({status}): {body}");
     }
 
-    resp.json::<AuthConfig>()
+    let auth_config = resp
+        .json::<AuthConfig>()
         .await
-        .context("parse /auth/config response")
+        .context("parse /auth/config response")?;
+    // The device code and the refresh token are posted to these endpoints.
+    for endpoint in [&auth_config.device_code_url, &auth_config.token_url] {
+        require_secure_credential_url(endpoint)
+            .with_context(|| format!("OAuth endpoint from {url}"))?;
+    }
+    Ok(auth_config)
 }
 
 /// Cheapest authenticated endpoint on the registry — used by the deploy
@@ -609,7 +617,7 @@ mod tests {
 
     use super::{
         build_data_plane_probe_client, build_http_client, ensure_credentials_may_go_to,
-        payout_address_error, require_secure_registry_url, RegistryClient, CAPABILITIES_PATH,
+        payout_address_error, require_secure_credential_url, RegistryClient, CAPABILITIES_PATH,
         PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX,
         UPSTREAM_MODEL_ECHO_CAPABILITY,
     };
@@ -771,7 +779,7 @@ mod tests {
             "http://localhost:9",
             "http://[::1]:9",
         ] {
-            assert!(require_secure_registry_url(url).is_ok(), "{url}");
+            assert!(require_secure_credential_url(url).is_ok(), "{url}");
         }
         for url in [
             "http://registry.saygm.com",
@@ -780,7 +788,7 @@ mod tests {
             "ftp://registry.saygm.com",
             "registry.saygm.com",
         ] {
-            assert!(require_secure_registry_url(url).is_err(), "{url}");
+            assert!(require_secure_credential_url(url).is_err(), "{url}");
         }
     }
 
@@ -807,6 +815,25 @@ mod tests {
         let staged = logged_in(Some("https://staging.example.com"), None);
         ensure_credentials_may_go_to(&staged, "https://staging.example.com").expect("staged");
         assert!(ensure_credentials_may_go_to(&staged, "https://registry.saygm.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_config_with_a_plain_http_token_endpoint_is_refused() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path("/auth/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device_code_url": "https://auth.example.com/device",
+                "token_url": "http://auth.example.com/token",
+                "client_id": "gm-miner-cli",
+                "scopes": [],
+            })))
+            .mount(&server)
+            .await;
+        let error = super::get_auth_config(&server.uri())
+            .await
+            .expect_err("a cleartext token endpoint must not be used");
+        assert!(format!("{error:#}").contains("must use https"), "{error:#}");
     }
 
     #[tokio::test]

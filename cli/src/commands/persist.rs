@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result};
 
 use gm_miner_cli::{
     auth,
-    client::{ensure_credentials_may_go_to, get_auth_config, require_secure_registry_url},
+    client::{ensure_credentials_may_go_to, get_auth_config, require_secure_credential_url},
     config::{self, Config, WorkerRecord},
     network::Network,
 };
@@ -121,8 +121,10 @@ where
         let previous_refresh = cfg.active_tokens().and_then(|t| t.refresh_token.clone());
         let entry = token.to_entry_keeping(previous_refresh);
         let network = cfg.active_network().to_owned();
+        let issuer = issuing_api_url(&cfg, &network);
         cfg.active_entry_mut().tokens = Some(entry.clone());
-        persist_active_tokens(network, entry).context("save refreshed token")?;
+        persist_active_tokens(&network, issuer.as_deref(), entry)
+            .context("save refreshed token")?;
 
         let still_near_boundary = cfg
             .active_tokens()
@@ -162,12 +164,33 @@ where
 /// concurrent `deploy` wrote since this command's config was first loaded. Only
 /// that network's `tokens` field is touched — `active_network` is left as it is
 /// on disk, so a concurrent `--network` selection survives the refresh.
-fn persist_active_tokens(network: String, tokens: config::TokenEntry) -> Result<()> {
+///
+/// `issuer` is the stored `api_url` the refreshed tokens came from. A
+/// concurrent `gmcli login --api-url` may have bound the network to another
+/// registry meanwhile; saving then would pair these tokens with that
+/// registry's URL, so the save is refused instead.
+fn persist_active_tokens(
+    network: &str,
+    issuer: Option<&str>,
+    tokens: config::TokenEntry,
+) -> Result<()> {
     config::with_config_lock(|| {
         let mut on_disk = config::load().context("load gmcli config")?;
-        on_disk.networks.entry(network).or_default().tokens = Some(tokens);
+        let entry = on_disk.networks.entry(network.to_owned()).or_default();
+        anyhow::ensure!(
+            entry.api_url.as_deref() == issuer,
+            "a concurrent `gmcli login` switched the {network} registry while this command \
+             refreshed its token; the refreshed token was not saved. Re-run the command."
+        );
+        entry.tokens = Some(tokens);
         config::save(&on_disk)
     })
+}
+
+/// The stored `api_url` `network`'s tokens were issued through, as `cfg`
+/// loaded it — what [`persist_active_tokens`] checks the disk against.
+fn issuing_api_url(cfg: &Config, network: &str) -> Option<String> {
+    cfg.networks.get(network).and_then(|n| n.api_url.clone())
 }
 
 /// Persist the sticky active-network selection under the config lock: re-load
@@ -246,8 +269,9 @@ pub(crate) async fn try_refresh_token(mut cfg: Config) -> Config {
     let previous_refresh = cfg.active_tokens().and_then(|t| t.refresh_token.clone());
     let entry = token.to_entry_keeping(previous_refresh);
     let network = cfg.active_network().to_owned();
+    let issuer = issuing_api_url(&cfg, &network);
     cfg.active_entry_mut().tokens = Some(entry.clone());
-    if let Err(e) = persist_active_tokens(network, entry) {
+    if let Err(e) = persist_active_tokens(&network, issuer.as_deref(), entry) {
         tracing::warn!("failed to persist refreshed tokens: {e}");
     }
     cfg
@@ -328,7 +352,7 @@ pub(crate) async fn cmd_login(
 
     let api_url = api_url_override.unwrap_or_else(|| cfg.api_url());
     // The tokens this login stores will be sent to `api_url` from now on.
-    require_secure_registry_url(&api_url)?;
+    require_secure_credential_url(&api_url)?;
 
     // Fetch OAuth endpoints and client identity from the registry. Nothing
     // auth-related is baked into the binary — it all comes from the registry
@@ -538,6 +562,7 @@ mod tests {
             .await;
 
         let cfg = config_with_near_expiry(&server.uri(), 60);
+        config::save(&cfg).expect("seed stored credentials");
         let mut waits = Vec::new();
         let cfg = ensure_fresh_token_with(
             cfg,
@@ -648,6 +673,53 @@ mod tests {
             let requests = server.received_requests().await.expect("recording on");
             assert!(requests.is_empty(), "unexpected requests: {requests:?}");
         }
+    }
+
+    /// A `login --api-url` that lands while a refresh is in flight rebinds
+    /// the network to another registry; the refreshed token from the old
+    /// registry must not be saved next to the new registry's URL.
+    #[tokio::test]
+    async fn refresh_does_not_overwrite_a_concurrent_login_to_another_registry() {
+        let _guard = ConfigDirGuard::new();
+        let cfg = config_with_near_expiry("https://issuer.invalid", 60);
+        config::save(&cfg).expect("seed stored credentials");
+        let mut relogged = cfg.clone();
+        relogged.active_entry_mut().api_url = Some("https://other.invalid".to_owned());
+        relogged
+            .active_entry_mut()
+            .tokens
+            .as_mut()
+            .expect("tokens")
+            .access_token = Some("other-access".to_owned());
+
+        let error = ensure_fresh_token_with(
+            cfg,
+            async |_| {
+                config::save(&relogged).expect("concurrent login");
+                Ok(auth::TokenResponse {
+                    access_token: "issuer-access".to_owned(),
+                    refresh_token: None,
+                    expires_in: Some(3600),
+                    token_type: None,
+                })
+            },
+            |_| std::future::ready(()),
+        )
+        .await
+        .expect_err("the refreshed token must not be paired with another registry");
+        assert!(
+            format!("{error:#}").contains("concurrent `gmcli login`"),
+            "{error:#}"
+        );
+        let disk = config::load().expect("saved config");
+        assert_eq!(disk.api_url(), "https://other.invalid");
+        assert_eq!(
+            disk.active_tokens()
+                .expect("tokens")
+                .access_token
+                .as_deref(),
+            Some("other-access")
+        );
     }
 
     #[tokio::test]
@@ -783,8 +855,10 @@ mod tests {
         let _guard = ConfigDirGuard::new();
         let mut attempts = 0;
         let mut waits = 0;
+        let cfg = config_with_near_expiry("https://unused.invalid", 60);
+        config::save(&cfg).expect("seed stored credentials");
         let cfg = ensure_fresh_token_with(
-            config_with_near_expiry("https://unused.invalid", 60),
+            cfg,
             async |_| {
                 attempts += 1;
                 Ok(auth::TokenResponse {
