@@ -38,6 +38,10 @@ pub enum NearError {
     /// smaller one may still pass, so it is no account failure.
     #[error("the NEAR account's remaining credit cannot cover this request")]
     RequestOverCredit,
+    /// NEAR found the sealed request's timestamp outside its freshness window:
+    /// this host's clock or NEAR's has drifted, which the buyer cannot fix.
+    #[error("NEAR refused the request timestamp as stale; check this host's clock for skew")]
+    StaleRequestClock,
     /// The shared budget for buffered responses is in use; retry.
     #[error("the NEAR verifier is buffering its maximum response volume; retry")]
     Busy,
@@ -59,9 +63,10 @@ impl NearError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::ModelNotPermitted => StatusCode::NOT_FOUND,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::StaleModelKey | Self::Busy | Self::RequestOverCredit => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::StaleModelKey
+            | Self::Busy
+            | Self::RequestOverCredit
+            | Self::StaleRequestClock => StatusCode::SERVICE_UNAVAILABLE,
             Self::MissingCredential => StatusCode::UNAUTHORIZED,
             Self::ContextWindowExceeded { status } => *status,
             Self::Upstream { status, .. }
@@ -84,6 +89,7 @@ impl NearError {
             Self::Busy => "gm_near_busy",
             Self::RequestOverCredit => "gm_near_request_over_credit",
             Self::ModelNotPermitted => "gm_near_model_not_permitted",
+            Self::StaleRequestClock => "gm_near_request_clock_skew",
             Self::MissingCredential => "gm_near_missing_credential",
             Self::Upstream { .. } => "gm_near_upstream_status",
             Self::ContextWindowExceeded { .. } => "gm_near_context_window_exceeded",
@@ -153,6 +159,10 @@ impl NearError {
 /// A model the account may not use, or one NEAR now resolves as an alias: chat
 /// refuses either as a 400, on `param: model` or typed `model_alias_rejected`,
 /// and the verifier always names the attested model, so the buyer did not cause it.
+/// A sealed request whose timestamp is outside NEAR's window: the proxy's own
+/// 400 (inference-proxy e5fc15a `encryption_v4.rs`), caused by clock skew.
+const STALE_TIMESTAMP: &str = "timestamp outside allowed freshness window";
+
 pub(super) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<NearError> {
     #[derive(serde::Deserialize)]
     struct Body {
@@ -176,6 +186,9 @@ pub(super) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<NearError>
         _ => false,
     };
     match status {
+        StatusCode::BAD_REQUEST if message.contains(STALE_TIMESTAMP) => {
+            Some(NearError::StaleRequestClock)
+        }
         StatusCode::PAYMENT_REQUIRED if over_credit => Some(NearError::RequestOverCredit),
         StatusCode::BAD_REQUEST
             if text(&error.param).as_deref() == Some("model")
@@ -369,6 +382,27 @@ mod tests {
             assert!(!signals_drain(&text), "{text}");
             assert!(text.contains("gm_near_request_over_credit"), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_stale_request_timestamp_is_a_retryable_server_fault() {
+        let stale = r#"{"error":{"message":"Encrypted request timestamp outside allowed freshness window","type":"bad_request","param":null,"code":null}}"#;
+        let (status, text) = answered(StatusCode::BAD_REQUEST, stale).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            gateway_status_verdict(status),
+            GatewayStatusVerdict::RerouteServerError
+        );
+        assert!(!gateway_reads_drain(status, &text), "{text}");
+        assert!(text.contains("gm_near_request_clock_skew"), "{text}");
+        assert!(!text.contains("freshness window"), "{text}");
+        let wrapped = r#"{"error":{"message":"Provider failed for model 'm': Encrypted request timestamp outside allowed freshness window","type":"provider_error"}}"#;
+        let (status, _) = answered(StatusCode::BAD_REQUEST, wrapped).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = answered(StatusCode::SERVICE_UNAVAILABLE, stale).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = answered(StatusCode::UNPROCESSABLE_ENTITY, stale).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     // cloud-api admit_input.rs `model_refusal` for chat: a 400 on `param: model`.

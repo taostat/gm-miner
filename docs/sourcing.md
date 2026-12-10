@@ -398,6 +398,8 @@ exceed the gateway's 25 MiB body limit gets 413 before any connection is used.
 Only authenticated frames are decrypted and returned. A stream is answered
 only once its first frame decrypts: a model abort before any output becomes an
 HTTP error with the abort's status (400, 413, 422, 429 and 5xx; others 502).
+Output decrypted before a failure is released first, however the upstream
+bytes were split across reads; the body then fails.
 A stream must end with the model's signed end frame, and usage is released
 only with it. The latest
 final usage, whether a usage-only chunk or the counts on a single-choice
@@ -411,7 +413,9 @@ whose hold exceeds what the account or API key has left becomes 503, since a
 smaller request could still pass, while every other 402 reads as an exhausted
 account; a refusal of a model the account may not use, or of one NEAR now
 treats as an alias, becomes 404, which the gm gateway reroutes as this route
-lacking the model;
+lacking the model; NEAR's refusal of a sealed request timestamp outside its
+five-minute window becomes 503, since it is clock skew on this host or NEAR's,
+and is logged as such;
 a refusal
 for exceeding the model's context window keeps the code
 `context_length_exceeded`, a 429 keeps a `Retry-After` of at most 300 seconds, and a 2xx or 3xx other than 200 becomes

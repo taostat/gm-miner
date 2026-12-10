@@ -116,6 +116,8 @@ pub struct StreamDecryptor {
     salt: Option<[u8; 16]>,
     relay: Relay,
     ended: bool,
+    /// A failure held back until the output decrypted before it is released.
+    failure: Option<anyhow::Error>,
 }
 
 /// What the decrypted chunks have shown so far.
@@ -145,18 +147,42 @@ impl StreamDecryptor {
                 id: None,
             },
             ended: false,
+            failure: None,
         }
     }
 
     /// Consume upstream bytes; return the decrypted SSE bytes they complete.
     ///
+    /// Output decrypted before a failing event in the same bytes is returned
+    /// first and the failure held for [`Self::take_failure`] or the next call,
+    /// so how the bytes were split across reads never changes what is released.
+    ///
     /// # Errors
     ///
     /// Returns an error when the stream must be aborted.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
+        if let Some(failure) = self.failure.take() {
+            return Err(failure);
+        }
+        let mut output = Vec::new();
+        match self.relay_bytes(bytes, &mut output) {
+            Ok(()) => Ok(output),
+            Err(failure) if output.is_empty() => Err(failure),
+            Err(failure) => {
+                self.failure = Some(failure);
+                Ok(output)
+            }
+        }
+    }
+
+    /// The failure held back by [`Self::feed`] behind output it returned.
+    pub fn take_failure(&mut self) -> Option<anyhow::Error> {
+        self.failure.take()
+    }
+
+    fn relay_bytes(&mut self, bytes: &[u8], output: &mut Vec<u8>) -> Result<()> {
         let mut pending = std::mem::take(&mut self.pending);
         pending.extend_from_slice(bytes);
-        let mut output = Vec::new();
         let mut start = 0;
         let mut scan = self.scanned;
         while let Some(offset) = pending[scan..].iter().position(|byte| *byte == b'\n') {
@@ -167,7 +193,7 @@ impl StreamDecryptor {
             );
             let line =
                 std::str::from_utf8(&pending[start..end]).context("upstream event is not UTF-8")?;
-            self.relay_event(line.trim_end(), &mut output)?;
+            self.relay_event(line.trim_end(), output)?;
             start = end + 1;
             scan = start;
         }
@@ -178,7 +204,7 @@ impl StreamDecryptor {
         );
         self.scanned = pending.len();
         self.pending = pending;
-        Ok(output)
+        Ok(())
     }
 
     /// Whether the authenticated end frame has been accepted.
@@ -197,8 +223,11 @@ impl StreamDecryptor {
     ///
     /// # Errors
     ///
-    /// Returns an error when it did not.
-    pub fn finish(&self) -> Result<()> {
+    /// Returns an error when it did not, or the failure [`Self::feed`] held.
+    pub fn finish(&mut self) -> Result<()> {
+        if let Some(failure) = self.failure.take() {
+            return Err(failure);
+        }
         ensure!(
             self.ended,
             "upstream stream ended before the authenticated encrypted_end"
