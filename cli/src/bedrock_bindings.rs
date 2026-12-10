@@ -12,6 +12,9 @@ use serde_json::{Map, Number, Value};
 use crate::network::Network;
 
 pub const BEDROCK_MANTLE_IMAGE_FEATURE: &str = "bedrock-mantle-model-bindings-v1";
+/// The image runs the Bedrock Runtime adapter, which serves a region only
+/// after that region's account checks pass.
+pub const BEDROCK_RUNTIME_IMAGE_FEATURE: &str = "bedrock-runtime-bindings-v1";
 pub const MODEL_BINDING_REVISION_HEADER: &str = "x-gm-model-binding-revision";
 
 const BINDINGS_PATH: &str = "/model-bindings/bedrock";

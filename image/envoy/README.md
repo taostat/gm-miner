@@ -49,7 +49,9 @@ Docker after changing anything here.
 A file is named for the `x-gm-provider` value it serves. A provider with more
 than one way to reach its model ships variant files, `<provider>.<variant>.yaml`,
 and `start.sh` picks exactly one with `--select <provider>=<variant>`
-(`anthropic.direct` / `.foundry` / `.bedrock`, `openai.direct` / `.azure`).
+(`anthropic.direct` / `.foundry` / `.bedrock`, `openai.direct` / `.azure`,
+`amazon.bedrock` / `.none`). A `.none` variant carries `routes: []`, so that
+provider falls through to the 501 "provider not configured" reply.
 
 ```yaml
 slots:                        # omit for an upstream without keys (benchmark)
@@ -92,9 +94,10 @@ These apply to every provider route unless its file says otherwise.
   - There is no `per_try_timeout`, because it would cut long generations.
   - A body larger than the connection buffer cannot be replayed, so Envoy
     skips that retry.
-- **No retry** on Bedrock Mantle's exact `POST /v1/messages` path; inference
+- **No retry** on Bedrock Mantle's exact `POST /v1/messages` path and Bedrock
+  Runtime's exact `POST /v1/chat/completions` path; inference
   requests can be billable even when no response reaches the buyer. The route
-  also strips caller-supplied retry headers, and the adapter disables its HTTP
+  also strips caller-supplied retry headers, and the adapters disable their HTTP
   transport retry policy.
 - **No retry** on non-idempotent paths (DeepInfra `/v1/inference/`, KubeTEE
   image generation, Engy `/v2/video_generation`, and DeepInfra's `/v1/videos`

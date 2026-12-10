@@ -569,7 +569,7 @@ impl ProviderKeys {
             Provider::Engy => Some(("ENGY_API_KEY", self.engy.as_deref())),
             Provider::Moonmath => Some(("MOONMATH_API_KEY", self.moonmath.as_deref())),
             Provider::Near => Some(("NEAR_API_KEY", self.near.as_deref())),
-            Provider::Benchmark => None,
+            Provider::Amazon | Provider::Benchmark => None,
         }
     }
 
@@ -751,6 +751,13 @@ impl ProviderKeys {
         }
         if self.openai_upstream.as_deref() == Some("azure") {
             backends.insert("openai".to_owned(), "azure".to_owned());
+        }
+        if self
+            .bedrock_runtime_access_key_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            backends.insert("amazon".to_owned(), "bedrock".to_owned());
         }
         backends
     }
@@ -1142,6 +1149,16 @@ mod tests {
                 ("anthropic".to_owned(), "foundry".to_owned()),
                 ("openai".to_owned(), "azure".to_owned()),
             ])
+        );
+
+        let runtime = ProviderKeys {
+            bedrock_runtime_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".to_owned()),
+            bedrock_runtime_secret_access_key: Some("secret".to_owned()),
+            ..ProviderKeys::default()
+        };
+        assert_eq!(
+            runtime.worker_backends(),
+            BTreeMap::from([("amazon".to_owned(), "bedrock".to_owned())])
         );
 
         assert!(ProviderKeys::default().worker_backends().is_empty());

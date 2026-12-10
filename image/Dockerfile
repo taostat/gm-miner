@@ -39,8 +39,8 @@ COPY bedrock-verify/Cargo.toml ./bedrock-verify/
 COPY dstack/ ./dstack/
 
 ## Pre-build a dummy workspace to cache dependencies. The attestd crate
-## ships a lib and six bins (gm-miner-attestd, gm-miner-ratls, and the
-## NEAR, Chutes, KubeTEE and Bedrock Mantle proxies), so the dummy tree
+## ships a lib and seven bins (gm-miner-attestd, gm-miner-ratls, and the
+## NEAR, Chutes, KubeTEE, Bedrock Mantle and Bedrock Runtime proxies), so the dummy tree
 ## needs an entry file for each declared target.
 RUN mkdir -p cli/src attestd/src/bin azure-verify/src bedrock-verify/src \
   && echo "fn main() {}" > cli/src/main.rs \
@@ -50,6 +50,7 @@ RUN mkdir -p cli/src attestd/src/bin azure-verify/src bedrock-verify/src \
   && echo "fn main() {}" > attestd/src/bin/chutes_verify_proxy.rs \
   && echo "fn main() {}" > attestd/src/bin/kubetee_verify_proxy.rs \
   && echo "fn main() {}" > attestd/src/bin/bedrock_mantle_proxy.rs \
+  && echo "fn main() {}" > attestd/src/bin/bedrock_runtime_proxy.rs \
   && echo "" > attestd/src/lib.rs \
   && echo "" > azure-verify/src/lib.rs \
   && echo "" > bedrock-verify/src/lib.rs \
@@ -67,13 +68,13 @@ COPY bedrock-verify/ ./bedrock-verify/
 RUN touch cli/src/main.rs attestd/src/main.rs attestd/src/lib.rs \
     attestd/src/bin/ratls.rs attestd/src/bin/near_verify_proxy.rs \
     attestd/src/bin/chutes_verify_proxy.rs attestd/src/bin/kubetee_verify_proxy.rs \
-    attestd/src/bin/bedrock_mantle_proxy.rs \
+    attestd/src/bin/bedrock_mantle_proxy.rs attestd/src/bin/bedrock_runtime_proxy.rs \
     azure-verify/src/lib.rs bedrock-verify/src/lib.rs \
   && cargo build --release --workspace \
   && strip target/release/gmcli target/release/gm-miner-attestd \
     target/release/gm-miner-ratls target/release/gm-near-verify-proxy \
     target/release/gm-chutes-verify-proxy target/release/gm-kubetee-verify-proxy \
-    target/release/gm-bedrock-mantle-proxy
+    target/release/gm-bedrock-mantle-proxy target/release/gm-bedrock-runtime-proxy
 
 ## ── Stage 2: Runtime image ────────────────────────────────────────────
 ## Pin the base by digest so a mutable tag cannot change the attested runtime.
@@ -137,6 +138,11 @@ COPY --from=builder /build/target/release/gm-kubetee-verify-proxy /usr/local/bin
 ## Copy the fixed Bedrock Mantle adapter; start.sh runs it only for the
 ## registry-authorized dynamic model bindings.
 COPY --from=builder /build/target/release/gm-bedrock-mantle-proxy /usr/local/bin/gm-bedrock-mantle-proxy
+
+## Copy the Bedrock Runtime adapter; start.sh runs it when Bedrock Runtime
+## credentials are configured. It refuses each region until that region's
+## account checks pass.
+COPY --from=builder /build/target/release/gm-bedrock-runtime-proxy /usr/local/bin/gm-bedrock-runtime-proxy
 
 ## Copy the Envoy config templates; start.sh renders them with gmcli render-envoy.
 COPY image/envoy/ /etc/envoy/

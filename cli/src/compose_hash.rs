@@ -20,11 +20,13 @@ const KEY_PROVIDER: &str = "kms";
 const FEATURES: [&str; 2] = ["kms", "tproxy-net"];
 
 /// The env-var names a release declares, in deploy order.
-pub const CANONICAL_ALLOWED_ENVS: [&str; 30] = [
+pub const CANONICAL_ALLOWED_ENVS: [&str; 32] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_UPSTREAM",
     "BEDROCK_REGION",
     "BEDROCK_API_KEY",
+    "BEDROCK_RUNTIME_ACCESS_KEY_ID",
+    "BEDROCK_RUNTIME_SECRET_ACCESS_KEY",
     "AZURE_FOUNDRY_ENDPOINT",
     "AZURE_FOUNDRY_API_KEY",
     "AZURE_FOUNDRY_TENANT_ID",
@@ -357,7 +359,7 @@ mod tests {
     const LIVE_DSTACK_065_HASH: &str =
         "0d75dcd1311506ec717f9bac9628e4edfed8023115ea7e78aa0a1086a8b67a79";
     const CANDIDATE_TESTNET_HASH: &str =
-        "d7ed295417f1b1a9bf4dc1e532f68b070464eb83c178069f16ebf86062b56a20";
+        "deabe64e45a285b7601ccde8619ed4c8308b214be175a722c2c52ef0c6b5c242";
     const OBSERVED_FROM_PHALA_MAINNET_HASH: &str =
         "700517daccc1d02698a7ab4000b9e3ea882aecad2692ff1e817d74c99d8643dc";
     const OBSERVED_FROM_PHALA_TESTNET_HASH: &str =
@@ -404,6 +406,17 @@ mod tests {
         // Phala's normalization drops for historical compose hashes.
         assert_eq!(live.get("port_policy"), Some(&Value::Null));
         built.insert("port_policy".to_owned(), Value::Null);
+        // It also predates the Bedrock Runtime variables, and lists every
+        // other name in the same order.
+        let earlier_envs: Vec<&str> = CANONICAL_ALLOWED_ENVS
+            .into_iter()
+            .filter(|name| !name.starts_with("BEDROCK_RUNTIME_"))
+            .collect();
+        assert_eq!(live.get("allowed_envs"), Some(&Value::from(earlier_envs)));
+        built.insert(
+            "allowed_envs".to_owned(),
+            live.get("allowed_envs").cloned().unwrap_or(Value::Null),
+        );
 
         assert_eq!(built, live, "the v3 fields must match the live compose");
         assert_eq!(
@@ -459,37 +472,39 @@ mod tests {
     }
 
     #[test]
-    fn observed_from_phala_v060_hashes_match_both_networks() {
-        let mainnet = compute_compose_hash(
-            OBSERVED_FROM_PHALA_IMAGE_REF,
-            Network::Mainnet,
-            LIVE_KEY_PROVIDER_ID,
-        )
-        .expect("observed mainnet compose hash must compute");
-        let testnet = compute_compose_hash(
-            OBSERVED_FROM_PHALA_IMAGE_REF,
-            Network::Testnet,
-            LIVE_KEY_PROVIDER_ID,
-        )
-        .expect("observed testnet compose hash must compute");
-
-        assert_eq!(mainnet, OBSERVED_FROM_PHALA_MAINNET_HASH);
-        assert_eq!(testnet, OBSERVED_FROM_PHALA_TESTNET_HASH);
+    fn observed_from_phala_v060_bytes_match_both_networks() {
+        for (encoded, expected) in [
+            (
+                include_str!("../tests/fixtures/observed-phala-mainnet-app-compose.json.hex"),
+                OBSERVED_FROM_PHALA_MAINNET_HASH,
+            ),
+            (
+                include_str!("../tests/fixtures/observed-phala-testnet-app-compose.json.hex"),
+                OBSERVED_FROM_PHALA_TESTNET_HASH,
+            ),
+        ] {
+            let bytes = decode_fixture(encoded);
+            let app_compose = std::str::from_utf8(&bytes).expect("observed compose is UTF-8");
+            assert_eq!(app_compose_hash(app_compose), expected);
+            let parsed: Value =
+                serde_json::from_str(app_compose).expect("observed compose is JSON");
+            assert_eq!(
+                parsed
+                    .pointer("/docker_compose_file")
+                    .and_then(Value::as_str)
+                    .map(|file| file.contains(OBSERVED_FROM_PHALA_IMAGE_REF)),
+                Some(true)
+            );
+        }
     }
 
     #[test]
     fn rendered_app_compose_is_the_hashed_string() {
-        let app_compose = render_app_compose(
-            OBSERVED_FROM_PHALA_IMAGE_REF,
-            Network::Testnet,
-            LIVE_KEY_PROVIDER_ID,
-        )
-        .expect("observed testnet compose must render");
+        let app_compose =
+            render_app_compose(TESTNET_IMAGE_REF, Network::Testnet, LIVE_KEY_PROVIDER_ID)
+                .expect("candidate testnet compose must render");
 
-        assert_eq!(
-            app_compose_hash(&app_compose),
-            OBSERVED_FROM_PHALA_TESTNET_HASH
-        );
+        assert_eq!(app_compose_hash(&app_compose), CANDIDATE_TESTNET_HASH);
         let parsed: Value = serde_json::from_str(&app_compose).expect("app compose is JSON");
         assert_eq!(
             parsed.pointer("/requirements/ephemeral_data_disk"),

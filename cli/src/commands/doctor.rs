@@ -1,5 +1,7 @@
 //! `gmcli doctor` — a preflight checklist run before deploying.
 
+use std::future::Future;
+
 use anyhow::{bail, Result};
 
 use gm_azure_verify::{
@@ -7,8 +9,11 @@ use gm_azure_verify::{
 };
 use gm_bedrock_verify::{
     classify_verification_error, BedrockAudit, BedrockCredentials, BedrockFinding,
-    BedrockTransient, BedrockVerifier, VerificationFailureKind,
+    BedrockHistoryAudit, BedrockHistoryAuditReport, BedrockTransient, BedrockVerifier,
+    VerificationFailureKind,
 };
+#[cfg(test)]
+use gm_bedrock_verify::{BedrockHistoryEvent, BedrockHistoryReadError};
 mod cloud_probe;
 use cloud_probe::cloud_identity_check;
 #[cfg(test)]
@@ -155,14 +160,15 @@ pub(crate) async fn cmd_doctor(cfg: Config) -> Result<()> {
     }
 
     let failures = checks.iter().filter(|c| c.is_failure()).count();
+    let exit_status = doctor_exit_status(&checks);
     println!();
-    if failures == 0 {
+    if exit_status == 0 {
         println!(
-            "No blocking failures — review any informational checks above before `gmcli deploy`."
+            "No blocking failures — [--] informational checks do not change the exit status; review them before `gmcli deploy`."
         );
         Ok(())
     } else {
-        bail!("{failures} check(s) need attention before deploying (see above).");
+        bail!("{failures} [!!] check(s) need attention before deploying; `gmcli doctor` exits nonzero.");
     }
 }
 
@@ -355,29 +361,62 @@ async fn bedrock_checks(keys: Option<&ProviderKeys>) -> Vec<Check> {
         .await
     {
         Ok(audit) => {
-            let mut checks = bedrock_audit_checks(&audit);
-            if audit.passed() {
-                let probe = verifier
-                    .chat_completion_model_echo(
-                        &credentials,
-                        "us-east-2",
-                        BEDROCK_RUNTIME_SELECTOR,
-                    )
-                    .await;
-                if let Some(binding_check) = checks
-                    .iter_mut()
-                    .find(|check| check.label == "Bedrock binding amazon/ergo-1.0")
-                {
-                    *binding_check = bedrock_model_probe_check("us-east-2", probe);
-                }
-            }
-            checks
+            let histories = verifier
+                .audit_history(&credentials, std::slice::from_ref(&audit.region))
+                .await;
+            bedrock_checks_after_audit(audit, histories, || {
+                verifier.chat_completion_model_echo(
+                    &credentials,
+                    "us-east-2",
+                    BEDROCK_RUNTIME_SELECTOR,
+                )
+            })
+            .await
         }
         Err(error) => vec![Check::fail(
             "Bedrock runtime account",
             format!("couldn't run the Bedrock verification: {error:#}; check the two Bedrock runtime credential flags"),
         )],
     }
+}
+
+fn bedrock_probe_allowed_by_current_state(audit: &BedrockAudit) -> bool {
+    audit.passed()
+}
+
+async fn bedrock_checks_after_audit<F, Fut>(
+    audit: BedrockAudit,
+    histories: Result<BedrockHistoryAuditReport>,
+    probe: F,
+) -> Vec<Check>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    let mut checks = bedrock_audit_checks(&audit);
+    match histories {
+        Ok(report) => checks.extend(bedrock_history_checks(&report)),
+        Err(error) => checks.push(Check::fail(
+            format!("Bedrock change history {}", audit.region),
+            format!(
+                "couldn't check the account's change history for capture-setting changes: {error:#}\nfix: grant cloudtrail:LookupEvents to the verification IAM user"
+            ),
+        )),
+    }
+    if bedrock_probe_allowed_by_current_state(&audit) {
+        let probe_result = probe().await;
+        if let Some(binding_check) = checks
+            .iter_mut()
+            .find(|check| check.label == "Bedrock binding amazon/ergo-1.0")
+        {
+            *binding_check = bedrock_model_probe_check(&audit.region, probe_result);
+        }
+    }
+    checks
+}
+
+fn doctor_exit_status(checks: &[Check]) -> u8 {
+    u8::from(checks.iter().any(Check::is_failure))
 }
 
 fn bedrock_audit_checks(audit: &BedrockAudit) -> Vec<Check> {
@@ -470,6 +509,88 @@ fn bedrock_audit_checks(audit: &BedrockAudit) -> Vec<Check> {
         }
     }
     checks
+}
+
+fn bedrock_history_checks(report: &BedrockHistoryAuditReport) -> Vec<Check> {
+    let mut checks = report
+        .audits
+        .iter()
+        .map(bedrock_regional_history_check)
+        .collect::<Vec<_>>();
+    let mut organization_notes = report
+        .informational
+        .iter()
+        .filter(|note| note.starts_with("C7 "))
+        .cloned()
+        .collect::<Vec<_>>();
+    for event in &report.organization_events {
+        organization_notes.push(format!(
+            "not a complete record: {} at {} in {} by {}",
+            event.event_name, event.timestamp, event.region, event.caller_arn
+        ));
+    }
+    checks.push(Check::info(
+        "Bedrock C7 Organizations history",
+        organization_notes.join("\n"),
+    ));
+    for note in report
+        .informational
+        .iter()
+        .filter(|note| !note.starts_with("C7 "))
+    {
+        let label = if note.starts_with("CloudTrail history range requested:") {
+            "Bedrock CloudTrail history range"
+        } else {
+            "Bedrock CloudTrail history information"
+        };
+        checks.push(Check::info(label, note.clone()));
+    }
+    checks.push(Check::info(
+        "Bedrock CloudTrail lookups",
+        format!(
+            "{} LookupEvents requests in this audit",
+            report.lookup_count
+        ),
+    ));
+    checks
+}
+
+fn bedrock_regional_history_check(audit: &BedrockHistoryAudit) -> Check {
+    let label = format!("Bedrock change history {}", audit.region);
+    let mut notes = vec!["checks regional capture-setting history".to_owned()];
+    for finding in &audit.findings {
+        notes.push(format!(
+            "{} at {} in {} by {}\nreview: deleting the current setting cannot remove this historical event; confirm the current state in the Bedrock runtime checks",
+            finding.event_name,
+            finding.timestamp,
+            finding.region,
+            finding.caller_arn,
+        ));
+    }
+    for event in &audit.informational {
+        notes.push(format!(
+            "informational: {} at {} in {} by {}",
+            event.event_name, event.timestamp, event.region, event.caller_arn
+        ));
+    }
+    for error in &audit.read_errors {
+        notes.push(format!("{}\nfix: {}", error.message, error.fix));
+    }
+    let detail = if audit.findings.is_empty()
+        && audit.read_errors.is_empty()
+        && audit.informational.is_empty()
+    {
+        format!("{}; no capture-setting changes found", notes[0])
+    } else {
+        notes.join("\n")
+    };
+    if !audit.findings.is_empty() || !audit.read_errors.is_empty() {
+        Check::fail(label, detail)
+    } else if audit.passed() {
+        Check::pass(label, detail)
+    } else {
+        Check::fail(label, detail)
+    }
 }
 
 fn bedrock_model_probe_check(region: &str, result: anyhow::Result<String>) -> Check {
@@ -912,7 +1033,8 @@ mod tests {
     use super::{
         azure_change_history_check, azure_check, azure_checks, cloud_deployment_checks,
         cloud_identity_check, cloud_probe_body, cloud_probe_url, deployment_inventory,
-        provider_keys_check, unqualified_checks, Check, Status,
+        provider_keys_check, unqualified_checks, BedrockHistoryAudit, BedrockHistoryAuditReport,
+        BedrockHistoryEvent, BedrockHistoryReadError, Check, Status, VerificationFailureKind,
     };
     use gm_azure_verify::{AzureChangeKind, AzureChangeRecord};
     use gm_azure_verify::{AzureProvider, AzureVerifier, AzureVerifyConfig};
@@ -1000,6 +1122,167 @@ mod tests {
             "fix: aws bedrock put-account-data-retention --mode none --region us-east-2"
         ));
         assert!(!dirty_rendered.contains("123456789012"));
+    }
+
+    #[test]
+    fn bedrock_history_doctor_separates_regional_findings_from_c7_information() {
+        let report = BedrockHistoryAuditReport {
+            audits: vec![BedrockHistoryAudit {
+                region: "us-east-2".to_owned(),
+                findings: vec![BedrockHistoryEvent {
+                    check: "C1",
+                    timestamp: "2026-12-08T10:00:00Z".to_owned(),
+                    region: "us-east-2".to_owned(),
+                    event_name: "PutModelInvocationLoggingConfiguration".to_owned(),
+                    caller_arn: "arn:aws:iam::123456789012:user/operator".to_owned(),
+                }],
+                informational: Vec::new(),
+                read_errors: vec![
+                    BedrockHistoryReadError {
+                        message: "AWS denied CloudTrail LookupEvents (AccessDeniedException)"
+                            .to_owned(),
+                        fix: "Grant cloudtrail:LookupEvents to the verification IAM user for us-east-2."
+                            .to_owned(),
+                        kind: VerificationFailureKind::Definitive,
+                    },
+                ],
+            }],
+            organization_events: Vec::new(),
+            informational: vec![
+                "C7 Organizations history is informational and is not a complete record; current effective-policy status is checked separately.".to_owned(),
+            ],
+            lookup_count: 17,
+        };
+        let rendered = super::bedrock_history_checks(&report)
+            .iter()
+            .map(super::Check::render_text)
+            .collect::<String>();
+        assert!(rendered.contains("[!!] Bedrock change history us-east-2"));
+        assert!(rendered.contains("checks regional capture-setting history"));
+        assert!(rendered.contains("2026-12-08T10:00:00Z"));
+        assert!(rendered.contains("PutModelInvocationLoggingConfiguration"));
+        assert!(rendered.contains("arn:aws:iam::123456789012:user/operator"));
+        assert!(
+            rendered.contains("deleting the current setting cannot remove this historical event")
+        );
+        assert!(rendered.contains("Grant cloudtrail:LookupEvents"));
+        assert!(rendered.contains("[--] Bedrock C7 Organizations history"));
+        assert!(rendered.contains("not a complete record"));
+        assert!(rendered.contains("17 LookupEvents requests in this audit"));
+        assert!(!rendered.contains("region coverage"));
+        assert!(!rendered.contains("enrollment history"));
+        assert!(!rendered.contains("organizations:DescribeOrganization"));
+        assert!(!rendered.contains("requestParameters"));
+        assert!(!rendered.contains("bucketName"));
+        assert!(!rendered.contains("delete-model-invocation-logging-configuration"));
+    }
+
+    #[test]
+    fn c7_history_event_is_always_rendered_as_incomplete_information() {
+        let report = BedrockHistoryAuditReport {
+            audits: vec![BedrockHistoryAudit {
+                region: "us-east-2".to_owned(),
+                findings: Vec::new(),
+                informational: Vec::new(),
+                read_errors: Vec::new(),
+            }],
+            organization_events: vec![BedrockHistoryEvent {
+                check: "C7",
+                timestamp: "2026-12-08T10:00:00Z".to_owned(),
+                region: "us-east-1".to_owned(),
+                event_name: "AttachPolicy".to_owned(),
+                caller_arn: "arn:aws:iam::123456789012:user/operator".to_owned(),
+            }],
+            informational: vec![
+                "C7 Organizations history is informational and is not a complete record; current effective-policy status is checked separately.".to_owned(),
+            ],
+            lookup_count: 8,
+        };
+        let checks = super::bedrock_history_checks(&report);
+        let c7 = checks
+            .iter()
+            .find(|check| check.label == "Bedrock C7 Organizations history")
+            .expect("C7 always has an information line");
+        let rendered = c7.render_text();
+        assert_eq!(c7.status, Status::Info);
+        assert!(rendered.contains("[--]"));
+        assert!(rendered.contains("not a complete record"));
+        assert!(rendered.contains("AttachPolicy"));
+        assert!(!rendered.contains("[ok]"));
+        assert_eq!(checks[0].status, Status::Pass);
+    }
+
+    #[tokio::test]
+    async fn history_failure_still_sends_probe_and_returns_nonzero_status() {
+        let current = super::BedrockAudit {
+            account_id: Some("123456789012".to_owned()),
+            principal_arn: Some("arn:aws:iam::123456789012:user/operator".to_owned()),
+            region: "us-east-2".to_owned(),
+            findings: Vec::new(),
+            transient_errors: Vec::new(),
+            swept_completely: true,
+        };
+        let report = BedrockHistoryAuditReport {
+            audits: vec![BedrockHistoryAudit {
+                region: "us-east-2".to_owned(),
+                findings: vec![BedrockHistoryEvent {
+                    check: "C1",
+                    timestamp: "1796655905.25".to_owned(),
+                    region: "us-east-2".to_owned(),
+                    event_name: "PutModelInvocationLoggingConfiguration".to_owned(),
+                    caller_arn: "arn:aws:iam::123456789012:user/operator".to_owned(),
+                }],
+                informational: Vec::new(),
+                read_errors: Vec::new(),
+            }],
+            organization_events: Vec::new(),
+            informational: vec![
+                "C7 Organizations history is informational and is not a complete record; current effective-policy status is checked separately.".to_owned(),
+            ],
+            lookup_count: 1,
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/openai/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model":"global.amazon.ergo-1.0"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let probe_url = format!("{}/openai/v1/chat/completions", server.uri());
+        let checks = super::bedrock_checks_after_audit(current, Ok(report), || async move {
+            let response = client
+                .post(probe_url)
+                .json(&json!({"model":"global.amazon.ergo-1.0"}))
+                .send()
+                .await?;
+            let body: serde_json::Value = response.json().await?;
+            Ok(body["model"]
+                .as_str()
+                .expect("probe response model")
+                .to_owned())
+        })
+        .await;
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("probe request recorded");
+        assert_eq!(requests.len(), 1);
+        assert!(checks.iter().any(|check| {
+            check.label == "Bedrock change history us-east-2" && check.is_failure()
+        }));
+        assert_eq!(super::doctor_exit_status(&checks), 1);
+        assert_eq!(
+            checks
+                .iter()
+                .find(|check| check.label == "Bedrock binding amazon/ergo-1.0")
+                .expect("probe result replaces the binding info line")
+                .status,
+            Status::Pass
+        );
     }
 
     fn cfg(keys: ProviderKeys) -> Config {
@@ -2017,5 +2300,29 @@ mod tests {
         keys.azure_foundry_client_secret = None;
         assert!(azure_checks(Some(&keys)).await.is_empty());
         assert_eq!(provider_keys_check(&cfg(keys)).status, Status::Fail);
+    }
+
+    #[test]
+    fn bedrock_history_range_is_printed_as_its_own_doctor_line() {
+        let report = BedrockHistoryAuditReport {
+            audits: vec![BedrockHistoryAudit {
+                region: "us-east-2".to_owned(),
+                findings: Vec::new(),
+                informational: Vec::new(),
+                read_errors: Vec::new(),
+            }],
+            organization_events: Vec::new(),
+            informational: vec![
+                "CloudTrail history range requested: 1796688000.000 through 1796774400.000 Unix seconds UTC".to_owned(),
+            ],
+            lookup_count: 0,
+        };
+        let range = super::bedrock_history_checks(&report)
+            .into_iter()
+            .find(|check| check.label == "Bedrock CloudTrail history range")
+            .expect("doctor reports the actual range");
+        assert_eq!(range.status, Status::Info);
+        assert!(range.note.contains("1796688000.000"));
+        assert!(range.note.contains("1796774400.000"));
     }
 }

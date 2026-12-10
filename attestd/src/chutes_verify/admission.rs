@@ -24,21 +24,21 @@ use crate::chutes_verify::error::ChutesError;
 use crate::chutes_verify::evidence::{DiscoveredInstance, Discovery};
 
 /// Longest an admission is reused before evidence is fetched again.
-pub const ADMISSION_TTL: Duration = Duration::from_secs(15 * 60);
+pub const ADMISSION_TTL: Duration = Duration::from_mins(15);
 /// How long before an admission expires a warm chute renews it: room for a
 /// rate-limited attempt and a retry in the next window, with the jitter.
-pub const REFRESH_AHEAD: Duration = Duration::from_secs(5 * 60);
+pub const REFRESH_AHEAD: Duration = Duration::from_mins(5);
 // A request gives up waiting for its scope after this, well inside a renewal's headroom.
 const SCOPE_WAIT: Duration = Duration::from_secs(REFRESH_AHEAD.as_secs() / 3);
 // Spreads renewals of chutes served together across minutes.
 const RENEW_JITTER: Duration = Duration::from_secs(60);
 // Evidence valid for less than REFRESH_AHEAD would otherwise be renewed back to back.
-const MIN_RENEWAL_INTERVAL: Duration = Duration::from_secs(2 * 60);
+const MIN_RENEWAL_INTERVAL: Duration = Duration::from_mins(2);
 /// Evidence calls per credential per minute: one cold admission of every
 /// target, under Chutes' limit of 60 shared by every caller.
 pub const EVIDENCE_PER_MINUTE: usize = crate::chutes_verify::TARGETS.len();
 // A chute below Chutes' evidence minimum stays below it until Chutes redeploys it.
-const REFUSAL_BACKOFF: Duration = Duration::from_secs(30 * 60);
+const REFUSAL_BACKOFF: Duration = Duration::from_mins(30);
 /// How long an instance that failed admission is skipped.
 pub const REJECTION_TTL: Duration = Duration::from_secs(60);
 /// Most `(credential, chute)` scopes held; the least recently used goes first.
@@ -1212,7 +1212,7 @@ pub(crate) mod tests {
     fn fixed_clock(into_window: Duration, jitters: Vec<f64>) -> Clock {
         let jitters = Mutex::new(VecDeque::from(jitters));
         Clock {
-            wall: Arc::new(move || Duration::from_secs(1_800_000) + into_window),
+            wall: Arc::new(move || Duration::from_hours(500) + into_window),
             jitter: Arc::new(move |max: Duration| {
                 max.mul_f64(jitters.lock().unwrap().pop_front().unwrap_or(0.0))
             }),
@@ -1338,8 +1338,8 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_verdict_expiring_during_a_slow_batch_issues_no_ticket() {
         let mut api = FakeApi::new(1);
-        api.valid_for = Duration::from_secs(5 * 60);
-        api.admit_delay = Duration::from_secs(10 * 60);
+        api.valid_for = Duration::from_mins(5);
+        api.admit_delay = Duration::from_mins(10);
         let (_, admissions) = cache(api);
         let error = admissions.ticket("key", CHUTE).await.unwrap_err();
         assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1349,14 +1349,14 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_slow_batch_does_not_extend_an_admission() {
         let mut api = FakeApi::new(1);
-        api.valid_for = Duration::from_secs(12 * 60);
-        api.admit_delay = Duration::from_secs(10 * 60);
+        api.valid_for = Duration::from_mins(12);
+        api.admit_delay = Duration::from_mins(10);
         let (api, admissions) = cache(api);
         admissions.ticket("key", CHUTE).await.unwrap();
         settle().await;
         // The first ticket also starts a renewal, which is still running.
         let before = api.admissions.load(Ordering::SeqCst);
-        tokio::time::advance(Duration::from_secs(3 * 60)).await;
+        tokio::time::advance(Duration::from_mins(3)).await;
         admissions.ticket("key", CHUTE).await.unwrap();
         assert_eq!(
             api.admissions.load(Ordering::SeqCst),
@@ -1372,15 +1372,15 @@ pub(crate) mod tests {
     }
 
     // Past the latest instant a warm chute's first renewal can start.
-    const FIRST_RENEWAL: Duration = Duration::from_secs(10 * 60);
+    const FIRST_RENEWAL: Duration = Duration::from_mins(10);
 
     #[tokio::test(start_paused = true)]
     async fn a_warm_chute_is_renewed_before_expiry_without_a_request_waiting() {
         let (api, admissions) = cache(FakeApi::new(1));
         admissions.ticket("key", CHUTE).await.unwrap();
-        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        tokio::time::advance(Duration::from_mins(5)).await;
         admissions.ticket("key", CHUTE).await.unwrap();
-        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        tokio::time::advance(Duration::from_mins(5)).await;
         settle().await;
         assert_eq!(api.admissions.load(Ordering::SeqCst), 2, "no renewal ran");
 
@@ -1454,13 +1454,13 @@ pub(crate) mod tests {
         api.admit_delays
             .lock()
             .unwrap()
-            .extend([Duration::ZERO, Duration::from_secs(7 * 60)]);
+            .extend([Duration::ZERO, Duration::from_mins(7)]);
         let (api, admissions) = cache_with_clock(api, fixed_clock(Duration::ZERO, Vec::new()));
         admissions.ticket("key", CHUTE).await.unwrap();
         // A request midway keeps the scope, and the renewal it owns, past the first admission.
-        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        tokio::time::advance(Duration::from_mins(5)).await;
         admissions.ticket("key", CHUTE).await.unwrap();
-        tokio::time::advance(FIRST_RENEWAL.saturating_sub(Duration::from_secs(5 * 60))).await;
+        tokio::time::advance(FIRST_RENEWAL.saturating_sub(Duration::from_mins(5))).await;
         settle().await;
         assert_eq!(
             api.admissions.load(Ordering::SeqCst),
@@ -1471,7 +1471,7 @@ pub(crate) mod tests {
         api.rejected.lock().unwrap().push("instance-0".to_owned());
         tokio::time::advance(REFRESH_AHEAD + Duration::from_secs(1)).await;
         admissions.ticket("key", CHUTE).await.unwrap_err();
-        tokio::time::advance(Duration::from_secs(3 * 60)).await;
+        tokio::time::advance(Duration::from_mins(3)).await;
         settle().await;
         let error = admissions.ticket("key", CHUTE).await.unwrap_err();
         assert!(error.to_string().contains("MRTD"), "{error:#}");
@@ -1480,7 +1480,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn short_lived_evidence_is_not_renewed_back_to_back() {
         let mut api = FakeApi::new(1);
-        api.valid_for = Duration::from_secs(3 * 60);
+        api.valid_for = Duration::from_mins(3);
         let (api, admissions) = cache_with_clock(api, fixed_clock(Duration::ZERO, Vec::new()));
         admissions.ticket("key", CHUTE).await.unwrap();
         for _ in 0..60 {
@@ -1511,13 +1511,13 @@ pub(crate) mod tests {
         let (api, admissions) =
             cache_with_clock(FakeApi::new(1), fixed_clock(Duration::ZERO, Vec::new()));
         admissions.ticket("key", CHUTE).await.unwrap();
-        tokio::time::advance(Duration::from_secs(9 * 60)).await;
+        tokio::time::advance(Duration::from_mins(9)).await;
         admissions.discoveries.failed(
             scope_of("key", CHUTE).0,
             CHUTE,
             &ChutesError::BelowEvidenceMinimum,
         );
-        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        tokio::time::advance(Duration::from_mins(5)).await;
         settle().await;
         assert_eq!(api.admissions.load(Ordering::SeqCst), 1);
     }
@@ -1538,7 +1538,7 @@ pub(crate) mod tests {
             CHUTE,
             &ChutesError::Unavailable(anyhow::anyhow!("overlapping renewal failed")),
         );
-        tokio::time::advance(Duration::from_secs(20 * 60)).await;
+        tokio::time::advance(Duration::from_mins(20)).await;
         settle().await;
         assert_eq!(api.admissions.load(Ordering::SeqCst), 1, "renewed early");
         let error = admissions.ticket("key", CHUTE).await.unwrap_err();
@@ -1927,7 +1927,7 @@ pub(crate) mod tests {
         let (api, admissions) = cache(FakeApi::new(1));
         admissions.ticket("key", CHUTE).await.unwrap();
         for _ in 0..12 {
-            tokio::time::advance(Duration::from_secs(5 * 60)).await;
+            tokio::time::advance(Duration::from_mins(5)).await;
             settle().await;
         }
         assert_eq!(

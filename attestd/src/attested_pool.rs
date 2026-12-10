@@ -12,7 +12,7 @@ use hyper::client::conn::http1::SendRequest;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-pub const MAX_AGE: Duration = Duration::from_secs(10 * 60);
+pub const MAX_AGE: Duration = Duration::from_mins(10);
 pub const MAX_IDLE_AGE: Duration = Duration::from_secs(90);
 pub const MAX_REQUESTS: usize = 100;
 pub const MAX_IDLE: usize = 8;

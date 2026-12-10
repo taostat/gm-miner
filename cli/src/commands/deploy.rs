@@ -499,10 +499,20 @@ fn image_is_cloud_binding_capable(args: &DeployArgs, approved: &ImageVersion) ->
 /// Whether the root-matched image row carries the dynamic Bedrock binding
 /// adapter stamp. Generic cloud model-hop support does not authorize Bedrock.
 fn image_is_bedrock_mantle_capable(args: &DeployArgs, approved: &ImageVersion) -> bool {
-    if (args.image_ref.is_none() && args.image_repo.is_some())
-        || approved.status != "supported"
-        || !approved.bedrock_mantle_model_bindings_capable()
-    {
+    approved.bedrock_mantle_model_bindings_capable() && image_is_the_measured_row(args, approved)
+}
+
+/// Whether the root-matched image row carries the Bedrock Runtime adapter
+/// stamp. Neither the Mantle stamp nor generic cloud model-hop support
+/// authorizes Runtime.
+fn image_is_bedrock_runtime_capable(args: &DeployArgs, approved: &ImageVersion) -> bool {
+    approved.bedrock_runtime_bindings_capable() && image_is_the_measured_row(args, approved)
+}
+
+/// Whether the deploy runs exactly the supported, fully measured image row
+/// whose feature stamps are being relied on.
+fn image_is_the_measured_row(args: &DeployArgs, approved: &ImageVersion) -> bool {
+    if (args.image_ref.is_none() && args.image_repo.is_some()) || approved.status != "supported" {
         return false;
     }
     let Some(image_ref) = approved
@@ -738,6 +748,17 @@ fn require_bedrock_policy_image(
         anyhow::bail!(
             "Bedrock requires a registry-approved image with the `bedrock-mantle-model-bindings-v1` \
              feature; old or locally built images cannot serve this route"
+        );
+    }
+    if worker_backends
+        .get("amazon")
+        .is_some_and(|backend| backend == "bedrock")
+        && !image_is_bedrock_runtime_capable(args, approved)
+    {
+        anyhow::bail!(
+            "Bedrock Runtime requires a registry-approved image with the \
+             `bedrock-runtime-bindings-v1` feature; old or locally built images cannot serve \
+             this route. No CVM was created"
         );
     }
     Ok(capable)
@@ -2081,6 +2102,52 @@ mod tests {
         assert!(image_is_bedrock_mantle_capable(&args, &current));
         args.image_ref = None;
         assert!(!image_is_bedrock_mantle_capable(&args, &current));
+    }
+
+    #[test]
+    fn bedrock_runtime_requires_its_own_image_feature() {
+        let runtime =
+            std::collections::BTreeMap::from([("amazon".to_owned(), "bedrock".to_owned())]);
+        let mantle_only = ImageVersion {
+            git_tag: None,
+            compose_hash: "a".repeat(64),
+            os_image_hash: "b".repeat(64),
+            status: "supported".to_owned(),
+            deprecation_end_epoch: None,
+            notes: None,
+            created_at: "2025-01-01T00:00:00Z".to_owned(),
+            image_ref: Some("registry.example/miner@sha256:chosen".to_owned()),
+            features: vec![
+                "upstream-model-hop".to_owned(),
+                "bedrock-mantle-model-bindings-v1".to_owned(),
+            ],
+        };
+        let mut args = deploy_args();
+        args.image_ref.clone_from(&mantle_only.image_ref);
+        let error = require_bedrock_policy_image(&runtime, &args, &mantle_only)
+            .expect_err("Mantle stamp does not admit Runtime")
+            .to_string();
+        assert!(error.contains("bedrock-runtime-bindings-v1"), "{error}");
+
+        let mut current = mantle_only.clone();
+        current
+            .features
+            .push("bedrock-runtime-bindings-v1".to_owned());
+        assert!(require_bedrock_policy_image(&runtime, &args, &current).is_ok());
+
+        let blocked = ImageVersion {
+            status: "blocked".to_owned(),
+            ..current.clone()
+        };
+        assert!(require_bedrock_policy_image(&runtime, &args, &blocked).is_err());
+        args.image_ref = Some("registry.example/other".to_owned());
+        assert!(require_bedrock_policy_image(&runtime, &args, &current).is_err());
+        assert!(require_bedrock_policy_image(
+            &std::collections::BTreeMap::new(),
+            &args,
+            &mantle_only
+        )
+        .is_ok());
     }
 
     #[tokio::test]

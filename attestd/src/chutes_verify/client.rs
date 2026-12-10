@@ -22,7 +22,7 @@ use crate::tee_evidence::nras::{self, Jwks, NrasClient};
 const API_ORIGIN: &str = "https://api.chutes.ai";
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 /// Matches the Envoy route timeout for the longest completions.
-const INVOKE_TIMEOUT: Duration = Duration::from_secs(1_800);
+const INVOKE_TIMEOUT: Duration = Duration::from_mins(30);
 const MAX_DISCOVERY_BYTES: usize = 512 * 1024;
 const MAX_EVIDENCE_BYTES: usize = 16 * 1024 * 1024;
 

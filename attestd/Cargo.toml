@@ -2,7 +2,7 @@
 name = "gm-miner-attestd"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.94.1"
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
@@ -53,6 +53,10 @@ path = "src/bin/kubetee_verify_proxy.rs"
 name = "gm-bedrock-mantle-proxy"
 path = "src/bin/bedrock_mantle_proxy.rs"
 
+[[bin]]
+name = "gm-bedrock-runtime-proxy"
+path = "src/bin/bedrock_runtime_proxy.rs"
+
 [lib]
 name = "gm_miner_attestd"
 path = "src/lib.rs"
@@ -89,6 +93,8 @@ futures-util = { workspace = true }
 ml-kem = { workspace = true }
 ring = { workspace = true }
 webpki-roots = { workspace = true }
+gm-bedrock-verify = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+wiremock = "=0.6.5"

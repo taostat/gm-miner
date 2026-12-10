@@ -17,6 +17,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use gm_miner_cli::compose_hash::CANONICAL_ALLOWED_ENVS;
 use mlua::Lua;
 use serde_json::Value;
 
@@ -24,39 +25,11 @@ const SECRET: &str = "test-node-secret-0001";
 
 /// The compose file's `environment:` list: `allowed_envs` plus the rendered
 /// `GM_NETWORK`.
-const COMPOSE_ENV: [&str; 31] = [
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_UPSTREAM",
-    "BEDROCK_REGION",
-    "BEDROCK_API_KEY",
-    "AZURE_FOUNDRY_ENDPOINT",
-    "AZURE_FOUNDRY_API_KEY",
-    "AZURE_FOUNDRY_TENANT_ID",
-    "AZURE_FOUNDRY_SUBSCRIPTION_ID",
-    "AZURE_FOUNDRY_RESOURCE_GROUP",
-    "AZURE_FOUNDRY_CLIENT_ID",
-    "AZURE_FOUNDRY_CLIENT_SECRET",
-    "OPENAI_API_KEY",
-    "OPENAI_UPSTREAM",
-    "AZURE_OPENAI_ENDPOINT",
-    "AZURE_OPENAI_API_KEY",
-    "AZURE_TENANT_ID",
-    "AZURE_SUBSCRIPTION_ID",
-    "AZURE_RESOURCE_GROUP",
-    "AZURE_CLIENT_ID",
-    "AZURE_CLIENT_SECRET",
-    "GOOGLE_API_KEY",
-    "CHUTES_API_KEY",
-    "ZAI_API_KEY",
-    "MOONSHOT_API_KEY",
-    "DEEPINFRA_API_KEY",
-    "KUBETEE_API_KEY",
-    "ENGY_API_KEY",
-    "MOONMATH_API_KEY",
-    "NEAR_API_KEY",
-    "GM_NODE_SECRET",
-    "GM_NETWORK",
-];
+fn compose_env() -> Vec<&'static str> {
+    let mut names = CANONICAL_ALLOWED_ENVS.to_vec();
+    names.push("GM_NETWORK");
+    names
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -136,6 +109,11 @@ fn context(name: &str) -> Vec<(&'static str, &'static str)> {
             ("OPENAI_UPSTREAM", "azure"),
             ("AZURE_OPENAI_ENDPOINT", "https://gm.openai.azure.com/"),
             ("AZURE_OPENAI_API_KEY", "azure-key"),
+        ]);
+    } else if name.starts_with("BEDROCK_RUNTIME_") {
+        vars.extend([
+            ("BEDROCK_RUNTIME_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            ("BEDROCK_RUNTIME_SECRET_ACCESS_KEY", "runtime/secret+key"),
         ]);
     } else if name.starts_with("BEDROCK_") {
         vars.extend([
@@ -248,8 +226,8 @@ fn check_one(dir: &Path, name: &str, value: &[u8]) -> Option<String> {
 #[test]
 fn every_compose_variable_refuses_or_neutralises_hostile_values() {
     let failures: Vec<String> = std::thread::scope(|scope| {
-        let workers: Vec<_> = COMPOSE_ENV
-            .iter()
+        let workers: Vec<_> = compose_env()
+            .into_iter()
             .map(|name| {
                 scope.spawn(move || {
                     let dir = tempfile::tempdir().expect("work dir");
@@ -369,7 +347,7 @@ fn the_entrypoint_runs_with_only_checked_and_image_variables() {
 /// as failed requests. The gate refuses it for every compose variable.
 #[test]
 fn control_bytes_are_refused_for_every_compose_variable() {
-    for name in COMPOSE_ENV {
+    for name in compose_env() {
         for value in ["x\u{1}y", "x\ry", "x\u{7f}y", "x\u{1b}[31m"] {
             let output = Command::new(env!("CARGO_BIN_EXE_gmcli"))
                 .args(["start-env", "--", "/usr/bin/true"])
