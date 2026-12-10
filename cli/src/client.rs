@@ -8,12 +8,18 @@
 
 use anyhow::{bail, Context, Result};
 use reqwest::{Client, Method, Response, StatusCode};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::config::Config;
+use crate::{
+    config::Config,
+    types::{PayoutAddressChallenge, PayoutAddressStatus},
+};
 
 pub const VIDEO_JOBS_HEADER: &str = "x-gm-video-jobs";
+pub const PAYOUT_ADDRESS_ERROR_CODE_PREFIX: &str = "error=";
+pub const PAYOUT_ADDRESS_BAD_SIGNATURE_CODE: &str = "bad_signature";
 
 fn advertise_capabilities(
     request: reqwest::RequestBuilder,
@@ -165,6 +171,12 @@ pub const CAPABILITIES_PATH: &str = "/capabilities";
 pub const CAPABILITIES_FIELD: &str = "capabilities";
 /// Registry-side admission capability for model-echo-backed cloud bindings.
 pub const UPSTREAM_MODEL_ECHO_CAPABILITY: &str = "upstream-model-echo";
+/// Registry capability required by the miner payout-address routes.
+pub const PAYOUT_ADDRESS_CAPABILITY: &str = "payout-address";
+/// Challenge endpoint for the miner's coldkey-authorised payout address.
+pub const PAYOUT_ADDRESS_CHALLENGE_PATH: &str = "/miners/me/payout-address/challenge";
+/// Current, pending and historical payout address endpoint.
+pub const PAYOUT_ADDRESS_PATH: &str = "/miners/me/payout-address";
 
 /// Opt into successful, structured responses for queued price increases.
 pub const PRICE_INCREASE_SCHEDULING_HEADER: &str = "x-gm-price-increase-scheduling";
@@ -296,6 +308,52 @@ impl RegistryClient {
         self.send(Method::DELETE, path, None).await
     }
 
+    /// Ask the registry to create a coldkey-signing challenge for an
+    /// address. The registry normalises the address and builds the exact
+    /// signed message; the CLI never constructs it.
+    ///
+    /// # Errors
+    /// Returns an error for authentication, transport, registry or malformed
+    /// response failures.
+    pub async fn create_payout_address_challenge(
+        &mut self,
+        address: &str,
+    ) -> Result<PayoutAddressChallenge> {
+        let response = self
+            .post(
+                PAYOUT_ADDRESS_CHALLENGE_PATH,
+                &serde_json::json!({"chain": "base", "address": address}),
+            )
+            .await?;
+        payout_address_json(response, "create payout-address challenge").await
+    }
+
+    /// Submit the operator-provided coldkey signature. gmcli does not sign
+    /// and never invokes btcli for signing.
+    ///
+    /// # Errors
+    /// Returns an error for authentication, transport, registry or malformed
+    /// response failures.
+    pub async fn confirm_payout_address(&mut self, signature: &str) -> Result<PayoutAddressStatus> {
+        let response = self
+            .put(
+                PAYOUT_ADDRESS_PATH,
+                &serde_json::json!({"signature": signature}),
+            )
+            .await?;
+        payout_address_json(response, "confirm payout address").await
+    }
+
+    /// Read the miner's current, pending and historical payout addresses.
+    ///
+    /// # Errors
+    /// Returns an error for authentication, transport, registry or malformed
+    /// response failures.
+    pub async fn get_payout_address(&mut self) -> Result<PayoutAddressStatus> {
+        let response = self.get(PAYOUT_ADDRESS_PATH).await?;
+        payout_address_json(response, "read payout address").await
+    }
+
     /// Cheap authenticated probe used by `gmcli deploy` before any
     /// expensive CVM work. A missing access token surfaces as "not logged
     /// in" and a 401 response surfaces as "authentication expired" — both
@@ -339,9 +397,10 @@ impl RegistryClient {
     /// Require a capability advertised by the registry before sending a
     /// registration or declaration that depends on it.
     ///
-    /// A missing endpoint, a 404, a malformed response, or a missing field is
-    /// deliberately treated as "not advertised". This keeps an older or
-    /// legacy registry from accepting a cloud offer as an ordinary offer.
+    /// A 404 or a successful list that omits the capability means it is not
+    /// advertised. Other HTTP failures and malformed responses remain errors
+    /// so optional callers can distinguish an unavailable registry from an
+    /// older one.
     ///
     /// # Errors
     /// Returns an error when the endpoint cannot be read, does not return a
@@ -350,9 +409,13 @@ impl RegistryClient {
         let response = self.get(CAPABILITIES_PATH).await?;
         let status = response.status();
         if !status.is_success() {
-            bail!(
-                "registry does not advertise capability '{capability}': GET {CAPABILITIES_PATH} returned {status}"
-            );
+            if status == StatusCode::NOT_FOUND {
+                return Err(capability_missing_error(
+                    capability,
+                    &format!("GET {CAPABILITIES_PATH} returned {status}"),
+                ));
+            }
+            bail!("GET {CAPABILITIES_PATH} failed ({status})");
         }
         let body = response
             .text()
@@ -361,15 +424,102 @@ impl RegistryClient {
         let payload: Value = serde_json::from_str(&body).with_context(|| {
             format!("registry capability response from {CAPABILITIES_PATH} is not valid JSON")
         })?;
-        if !capability_is_advertised(&payload, capability).with_context(|| {
-            format!(
-                "registry does not advertise capability '{capability}': malformed capability response"
+        let advertised = capability_is_advertised(&payload, capability).map_err(|error| {
+            anyhow::anyhow!(
+                "registry does not advertise capability '{capability}': malformed capability response: {error}"
             )
-        })? {
-            bail!("registry does not advertise capability '{capability}' in {CAPABILITIES_PATH}");
+        })?;
+        if !advertised {
+            return Err(capability_missing_error(
+                capability,
+                &format!("'{capability}' is absent from {CAPABILITIES_PATH}"),
+            ));
         }
         Ok(())
     }
+}
+
+fn capability_missing_error(capability: &str, detail: &str) -> anyhow::Error {
+    if capability == PAYOUT_ADDRESS_CAPABILITY {
+        anyhow::anyhow!("this registry does not support payout addresses yet ({detail})")
+    } else {
+        anyhow::anyhow!("registry does not advertise capability '{capability}': {detail}")
+    }
+}
+
+async fn payout_address_json<T: DeserializeOwned>(
+    response: Response,
+    operation: &str,
+) -> Result<T> {
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .context("read payout-address registry response")?;
+    if !status.is_success() {
+        return Err(payout_address_error(operation, status, &body));
+    }
+    serde_json::from_str(&body).with_context(|| {
+        format!("invalid payout-address response from the registry during {operation}")
+    })
+}
+
+fn payout_address_error(operation: &str, status: StatusCode, body: &str) -> anyhow::Error {
+    let payload = serde_json::from_str::<Value>(body).ok();
+    let code = payload
+        .as_ref()
+        .and_then(|value| value.get("detail"))
+        .and_then(|detail| detail.get("code"))
+        .and_then(Value::as_str);
+    let action = match code {
+        Some("bad_checksum") => {
+            "Use a valid EIP-55 address, then run `gmcli payout-address set <0x…>` again."
+        }
+        Some("invalid_address") => {
+            concat!(
+                "Use a 0x-prefixed 40-hex-digit address that is not the zero address ",
+                "or the USDC token contract, then run `gmcli payout-address set <0x…>` again."
+            )
+        }
+        Some("hotkey_not_on_chain") => {
+            concat!(
+                "The hotkey has no owner on this network; check ",
+                "`--network mainnet|testnet` and register the hotkey first."
+            )
+        }
+        Some("chain_owner_unavailable") => {
+            "The registry could not read the chain owner; retry shortly."
+        }
+        Some("no_pending_challenge") => {
+            "Request a fresh challenge with `gmcli payout-address set <0x…>`."
+        }
+        Some("challenge_expired") => {
+            "The challenge expired; request a fresh one with `gmcli payout-address set <0x…>`."
+        }
+        Some(PAYOUT_ADDRESS_BAD_SIGNATURE_CODE) => {
+            concat!(
+                "Check that the exact message was signed by the current coldkey, then run ",
+                "`gmcli payout-address confirm <signature>` again before expiry."
+            )
+        }
+        Some("coldkey_changed") => {
+            concat!(
+                "The challenge was consumed because the hotkey owner changed; ",
+                "request a new challenge and sign it with the current coldkey."
+            )
+        }
+        _ => "The registry returned an unrecognised error; retry or contact the registry operator.",
+    };
+    let detail = code.map_or_else(
+        || "registry supplied no string error code".to_owned(),
+        |code| {
+            format!(
+                "{PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{}",
+                crate::notifications::escape_controls(code)
+            )
+        },
+    );
+    anyhow::anyhow!("{operation} failed ({status}). {action} Registry response: {detail}")
 }
 
 #[cfg(test)]
@@ -382,6 +532,7 @@ mod tests {
     use std::sync::Arc;
 
     use rcgen::{generate_simple_self_signed, CertifiedKey};
+    use reqwest::StatusCode;
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     use rustls::ServerConfig;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -391,11 +542,104 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
-        build_data_plane_probe_client, build_http_client, RegistryClient, CAPABILITIES_PATH,
+        build_data_plane_probe_client, build_http_client, payout_address_error, RegistryClient,
+        CAPABILITIES_PATH, PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX,
         UPSTREAM_MODEL_ECHO_CAPABILITY,
     };
     use crate::config::{Config, NetworkEntry, TokenEntry};
     use wiremock::matchers::method;
+
+    #[test]
+    fn every_payout_registry_code_has_actionable_guidance() {
+        let cases = [
+            (
+                "bad_checksum",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "valid EIP-55 address",
+            ),
+            (
+                "invalid_address",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "0x-prefixed 40-hex-digit address",
+            ),
+            (
+                PAYOUT_ADDRESS_BAD_SIGNATURE_CODE,
+                StatusCode::BAD_REQUEST,
+                "current coldkey",
+            ),
+            (
+                "chain_owner_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not read the chain owner; retry shortly",
+            ),
+            (
+                "challenge_expired",
+                StatusCode::CONFLICT,
+                "challenge expired",
+            ),
+            (
+                "coldkey_changed",
+                StatusCode::CONFLICT,
+                "challenge was consumed",
+            ),
+            (
+                "hotkey_not_on_chain",
+                StatusCode::CONFLICT,
+                "hotkey has no owner on this network",
+            ),
+            (
+                "no_pending_challenge",
+                StatusCode::CONFLICT,
+                "Request a fresh challenge",
+            ),
+        ];
+
+        for (code, status, guidance) in cases {
+            let body = serde_json::json!({"detail": {"code": code}});
+            let rendered =
+                payout_address_error("confirm payout address", status, &body.to_string())
+                    .to_string();
+
+            assert!(
+                rendered.contains(&format!("{PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{code}")),
+                "{code}: {rendered}"
+            );
+            assert!(rendered.contains(guidance), "{code}: {rendered}");
+        }
+    }
+
+    #[test]
+    fn request_validation_detail_list_gets_a_generic_error_without_raw_body() {
+        let body = serde_json::json!({
+            "detail": [{"loc": ["body", "address"], "msg": "invalid raw detail"}],
+        });
+        let error = payout_address_error(
+            "set payout address",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &body.to_string(),
+        );
+        let rendered = error.to_string();
+
+        assert!(rendered.contains("The registry returned an unrecognised error"));
+        assert!(rendered.contains("registry supplied no string error code"));
+        assert!(!rendered.contains("invalid raw detail"));
+    }
+
+    #[test]
+    fn payout_registry_error_code_is_control_escaped() {
+        let controlled = format!("{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE}\u{001b}[2J\u{202e}");
+        let body = serde_json::json!({"detail": {"code": controlled}});
+        let rendered = payout_address_error(
+            "confirm payout address",
+            StatusCode::BAD_REQUEST,
+            &body.to_string(),
+        )
+        .to_string();
+
+        assert!(rendered.contains("bad_signature\\u{1b}[2J\\u{202e}"));
+        assert!(!rendered.contains('\u{001b}'));
+        assert!(!rendered.contains('\u{202e}'));
+    }
 
     /// The gmcli HTTP client must never follow a redirect. The streaming
     /// probe sends the worker's `x-gm-node-key` to a miner-controlled

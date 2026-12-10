@@ -17,6 +17,7 @@
 //!                      (the hidden `list-products` alias runs the same code)
 //!   pricing          — rank your offers against the eligible field
 //!   sources          — list sourcing routes with capability vs admission status
+//!   payout-address   — set, confirm and show a coldkey-authorised Base USDC address
 //!   update           — upgrade gmcli in place to the latest release
 //!   worker add       — attach a new data-plane CVM under the existing hotkey
 //!   worker list      — list the hotkey's live workers and the image version each runs
@@ -69,6 +70,10 @@ use crate::commands::keys::SetApiKeysArgs;
 use crate::commands::notifications::{
     cmd_notifications_confirm, cmd_notifications_list, cmd_notifications_off,
     cmd_notifications_set, cmd_notifications_status,
+};
+use crate::commands::payout_address::{
+    cmd_payout_address_confirm, cmd_payout_address_set, cmd_payout_address_show,
+    interactive_terminal, validate_address_shape,
 };
 use crate::commands::persist::{cmd_login, ensure_fresh_token, load_config};
 use crate::commands::pricing::cmd_pricing;
@@ -185,7 +190,7 @@ enum Command {
     ///
     /// Authentication uses a Phala Cloud API key — set
     /// `PHALA_API_KEY` / `PHALA_CLOUD_API_KEY`, pass `--phala-api-key`, or
-    /// run `phala auth login` before deploying.
+    /// run `phala login` before deploying.
     #[command(after_help = "Examples:\n  \
         gmcli deploy --image-repo ghcr.io/<owner>/gm-miner\n  \
         gmcli deploy --image-ref ghcr.io/<owner>/gm-miner@sha256:...")]
@@ -573,6 +578,12 @@ enum Command {
         #[command(subcommand)]
         command: NotificationsCommand,
     },
+
+    /// Set, confirm or show the coldkey-authorised Base USDC payout address.
+    PayoutAddress {
+        #[command(subcommand)]
+        command: PayoutAddressCommand,
+    },
 }
 
 /// Phala CVM sizes with OS measurement references in the registry.
@@ -852,6 +863,22 @@ enum NotificationsCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum PayoutAddressCommand {
+    /// Request a payout-address challenge and print the btcli command to sign it.
+    Set {
+        /// Base EVM address (`0x` plus 40 hexadecimal characters).
+        address: String,
+    },
+    /// Submit the coldkey signature returned by `btcli wallet sign`.
+    Confirm {
+        /// Signature over the exact message printed by `payout-address set`.
+        signature: String,
+    },
+    /// Show the current address, pending challenge and append-only history.
+    Show,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     if std::env::args_os().len() == 1 && std::io::stdout().is_terminal() {
@@ -944,6 +971,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Pricing => cmd_pricing(&mut context.client().await?).await,
         Command::Sources => cmd_sources(&mut context.client().await?).await,
         Command::Notifications { command } => dispatch_notifications(command, &context).await,
+        Command::PayoutAddress { command } => dispatch_payout_address(command, &context).await,
         // Upgrades must work with expired tokens or a damaged config.
         Command::Update => cmd_update().await,
         Command::Earnings { .. } => cmd_earnings(&context.config()?).await,
@@ -987,6 +1015,30 @@ async fn dispatch(cli: Cli) -> Result<()> {
             // Clap enforces exactly one scope; provider=None already represents --all.
             all: _all,
         } => cmd_undeclare_products(&mut context.client().await?, provider.as_ref()).await,
+    }
+}
+
+/// Route payout-address commands. Set validates the address before loading or
+/// refreshing credentials, so malformed input never causes an HTTP request.
+async fn dispatch_payout_address(
+    command: PayoutAddressCommand,
+    context: &DispatchContext,
+) -> Result<()> {
+    match command {
+        PayoutAddressCommand::Set { address } => {
+            validate_address_shape(&address)?;
+            let _outcome = cmd_payout_address_set(
+                &mut context.client().await?,
+                &address,
+                interactive_terminal(),
+            )
+            .await?;
+            Ok(())
+        }
+        PayoutAddressCommand::Confirm { signature } => {
+            cmd_payout_address_confirm(&mut context.client().await?, &signature).await
+        }
+        PayoutAddressCommand::Show => cmd_payout_address_show(&mut context.client().await?).await,
     }
 }
 
@@ -2419,6 +2471,7 @@ mod tests {
                 registered_hotkey: Some(HotkeyRecord {
                     ss58: "5Test".to_owned(),
                     name: None,
+                    wallet_name: None,
                     verified: false,
                 }),
                 ..Default::default()

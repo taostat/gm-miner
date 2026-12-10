@@ -150,8 +150,8 @@ successful upstream probe is not evidence of admission:
 Name each Azure or Foundry deployment exactly the canonical gm model id. The
 image verifies through ARM that a deployment named X in the adapter's catalog
 serves model X, with exact ASCII names and format `OpenAI` for Azure OpenAI or
-`Anthropic` for Foundry. A catalog-named violation blocks boot and takes a running
-worker offline when observed by the 60-second poll. Non-catalog names are ignored
+`Anthropic` for Foundry. A mismatch fails the boot gate and is definitive during
+periodic verification. Non-catalog names are ignored
 by this binding check; missing deployments are handled by registry per-offer probes
 and the gateway. The gateway still checks each response's model echo.
 
