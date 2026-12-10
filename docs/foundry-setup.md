@@ -161,7 +161,7 @@ in the Azure Activity Log, and verification fails on a capture-setting change
 recorded in at least the last 60 minutes (see
 [change history](../AZURE_VERIFY_NOTES.md#change-history)). Carry on with steps
 5–7 meanwhile, and deploy (step 8) only once `gmcli doctor` no longer reports the
-change.
+change as a verification failure; it keeps listing older changes as history.
 
 ## 5. Create a read-only service principal for `attestd`
 
@@ -263,8 +263,8 @@ a CVM that crashloops. It also lists every ARM deployment with name, format, mod
 and version, flags each catalog-named mismatch, and sends one 1-token request per
 honestly named catalog deployment, printing the echoed `model` against its name.
 It also reads the Activity Log: the deletions from steps 3–4 fail the change-history
-check until they age out, and doctor names each one with the time it stops being
-reported. Deploy once doctor passes.
+check until they age out, and doctor names each one with the time it stops failing
+verification. Deploy once doctor passes.
 
 ## 8. Deploy and validate transport
 

@@ -456,15 +456,28 @@ Your declared offers and prices belong to your hotkey, not to a CVM, so they car
 unchanged. When rotating a key, keep the old key valid at the provider until the replacement
 CVM is serving, then revoke it.
 
-**Worker #1, without downtime.** Deploy under a new `--app-name`:
+**Without a serving gap.** Add the replacement as a new worker, wait until `gmcli worker list`
+shows it `active`, then remove the old one, which also deletes its CVM:
 
 ```sh
-gmcli deploy --app-name gm-miner-1b
+gmcli worker add --app-name <new-name>
+gmcli worker list
+gmcli worker remove <old_worker_id>
 ```
 
-Once the new CVM passes hash verification, the deploy moves worker #1's registry entry (same
-`worker_id`, fresh node secret) to it. The old CVM stops receiving traffic but keeps running,
-and billing, until you delete it by the `app_id` you noted:
+This works for worker #1 too: once it is removed, the oldest remaining worker becomes worker #1.
+
+**Worker #1, under a new name.** Deploy under a new `--app-name`:
+
+```sh
+gmcli deploy --app-name <new-name>
+```
+
+The old CVM keeps serving until the new one passes hash verification. The deploy then moves
+worker #1's registry entry (same `worker_id`, fresh node secret) to the new CVM, and the worker
+serves nothing until the registry has attested and probed it and `gmcli worker list` shows it
+`active` again. The old CVM keeps running, and billing, until you delete it by the `app_id` you
+noted:
 
 ```sh
 phala cvms delete <old_app_id>
@@ -473,24 +486,16 @@ phala cvms delete <old_app_id>
 Do not use `gmcli worker remove` for the old CVM. Worker #1's `worker_id` now points at the new
 CVM, so removing it would deregister the worker you just deployed.
 
-**Worker #1, in place.** Delete the CVM, then deploy under the same `--app-name` (omit it if you
-never passed one):
+**Worker #1, in place.** Delete the CVM, then deploy under the same `--app-name` (omit the flag
+if you never passed one; it defaults to `gm-miner-1`):
 
 ```sh
 phala cvms delete <app_id>
-gmcli deploy
+gmcli deploy --app-name <same-name>
 ```
 
-The worker is offline from the delete until the new CVM passes verification. gmcli reuses the
-worker's `worker_id` and node secret.
-
-**An additional worker.** Each worker added with `gmcli worker add` has its own `worker_id`, so
-add the replacement first, then remove the old one, which also deletes its CVM:
-
-```sh
-gmcli worker add --app-name gm-miner-2b
-gmcli worker remove <old_worker_id>
-```
+The worker is offline from the delete until the new CVM is attested and `gmcli worker list`
+shows it `active`. gmcli reuses the worker's `worker_id` and node secret.
 
 ## Command reference
 
