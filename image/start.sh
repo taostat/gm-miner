@@ -15,9 +15,9 @@
 #   2. gm-miner-attestd — serves GET /attestation/info with a fresh
 #      Intel TDX quote from the dstack guest agent. Bound to loopback;
 #      envoy routes the single /attestation/info path to it.
-#   3. gm-near-verify-proxy (when NEAR_API_KEY is configured) — verifies
-#      nonce-bound TDX, GPU, model and live TLS-key evidence on the exact
-#      upstream connection used for each NEAR inference request.
+#   3. gm-near-verify-proxy (when NEAR_API_KEY is configured) — attests the
+#      NEAR AI Cloud gateway connection and the model replicas behind it,
+#      and end-to-end encrypts each NEAR request to the attested model key.
 #   4. gm-chutes-verify-proxy (when CHUTES_API_KEY is configured) — admits
 #      Chutes instances on verified TDX, GPU and measurement evidence and
 #      carries confidential Chutes requests end to end encrypted to the
@@ -531,8 +531,8 @@ wait_for_loopback_port() {
 
 # ── Launch the NEAR attestation proxy ─────────────────────────────────
 # NEAR routes exist only when a key is configured. The long-running proxy
-# verifies each inference over the exact TLS connection it forwards on and
-# fails that request closed. Do not make every closed-list origin a global
+# encrypts each inference to a model key it attested itself and fails that
+# request closed when it cannot. Do not make every closed-list origin a global
 # startup dependency: one unavailable model must not take unrelated models
 # or providers out of service. Process supervision below remains the proxy
 # readiness gate; if the proxy itself exits, the whole container exits.

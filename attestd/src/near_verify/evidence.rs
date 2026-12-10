@@ -1,0 +1,559 @@
+//! The NEAR AI Cloud attestation report: the gateway's own TDX evidence and
+//! one entry per model replica able to serve the requested model.
+//!
+//! The gateway report must bind the live TLS key and the fresh nonce, and its
+//! RTMR3 log must replay. Each model replica must bind its Ed25519 key and the
+//! nonce, replay RTMR3 to a pinned app identity, launcher compose and OS image,
+//! and carry a compose-manager action log quoted by the same TD. A model key is
+//! used only when every replica that presents it passes, including its GPUs.
+
+use std::collections::BTreeMap;
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256, Sha384};
+
+use crate::near_verify::e2ee::ModelKey;
+
+/// dstack app id of the NEAR AI Cloud gateway (`cloud-api`).
+const GATEWAY_APP_ID: &str = "f550fdfb4eb8ad787c1bcd423f091cbb4a4431ae";
+/// dstack app id shared by NEAR's compose-manager model launchers.
+const MODEL_APP_ID: &str = "2c0a0c96cb6dbd659bf1446e2f3fce58172ff91b";
+/// Reviewed model launcher `app_compose` hashes (MRCONFIGID).
+const MODEL_LAUNCHER_COMPOSES: [&str; 3] = [
+    "d7871cce53c04f1ceae14ec277e2c33b83d275ce0ee8158bac3362113d67f19b",
+    "e4b83d924284eece9b972d8e18bd88dac4dd529031b00311ef5044eaa60ba8d9",
+    "32e60a8437f1b78d3e1624020dabe28282308e6bdcdc2b4f60da681357db10fc",
+];
+
+/// A dstack OS image as it measures into a TD: its RTMR3 `os-image-hash`
+/// event and the firmware, kernel and initrd registers it boots with.
+/// RTMR0 is left out: it measures the VM's hardware shape, not its software.
+struct MeasuredImage {
+    os_image_hash: &'static str,
+    mrtd: &'static str,
+    rtmr1: &'static str,
+    rtmr2: &'static str,
+}
+
+const MODEL_IMAGES: [MeasuredImage; 2] = [
+    MeasuredImage {
+        os_image_hash: "3bb7d262416f47db06855d7b7cf7d380538747206014b3c0adcddfef9b7c4ef2",
+        mrtd: "e107136c99ae1745ab299e9462927890b7b1c984d5ef53fa5830584ad4246db6\
+               63fdf96563b913e9e2471906b26f7aae",
+        rtmr1: "786417fa26b5d90d1289025506055e511ff09fd608f4727bb3cf159279a52af2\
+                3117b6248024d0b186aceabebf6f86ec",
+        rtmr2: "41800152afda682372d33b484e357002e2b179f64b7882e0f0529ad2373ad938\
+                98a3b4d3ffb9a433f406b986d4f4f291",
+    },
+    MeasuredImage {
+        os_image_hash: "91fd5d69ccee3e5ea4f2aeb8c9b632c4358c4ecfc29ba1aa6fb1e402af209829",
+        mrtd: "df4d77c857de652bd0fafa343a2026b51071ee03773d076d283abf1a7d36ff91\
+               ffa279ee4a617ac664f7e2a2c8d5891b",
+        rtmr1: "4ae609807c765916a31d724786ed74bcb97e168a9d937b04936aeef2015c907e\
+                ba5ac352c6bcd749c246fd62ffb659ec",
+        rtmr2: "bd67ab7554dc27ab03a077bc1447a1a67d0624ff547c4c809a8626f12d6a8971\
+                2f8ec60e781e99b98208574065d21a71",
+    },
+];
+
+const DSTACK_RUNTIME_EVENT: u32 = 0x0800_0001;
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize, Clone))]
+pub struct Report {
+    pub gateway_attestation: GatewayAttestation,
+    pub model_attestations: Vec<ModelAttestation>,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize, Clone))]
+pub struct GatewayAttestation {
+    pub signing_address: String,
+    pub signing_algo: String,
+    pub intel_quote: String,
+    pub event_log: EventLog,
+    pub request_nonce: String,
+    pub info: Info,
+    pub tls_cert_fingerprint: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize, Clone))]
+pub struct ModelAttestation {
+    pub model_name: String,
+    pub signing_address: String,
+    pub signing_algo: String,
+    pub signing_public_key: String,
+    pub request_nonce: String,
+    pub intel_quote: String,
+    pub nvidia_payload: String,
+    pub event_log: EventLog,
+    pub info: Info,
+    pub tls_cert_fingerprint: String,
+    pub compose_manager_attestation: ComposeManagerAttestation,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize, Clone))]
+pub struct Info {
+    pub instance_id: String,
+    pub tcb_info: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize, Clone))]
+pub struct ComposeManagerAttestation {
+    pub actions: Vec<Value>,
+    pub actions_hash: String,
+    pub nonce: String,
+    pub quote: String,
+    pub event_log: EventLog,
+    pub report_data: Option<String>,
+}
+
+/// A dstack event log, served either inline or as a JSON string.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize, Clone))]
+#[serde(untagged)]
+pub enum EventLog {
+    Entries(Vec<EventEntry>),
+    Json(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize, Clone))]
+pub struct EventEntry {
+    pub imr: u32,
+    #[serde(default)]
+    pub event_type: u32,
+    pub digest: String,
+    #[serde(default)]
+    pub event: String,
+    #[serde(default)]
+    pub event_payload: String,
+}
+
+/// The TD report fields of a quote whose signature chain and TCB were appraised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuoteFields {
+    pub report_data: [u8; 64],
+    pub mr_config_id: [u8; 48],
+    pub mr_td: [u8; 48],
+    pub rt_mr: [[u8; 48]; 4],
+}
+
+impl QuoteFields {
+    #[must_use]
+    pub fn from_td_report(report: &dcap_qvl::quote::TDReport10) -> Self {
+        Self {
+            report_data: report.report_data,
+            mr_config_id: report.mr_config_id,
+            mr_td: report.mr_td,
+            rt_mr: [report.rt_mr0, report.rt_mr1, report.rt_mr2, report.rt_mr3],
+        }
+    }
+}
+
+/// What RTMR3 replay authenticates about a TD's runtime.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RuntimeEvents {
+    app_id: Option<String>,
+    compose_hash: Option<String>,
+    os_image_hash: Option<String>,
+}
+
+/// One model replica that passed every check except its GPU appraisal.
+#[derive(Debug)]
+pub struct VerifiedReplica {
+    pub key: ModelKey,
+    pub instance_id: String,
+    pub compose_hash: String,
+    /// The latest `compose_up` the compose manager recorded, for the log.
+    pub latest_deployment: String,
+}
+
+/// Parse a report body.
+///
+/// # Errors
+///
+/// Returns an error when the body is not a NEAR attestation report.
+pub fn parse_report(body: &[u8]) -> Result<Report> {
+    serde_json::from_slice(body).context("decode NEAR attestation report")
+}
+
+/// Check the gateway evidence against the live TLS key and the fresh nonce.
+///
+/// # Errors
+///
+/// Returns an error naming the first failing check.
+pub fn verify_gateway(
+    gateway: &GatewayAttestation,
+    quote: &QuoteFields,
+    nonce: &[u8; 32],
+    live_spki: &[u8; 32],
+) -> Result<()> {
+    ensure!(
+        gateway.signing_algo == "ed25519",
+        "NEAR gateway attestation is not for its ed25519 key"
+    );
+    require_nonce(&gateway.request_nonce, nonce, "NEAR gateway attestation")?;
+    let attested_spki = decode_32(&gateway.tls_cert_fingerprint, "gateway TLS fingerprint")?;
+    ensure!(
+        attested_spki == *live_spki,
+        "live NEAR gateway TLS key does not match the attested fingerprint"
+    );
+    let signing_key = decode_32(&gateway.signing_address, "gateway signing key")?;
+    require_report_data(quote, &signing_key, live_spki, nonce)
+        .context("NEAR gateway report_data")?;
+    let app_compose = app_compose(&gateway.info)?;
+    let events = replay_rtmr3(&gateway.event_log, &quote.rt_mr[3]).context("NEAR gateway RTMR3")?;
+    require_compose(&events, &app_compose, &quote.mr_config_id).context("NEAR gateway compose")?;
+    ensure!(
+        events.app_id.as_deref() == Some(GATEWAY_APP_ID),
+        "NEAR gateway app id is not {GATEWAY_APP_ID}"
+    );
+    Ok(())
+}
+
+/// Check one model replica, except its GPU evidence.
+///
+/// # Errors
+///
+/// Returns an error naming the first failing check.
+pub fn verify_replica(
+    replica: &ModelAttestation,
+    model: &str,
+    nonce: &[u8; 32],
+    quote: &QuoteFields,
+    manager_quote: &QuoteFields,
+) -> Result<VerifiedReplica> {
+    ensure!(
+        replica.model_name == model,
+        "replica attests model {:?}, not {model}",
+        replica.model_name
+    );
+    ensure!(
+        replica.signing_algo == "ed25519"
+            && replica
+                .signing_address
+                .eq_ignore_ascii_case(&replica.signing_public_key),
+        "replica does not attest one ed25519 signing key"
+    );
+    let key_bytes = decode_32(&replica.signing_public_key, "model signing key")?;
+    let key = ModelKey::from_bytes(key_bytes)?;
+    require_nonce(&replica.request_nonce, nonce, "replica attestation")?;
+    let tls = decode_32(&replica.tls_cert_fingerprint, "replica TLS fingerprint")?;
+    require_report_data(quote, &key_bytes, &tls, nonce).context("replica report_data")?;
+    let app_compose = app_compose(&replica.info)?;
+    let events = replay_rtmr3(&replica.event_log, &quote.rt_mr[3]).context("replica RTMR3")?;
+    let compose_hash = require_compose(&events, &app_compose, &quote.mr_config_id)?;
+    ensure!(
+        events.app_id.as_deref() == Some(MODEL_APP_ID),
+        "replica app id is not the NEAR model launcher {MODEL_APP_ID}"
+    );
+    ensure!(
+        MODEL_LAUNCHER_COMPOSES.contains(&compose_hash.as_str()),
+        "replica launcher compose {compose_hash} is not reviewed"
+    );
+    require_image(&events, quote)?;
+    let latest_deployment = verify_compose_manager(
+        &replica.compose_manager_attestation,
+        nonce,
+        quote,
+        manager_quote,
+    )
+    .context("replica compose-manager attestation")?;
+    Ok(VerifiedReplica {
+        key,
+        instance_id: replica.info.instance_id.clone(),
+        compose_hash,
+        latest_deployment,
+    })
+}
+
+/// The NRAS v4 request for a replica's GPU evidence, and its GPU count.
+///
+/// # Errors
+///
+/// Returns an error when the evidence is malformed or not bound to `nonce`.
+pub fn gpu_request(replica: &ModelAttestation, nonce: &[u8; 32]) -> Result<(Value, usize)> {
+    let payload: Value =
+        serde_json::from_str(&replica.nvidia_payload).context("decode NVIDIA evidence")?;
+    let nonce_hex = hex::encode(nonce);
+    ensure!(
+        payload
+            .get("nonce")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.eq_ignore_ascii_case(&nonce_hex)),
+        "NVIDIA evidence nonce does not match the fresh TDX nonce"
+    );
+    let arch = payload
+        .get("arch")
+        .and_then(Value::as_str)
+        .context("NVIDIA evidence names no architecture")?;
+    let evidence = payload
+        .get("evidence_list")
+        .and_then(Value::as_array)
+        .filter(|list| !list.is_empty())
+        .context("NVIDIA evidence lists no GPU")?;
+    let request = crate::tee_evidence::nras::v4_request(evidence, &nonce_hex, arch)?;
+    Ok((request, evidence.len()))
+}
+
+/// The key to encrypt to: one that at least one replica presents and every
+/// replica presenting it passed.
+///
+/// # Errors
+///
+/// Returns an error when no key qualifies.
+pub fn select_key(outcomes: &[(String, Result<VerifiedReplica>)]) -> Result<ModelKey> {
+    let mut keys: BTreeMap<String, bool> = BTreeMap::new();
+    let mut failures = Vec::new();
+    for (presented, outcome) in outcomes {
+        let passed = keys.entry(presented.to_ascii_lowercase()).or_insert(true);
+        if let Err(error) = outcome {
+            *passed = false;
+            failures.push(format!("{error:#}"));
+        }
+    }
+    for (presented, outcome) in outcomes {
+        if let Ok(replica) = outcome {
+            if keys.get(&presented.to_ascii_lowercase()) == Some(&true) {
+                return Ok(replica.key);
+            }
+        }
+    }
+    if outcomes.is_empty() {
+        bail!("NEAR attestation report lists no model replica");
+    }
+    bail!(
+        "no NEAR model key passed on every replica presenting it: {}",
+        failures.join("; ")
+    )
+}
+
+fn verify_compose_manager(
+    manager: &ComposeManagerAttestation,
+    nonce: &[u8; 32],
+    replica_quote: &QuoteFields,
+    quote: &QuoteFields,
+) -> Result<String> {
+    require_nonce(&manager.nonce, nonce, "compose-manager attestation")?;
+    let actions_hash: [u8; 32] = Sha256::digest(canonical_json(&manager.actions)?).into();
+    ensure!(
+        decode_32(&manager.actions_hash, "actions hash")? == actions_hash,
+        "compose-manager actions do not hash to the reported actions_hash"
+    );
+    ensure!(
+        quote.report_data[..32] == actions_hash && quote.report_data[32..] == *nonce,
+        "compose-manager quote does not bind its actions and the fresh nonce"
+    );
+    if let Some(reported) = &manager.report_data {
+        ensure!(
+            reported.eq_ignore_ascii_case(&hex::encode(quote.report_data)),
+            "compose-manager report_data differs from its quote"
+        );
+    }
+    ensure!(
+        quote.mr_config_id == replica_quote.mr_config_id
+            && quote.mr_td == replica_quote.mr_td
+            && quote.rt_mr[..3] == replica_quote.rt_mr[..3],
+        "compose-manager quote is not from the replica's TD"
+    );
+    replay_rtmr3(&manager.event_log, &quote.rt_mr[3]).context("compose-manager RTMR3")?;
+    Ok(latest_deployment(&manager.actions))
+}
+
+fn latest_deployment(actions: &[Value]) -> String {
+    let Some(action) = actions
+        .iter()
+        .rev()
+        .find(|action| action.get("action").and_then(Value::as_str) == Some("compose_up"))
+    else {
+        return "none".to_owned();
+    };
+    let field = |name| action.get(name).and_then(Value::as_str).unwrap_or("?");
+    format!(
+        "{}@{} sha256:{}",
+        field("file"),
+        field("commit"),
+        field("file_sha256")
+    )
+}
+
+fn require_nonce(reported: &str, nonce: &[u8; 32], what: &str) -> Result<()> {
+    ensure!(
+        reported.eq_ignore_ascii_case(&hex::encode(nonce)),
+        "{what} nonce is stale or mismatched"
+    );
+    Ok(())
+}
+
+fn require_report_data(
+    quote: &QuoteFields,
+    signing_key: &[u8; 32],
+    tls_spki: &[u8; 32],
+    nonce: &[u8; 32],
+) -> Result<()> {
+    let mut binding = Sha256::new();
+    binding.update(signing_key);
+    binding.update(tls_spki);
+    let binding: [u8; 32] = binding.finalize().into();
+    ensure!(
+        quote.report_data[..32] == binding && quote.report_data[32..] == *nonce,
+        "TDX report_data does not bind the signing key, TLS key and fresh nonce"
+    );
+    Ok(())
+}
+
+fn app_compose(info: &Info) -> Result<String> {
+    let tcb_info = match &info.tcb_info {
+        Value::Object(_) => info.tcb_info.clone(),
+        Value::String(encoded) => serde_json::from_str(encoded).context("decode TCB info")?,
+        _ => bail!("TCB info has an invalid shape"),
+    };
+    let compose = tcb_info
+        .get("app_compose")
+        .and_then(Value::as_str)
+        .filter(|compose| !compose.trim().is_empty())
+        .context("attestation has no app_compose")?;
+    Ok(compose.to_owned())
+}
+
+/// `MRCONFIGID = 0x01 || sha256(app_compose) || 0^15`, and RTMR3 must record
+/// the same compose hash. Returns it in hex.
+fn require_compose(
+    events: &RuntimeEvents,
+    app_compose: &str,
+    mr_config_id: &[u8; 48],
+) -> Result<String> {
+    let compose_hash: [u8; 32] = Sha256::digest(app_compose.as_bytes()).into();
+    ensure!(
+        mr_config_id[0] == 1
+            && mr_config_id[1..33] == compose_hash
+            && mr_config_id[33..].iter().all(|byte| *byte == 0),
+        "app_compose does not match the quoted MRCONFIGID"
+    );
+    let compose_hex = hex::encode(compose_hash);
+    ensure!(
+        events.compose_hash.as_deref() == Some(compose_hex.as_str()),
+        "RTMR3 does not record the attested compose hash"
+    );
+    Ok(compose_hex)
+}
+
+fn require_image(events: &RuntimeEvents, quote: &QuoteFields) -> Result<()> {
+    let os_image_hash = events
+        .os_image_hash
+        .as_deref()
+        .context("RTMR3 records no OS image")?;
+    let image = MODEL_IMAGES
+        .iter()
+        .find(|image| image.os_image_hash == os_image_hash)
+        .with_context(|| format!("replica OS image {os_image_hash} is not reviewed"))?;
+    ensure!(
+        hex::encode(quote.mr_td) == image.mrtd
+            && hex::encode(quote.rt_mr[1]) == image.rtmr1
+            && hex::encode(quote.rt_mr[2]) == image.rtmr2,
+        "replica MRTD/RTMR1/RTMR2 do not match OS image {os_image_hash}"
+    );
+    Ok(())
+}
+
+/// Replay RTMR3 from a dstack event log, recomputing every runtime event's
+/// digest from its name and payload rather than trusting the stated digest.
+fn replay_rtmr3(log: &EventLog, quoted: &[u8; 48]) -> Result<RuntimeEvents> {
+    let parsed;
+    let entries = match log {
+        EventLog::Entries(entries) => entries,
+        EventLog::Json(json) => {
+            parsed = serde_json::from_str::<Vec<EventEntry>>(json).context("decode event log")?;
+            &parsed
+        }
+    };
+    let mut register = [0_u8; 48];
+    let mut events = RuntimeEvents::default();
+    let mut count = 0_usize;
+    for entry in entries.iter().filter(|entry| entry.imr == 3) {
+        let digest = event_digest(entry)?;
+        let mut extend = Sha384::new();
+        extend.update(register);
+        extend.update(digest);
+        register = extend.finalize().into();
+        count += 1;
+        if entry.event_type == DSTACK_RUNTIME_EVENT {
+            let slot = match entry.event.as_str() {
+                "app-id" => &mut events.app_id,
+                "compose-hash" => &mut events.compose_hash,
+                "os-image-hash" => &mut events.os_image_hash,
+                _ => continue,
+            };
+            ensure!(slot.is_none(), "RTMR3 records {} twice", entry.event);
+            *slot = Some(entry.event_payload.to_ascii_lowercase());
+        }
+    }
+    ensure!(count > 0, "event log has no RTMR3 events");
+    ensure!(
+        register == *quoted,
+        "event log does not replay to the quoted RTMR3"
+    );
+    Ok(events)
+}
+
+fn event_digest(entry: &EventEntry) -> Result<[u8; 48]> {
+    if entry.event_type != DSTACK_RUNTIME_EVENT {
+        return hex::decode(&entry.digest)
+            .context("event digest is not hex")?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("event digest is not 48 bytes"));
+    }
+    let payload = hex::decode(&entry.event_payload).context("runtime event payload is not hex")?;
+    let mut hasher = Sha384::new();
+    hasher.update(DSTACK_RUNTIME_EVENT.to_le_bytes());
+    hasher.update(b":");
+    hasher.update(entry.event.as_bytes());
+    hasher.update(b":");
+    hasher.update(&payload);
+    let digest: [u8; 48] = hasher.finalize().into();
+    if !entry.digest.is_empty() {
+        ensure!(
+            hex::decode(&entry.digest).ok().as_deref() == Some(digest.as_slice()),
+            "runtime event {} digest does not match its payload",
+            entry.event
+        );
+    }
+    Ok(digest)
+}
+
+/// Compact JSON with every object's keys sorted, as compose-manager hashes it.
+fn canonical_json(actions: &[Value]) -> Result<Vec<u8>> {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<_> = map.keys().collect();
+                keys.sort();
+                let mut out = Map::new();
+                for key in keys {
+                    out.insert(key.clone(), sorted(&map[key]));
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    let sorted = Value::Array(actions.iter().map(sorted).collect());
+    serde_json::to_vec(&sorted).context("encode compose-manager actions")
+}
+
+fn decode_32(value: &str, what: &str) -> Result<[u8; 32]> {
+    hex::decode(value.strip_prefix("0x").unwrap_or(value))
+        .with_context(|| format!("{what} is not hex"))?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{what} is not 32 bytes"))
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

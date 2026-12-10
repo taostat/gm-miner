@@ -1,0 +1,286 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "test fixtures intentionally fail hard on malformed local values"
+)]
+
+use super::*;
+
+const REPORT: &[u8] = include_bytes!("../../../tests/fixtures/near/qwen3.8-27b-report.json");
+const MODEL: &str = "Qwen/Qwen3.8-27B";
+const NONCE: &str = "50179eae9bc4da8aafba888dbd81330c4a8f5370bf994b95308624bd229f09b1";
+const KEY: &str = "89154a43a4";
+
+pub(crate) fn quote_fields(quote_hex: &str) -> QuoteFields {
+    let quote = dcap_qvl::quote::Quote::parse(&hex::decode(quote_hex).unwrap()).unwrap();
+    QuoteFields::from_td_report(crate::tee_evidence::td_report(&quote.report).unwrap())
+}
+
+fn report() -> Report {
+    parse_report(REPORT).unwrap()
+}
+
+fn nonce() -> [u8; 32] {
+    hex::decode(NONCE).unwrap().try_into().unwrap()
+}
+
+fn gateway_spki(report: &Report) -> [u8; 32] {
+    decode_32(&report.gateway_attestation.tls_cert_fingerprint, "spki").unwrap()
+}
+
+fn verify(replica: &ModelAttestation) -> Result<VerifiedReplica> {
+    verify_replica(
+        replica,
+        MODEL,
+        &nonce(),
+        &quote_fields(&replica.intel_quote),
+        &quote_fields(&replica.compose_manager_attestation.quote),
+    )
+}
+
+#[test]
+fn the_served_gateway_evidence_passes() {
+    let report = report();
+    let gateway = &report.gateway_attestation;
+    let quote = quote_fields(&gateway.intel_quote);
+    verify_gateway(gateway, &quote, &nonce(), &gateway_spki(&report)).unwrap();
+}
+
+#[test]
+fn the_gateway_must_be_on_the_live_tls_key_and_fresh_nonce() {
+    let report = report();
+    let gateway = &report.gateway_attestation;
+    let quote = quote_fields(&gateway.intel_quote);
+    assert!(verify_gateway(gateway, &quote, &nonce(), &[1; 32]).is_err());
+    assert!(verify_gateway(gateway, &quote, &[1; 32], &gateway_spki(&report)).is_err());
+}
+
+#[test]
+fn a_gateway_event_log_that_does_not_replay_fails() {
+    let mut report = report();
+    let EventLog::Json(log) = &report.gateway_attestation.event_log else {
+        unreachable!("the gateway serves its log as a string");
+    };
+    report.gateway_attestation.event_log =
+        EventLog::Json(log.replacen("\"system-ready\"", "\"system-readx\"", 1));
+    let gateway = &report.gateway_attestation;
+    let quote = quote_fields(&gateway.intel_quote);
+    let error = verify_gateway(gateway, &quote, &nonce(), &gateway_spki(&report)).unwrap_err();
+    assert!(format!("{error:#}").contains("RTMR3"), "{error:#}");
+}
+
+#[test]
+fn every_served_replica_passes_and_presents_the_same_key() {
+    let report = report();
+    assert_eq!(report.model_attestations.len(), 2);
+    for replica in &report.model_attestations {
+        let verified = verify(replica).unwrap();
+        assert!(verified.key.hex().starts_with(KEY));
+        assert!(MODEL_LAUNCHER_COMPOSES.contains(&verified.compose_hash.as_str()));
+        assert!(
+            verified.latest_deployment.contains("prod/"),
+            "{}",
+            verified.latest_deployment
+        );
+    }
+}
+
+#[test]
+fn a_replica_for_another_model_fails() {
+    let report = report();
+    let replica = &report.model_attestations[0];
+    let quote = quote_fields(&replica.intel_quote);
+    let manager = quote_fields(&replica.compose_manager_attestation.quote);
+    let error =
+        verify_replica(replica, "z-ai/glm-5.3-flash", &nonce(), &quote, &manager).unwrap_err();
+    assert!(format!("{error:#}").contains("attests model"), "{error:#}");
+}
+
+#[test]
+fn a_replica_bound_to_another_nonce_or_key_fails() {
+    let report = report();
+    let replica = &report.model_attestations[0];
+    let quote = quote_fields(&replica.intel_quote);
+    let manager = quote_fields(&replica.compose_manager_attestation.quote);
+    assert!(verify_replica(replica, MODEL, &[3; 32], &quote, &manager).is_err());
+    let mut swapped = replica.clone();
+    let other = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&[5; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    swapped.signing_public_key.clone_from(&other);
+    swapped.signing_address = other;
+    let error = verify_replica(&swapped, MODEL, &nonce(), &quote, &manager).unwrap_err();
+    assert!(format!("{error:#}").contains("report_data"), "{error:#}");
+}
+
+#[test]
+fn an_unreviewed_os_image_or_boot_chain_fails() {
+    let report = report();
+    let replica = &report.model_attestations[0];
+    let manager = quote_fields(&replica.compose_manager_attestation.quote);
+    for register in [1, 2] {
+        let mut quote = quote_fields(&replica.intel_quote);
+        quote.rt_mr[register][0] ^= 1;
+        let error = verify_replica(replica, MODEL, &nonce(), &quote, &manager).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("do not match OS image"),
+            "{error:#}"
+        );
+    }
+    let mut quote = quote_fields(&replica.intel_quote);
+    quote.mr_td[0] ^= 1;
+    assert!(verify_replica(replica, MODEL, &nonce(), &quote, &manager).is_err());
+}
+
+#[test]
+fn an_unreviewed_launcher_compose_fails() {
+    let report = report();
+    let replica = &report.model_attestations[0];
+    let mut quote = quote_fields(&replica.intel_quote);
+    quote.mr_config_id[1] ^= 1;
+    let manager = quote_fields(&replica.compose_manager_attestation.quote);
+    let error = verify_replica(replica, MODEL, &nonce(), &quote, &manager).unwrap_err();
+    assert!(format!("{error:#}").contains("MRCONFIGID"), "{error:#}");
+}
+
+#[test]
+fn tampered_compose_manager_actions_fail() {
+    let report = report();
+    let mut replica = report.model_attestations[0].clone();
+    replica.compose_manager_attestation.actions[0]["file"] = Value::from("prod/other.yaml");
+    let error = verify(&replica).unwrap_err();
+    assert!(format!("{error:#}").contains("actions_hash"), "{error:#}");
+}
+
+#[test]
+fn a_compose_manager_quote_from_another_td_fails() {
+    let report = report();
+    let replica = &report.model_attestations[0];
+    let quote = quote_fields(&replica.intel_quote);
+    let mut manager = quote_fields(&replica.compose_manager_attestation.quote);
+    manager.rt_mr[0][0] ^= 1;
+    let error = verify_replica(replica, MODEL, &nonce(), &quote, &manager).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("not from the replica's TD"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn compose_manager_actions_hash_with_sorted_keys_whatever_their_order() {
+    let report = report();
+    let manager = &report.model_attestations[0].compose_manager_attestation;
+    let mut reordered = manager.actions.clone();
+    for action in &mut reordered {
+        let Value::Object(fields) = action else {
+            continue;
+        };
+        let reversed: Map<String, Value> = fields
+            .iter()
+            .rev()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        *fields = reversed;
+    }
+    assert_eq!(
+        canonical_json(&reordered).unwrap(),
+        canonical_json(&manager.actions).unwrap()
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(canonical_json(&reordered).unwrap())),
+        manager.actions_hash
+    );
+}
+
+fn outcome(key: &str, passed: bool) -> (String, Result<VerifiedReplica>) {
+    let key_bytes = decode_32(key, "key").unwrap();
+    let result = if passed {
+        Ok(VerifiedReplica {
+            key: ModelKey::from_bytes(key_bytes).unwrap(),
+            instance_id: "i".to_owned(),
+            compose_hash: "c".to_owned(),
+            latest_deployment: "d".to_owned(),
+        })
+    } else {
+        Err(anyhow::anyhow!("replica failed"))
+    };
+    (key.to_owned(), result)
+}
+
+fn key_hex(seed: u8) -> String {
+    hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes(),
+    )
+}
+
+#[test]
+fn a_key_is_used_only_if_every_replica_presenting_it_passed() {
+    let (first, second) = (key_hex(1), key_hex(2));
+    let selected = select_key(&[outcome(&first, true), outcome(&first, true)]).unwrap();
+    assert_eq!(selected.hex(), first);
+    assert!(select_key(&[outcome(&first, true), outcome(&first.to_uppercase(), false)]).is_err());
+    let selected = select_key(&[outcome(&first, false), outcome(&second, true)]).unwrap();
+    assert_eq!(selected.hex(), second);
+    assert!(select_key(&[]).is_err());
+    assert!(select_key(&[outcome(&first, false)]).is_err());
+}
+
+#[test]
+fn gpu_evidence_must_carry_the_fresh_nonce_and_one_architecture() {
+    let report = report();
+    let replica = &report.model_attestations[0];
+    let (request, gpus) = gpu_request(replica, &nonce()).unwrap();
+    assert_eq!(gpus, 1);
+    assert_eq!(request["nonce"], NONCE);
+    assert_eq!(request["arch"], "HOPPER");
+    assert!(gpu_request(replica, &[2; 32]).is_err());
+    let mut mixed = replica.clone();
+    let mut payload: Value = serde_json::from_str(&mixed.nvidia_payload).unwrap();
+    payload["evidence_list"][0]["arch"] = Value::from("BLACKWELL");
+    mixed.nvidia_payload = payload.to_string();
+    assert!(gpu_request(&mixed, &nonce()).is_err());
+    payload["evidence_list"] = Value::Array(Vec::new());
+    mixed.nvidia_payload = payload.to_string();
+    assert!(gpu_request(&mixed, &nonce()).is_err());
+}
+
+#[test]
+fn a_runtime_event_whose_digest_disagrees_with_its_payload_fails() {
+    let entry = EventEntry {
+        imr: 3,
+        event_type: DSTACK_RUNTIME_EVENT,
+        digest: hex::encode([0_u8; 48]),
+        event: "app-id".to_owned(),
+        event_payload: MODEL_APP_ID.to_owned(),
+    };
+    assert!(event_digest(&entry).is_err());
+    let unstated = EventEntry {
+        digest: String::new(),
+        ..entry
+    };
+    assert!(event_digest(&unstated).is_ok());
+}
+
+#[test]
+fn a_repeated_identity_event_fails() {
+    let event = |payload: &str| EventEntry {
+        imr: 3,
+        event_type: DSTACK_RUNTIME_EVENT,
+        digest: String::new(),
+        event: "app-id".to_owned(),
+        event_payload: payload.to_owned(),
+    };
+    let entries = vec![event(MODEL_APP_ID), event(GATEWAY_APP_ID)];
+    let mut register = [0_u8; 48];
+    for entry in &entries {
+        let mut extend = Sha384::new();
+        extend.update(register);
+        extend.update(event_digest(entry).unwrap());
+        register = extend.finalize().into();
+    }
+    let error = replay_rtmr3(&EventLog::Entries(entries), &register).unwrap_err();
+    assert!(format!("{error:#}").contains("twice"), "{error:#}");
+}

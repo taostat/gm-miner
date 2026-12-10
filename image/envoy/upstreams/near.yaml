@@ -6,10 +6,11 @@ slots:
 routes:
   ##  This route terminates only at the co-located
   ##  measured near-verify-proxy. The proxy owns the
-  ##  closed selector-to-host allowlist and attests the
-  ##  exact upstream TLS connection before forwarding.
+  ##  closed model allowlist, attests the gateway and
+  ##  model replicas, and sends each request to
+  ##  cloud-api.near.ai only as an E2EE v4 envelope.
   ##  If the proxy is absent or rejects evidence, Envoy
-  ##  returns 502 and never falls back to cloud-api.
+  ##  returns 502; there is no plaintext NEAR route.
   - match:
       path: "/v1/models"
       headers:

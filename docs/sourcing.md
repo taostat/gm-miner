@@ -80,9 +80,9 @@ explains the table and how to set each upstream up.
 | `deepseek/deepseek-v4-flash-0731-tee` | `near/deepseek-ai/DeepSeek-V4-Flash` | retired by NEAR (2026-09-24) | `--near` |
 | `qwen/qwen3.6-27b-tee` | `near/Qwen/Qwen3.6-27B-FP8` | retired by NEAR (2026-09-24) | `--near` |
 | `google/gemma-4-31b-turbo-tee` | `near/google/gemma-4-31B-it` | retired by NEAR (2026-09-24) | `--near` |
-| `qwen/qwen3.8-27b-tee` | `near/Qwen/Qwen3.8-27B` | `qwen3-8-27b.completions.near.ai` | `--near` |
-| `zai/glm-5.3-flash-tee` | `near/z-ai/glm-5.3-flash` | `glm-5-3-flash.completions.near.ai` | `--near` |
-| `bfl/flux.2-klein-4b` | `near/black-forest-labs/FLUX.2-klein-4B` | `flux2-klein.completions.near.ai` | `--near` |
+| `qwen/qwen3.8-27b-tee` | `near/Qwen/Qwen3.8-27B` | `cloud-api.near.ai` (E2EE v4) | `--near` |
+| `zai/glm-5.3-flash-tee` | `near/z-ai/glm-5.3-flash` | `cloud-api.near.ai` (E2EE v4) | `--near` |
+| `bfl/flux.2-klein-4b` | `near/black-forest-labs/FLUX.2-klein-4B` | `cloud-api.near.ai` (E2EE v4) | `--near` |
 | `bfl/flux.2-klein-4b` | `deepinfra/black-forest-labs/FLUX-2-klein-4b` | `api.deepinfra.com` | `--deepinfra` |
 
 Source pairs that differ from their buyer are absent from the public catalog:
@@ -287,39 +287,70 @@ gmcli declare-product --provider moonmath --model kimi-k3 --discount-pct 5
 ### NEAR attestation enforcement
 
 When a NEAR key is present, the image starts and supervises the co-located
-verifier. Each model's endpoint is verified on demand, allowing models and
-providers to start independently. For each compiled target host, the verifier
-keeps up to eight idle keep-alive connections. A new TLS connection receives
-nonce-bound evidence, and the verifier validates its Intel TDX quote, exact
-model id, live TLS public-key fingerprint, and compose measurement binding.
-A positive NVIDIA NRAS verdict is required before inference is forwarded on
-that same connection. An attested connection is reusable for ten minutes
-from the start of attestation and up to 100 inference requests. Each idle
-period is limited to 90 seconds, starting when the complete response body is
-consumed.
+verifier. It sends every NEAR request to the NEAR AI Cloud gateway
+(`cloud-api.near.ai`) as an E2EE v4 envelope. There is no plaintext NEAR path:
+when encryption cannot be done, the request fails closed.
 
-The attestation fetch has a single 120-second deadline covering response
-headers and body, with a 2 MiB body limit; inference response headers have a
-separate 1800-second deadline.
+Each TLS connection to the gateway is attested before use. The verifier fetches
+`/v1/attestation/report` with a fresh nonce on that connection, and the
+gateway's Intel TDX quote must bind its signing key, the live TLS public key
+and the nonce. Its RTMR3 event log must replay to the quote, its compose must
+match MRCONFIGID, and its app id is pinned.
 
-A connection returns to the pool after its complete response body is consumed;
-errors, timeouts, cancellations, and early body drops close it. Diagnostic
-preflights always attest and close a fresh connection. When an inference
-request was never written to the upstream, the verifier allows one retry on a
-freshly attested connection. The same checks cover
-`POST /v1/chat/completions` for `near/Qwen/Qwen3.8-27B` and
-`near/z-ai/glm-5.3-flash`, plus `POST /v1/images/generations` for
-`near/black-forest-labs/FLUX.2-klein-4B`. The verifier streams request bodies to
-the selected endpoint and sends inference only on a connection that passed
-attestation.
+The same report lists the model replicas. A replica's key is accepted only if
+all of these hold:
 
-The registry's `GET /v1/models` capability check is answered locally from that
-same compiled allowlist. The registry's follow-up one-token balance check takes
-the fully attested inference path for the exact offered source model.
+- its TDX quote binds that key, its TLS fingerprint and the nonce;
+- its RTMR3 log replays to a pinned model-launcher app id and a reviewed
+  launcher compose;
+- its MRTD, RTMR1 and RTMR2 match a reviewed OS image;
+- its compose-manager quote comes from the same TD and binds its actions and
+  the nonce;
+- NVIDIA NRAS returns a signed, nonce-bound verdict for every GPU.
 
-The verifier's endpoint and model allowlist is compiled into the measured miner
-image. Adding a NEAR model therefore requires a new image build and the normal
-registry image-approval process.
+A key is used only if every replica presenting it passes. Verified keys are
+cached per model for ten minutes.
+
+Each request is sealed to the verified key with a fresh client key. The outer
+request carries only the model, the ciphertext and, for chat, the stream flag.
+Its headers are `X-Model-Pub-Key` and `x-no-aliasing: true`. The buyer's body
+must name the same model as the route, and the outer model, inner model and
+attested model are all that one name.
+
+Only authenticated frames are decrypted and returned. A stream must end with
+the model's signed end frame, and usage is released only with it. Plaintext
+events, an unencrypted body, a frame for another request, or a model mismatch
+fail the response. NEAR's unencrypted ids, usage and error bodies are never
+forwarded: an error status passes through with a gm-authored body.
+
+After a chat completes, the verifier fetches NEAR's signed receipt. If a
+receipt signed by the model key names another model or another request hash
+than the bytes the verifier sent, that key is revoked for the process.
+
+Connections follow the shared pool rules:
+
+- up to eight idle connections per model, reusable for ten minutes from the
+  start of attestation and up to 100 requests;
+- each idle period is limited to 90 seconds;
+- errors, timeouts, cancellations and early body drops close the connection;
+- a request that was never written is resealed once on a freshly attested
+  connection;
+- the attestation fetch has a 120-second deadline and a 16 MiB limit;
+- inference has an 1800-second deadline.
+
+`gm-near-verify-proxy --verify-once [--model M] [--connect-ip IP]` attests
+the gateway and every replica without sending inference. It needs no API key.
+
+The verifier covers `POST /v1/chat/completions` for `near/Qwen/Qwen3.8-27B`
+and `near/z-ai/glm-5.3-flash`, and `POST /v1/images/generations` for
+`near/black-forest-labs/FLUX.2-klein-4B`. The registry's `GET /v1/models`
+capability check is answered locally from that compiled list. The registry's
+one-token balance check takes the full encrypted path.
+
+The model list, gateway identity and every pinned measurement are compiled into
+the measured miner image. When NEAR redeploys its launcher or OS image,
+requests fail closed until a new image with the reviewed values is built and
+approved through the registry image-approval process.
 
 ### Chutes TEE verification
 

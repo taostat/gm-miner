@@ -1,0 +1,355 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "test fixtures intentionally fail hard on malformed local values"
+)]
+
+use super::*;
+use crate::near_verify::e2ee::tests::{ModelSide, OpenedRequest, MODEL, NOW, PATH};
+use crate::near_verify::e2ee::{seal, Envelope};
+
+pub(crate) fn content(text: &str, total: u64) -> Value {
+    serde_json::json!({
+        "id": "chatcmpl-1",
+        "model": MODEL,
+        "choices": [{"index": 0, "delta": {"content": text}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": total - 10, "total_tokens": total},
+    })
+}
+
+pub(crate) fn usage_chunk(total: u64) -> Value {
+    serde_json::json!({
+        "id": "chatcmpl-1",
+        "model": MODEL,
+        "choices": [],
+        "usage": {"prompt_tokens": 10, "completion_tokens": total - 10, "total_tokens": total},
+    })
+}
+
+pub(crate) fn completion() -> Value {
+    serde_json::json!({
+        "id": "chatcmpl-2",
+        "object": "chat.completion",
+        "model": MODEL,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+    })
+}
+
+/// The model side of one streamed request, framing events as the gateway relays them.
+pub(crate) struct Upstream {
+    pub(crate) opened: OpenedRequest,
+    seq: u64,
+}
+
+impl Upstream {
+    pub(crate) fn new(opened: OpenedRequest) -> Self {
+        Self { opened, seq: 0 }
+    }
+
+    pub(crate) fn event(&mut self, payload: &Value) -> String {
+        let frame = self
+            .opened
+            .seal(payload, FrameKind::StreamEvent, self.seq, false);
+        self.seq += 1;
+        relay("encrypted_event", &frame)
+    }
+
+    pub(crate) fn end(&mut self) -> String {
+        let payload = serde_json::json!({"chunk_count": self.seq});
+        let frame = self
+            .opened
+            .seal(&payload, FrameKind::StreamEnd, self.seq, true);
+        self.seq += 1;
+        relay("encrypted_end", &frame)
+    }
+
+    pub(crate) fn abort(&mut self) -> String {
+        let payload = serde_json::json!({
+            "chunk_count": self.seq,
+            "error": {"message": "upstream failed", "type": "upstream_error", "code": 500},
+        });
+        let frame = self
+            .opened
+            .seal(&payload, FrameKind::StreamAbort, self.seq, true);
+        self.seq += 1;
+        relay("encrypted_abort", &frame)
+    }
+
+    pub(crate) fn happy(&mut self) -> Vec<String> {
+        vec![
+            ": keep-alive\n\n".to_owned(),
+            self.event(&content("Hel", 11)),
+            self.event(&content("lo", 12)),
+            self.event(&usage_chunk(12)),
+            self.end(),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+    }
+}
+
+fn relay(field: &str, frame: &str) -> String {
+    let outer = serde_json::json!({
+        "id": "outer-id",
+        "model": "z-ai/glm-5.2",
+        "usage": {"total_tokens": 424_242},
+        field: frame,
+    });
+    format!("data: {outer}\n\n")
+}
+
+pub(crate) fn sealed_request(stream: bool) -> (ResponseOpener, OpenedRequest) {
+    let model = ModelSide::new(7);
+    let body = serde_json::to_vec(&serde_json::json!({"model": MODEL, "stream": stream})).unwrap();
+    let envelope = Envelope {
+        path: PATH,
+        model: MODEL,
+        stream: Some(stream),
+    };
+    let sealed = seal(&body, &model.key(), envelope, NOW).unwrap();
+    let opened = model
+        .open(&sealed.body, PATH, &sealed.reply_key_hex, NOW)
+        .unwrap();
+    (sealed.opener, opened)
+}
+
+fn run(events: &[String], opener: ResponseOpener) -> Result<String> {
+    let mut decryptor = StreamDecryptor::new(opener, MODEL);
+    let mut output = Vec::new();
+    for event in events {
+        output.extend(decryptor.feed(event.as_bytes())?);
+    }
+    decryptor.finish()?;
+    Ok(String::from_utf8(output).unwrap())
+}
+
+fn streamed() -> (ResponseOpener, Upstream) {
+    let (opener, opened) = sealed_request(true);
+    (opener, Upstream::new(opened))
+}
+
+#[test]
+fn a_well_formed_stream_releases_only_decrypted_content_then_usage_and_done() {
+    let (opener, mut upstream) = streamed();
+    let output = run(&upstream.happy(), opener).unwrap();
+    let events: Vec<&str> = output
+        .split("\n\n")
+        .filter_map(|event| event.strip_prefix("data: "))
+        .collect();
+    assert_eq!(events.len(), 4, "{output}");
+    let first: Value = serde_json::from_str(events[0]).unwrap();
+    assert_eq!(first["choices"][0]["delta"]["content"], "Hel");
+    assert!(first.get("usage").is_none(), "running usage was forwarded");
+    assert_eq!(
+        serde_json::from_str::<Value>(events[2]).unwrap(),
+        usage_chunk(12)
+    );
+    assert_eq!(events[3], "[DONE]");
+    assert!(!output.contains("424242") && !output.contains("outer-id"));
+    assert!(!output.contains("glm-5.2"));
+}
+
+#[test]
+fn a_stream_cut_before_the_end_frame_fails_without_releasing_usage() {
+    let (opener, mut upstream) = streamed();
+    let events = vec![
+        upstream.event(&content("Hel", 11)),
+        upstream.event(&usage_chunk(11)),
+    ];
+    let mut decryptor = StreamDecryptor::new(opener, MODEL);
+    let mut output = Vec::new();
+    for event in &events {
+        output.extend(decryptor.feed(event.as_bytes()).unwrap());
+    }
+    assert!(decryptor.finish().is_err());
+    let text = String::from_utf8(output).unwrap();
+    assert!(
+        !text.contains("usage") && !text.contains("[DONE]"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_plaintext_done_cannot_stand_in_for_the_end_frame() {
+    let (opener, mut upstream) = streamed();
+    let events = vec![
+        upstream.event(&content("Hel", 11)),
+        upstream.event(&usage_chunk(11)),
+        "data: [DONE]\n\n".to_owned(),
+    ];
+    assert!(run(&events, opener).is_err());
+}
+
+#[test]
+fn a_dropped_or_reordered_frame_fails() {
+    let (opener, mut upstream) = streamed();
+    let first = upstream.event(&content("a", 11));
+    let second = upstream.event(&content("b", 12));
+    assert!(run(&[second.clone(), first], opener).is_err());
+    let (opener, mut upstream) = streamed();
+    let _dropped = upstream.event(&content("a", 11));
+    let kept = upstream.event(&content("b", 12));
+    assert!(run(&[kept], opener).is_err());
+}
+
+#[test]
+fn an_end_frame_committing_to_another_count_fails() {
+    let (opener, mut upstream) = streamed();
+    let usage = upstream.event(&usage_chunk(11));
+    let payload = serde_json::json!({"chunk_count": 5});
+    let frame = upstream
+        .opened
+        .seal(&payload, FrameKind::StreamEnd, 1, true);
+    assert!(run(&[usage, relay("encrypted_end", &frame)], opener).is_err());
+}
+
+#[test]
+fn plaintext_or_unknown_events_fail() {
+    for event in [
+        "data: {\"choices\":[{\"delta\":{\"content\":\"injected\"}}]}\n\n",
+        "data: {\"error\":{\"message\":\"gateway\"}}\n\n",
+        "data: not json\n\n",
+    ] {
+        let (opener, mut upstream) = streamed();
+        let mut events = vec![event.to_owned()];
+        events.extend(upstream.happy());
+        assert!(run(&events, opener).is_err(), "{event}");
+    }
+}
+
+#[test]
+fn an_event_with_two_frames_fails() {
+    let (opener, mut upstream) = streamed();
+    let event = upstream.event(&content("a", 11));
+    let doubled = event.replacen(
+        "\"encrypted_event\"",
+        "\"encrypted_end\":\"00\",\"encrypted_event\"",
+        1,
+    );
+    assert!(run(&[doubled], opener).is_err());
+}
+
+#[test]
+fn an_authenticated_abort_fails_the_stream() {
+    let (opener, mut upstream) = streamed();
+    let events = vec![upstream.event(&content("a", 11)), upstream.abort()];
+    let error = run(&events, opener).unwrap_err();
+    assert!(format!("{error:#}").contains("upstream_error"), "{error:#}");
+}
+
+#[test]
+fn a_tampered_frame_fails() {
+    let (opener, mut upstream) = streamed();
+    let event = upstream.event(&content("a", 11));
+    let tampered = event.replacen("encrypted_event\":\"", "encrypted_event\":\"00", 1);
+    assert!(run(&[tampered], opener).is_err());
+}
+
+#[test]
+fn frames_from_another_response_salt_fail() {
+    let (opener, mut upstream) = streamed();
+    let first = upstream.event(&content("a", 11));
+    upstream.opened.salt = [9; 16];
+    let second = upstream.event(&content("b", 12));
+    assert!(run(&[first, second], opener).is_err());
+}
+
+#[test]
+fn a_chunk_naming_another_model_fails() {
+    let (opener, mut upstream) = streamed();
+    let mut swapped = content("a", 11);
+    swapped["model"] = Value::from("z-ai/glm-5.2");
+    assert!(run(&[upstream.event(&swapped)], opener).is_err());
+}
+
+#[test]
+fn an_event_after_the_end_fails() {
+    let (opener, mut upstream) = streamed();
+    let mut events = upstream.happy();
+    events.push(upstream.event(&content("late", 13)));
+    assert!(run(&events, opener).is_err());
+}
+
+#[test]
+fn falling_usage_fails() {
+    let (opener, mut upstream) = streamed();
+    let events = vec![
+        upstream.event(&content("a", 12)),
+        upstream.event(&content("b", 11)),
+    ];
+    assert!(run(&events, opener).is_err());
+}
+
+#[test]
+fn the_stream_records_the_decrypted_completion_id() {
+    let (opener, mut upstream) = streamed();
+    let mut decryptor = StreamDecryptor::new(opener, MODEL);
+    for event in upstream.happy() {
+        decryptor.feed(event.as_bytes()).unwrap();
+    }
+    assert_eq!(decryptor.id(), Some("chatcmpl-1"));
+}
+
+fn sealed_completion(opened: &OpenedRequest, payload: &Value) -> Vec<u8> {
+    let frame = opened.seal(payload, FrameKind::Response, 0, true);
+    serde_json::to_vec(&serde_json::json!({
+        "id": "outer",
+        "model": MODEL,
+        "usage": {"total_tokens": 1},
+        "encrypted_response": frame,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_complete_response_releases_the_decrypted_body_only() {
+    let (opener, opened) = sealed_request(false);
+    let body = sealed_completion(&opened, &completion());
+    let (json, id) = open_complete(&opener, &body, MODEL, true).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&json).unwrap(),
+        completion()
+    );
+    assert_eq!(id.as_deref(), Some("chatcmpl-2"));
+}
+
+#[test]
+fn a_plaintext_complete_response_is_a_downgrade_and_fails() {
+    let (opener, _opened) = sealed_request(false);
+    let body = serde_json::to_vec(&completion()).unwrap();
+    let error = open_complete(&opener, &body, MODEL, true).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("encrypted_response"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_complete_response_for_another_model_or_without_usage_fails() {
+    let (opener, opened) = sealed_request(false);
+    let mut swapped = completion();
+    swapped["model"] = Value::from("z-ai/glm-5.2");
+    assert!(open_complete(&opener, &sealed_completion(&opened, &swapped), MODEL, true).is_err());
+    let (opener, opened) = sealed_request(false);
+    let mut unbilled = completion();
+    unbilled.as_object_mut().unwrap().remove("usage");
+    let body = sealed_completion(&opened, &unbilled);
+    assert!(open_complete(&opener, &body, MODEL, true).is_err());
+}
+
+#[test]
+fn an_image_response_needs_no_usage() {
+    let (opener, opened) = sealed_request(false);
+    let image = serde_json::json!({"created": 1, "data": [{"b64_json": "aGk="}]});
+    let (json, id) =
+        open_complete(&opener, &sealed_completion(&opened, &image), MODEL, false).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&json).unwrap(), image);
+    assert_eq!(id, None);
+}
+
+#[test]
+fn a_streamed_frame_is_not_a_complete_response() {
+    let (opener, opened) = sealed_request(false);
+    let frame = opened.seal(&completion(), FrameKind::StreamEvent, 0, false);
+    let body = serde_json::to_vec(&serde_json::json!({"encrypted_response": frame})).unwrap();
+    assert!(open_complete(&opener, &body, MODEL, true).is_err());
+}
