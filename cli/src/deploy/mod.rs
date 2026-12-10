@@ -40,6 +40,7 @@ use anyhow::Result;
 
 mod compose;
 mod cvm;
+pub mod env_values;
 mod hashes;
 mod kms_roots;
 mod registry_auth;

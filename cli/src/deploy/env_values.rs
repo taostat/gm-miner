@@ -1,0 +1,280 @@
+//! The characters and lengths each deploy env value may have.
+//!
+//! Every value `gmcli deploy` writes into the CVM's env file is checked
+//! against [`ENV_VALUE_RULES`] before the file is rendered. A value outside
+//! its variable's charset or length stops the deploy with an error that
+//! names the variable and never the value. The charsets exclude whitespace,
+//! quotes, `#`, `$`, backticks and backslashes, so every accepted value is
+//! written unquoted and reads back unchanged.
+//!
+//! [`ENV_VALUE_RULES`] is the single table; anything else that checks these
+//! values should mirror it row for row.
+
+use anyhow::{bail, Result};
+
+/// A set of characters a value may be built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Charset {
+    /// Visible ASCII except `'`, `"`, `#`, `$`, `` ` `` and `\`. `;`
+    /// separates several keys for one provider.
+    Credential,
+    /// Lowercase ASCII letters: an upstream selector such as `foundry`.
+    Selector,
+    /// Lowercase ASCII letters, digits and `-`: a cloud region.
+    Region,
+    /// ASCII letters, digits and `.`, `-`, `_`, `~`, `:`, `/`: an endpoint URL.
+    Url,
+    /// ASCII letters, digits, `.` and `-`: a GUID or tenant domain.
+    AzureId,
+    /// ASCII letters, digits and `.`, `_`, `(`, `)`, `-`: the ASCII subset of
+    /// Azure's resource-group naming rules.
+    ResourceGroup,
+    /// ASCII letters, digits, `_` and `-`.
+    NodeSecret,
+    /// ASCII letters, digits, `.`, `:` and `-`: a registry host and port.
+    RegistryHost,
+    /// ASCII letters, digits and `.`, `_`, `@`, `-`.
+    RegistryUser,
+}
+
+impl Charset {
+    /// Whether `ch` belongs to this charset.
+    #[must_use]
+    pub fn allows(self, ch: char) -> bool {
+        let alnum = ch.is_ascii_alphanumeric();
+        match self {
+            Self::Credential => ch.is_ascii_graphic() && !"'\"#$`\\".contains(ch),
+            Self::Selector => ch.is_ascii_lowercase(),
+            Self::Region => ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-',
+            Self::Url => alnum || ".-_~:/".contains(ch),
+            Self::AzureId => alnum || ".-".contains(ch),
+            Self::ResourceGroup => alnum || "._()-".contains(ch),
+            Self::NodeSecret => alnum || "_-".contains(ch),
+            Self::RegistryHost => alnum || ".:-".contains(ch),
+            Self::RegistryUser => alnum || "._@-".contains(ch),
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Credential => {
+                "visible ASCII without spaces, quotes, '#', '$', backticks or backslashes \
+                 (separate several keys with ';' and no spaces)"
+            }
+            Self::Selector => "lowercase letters",
+            Self::Region => "lowercase letters, digits and '-'",
+            Self::Url => "letters, digits and . - _ ~ : /",
+            Self::AzureId => "letters, digits, '.' and '-'",
+            Self::ResourceGroup => "letters, digits and . _ ( ) -",
+            Self::NodeSecret => "letters, digits, '_' and '-'",
+            Self::RegistryHost => "letters, digits, '.', ':' and '-'",
+            Self::RegistryUser => "letters, digits and . _ @ -",
+        }
+    }
+}
+
+/// One env variable's rule. An empty value means "not configured" and is
+/// accepted when `min_len` is 0.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvValueRule {
+    /// The env variable name.
+    pub name: &'static str,
+    /// The characters its value may contain.
+    pub charset: Charset,
+    /// The shortest accepted value, in bytes.
+    pub min_len: usize,
+    /// The longest accepted value, in bytes.
+    pub max_len: usize,
+}
+
+const fn rule(name: &'static str, charset: Charset, max_len: usize) -> EnvValueRule {
+    EnvValueRule {
+        name,
+        charset,
+        min_len: 0,
+        max_len,
+    }
+}
+
+/// Room for several keys separated by `;`.
+const KEYS_MAX: usize = 4096;
+
+/// Every variable the deploy env file can carry, and what its value may be.
+pub const ENV_VALUE_RULES: [EnvValueRule; 33] = [
+    rule("ANTHROPIC_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("ANTHROPIC_UPSTREAM", Charset::Selector, 16),
+    rule("BEDROCK_REGION", Charset::Region, 32),
+    rule("BEDROCK_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("AZURE_FOUNDRY_ENDPOINT", Charset::Url, 256),
+    rule("AZURE_FOUNDRY_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("AZURE_FOUNDRY_TENANT_ID", Charset::AzureId, 128),
+    rule("AZURE_FOUNDRY_SUBSCRIPTION_ID", Charset::AzureId, 128),
+    rule("AZURE_FOUNDRY_RESOURCE_GROUP", Charset::ResourceGroup, 90),
+    rule("AZURE_FOUNDRY_CLIENT_ID", Charset::AzureId, 128),
+    rule("AZURE_FOUNDRY_CLIENT_SECRET", Charset::Credential, 256),
+    rule("OPENAI_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("OPENAI_UPSTREAM", Charset::Selector, 16),
+    rule("AZURE_OPENAI_ENDPOINT", Charset::Url, 256),
+    rule("AZURE_OPENAI_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("AZURE_TENANT_ID", Charset::AzureId, 128),
+    rule("AZURE_SUBSCRIPTION_ID", Charset::AzureId, 128),
+    rule("AZURE_RESOURCE_GROUP", Charset::ResourceGroup, 90),
+    rule("AZURE_CLIENT_ID", Charset::AzureId, 128),
+    rule("AZURE_CLIENT_SECRET", Charset::Credential, 256),
+    rule("GOOGLE_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("CHUTES_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("ZAI_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("MOONSHOT_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("DEEPINFRA_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("KUBETEE_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("ENGY_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("MOONMATH_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("NEAR_API_KEY", Charset::Credential, KEYS_MAX),
+    // The registry bounds node secrets to 16–128 characters.
+    EnvValueRule {
+        name: "GM_NODE_SECRET",
+        charset: Charset::NodeSecret,
+        min_len: 16,
+        max_len: 128,
+    },
+    rule("DSTACK_DOCKER_REGISTRY", Charset::RegistryHost, 255),
+    rule("DSTACK_DOCKER_USERNAME", Charset::RegistryUser, 256),
+    rule("DSTACK_DOCKER_PASSWORD", Charset::Credential, 1024),
+];
+
+/// Check `value` against the rule for `name`.
+///
+/// # Errors
+/// Returns an error naming `name`, and never quoting `value`, when the value
+/// is too short, too long or holds a character outside the variable's
+/// charset, or when `name` has no rule.
+pub fn check_env_value(name: &str, value: &str) -> Result<()> {
+    let Some(rule) = ENV_VALUE_RULES.iter().find(|rule| rule.name == name) else {
+        bail!("{name} has no value rule; add it to ENV_VALUE_RULES");
+    };
+    if value.len() < rule.min_len || value.len() > rule.max_len {
+        bail!(
+            "{name} must be {}–{} characters long; it is {}",
+            rule.min_len,
+            rule.max_len,
+            value.len()
+        );
+    }
+    if let Some(position) = value.chars().position(|ch| !rule.charset.allows(ch)) {
+        bail!(
+            "{name} has a character it may not contain at position {}; set it again using only {}",
+            position + 1,
+            rule.charset.describe()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "test assertions intentionally panic on unexpected values"
+)]
+mod tests {
+    use super::*;
+
+    /// Synthetic values in each provider's published key shape. Every
+    /// character they use must stay inside [`Charset::Credential`].
+    #[test]
+    fn provider_key_shapes_are_accepted() {
+        for (name, value) in [
+            ("ANTHROPIC_API_KEY", "sk-ant-api03-AbC_dEf-123"),
+            ("OPENAI_API_KEY", "sk-proj-AbC123_dEf-456"),
+            ("GOOGLE_API_KEY", "AIzaSyAbC123_dEf-456"),
+            ("CHUTES_API_KEY", "cpk_0123abcd.4567efgh.ijkl"),
+            ("DEEPINFRA_API_KEY", "AbCdEf0123456789"),
+            // Bedrock API keys are base64 and carry `+`, `/` and `=`.
+            ("BEDROCK_API_KEY", "ABSKQmVkcm9jaw+/AbC=="),
+            // Microsoft Entra client secrets carry `~`, `.`, `_` and `-`.
+            ("AZURE_CLIENT_SECRET", "Abc8Q~dEf.gHi_jKl-mNo"),
+            ("ZAI_API_KEY", "0123abcd.EfGh4567"),
+            ("OPENAI_API_KEY", "sk-first;sk-second"),
+            ("DSTACK_DOCKER_PASSWORD", "ghp_AbC123dEf456"),
+            (
+                "AZURE_FOUNDRY_ENDPOINT",
+                "https://acct.services.ai.azure.com/",
+            ),
+            ("AZURE_TENANT_ID", "72f988bf-86f1-41af-91ab-2d7cd011db47"),
+            ("AZURE_TENANT_ID", "contoso.onmicrosoft.com"),
+            // Azure resource-group names may hold `.`, `_`, `(`, `)` and `-`.
+            ("AZURE_RESOURCE_GROUP", "rg_gm.miner-(east)"),
+            ("ANTHROPIC_UPSTREAM", "foundry"),
+            ("BEDROCK_REGION", "us-east-1"),
+            ("GM_NODE_SECRET", &"0123456789abcdef".repeat(4)),
+            ("DSTACK_DOCKER_REGISTRY", "registry.example.com:5000"),
+            ("DSTACK_DOCKER_USERNAME", "miner.bot_1@example.com"),
+            ("GOOGLE_API_KEY", ""),
+        ] {
+            let result = check_env_value(name, value);
+            assert!(result.is_ok(), "{name}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn credentials_refuse_whitespace_quotes_and_expansion_characters() {
+        for bad in [
+            ' ', '\t', '\n', '\r', '\'', '"', '#', '$', '`', '\\', '\u{7f}', '\u{0}', '\u{e9}',
+            '\u{a0}', '\u{feff}', '\u{2028}',
+        ] {
+            let value = format!("sk-abc{bad}def");
+            let error = check_env_value("OPENAI_API_KEY", &value)
+                .expect_err("refused")
+                .to_string();
+            assert!(error.contains("OPENAI_API_KEY"), "{error}");
+            assert!(!error.contains("sk-abc"), "{error}");
+        }
+    }
+
+    #[test]
+    fn every_charset_refuses_shell_and_dotenv_syntax() {
+        for rule in ENV_VALUE_RULES {
+            for bad in [' ', '\n', '\'', '"', '#', '$', '`', '\\'] {
+                assert!(!rule.charset.allows(bad), "{} allows {bad:?}", rule.name);
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_charsets_refuse_what_their_values_never_hold() {
+        for (name, value) in [
+            ("ANTHROPIC_UPSTREAM", "Foundry"),
+            ("BEDROCK_REGION", "us_east_1"),
+            (
+                "AZURE_FOUNDRY_ENDPOINT",
+                "https://acct.services.ai.azure.com/?x=1",
+            ),
+            ("AZURE_TENANT_ID", "tenant/one"),
+            ("AZURE_RESOURCE_GROUP", "rg;other"),
+            ("GM_NODE_SECRET", "0123456789abcdef.0123"),
+            ("DSTACK_DOCKER_REGISTRY", "ghcr.io/org"),
+            ("DSTACK_DOCKER_USERNAME", "miner:bot"),
+        ] {
+            assert!(
+                check_env_value(name, value).is_err(),
+                "{name} accepted {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lengths_are_bounded() {
+        assert!(check_env_value("GM_NODE_SECRET", "").is_err());
+        assert!(check_env_value("GM_NODE_SECRET", &"a".repeat(15)).is_err());
+        assert!(check_env_value("GM_NODE_SECRET", &"a".repeat(16)).is_ok());
+        assert!(check_env_value("GM_NODE_SECRET", &"a".repeat(128)).is_ok());
+        assert!(check_env_value("GM_NODE_SECRET", &"a".repeat(129)).is_err());
+        assert!(check_env_value("OPENAI_API_KEY", &"a".repeat(KEYS_MAX)).is_ok());
+        assert!(check_env_value("OPENAI_API_KEY", &"a".repeat(KEYS_MAX + 1)).is_err());
+        assert!(check_env_value("AZURE_RESOURCE_GROUP", &"a".repeat(91)).is_err());
+    }
+
+    #[test]
+    fn an_unknown_variable_is_refused() {
+        assert!(check_env_value("UNRULED_NAME", "value").is_err());
+    }
+}
