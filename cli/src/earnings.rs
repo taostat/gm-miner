@@ -219,6 +219,7 @@ mod tests {
         cfg.active_entry_mut().set_registered_hotkey(HotkeyRecord {
             ss58: SS58.to_owned(),
             name: Some("miner".to_owned()),
+            wallet_name: None,
             verified: true,
         });
         let resolved = resolve_hotkey(&cfg, Network::Testnet).expect("token resolves");
@@ -232,6 +233,7 @@ mod tests {
             Some(HotkeyRecord {
                 ss58: SS58.to_owned(),
                 name: Some("miner".to_owned()),
+                wallet_name: None,
                 verified: true,
             }),
         );
@@ -257,6 +259,7 @@ mod tests {
             Some(HotkeyRecord {
                 ss58: SS58.to_owned(),
                 name: Some("miner".to_owned()),
+                wallet_name: None,
                 verified: true,
             }),
         );

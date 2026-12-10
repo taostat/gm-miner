@@ -239,18 +239,38 @@ fn admission_cell(source: &SourceProduct, config: Option<&Config>) -> String {
 /// output, so a route whose buyer product prices a prompt cache has to say so —
 /// `gmcli declare-product` then prints every dimension in full.
 fn buyer_retail_cell(retail: &RetailDimensions) -> String {
-    if let Some(price) = retail.output_per_video_second_ndollars {
-        return format!("{} per video second", format_usd(price));
+    let video_price = retail.output_per_video_second_ndollars;
+    let mut per_mtok = video_price.is_none().then(|| {
+        format!(
+            "{} in / {} out",
+            format_usd(retail.input_per_mtok_ndollars),
+            format_usd(retail.output_per_mtok_ndollars),
+        )
+    });
+    if let Some(audio_output) = retail.audio_output_per_mtok_ndollars {
+        let audio = format!("{} audio output", format_usd(audio_output));
+        per_mtok = Some(match per_mtok {
+            Some(anchors) => format!("{anchors} / {audio}"),
+            None => audio,
+        });
     }
-    let anchors = format!(
-        "{} in / {} out",
-        format_usd(retail.input_per_mtok_ndollars),
-        format_usd(retail.output_per_mtok_ndollars),
-    );
-    match extra_dimension_count(retail) {
-        0 => format!("{anchors} per Mtok"),
-        n => format!("{anchors} +{n} per Mtok"),
+
+    let shown_extra_dimensions = usize::from(video_price.is_some())
+        + usize::from(retail.audio_output_per_mtok_ndollars.is_some());
+    let remaining = extra_dimension_count(retail) - shown_extra_dimensions;
+    let mut parts = Vec::new();
+    if let Some(mut per_mtok) = per_mtok {
+        if remaining > 0 {
+            per_mtok = format!("{per_mtok} +{remaining}");
+        }
+        parts.push(format!("{per_mtok} per Mtok"));
+    } else if remaining > 0 {
+        parts.push(format!("+{remaining} per Mtok"));
     }
+    if let Some(video_price) = video_price {
+        parts.push(format!("{} per video second", format_usd(video_price)));
+    }
+    parts.join("; ")
 }
 
 fn serving_cell(capable_worker_count: u32) -> String {
@@ -640,6 +660,29 @@ mod tests {
         }))
         .expect("video source");
         assert_eq!(route_row(&source, None)[2], "$0.190 per video second");
+        assert_eq!(SOURCE_HEADERS[2], "BUYER RETAIL");
+    }
+
+    #[test]
+    fn an_audio_only_source_shows_audio_output_retail_with_zero_text_output() {
+        let source: SourceProduct = serde_json::from_value(serde_json::json!({
+            "provider": "gemini",
+            "model": "gemini-3.8-flash-tts",
+            "buyer_provider": "gemini",
+            "buyer_model": "gemini-3.8-flash-tts",
+            "retail_price": {"dimensions": {
+                "input_per_mtok_ndollars": 1_000_000_000_u64,
+                "output_per_mtok_ndollars": 0,
+                "audio_output_per_mtok_ndollars": 4_000_000_000_u64
+            }},
+            "capable_worker_count": 1,
+            "already_offered": true
+        }))
+        .expect("audio-only source");
+        assert_eq!(
+            route_row(&source, None)[2],
+            "$1.000 in / $0.000 out / $4.000 audio output per Mtok"
+        );
         assert_eq!(SOURCE_HEADERS[2], "BUYER RETAIL");
     }
 

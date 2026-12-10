@@ -824,6 +824,7 @@ pub(crate) fn filter_catalog<'a>(
 pub(crate) async fn cmd_status(client: &mut RegistryClient) -> Result<()> {
     let network = client.config.resolved_network();
     let miner: MinerStatus = get_me_json(client, gm_miner_cli::client::ME_PATH).await?;
+    let payout_address = crate::commands::payout_address::lookup_optional_status(client).await;
 
     println!("Miner status ({network})");
     println!("  Network    : {network} (netuid {})", network.netuid());
@@ -836,6 +837,10 @@ pub(crate) async fn cmd_status(client: &mut RegistryClient) -> Result<()> {
     println!(
         "  Compose    : {}",
         miner.image_compose_hash.as_deref().unwrap_or("—")
+    );
+    println!(
+        "  {}",
+        crate::commands::payout_address::status_lookup_line(&payout_address)
     );
 
     if miner.products.is_empty() {
@@ -1007,7 +1012,7 @@ mod tests {
     use gm_miner_cli::config::{Config, NetworkEntry, ProviderKeys, TokenEntry, WorkerRecord};
     use gm_miner_cli::network::Network;
     use wiremock::{
-        matchers::{body_json, header, method, path},
+        matchers::{body_json, header, method, path, query_param},
         Mock, MockServer, ResponseTemplate,
     };
 
@@ -1127,6 +1132,66 @@ mod tests {
                 .dimensions
                 .output_per_video_second_ndollars,
             Some(80_000_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_only_catalog_listing_shows_audio_price_and_accepts_zero_text_output() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/products"))
+            .and(query_param("include_audio_output_only", "true"))
+            .and(header("x-gm-video-jobs", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "products": [{
+                    "provider": "gemini",
+                    "model": "gemini-3.8-flash-tts",
+                    "status": "active",
+                    "capabilities": {
+                        "api": "gemini_generate_content",
+                        "audio_output_only": true
+                    },
+                    "retail_price": {"dimensions": {
+                        "input_per_mtok_ndollars": 1_000_000_000_u64,
+                        "output_per_mtok_ndollars": 0,
+                        "audio_output_per_mtok_ndollars": 4_000_000_000_u64
+                    }}
+                }],
+                "generated_at": "2026-12-09T10:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+
+        let catalog = fetch_catalog(&mut RegistryClient::new(config_for(&server)))
+            .await
+            .expect("audio-only catalog");
+        assert_eq!(catalog.products.len(), 1);
+        let product = &catalog.products[0];
+        assert!(product.has_no_chat_surface());
+        assert_eq!(product.retail_price.dimensions.output_per_mtok_ndollars, 0);
+
+        let retail_by_key = [(
+            (product.provider.clone(), product.model.as_str()),
+            &product.retail_price.dimensions,
+        )]
+        .into_iter()
+        .collect();
+        let offers = offers(serde_json::json!([{
+            "provider": "gemini",
+            "model": "gemini-3.8-flash-tts",
+            "is_offered": true,
+            "is_eligible": true,
+            "discount_bp": 1000
+        }]));
+        let summary = status_rows(&offers, &retail_by_key);
+        assert_eq!(summary[0][3], "$0.900 in / $0.000 out per Mtok (+1 more)");
+
+        let detail = extra_rate_lines(&offers, &retail_by_key).join("\n");
+        assert!(
+            detail
+                .lines()
+                .any(|line| line.ends_with("audio output  $4.000 → $3.600")),
+            "{detail}"
         );
     }
 
