@@ -480,7 +480,9 @@ GMCLI_CONFIG_DIR=/path/to/dir gmcli login
 ```
 
 The `GM_REGISTRY_URL` env var overrides the registry API URL for a single run without
-persisting it.
+persisting it. Stored login tokens are sent only to the registry they were issued for,
+over https (plain http only to localhost); to use a different registry, run
+`gmcli login --api-url <url>` for it first.
 
 ## Troubleshooting
 

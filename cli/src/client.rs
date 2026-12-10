@@ -84,11 +84,16 @@ pub fn build_http_client() -> Result<Client> {
 /// verification. That is an accepted trade-off *only* in this narrow context,
 /// for two reasons:
 ///
-/// 1. By the time this client is used, `gmcli deploy` has already verified
-///    this exact CVM's `compose_hash` and `os_image_hash` against the
-///    registry's approved `ImageVersion` list via the trusted Phala Cloud API
-///    (see `deploy::hashes::verify_hashes`) — trust in the CVM comes from
-///    that prior check, not from this HTTPS connection.
+/// 1. The request is aimed only at a CVM gmcli itself deployed:
+///    `gmcli deploy` verified this CVM's `compose_hash` and `os_image_hash`
+///    against the registry's approved `ImageVersion` list via the trusted
+///    Phala Cloud API (see `deploy::hashes::verify_hashes`), and
+///    `check-streaming` sends only to the endpoint whose host names the
+///    `app_id` tracked for the worker (`workers::endpoint_serves_cvm`), never
+///    to an arbitrary endpoint the registry names. Trust in the CVM comes from
+///    those checks, not from this HTTPS connection. Verifying the RA-TLS
+///    certificate here would need the TDX quote verification the gateway
+///    runs, which gmcli does not carry.
 /// 2. Real buyer traffic never goes through this client or trusts it: the
 ///    production gateway performs the full RA-TLS verification described in
 ///    `attestd::ratls` (quote validation via `dcap-qvl`, event-log replay)
@@ -128,6 +133,65 @@ pub fn build_data_plane_probe_client() -> Result<Client> {
         .danger_accept_invalid_certs(true)
         .build()
         .context("build data-plane probe http client")
+}
+
+fn is_loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Parse a registry base URL that will receive credentials, requiring `https`
+/// (plain `http` only to a loopback host, for local registries and tests).
+///
+/// # Errors
+/// Returns an error when the URL does not parse, has no host, or uses any
+/// scheme other than `https` for a non-loopback host.
+pub fn require_secure_registry_url(api_url: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(api_url)
+        .with_context(|| format!("registry URL {api_url:?} is not a valid URL"))?;
+    let secure = match url.scheme() {
+        "https" => url.host().is_some(),
+        "http" => is_loopback(&url),
+        _ => false,
+    };
+    if !secure {
+        bail!(
+            "refusing to send credentials to registry URL {api_url}: it must use https \
+             (plain http is allowed only for localhost)"
+        );
+    }
+    Ok(url)
+}
+
+/// Check that the active network's stored tokens may be sent to `api_url`.
+///
+/// Tokens are bound to the registry they were issued through
+/// ([`Config::credential_registry_url`]). A `--api-url` / `GM_REGISTRY_URL`
+/// override for another origin gets no credentials at all — neither the
+/// access token nor a refresh — until the operator logs in to it.
+///
+/// # Errors
+/// Returns an actionable error when `api_url` is insecure or is a different
+/// origin (scheme, host and port) from the registry the tokens belong to.
+pub fn ensure_credentials_may_go_to(config: &Config, api_url: &str) -> Result<()> {
+    let target = require_secure_registry_url(api_url)?;
+    let issued = config.credential_registry_url();
+    let issued_origin = reqwest::Url::parse(&issued).map(|url| url.origin()).ok();
+    if issued_origin.as_ref() != Some(&target.origin()) {
+        bail!(
+            "refusing to send your stored {network} credentials to {api_url}: they were \
+             issued for {issued}. To use that registry, run `gmcli login --api-url {api_url}`; \
+             otherwise drop `--api-url` and unset GM_REGISTRY_URL.",
+            network = config.resolved_network(),
+        );
+    }
+    Ok(())
 }
 
 /// Fetch OAuth configuration from the registry.
@@ -238,10 +302,12 @@ impl RegistryClient {
     }
 
     async fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response> {
-        let url = format!("{}{path}", self.api_url());
+        let api_url = self.api_url();
+        let url = format!("{api_url}{path}");
         let token = self
             .access_token()
             .ok_or_else(|| anyhow::anyhow!("not logged in — run `gmcli login` first"))?;
+        ensure_credentials_may_go_to(&self.config, &api_url)?;
         let mut request = self.client.request(method.clone(), &url).bearer_auth(token);
         if let Some(body) = body {
             request = request.json(body);
@@ -542,8 +608,9 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
-        build_data_plane_probe_client, build_http_client, payout_address_error, RegistryClient,
-        CAPABILITIES_PATH, PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX,
+        build_data_plane_probe_client, build_http_client, ensure_credentials_may_go_to,
+        payout_address_error, require_secure_registry_url, RegistryClient, CAPABILITIES_PATH,
+        PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX,
         UPSTREAM_MODEL_ECHO_CAPABILITY,
     };
     use crate::config::{Config, NetworkEntry, TokenEntry};
@@ -675,6 +742,104 @@ mod tests {
         // `server` drops here; the `.expect(1)` verifies the origin was hit
         // exactly once — a followed redirect would dial the unroutable
         // target instead and error before this assertion.
+    }
+
+    fn logged_in(stored_api_url: Option<&str>, override_url: Option<&str>) -> Config {
+        Config {
+            active_network: Some("mainnet".to_owned()),
+            networks: std::collections::HashMap::from([(
+                "mainnet".to_owned(),
+                NetworkEntry {
+                    api_url: stored_api_url.map(str::to_owned),
+                    tokens: Some(TokenEntry {
+                        access_token: Some("stored-token".to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )]),
+            api_url_override: override_url.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn credentials_go_only_to_https_or_loopback() {
+        for url in [
+            "https://registry.saygm.com",
+            "http://127.0.0.1:8080",
+            "http://localhost:9",
+            "http://[::1]:9",
+        ] {
+            assert!(require_secure_registry_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://registry.saygm.com",
+            "http://10.0.0.1",
+            "http://localhost.example.com",
+            "ftp://registry.saygm.com",
+            "registry.saygm.com",
+        ] {
+            assert!(require_secure_registry_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn credentials_are_bound_to_the_registry_they_were_issued_for() {
+        // No stored api_url: tokens belong to the network default.
+        let default = logged_in(None, None);
+        ensure_credentials_may_go_to(&default, "https://registry.saygm.com").expect("default");
+        ensure_credentials_may_go_to(&default, "https://REGISTRY.saygm.com:443/").expect("same");
+        for foreign in [
+            "https://test-registry.saygm.com",
+            "https://registry.saygm.com:8443",
+            "https://registry.saygm.com.evil.example",
+        ] {
+            let error = ensure_credentials_may_go_to(&default, foreign).expect_err(foreign);
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("gmcli login --api-url {foreign}")),
+                "{error}"
+            );
+        }
+        // A login against another registry binds the tokens to it instead.
+        let staged = logged_in(Some("https://staging.example.com"), None);
+        ensure_credentials_may_go_to(&staged, "https://staging.example.com").expect("staged");
+        assert!(ensure_credentials_may_go_to(&staged, "https://registry.saygm.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_foreign_override_receives_no_bearer_token() {
+        let issuer = MockServer::start().await;
+        let other = MockServer::start().await;
+        let config = logged_in(Some(&issuer.uri()), Some(&other.uri()));
+        let error = RegistryClient::new(config)
+            .get("/miners/me")
+            .await
+            .expect_err("the override is not the issuing registry");
+        assert!(
+            error.to_string().contains("gmcli login --api-url"),
+            "{error}"
+        );
+        for server in [&issuer, &other] {
+            assert!(server
+                .received_requests()
+                .await
+                .expect("recording on")
+                .is_empty());
+        }
+
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&issuer)
+            .await;
+        let config = logged_in(Some(&issuer.uri()), Some(&issuer.uri()));
+        RegistryClient::new(config)
+            .get("/miners/me")
+            .await
+            .expect("an override naming the issuing registry is allowed");
     }
 
     #[tokio::test]
