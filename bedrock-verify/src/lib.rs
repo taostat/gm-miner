@@ -84,14 +84,14 @@ pub type OnIncomplete<'a> = dyn Fn() + Send + Sync + 'a;
 /// it tells, once, that a check call could not complete. The report is made
 /// after each call rather than at the end, so the caller can close the
 /// region while the rest of the sweep runs.
-struct Gate<'a> {
+pub(crate) struct Gate<'a> {
     fail_fast: bool,
     on_incomplete: &'a OnIncomplete<'a>,
     reported: AtomicBool,
 }
 
 impl<'a> Gate<'a> {
-    fn new(fail_fast: bool, on_incomplete: &'a OnIncomplete<'a>) -> Self {
+    pub(crate) fn new(fail_fast: bool, on_incomplete: &'a OnIncomplete<'a>) -> Self {
         Self {
             fail_fast,
             on_incomplete,
@@ -102,10 +102,17 @@ impl<'a> Gate<'a> {
     /// Called after each check call. An incomplete call does not stop the
     /// sweep, because a later finding must still be found.
     fn stops(&self, audit: &BedrockAudit) -> bool {
-        if !audit.transient_errors.is_empty() && !self.reported.swap(true, Ordering::Relaxed) {
-            (self.on_incomplete)();
+        if !audit.transient_errors.is_empty() {
+            self.report();
         }
         self.fail_fast && !audit.findings.is_empty()
+    }
+
+    /// Tells the caller, the first time only, that a call could not complete.
+    pub(crate) fn report(&self) {
+        if !self.reported.swap(true, Ordering::Relaxed) {
+            (self.on_incomplete)();
+        }
     }
 }
 

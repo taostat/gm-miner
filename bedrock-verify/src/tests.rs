@@ -3012,6 +3012,38 @@ async fn cloudtrail_throttling_retries_after_backoff_then_succeeds() {
     );
 }
 
+/// A throttled lookup is reported before its retry, even when the retry then
+/// succeeds, so the poll that met it cannot stand as fresh evidence.
+#[tokio::test]
+async fn a_throttled_lookup_is_reported_even_when_its_retry_succeeds() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutModelInvocationLoggingConfiguration",
+        vec![
+            ResponseTemplate::new(400)
+                .insert_header("x-amzn-errortype", "ThrottlingException")
+                .set_body_json(json!({"__type":"ThrottlingException"})),
+            cloudtrail_response(Vec::new(), None),
+        ],
+    );
+    let reported = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&reported);
+    verifier
+        .verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_secs(60),
+            &move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .await
+        .expect("the retry completes the lookup");
+    assert_eq!(reported.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn cloudtrail_denial_under_a_throttling_code_is_not_retried() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;

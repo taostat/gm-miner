@@ -15,7 +15,7 @@ use tokio::time::{sleep, timeout_at, Instant, Instant as TokioInstant};
 
 use crate::{
     error::{classify, VerificationError},
-    BedrockCredentials, BedrockVerifier, OnIncomplete, VerificationFailureKind,
+    BedrockCredentials, BedrockVerifier, Gate, OnIncomplete, VerificationFailureKind,
 };
 
 const BEDROCK_EVENT_SOURCE: &str = "bedrock.amazonaws.com";
@@ -189,8 +189,11 @@ struct HistoryRead {
 }
 
 #[derive(Default)]
-struct RequestPacer {
+struct RequestPacer<'a> {
     last_request: Option<Instant>,
+    /// Told when a lookup is throttled, before the retry waits: a throttled
+    /// call is one that did not complete, even when its retry does.
+    gate: Option<&'a Gate<'a>>,
 }
 
 impl HistoryBudget {
@@ -625,12 +628,15 @@ impl BedrockVerifier {
         limits: HistoryBudgetLimits,
         on_incomplete: &OnIncomplete<'_>,
     ) -> anyhow::Result<BedrockHistoryPoll> {
-        let mut reported = false;
+        let gate = Gate::new(false, on_incomplete);
         let range = verify_range(anchor, now)?;
         let mut audit = BedrockHistoryAudit::new(region);
         let mut poll = BedrockHistoryPoll { lookup_count: 0 };
         let budget = Arc::new(HistoryBudget::new(limits));
-        let mut pacer = RequestPacer::default();
+        let mut pacer = RequestPacer {
+            last_request: None,
+            gate: Some(&gate),
+        };
         let regional_rules = rules_for_scope(EventScope::Regional)
             .filter(|rule| rule.behavior != EventBehavior::Informational)
             .collect::<Vec<_>>();
@@ -651,14 +657,12 @@ impl BedrockVerifier {
                 )
                 .await;
             append_read(&mut audit, read);
-            if !reported
-                && audit
-                    .read_errors
-                    .iter()
-                    .any(|error| error.kind == VerificationFailureKind::Transient)
+            if audit
+                .read_errors
+                .iter()
+                .any(|error| error.kind == VerificationFailureKind::Transient)
             {
-                reported = true;
-                on_incomplete();
+                gate.report();
             }
             if !audit.findings.is_empty()
                 || audit
@@ -691,7 +695,7 @@ impl BedrockVerifier {
         region: &str,
         rule: EventRule,
         range: HistoryRange,
-        pacer: &mut RequestPacer,
+        pacer: &mut RequestPacer<'_>,
         budget: &HistoryBudget,
         fail_fast: bool,
         lookup_count: &mut usize,
@@ -768,7 +772,7 @@ impl BedrockVerifier {
         credentials: &BedrockCredentials,
         region: &str,
         body: &[u8],
-        pacer: &mut RequestPacer,
+        pacer: &mut RequestPacer<'_>,
         budget: &HistoryBudget,
         lookup_count: &mut usize,
     ) -> Result<super::Response, VerificationError> {
@@ -816,13 +820,16 @@ impl BedrockVerifier {
             {
                 return Err(error);
             }
+            if let Some(gate) = pacer.gate {
+                gate.report();
+            }
             budget.run(sleep(THROTTLE_BACKOFF[retries])).await?;
             retries += 1;
         }
     }
 }
 
-impl RequestPacer {
+impl RequestPacer<'_> {
     async fn wait(&mut self, budget: &HistoryBudget) -> Result<(), VerificationError> {
         if let Some(last) = self.last_request {
             if let Some(next_allowed) = last.checked_add(MIN_REQUEST_INTERVAL) {
