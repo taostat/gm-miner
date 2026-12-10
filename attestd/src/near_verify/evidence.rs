@@ -5,7 +5,9 @@
 //! RTMR3 log must replay. Each model replica must bind its Ed25519 key and the
 //! nonce, replay RTMR3 to a pinned app identity, launcher compose and OS image,
 //! and carry a compose-manager action log quoted by the same TD. A model key is
-//! used only when every replica that presents it passes, including its GPUs.
+//! used only when every listed replica that presents it passes, including its
+//! GPUs. The list itself comes from the attested gateway and is NEAR's to
+//! complete.
 
 use std::collections::BTreeMap;
 
@@ -333,8 +335,8 @@ struct Candidate {
     expires_at: u64,
 }
 
-/// The key to encrypt to: an `eligible` one that at least one replica
-/// presents and every replica presenting it passed. Returns it with the
+/// The key to encrypt to: an `eligible` one that at least one listed replica
+/// presents and every listed replica presenting it passed. Returns it with the
 /// earliest evidence expiry among those replicas.
 ///
 /// # Errors

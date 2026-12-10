@@ -2,9 +2,11 @@
 //!
 //! A `provider_tee` receipt is `<model>:<sha256(request)>:<sha256(response)>`
 //! signed by the model key, where the request hash covers the exact envelope
-//! bytes the model proxy received. Only a receipt that verifies under the key
-//! attestd encrypted to can contradict the request; anything else proves
-//! nothing either way.
+//! bytes the model proxy received and the response hash the bytes it sent.
+//! The text names no completion, so a receipt speaks about this completion
+//! only when one of its hashes matches what attestd sent or received. Only
+//! such a receipt, verified under the key attestd encrypted to, can
+//! contradict the request; anything else proves nothing either way.
 
 use anyhow::{bail, ensure, Context, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -14,12 +16,34 @@ use crate::near_verify::e2ee::ModelKey;
 use crate::near_verify::NearTarget;
 use crate::tee_evidence::decode_hex;
 
+/// A chat request on the wire, whose receipt is checked once it is answered.
+#[derive(Clone, Copy, Debug)]
+pub struct Pending {
+    pub target: NearTarget,
+    pub key: ModelKey,
+    pub request_hash: [u8; 32],
+}
+
+impl Pending {
+    #[must_use]
+    pub fn answered(self, response_hash: [u8; 32]) -> Expected {
+        Expected {
+            target: self.target,
+            key: self.key,
+            request_hash: self.request_hash,
+            response_hash,
+        }
+    }
+}
+
 /// What attestd knows about a request whose receipt it checks.
 #[derive(Clone, Debug)]
 pub struct Expected {
     pub target: NearTarget,
     pub key: ModelKey,
     pub request_hash: [u8; 32],
+    /// SHA-256 of the response bytes as they arrived from the gateway.
+    pub response_hash: [u8; 32],
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -28,7 +52,8 @@ pub enum Outcome {
     Verified,
     /// The receipt was not signed in the model TEE, so it proves nothing.
     NotModelSigned(String),
-    /// The model key signed another model or other request bytes.
+    /// The model key signed this completion for another model or for other
+    /// request bytes.
     Contradicted(String),
 }
 
@@ -45,8 +70,9 @@ struct Receipt {
 ///
 /// # Errors
 ///
-/// Returns an error when the body is not a receipt the attested key signed:
-/// an error object, malformed fields, another signer or an invalid signature.
+/// Returns an error when the body is not a receipt the attested key signed
+/// for this completion: an error object, malformed fields, another signer, an
+/// invalid signature, or hashes that match neither side of this exchange.
 pub fn check(body: &[u8], expected: &Expected) -> Result<Outcome> {
     let receipt: Receipt = serde_json::from_slice(body).context("decode NEAR receipt")?;
     let kind = receipt.signature_kind.unwrap_or_default();
@@ -65,20 +91,29 @@ pub fn check(body: &[u8], expected: &Expected) -> Result<Outcome> {
         .verify_strict(receipt.text.as_bytes(), &Signature::from_bytes(&signature))
         .context("receipt signature does not verify under the attested key")?;
     let mut parts = receipt.text.rsplitn(3, ':');
-    let (Some(_response_hash), Some(request_hash), Some(model)) =
+    let (Some(response_hash), Some(request_hash), Some(model)) =
         (parts.next(), parts.next(), parts.next())
     else {
         bail!("signed receipt text is not model:request:response");
     };
+    let same_request =
+        decode_hex::<32>(request_hash, "receipt request hash").ok() == Some(expected.request_hash);
+    let same_response = decode_hex::<32>(response_hash, "receipt response hash").ok()
+        == Some(expected.response_hash);
+    ensure!(
+        same_request || same_response,
+        "receipt hashes match neither the request sent nor the response received; \
+         it may belong to another completion"
+    );
     let target = expected.target.model;
     if model != target {
         return Ok(Outcome::Contradicted(format!(
             "receipt names model {model:?}, not {target}"
         )));
     }
-    if decode_hex::<32>(request_hash, "receipt request hash").ok() != Some(expected.request_hash) {
+    if !same_request {
         return Ok(Outcome::Contradicted(
-            "receipt request hash differs from the envelope attestd sent".to_owned(),
+            "receipt for this response names other request bytes than attestd sent".to_owned(),
         ));
     }
     Ok(Outcome::Verified)
@@ -96,6 +131,7 @@ mod tests {
             target: target_for_model(MODEL).unwrap(),
             key: model.key(),
             request_hash: [4; 32],
+            response_hash: [5; 32],
         }
     }
 
@@ -110,31 +146,49 @@ mod tests {
         .unwrap()
     }
 
-    fn text(request_hash: [u8; 32]) -> String {
+    fn text(request_hash: [u8; 32], response_hash: [u8; 32]) -> String {
         format!(
             "{MODEL}:{}:{}",
             hex::encode(request_hash),
-            hex::encode([5; 32])
+            hex::encode(response_hash)
         )
     }
 
     #[test]
     fn a_model_signed_receipt_for_this_request_verifies() {
         let model = ModelSide::new(7);
-        let body = receipt(&model, &text([4; 32]), "provider_tee");
+        let body = receipt(&model, &text([4; 32], [5; 32]), "provider_tee");
         assert_eq!(check(&body, &expected(&model)).unwrap(), Outcome::Verified);
     }
 
     #[test]
-    fn a_receipt_for_other_request_bytes_fails() {
+    fn a_receipt_for_this_response_but_other_request_bytes_fails() {
         let model = ModelSide::new(7);
-        let body = receipt(&model, &text([6; 32]), "provider_tee");
+        let body = receipt(&model, &text([6; 32], [5; 32]), "provider_tee");
         assert_eq!(
             check(&body, &expected(&model)).unwrap(),
             Outcome::Contradicted(
-                "receipt request hash differs from the envelope attestd sent".to_owned()
+                "receipt for this response names other request bytes than attestd sent".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn a_receipt_for_another_completion_is_unverified_not_a_contradiction() {
+        let model = ModelSide::new(7);
+        let body = receipt(&model, &text([6; 32], [8; 32]), "provider_tee");
+        let error = check(&body, &expected(&model)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("another completion"),
+            "{error:#}"
+        );
+        let other_model = format!(
+            "z-ai/glm-5.2:{}:{}",
+            hex::encode([6; 32]),
+            hex::encode([8; 32])
+        );
+        let body = receipt(&model, &other_model, "provider_tee");
+        assert!(check(&body, &expected(&model)).is_err());
     }
 
     #[test]
@@ -155,7 +209,7 @@ mod tests {
     fn a_receipt_signed_by_another_key_fails() {
         let model = ModelSide::new(7);
         let impostor = ModelSide::new(8);
-        let body = receipt(&impostor, &text([4; 32]), "provider_tee");
+        let body = receipt(&impostor, &text([4; 32], [5; 32]), "provider_tee");
         assert!(check(&body, &expected(&model)).is_err());
         let mut forged: serde_json::Value = serde_json::from_slice(&body).unwrap();
         forged["signing_address"] = serde_json::Value::from(model.key().hex());

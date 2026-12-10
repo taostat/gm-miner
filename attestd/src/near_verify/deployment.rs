@@ -1,10 +1,12 @@
-//! Which reviewed compose version serves a model on a replica.
+//! The reviewed compose version behind a replica's key-holding proxy.
 //!
 //! The launcher compose only starts NEAR's compose-manager; the services that
-//! hold the model key and run the model are deployed after boot and recorded
-//! in the manager's quote-authenticated action log. That log is checked
-//! against an allow-list emitted offline by gm-provider-audit from the
-//! reviewed compose files: the key-holding proxy must come from a version
+//! hold the model key and run the model are deployed after boot by NEAR's
+//! signed pipeline and recorded in the manager's quoted action log. That log is
+//! not measured into RTMR3, and any container with `dstack.sock` can request a
+//! quote, so this check monitors NEAR's deployments for drift from an
+//! allow-list that gm-provider-audit emits offline from the reviewed compose
+//! files. Each key-holding proxy the log touches must come from a version
 //! reviewed to serve the model.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -186,20 +188,27 @@ impl Allowlist {
         for action in &actions {
             self.check_action(action)?;
         }
-        let latest = actions
-            .iter()
-            .rev()
-            .find(|action| target.key_holders.iter().any(|s| self.touches(action, s)))
-            .with_context(|| format!("no retained action deployed a {model} key holder"))?;
-        let (path, sha, version) = self.deployed(latest, "the key holder")?;
-        ensure!(
-            target
-                .key_holders
+        let mut deployed = BTreeSet::new();
+        for holder in &target.key_holders {
+            let Some(latest) = actions
                 .iter()
-                .any(|holder| version.serves(model, holder)),
-            "{path}@{sha} does not serve {model} through a key holder"
+                .rev()
+                .find(|action| self.touches(action, holder))
+            else {
+                continue;
+            };
+            let (path, sha, version) = self.deployed(latest, &format!("key holder {holder}"))?;
+            ensure!(
+                version.serves(model, holder),
+                "{path}@{sha} does not serve {model} through key holder {holder}"
+            );
+            deployed.insert(format!("{path}@{sha}"));
+        }
+        ensure!(
+            !deployed.is_empty(),
+            "no retained action deployed a {model} key holder"
         );
-        Ok(format!("{path}@{sha}"))
+        Ok(deployed.into_iter().collect::<Vec<_>>().join(", "))
     }
 
     fn all_versions(&self) -> impl Iterator<Item = (&str, &str, &Version)> {
@@ -258,42 +267,13 @@ impl Allowlist {
                 Ok(())
             }
             "compose_down" | "docker_restart" => Ok(()),
-            "docker_clean" | "docker_evict" => {
-                let container = action.container.unwrap_or_default();
-                ensure!(
-                    self.resolves_outside_serving(container),
-                    "compose-manager {} of {container:?} may remove a serving container",
-                    action.kind
-                );
-                Ok(())
-            }
+            kind @ ("docker_clean" | "docker_evict") => bail!(
+                "compose-manager {kind} of {:?} is not classified yet",
+                action.container.unwrap_or_default()
+            ),
             kind if INERT_ACTIONS.contains(&kind) => Ok(()),
             kind => bail!("compose-manager action {kind} is not understood"),
         }
-    }
-
-    /// Whether `container` is known and in no version's serving chain.
-    fn resolves_outside_serving(&self, container: &str) -> bool {
-        let mut known = false;
-        for (_, _, version) in self.all_versions() {
-            let service = version
-                .containers
-                .get(container)
-                .map(String::as_str)
-                .or_else(|| version.services.get(container).map(String::as_str));
-            let Some(service) = service else {
-                continue;
-            };
-            known = true;
-            if version
-                .serving
-                .values()
-                .any(|chain| chain.contains(service))
-            {
-                return false;
-            }
-        }
-        known
     }
 
     /// Whether `action` may have started, stopped or replaced `service`.
@@ -435,23 +415,49 @@ mod tests {
             up("prod/util.yaml", "u1", None),
             down("prod/util.yaml", None),
             json!({"action": "docker_restart", "container": "engine"}),
-            json!({"action": "docker_clean", "container": "certbot-1"}),
             json!({"action": "compose_manager_started", "container": "compose-manager"}),
         ];
         check(&actions).unwrap();
     }
 
     #[test]
-    fn removing_a_serving_or_unknown_container_fails() {
-        for container in ["engine", "mystery"] {
-            fails_with(
-                &[
-                    up(PACK, "a1", None),
-                    json!({"action": "docker_evict", "container": container}),
-                ],
-                "may remove a serving container",
-            );
+    fn removing_any_container_fails_until_classified() {
+        for kind in ["docker_clean", "docker_evict"] {
+            for container in ["certbot-1", "engine", "mystery"] {
+                fails_with(
+                    &[
+                        up(PACK, "a1", None),
+                        json!({"action": kind, "container": container}),
+                    ],
+                    "not classified yet",
+                );
+            }
         }
+    }
+
+    #[test]
+    fn every_key_holder_the_log_touches_must_serve_the_model() {
+        let mut two = file();
+        two["targets"][MODEL]["key_holders"] = json!(["proxy", "proxy-glm"]);
+        two["versions"][PACK]["c3"]["serving"][MODEL] = json!(["engine-old", "proxy-glm"]);
+        let two = Allowlist::parse(&two.to_string()).unwrap();
+        let stale = [
+            up(PACK, "d4", Some(&["proxy-glm"])),
+            up(PACK, "a1", Some(&["proxy"])),
+        ];
+        let error = two.check(&stale, MODEL).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("through key holder proxy-glm"),
+            "{error:#}"
+        );
+        let served = [
+            up(PACK, "c3", Some(&["proxy-glm"])),
+            up(PACK, "a1", Some(&["proxy"])),
+        ];
+        assert_eq!(
+            two.check(&served, MODEL).unwrap(),
+            "prod/pack.yaml@a1, prod/pack.yaml@c3"
+        );
     }
 
     #[test]

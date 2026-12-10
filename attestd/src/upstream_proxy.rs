@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
-use axum::http::header::{CONNECTION, TRANSFER_ENCODING, UPGRADE};
+use axum::http::header::{CONNECTION, RETRY_AFTER, TRANSFER_ENCODING, UPGRADE};
 use axum::http::{HeaderMap, HeaderName, Response, StatusCode};
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
@@ -242,6 +242,16 @@ pub fn option_value<'a>(arguments: &'a [String], option: &str) -> Result<Option<
         .map(String::as_str)
         .map(Some)
         .with_context(|| format!("{option} requires a value"))
+}
+
+/// Only the delay-seconds form is relayed; an HTTP-date or garbage value is
+/// dropped rather than replaced with a guess.
+pub fn retry_after_secs(headers: &HeaderMap) -> Option<u32> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 #[cfg(test)]

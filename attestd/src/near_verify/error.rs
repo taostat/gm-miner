@@ -12,9 +12,13 @@ pub enum NearError {
     /// Envoy did not inject a NEAR credential.
     #[error("the request carries no NEAR bearer credential")]
     MissingCredential,
-    /// NEAR answered a non-success status; only the status is passed through.
+    /// NEAR answered a status other than 200; only an error status and a
+    /// bounded `Retry-After` are passed through.
     #[error("NEAR answered {status}")]
-    Upstream { status: StatusCode },
+    Upstream {
+        status: StatusCode,
+        retry_after: Option<u32>,
+    },
     /// The gateway or model evidence could not be obtained or failed a check.
     #[error("attestation failed: {0:#}")]
     Attestation(anyhow::Error),
@@ -32,10 +36,15 @@ impl NearError {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::MissingCredential => StatusCode::UNAUTHORIZED,
-            Self::Upstream { status } => *status,
-            Self::Attestation(_) | Self::Transport(_) | Self::BadResponse(_) => {
-                StatusCode::BAD_GATEWAY
+            Self::Upstream { status, .. }
+                if status.is_client_error() || status.is_server_error() =>
+            {
+                *status
             }
+            Self::Upstream { .. }
+            | Self::Attestation(_)
+            | Self::Transport(_)
+            | Self::BadResponse(_) => StatusCode::BAD_GATEWAY,
         }
     }
 
@@ -56,7 +65,7 @@ impl NearError {
     fn account_code(&self) -> Option<&'static str> {
         match self {
             Self::MissingCredential => Some("invalid_api_key"),
-            Self::Upstream { status } => match *status {
+            Self::Upstream { status, .. } => match *status {
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Some("invalid_api_key"),
                 StatusCode::PAYMENT_REQUIRED => Some("insufficient_quota"),
                 _ => None,
@@ -82,6 +91,18 @@ impl NearError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        if let (
+            StatusCode::TOO_MANY_REQUESTS,
+            Self::Upstream {
+                retry_after: Some(seconds),
+                ..
+            },
+        ) = (status, &self)
+        {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(*seconds));
+        }
         response
     }
 }
@@ -107,7 +128,11 @@ mod tests {
             StatusCode::PAYMENT_REQUIRED,
             StatusCode::FORBIDDEN,
         ] {
-            let (passed, text) = body_text(NearError::Upstream { status }).await;
+            let (passed, text) = body_text(NearError::Upstream {
+                status,
+                retry_after: None,
+            })
+            .await;
             assert_eq!(passed, status);
             assert!(gateway_reads_drain(status, &text), "{text}");
         }
@@ -124,7 +149,11 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             StatusCode::SERVICE_UNAVAILABLE,
         ] {
-            let (passed, text) = body_text(NearError::Upstream { status }).await;
+            let (passed, text) = body_text(NearError::Upstream {
+                status,
+                retry_after: None,
+            })
+            .await;
             assert_eq!(passed, status);
             assert!(!signals_drain(&text), "{text}");
         }
@@ -137,5 +166,40 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_GATEWAY);
             assert!(!signals_drain(&text), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_unexpected_success_or_redirect_becomes_a_bad_gateway() {
+        for status in [
+            StatusCode::CREATED,
+            StatusCode::NO_CONTENT,
+            StatusCode::FOUND,
+            StatusCode::NOT_MODIFIED,
+        ] {
+            let (passed, text) = body_text(NearError::Upstream {
+                status,
+                retry_after: None,
+            })
+            .await;
+            assert_eq!(passed, StatusCode::BAD_GATEWAY, "{status}");
+            assert!(!signals_drain(&text), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_keeps_its_retry_hint_but_not_the_provider_body() {
+        let response = NearError::Upstream {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            retry_after: Some(30),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "30");
+        let unavailable = NearError::Upstream {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            retry_after: Some(30),
+        }
+        .into_response();
+        assert!(unavailable.headers().get(header::RETRY_AFTER).is_none());
     }
 }

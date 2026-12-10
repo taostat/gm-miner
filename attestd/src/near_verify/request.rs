@@ -8,8 +8,9 @@ use axum::http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, HOST};
 use axum::http::{HeaderValue, Method, Request, Uri};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
-use crate::near_verify::e2ee::{self, Envelope, ModelKey, SealedRequest};
+use crate::near_verify::e2ee::{self, Envelope, ModelKey, ResponseOpener};
 use crate::near_verify::{
     offload, target_for_model, NearError, NearTarget, GATEWAY_HOST, SELECTOR_HEADER,
 };
@@ -122,10 +123,18 @@ fn stream_flag(target: NearTarget, stream: Option<&Value>) -> Result<bool> {
 
 /// Seal the exact buyer bytes to `key` and build the only inference request
 /// shape ever sent to the gateway.
+/// The sealed request ready to send, with what opens and audits its answer.
+pub(super) struct Sealed {
+    pub request: Request<Body>,
+    pub opener: ResponseOpener,
+    /// SHA-256 of the envelope, which a chat receipt signs; images get none.
+    pub request_hash: Option<[u8; 32]>,
+}
+
 pub(super) async fn sealed_request(
     prepared: &Prepared,
     key: ModelKey,
-) -> Result<(SealedRequest, Request<Body>), NearError> {
+) -> Result<Sealed, NearError> {
     let target = prepared.target;
     let envelope = Envelope {
         path: target.path,
@@ -134,9 +143,13 @@ pub(super) async fn sealed_request(
     };
     let now = tee_evidence::unix_now().map_err(NearError::Attestation)?;
     let body = prepared.body.clone();
-    let sealed = offload(body.len(), move || e2ee::seal(&body, &key, envelope, now))
-        .await
-        .map_err(|error| bad(format!("{error:#}")))?;
+    let (sealed, request_hash) = offload(body.len(), move || {
+        let sealed = e2ee::seal(&body, &key, envelope, now)?;
+        let hash = target.chat().then(|| Sha256::digest(&sealed.body).into());
+        Ok((sealed, hash))
+    })
+    .await
+    .map_err(|error| bad(format!("{error:#}")))?;
     let request = Request::builder()
         .method(Method::POST)
         .uri(target.path)
@@ -149,11 +162,15 @@ pub(super) async fn sealed_request(
         .header("x-encryption-version", "4")
         .header("x-model-pub-key", key.hex())
         .header("x-no-aliasing", "true")
-        .body(Body::from(sealed.body.clone()))
+        .body(Body::from(sealed.body))
         .map_err(|error| {
             NearError::Transport(anyhow::Error::new(error).context("build NEAR request"))
         })?;
-    Ok((sealed, request))
+    Ok(Sealed {
+        request,
+        opener: sealed.opener,
+        request_hash,
+    })
 }
 
 /// The gateway's report, with every replica's evidence when `target` is set.

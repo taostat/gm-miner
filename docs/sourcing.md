@@ -291,16 +291,22 @@ verifier. It sends every NEAR request to the NEAR AI Cloud gateway
 (`cloud-api.near.ai`) as an E2EE v4 envelope. There is no plaintext NEAR path:
 when encryption cannot be done, the request fails closed.
 
+NEAR routes run in attested NEAR enclaves. The miner (the account owner)
+cannot see or change traffic: every request is sealed with E2EE v4 to a model
+key that the verifier checked itself, and only answers authenticated under
+that key come back.
+
 Each TLS connection to the gateway is attested before use. The gateway's
 certificate must chain to a WebPKI root and be valid for `cloud-api.near.ai`.
 The verifier then fetches `/v1/attestation/report` with a fresh nonce on that
 connection, and the gateway's Intel TDX quote must bind its signing key, the
-live TLS public key and the nonce. Its RTMR3 event log must replay to the quote, its compose must
-match MRCONFIGID, and its app id is pinned.
+live TLS public key and the nonce. Its RTMR3 event log must replay to the
+quote, its compose must match MRCONFIGID, and its app id is pinned. The
+connection retires when the gateway's Intel collateral expires.
 
-When a model key must be verified, the report also lists the model replicas;
-otherwise the verifier asks for the gateway evidence alone. A replica's key is
-accepted only if all of these hold:
+When a model key must be verified, one connection per model fetches the report
+with the model replicas; the others ask for the gateway evidence alone and
+reuse that verdict. A replica's key is accepted only if all of these hold:
 
 - its TDX quote binds that key, its TLS fingerprint and the nonce;
 - its RTMR3 log replays to a pinned model-launcher app id and a reviewed
@@ -313,39 +319,45 @@ accepted only if all of these hold:
 - NVIDIA NRAS returns a signed, nonce-bound verdict for every GPU listed in
   its evidence.
 
-The launcher compose only starts NEAR's compose-manager. The services that
-hold the model key and serve the model are deployed after boot and recorded
-in the manager's action log, whose hash the manager's quote binds.
+Model identity, the engine behind the proxy and the GPU binding rest on NEAR's
+signed deployment pipeline: a cosign-checked compose-manager deploys the model
+services after boot and records each action in a log that its quote binds. gm
+checks that log against a reviewed allow-list. The action log is not measured
+into RTMR3, and any container with access to `dstack.sock` can request a
+quote, so the check is a monitor for drift in NEAR's deployments.
+
 `attestd/references/near/compose-allowlist.json` is emitted offline by
-gm-provider-audit from the reviewed compose files. It lists each reviewed
-compose version as serving or utility (inert by content), the services each
-serving version runs for every model, and each model's key-holding proxies.
-A replica passes only if:
+gm-provider-audit from the reviewed compose files and compiled into the image
+like the other pins. It classifies each reviewed compose version as serving or
+utility and names each model's key-holding proxies. A replica passes only if:
 
 - every action in its log is a known kind, and every deployed or staged
   version is reviewed;
-- no image clean or eviction can remove a serving container;
-- the newest action touching the model's key-holding proxy brought up a
-  version reviewed to serve the model through that proxy.
+- its log records no image clean or eviction, which stay refused until they
+  are classified;
+- for each key-holding proxy the log touches, the newest touching action
+  brought up a version reviewed to serve the model through that proxy, and
+  the log touches at least one.
 
-A key holder stopped since, or with no deployment left in the log, fails the
-replica. The services behind the proxy, the inference engines and routers,
-are NEAR's deployment: the allow-list records them, and attestd does not
-check them. The allow-list is compiled into the image like the other pins.
+The engines and routers behind the proxy are recorded in the reference; attestd
+checks the key-holding proxy only.
 
-GPU evidence is trusted to NEAR. NRAS proves that each submitted GPU is
-genuine, runs in confidential-computing mode, meets NVIDIA's policy and
-answered this nonce. NEAR's evidence does not bind the GPUs to the replica's
-TD: their nonce is the request nonce that every replica in the report shares,
-and no replica-specific inventory is attested. It therefore does not prove
-that the submitted GPUs are attached to that TD, or that they are all of its
-GPUs.
+The replica list comes from NEAR's attested gateway. The verifier checks every
+replica the gateway reports and uses a key only if every reported replica
+presenting it passes; the completeness of that list is NEAR trust, and NEAR's
+evidence carries no independent replica inventory to compare it with.
 
-A key is used only if every replica presenting it passes and it has not been
-revoked. Verified keys are cached per model for ten minutes, or until the
-earliest Intel collateral or NVIDIA verdict behind them expires if that is
-sooner. When NEAR answers 421 for a pinned key, that key is dropped and the
-next request verifies a fresh one; the failed request is not replayed.
+NRAS confirms that each submitted GPU is genuine, runs in confidential-computing
+mode, meets NVIDIA's policy and answered this nonce. The binding of those GPUs
+to the replica's TD is NEAR trust: their nonce is the request nonce that every
+replica in the report shares, and the evidence carries no per-replica GPU
+inventory.
+
+A key is used only while it has not been revoked. Verified keys are cached per
+model for ten minutes, or until the earliest Intel collateral or NVIDIA verdict
+behind them expires if that is sooner. When NEAR answers 421 for a pinned key,
+that key is dropped and the next request verifies a fresh one; the failed
+request is not replayed.
 
 Each request is sealed to the verified key with a fresh client key. The outer
 request carries only the model, the ciphertext and, for chat, the stream flag.
@@ -357,13 +369,17 @@ Only authenticated frames are decrypted and returned. A stream must end with
 the model's signed end frame, and usage is released only with it. Plaintext
 events, an unencrypted body, a frame for another request, or a model mismatch
 fail the response. NEAR's unencrypted ids, usage and error bodies are never
-forwarded: an error status passes through with a gm-authored body.
+forwarded: an error status passes through with a gm-authored body, a 429 keeps
+a `Retry-After` of at most 300 seconds, and a 2xx or 3xx other than 200 becomes
+502.
 
 When a chat's authenticated end arrives, the verifier schedules a fetch of
-NEAR's signed receipt. If a receipt whose signature verifies under the model
-key names another model or another request hash than the bytes the verifier
-sent, that key is revoked for the process. A missing, malformed or foreign
-receipt is logged as unverified.
+NEAR's signed receipt. The receipt names the model and hashes the request and
+response; it names no completion, so it counts as this completion's only when
+one of its hashes matches the bytes the verifier sent or received. If such a
+receipt verifies under the model key and names another model or other request
+bytes, that key is revoked for the process. Any other receipt is logged as
+unverified.
 
 Connections follow the shared pool rules:
 
@@ -371,8 +387,8 @@ Connections follow the shared pool rules:
   start of attestation and up to 100 requests;
 - each idle period is limited to 90 seconds;
 - errors, timeouts, cancellations and early body drops close the connection;
-- a request that was never written, or whose connection expired or key was
-  revoked while it was sealed, is resealed once on a freshly attested
+- a request that was never written, or whose connection or key expired or
+  key was revoked while it was sealed, is resealed once on a freshly attested
   connection;
 - the attestation fetch has a 120-second deadline and a 16 MiB limit;
 - inference has an 1800-second deadline.
