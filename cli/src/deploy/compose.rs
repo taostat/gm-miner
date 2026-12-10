@@ -79,11 +79,13 @@ pub fn render_env_file(
 /// quoted value ends at the first matching quote not preceded by a
 /// backslash. So the value is wrapped in the first of `'`, `` ` `` and `"`
 /// it does not contain, using `"` only when the value holds no `\n` or `\r`
-/// sequence.
+/// sequence. A value no quote can carry (one ending in a backslash, or
+/// holding every usable quote) is written bare when the parser leaves it
+/// intact that way.
 ///
 /// # Errors
-/// A value with a line break, a trailing backslash, or every usable quote
-/// character has no such form. The error names `name`, never the value.
+/// A value with a line break, or one that has neither form, is refused. The
+/// error names `name`, never the value.
 fn quote_env_value(name: &str, value: &str) -> Result<String> {
     if value.is_empty() {
         return Ok(String::new());
@@ -94,23 +96,43 @@ fn quote_env_value(name: &str, value: &str) -> Result<String> {
              set it again without one"
         );
     }
-    if value.ends_with('\\') {
-        bail!(
-            "{name} ends with a backslash, which the deploy env file cannot carry; \
-             set it again without one"
-        );
-    }
     let double_quote_safe = !value.contains("\\n") && !value.contains("\\r");
     let quote = ['\'', '`', '"']
         .into_iter()
-        .find(|&quote| !value.contains(quote) && (quote != '"' || double_quote_safe));
-    let Some(quote) = quote else {
-        bail!(
-            "{name} contains both ' and `, plus \" or a \\n / \\r sequence, which the deploy \
-             env file cannot carry together; set it again without ' or `"
-        );
-    };
-    Ok(format!("{quote}{value}{quote}"))
+        .find(|&quote| !value.contains(quote) && (quote != '"' || double_quote_safe))
+        .filter(|_| !value.ends_with('\\'));
+    if let Some(quote) = quote {
+        return Ok(format!("{quote}{value}{quote}"));
+    }
+    if bare_value_survives(value) {
+        return Ok(value.to_owned());
+    }
+    bail!(
+        "{name} combines quote characters with '#', a trailing backslash or leading or \
+         trailing whitespace in a way the deploy env file cannot carry; set it again \
+         without one of them"
+    )
+}
+
+/// Whether the parser reads `value`, written unquoted, back unchanged: it
+/// must hold no `#`, must not open with a quote, and must have nothing at
+/// either end that trimming removes.
+fn bare_value_survives(value: &str) -> bool {
+    !value.contains('#')
+        && !value.starts_with(['\'', '"', '`'])
+        && !value.starts_with(js_whitespace)
+        && !value.ends_with(js_whitespace)
+}
+
+/// The characters JavaScript's `trim()` and `\s` match: `WhiteSpace` (with
+/// U+FEFF and every `Zs` character) plus `LineTerminator`. Rust's
+/// `char::is_whitespace` differs on U+FEFF and U+0085.
+fn js_whitespace(ch: char) -> bool {
+    const LISTED: [char; 14] = [
+        '\t', '\u{b}', '\u{c}', ' ', '\u{a0}', '\u{feff}', '\u{1680}', '\u{202f}', '\u{205f}',
+        '\u{3000}', '\n', '\r', '\u{2028}', '\u{2029}',
+    ];
+    LISTED.contains(&ch) || ('\u{2000}'..='\u{200a}').contains(&ch)
 }
 
 fn provider_envs(env_vars: &ProviderKeys) -> Vec<(&'static str, Option<&str>)> {
@@ -461,24 +483,37 @@ mod tests {
         assert!(body.contains("DSTACK_DOCKER_PASSWORD='ghp_token'\n"));
     }
 
+    /// [`js_whitespace`] as a regex class body.
+    const JS_SPACE: &str = concat!(
+        r"\t\x0B\x0C \xA0\x{FEFF}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}",
+        r"\n\r\x{2028}\x{2029}",
+    );
+
     /// The `phala` CLI's env-file parser (dotenv's `parse`, as bundled in
     /// phala 1.2.8), ported statement for statement. Rust's `regex` uses the
     /// same leftmost-first semantics as JavaScript's backtracking engine for
-    /// this pattern, which has no backreferences.
+    /// this pattern, which has no backreferences. `\s` and `.` are spelled
+    /// as ECMAScript defines them. One difference remains: JavaScript's
+    /// multiline `$` also matches before U+2028/U+2029, which rendering
+    /// refuses, so no rendered body contains them.
     fn phala_parse(source: &str) -> Vec<(String, String)> {
-        let line = regex::Regex::new(
-            r#"(?m)(?:^|^)\s*(?:export\s+)?([A-Za-z0-9_.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)"#,
-        )
-        .expect("parser pattern");
+        static LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            let pattern = concat!(
+                r"(?m)(?:^|^)\s*(?:export\s+)?([A-Za-z0-9_.-]+)(?:\s*=\s*?|:\s+?)",
+                r#"(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?"#,
+                r"\s*(?:#[^\n\r\x{2028}\x{2029}]*)?(?:$|$)",
+            )
+            .replace(r"\s", &format!("[{JS_SPACE}]"));
+            regex::Regex::new(&pattern).expect("parser pattern")
+        });
         let source = source.replace("\r\n", "\n").replace('\r', "\n");
         let mut parsed: Vec<(String, String)> = Vec::new();
-        for captures in line.captures_iter(&source) {
+        for captures in LINE.captures_iter(&source) {
             let key = captures[1].to_owned();
-            // JavaScript's trim also strips U+FEFF, which Rust's does not.
             let raw = captures
                 .get(2)
                 .map_or("", |value| value.as_str())
-                .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+                .trim_matches(js_whitespace);
             let first = raw.chars().next();
             let mut value = raw.to_owned();
             if let Some(quote @ ('\'' | '"' | '`')) = first {
@@ -497,24 +532,62 @@ mod tests {
         parsed
     }
 
-    /// Whether a value has no quoted form the parser reads back unchanged.
-    fn unrepresentable(value: &str) -> bool {
-        value.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
-            || value.ends_with('\\')
-            || (value.contains('\'')
-                && value.contains('`')
-                && (value.contains('"') || value.contains("\\n") || value.contains("\\r")))
+    /// Bare values ending in each quote character, as rendering writes
+    /// values that hold all three. A quoted value that fails to close runs
+    /// on to the next line ending in its quote, so each is tried on its own.
+    const DANGLING_QUOTES: [&str; 3] = ["b`\"'", "c'\"`", "d'`\""];
+
+    /// Whether some form of `value` reads back unchanged ahead of each of
+    /// [`DANGLING_QUOTES`]: bare, or inside a quote it does not contain.
+    ///
+    /// Two shapes are left out on purpose, because whether they survive
+    /// depends on how the parser's quoted branch backtracks over the rest of
+    /// the file, and rendering does not reason about that: a value inside a
+    /// quote it contains (the parser may fall back to its unquoted branch
+    /// and strip the outer quotes), and a bare value opening with a quote
+    /// (a later line ending in that quote can close it). The parser's
+    /// only escape, `\n`/`\r` in double quotes, produces line breaks, which
+    /// rendering refuses by policy.
+    fn some_form_round_trips(value: &str) -> bool {
+        let quoted = ['\'', '`', '"']
+            .into_iter()
+            .filter(|&quote| !value.contains(quote))
+            .map(|quote| format!("{quote}{value}{quote}"));
+        let bare = (!value.starts_with(['\'', '`', '"'])).then(|| value.to_owned());
+        bare.into_iter().chain(quoted).any(|form| {
+            DANGLING_QUOTES.iter().all(|next| {
+                phala_parse(&format!("A={form}\nB={next}\n"))
+                    == [
+                        ("A".to_owned(), value.to_owned()),
+                        ("B".to_owned(), (*next).to_owned()),
+                    ]
+            })
+        })
     }
 
-    const TRICKY: [char; 20] = [
+    const TRICKY: [char; 22] = [
         'a', 'Z', '0', ' ', '\t', '#', '=', '\'', '"', '`', '\\', '$', 'n', 'r', ':', '\n', '\r',
-        '\u{e9}', '\u{a0}', '\u{feff}',
+        '\u{e9}', '\u{a0}', '\u{feff}', '\u{85}', '\u{2028}',
     ];
 
-    /// Every string up to three characters long over [`TRICKY`], then a
+    /// Every string up to three characters long over [`TRICKY`], values
+    /// that need the bare form next to each thing that breaks it, then a
     /// fixed-seed pseudo-random sample of longer ones.
     fn tricky_values() -> Vec<String> {
-        let mut values = vec![String::new()];
+        let mut values: Vec<String> = [
+            "",
+            "a\\",
+            "a'`\"",
+            "a'`\" ",
+            " a'`\"",
+            "a'`\"#",
+            "a'`\"\u{a0}",
+            "\u{feff}a\\",
+            "a #\\",
+            "'a\\",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let mut frontier = vec![String::new()];
         for _ in 0..3 {
             let mut next = Vec::new();
@@ -539,7 +612,7 @@ mod tests {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                value.push(TRICKY[usize::try_from(state % 20).expect("small")]);
+                value.push(TRICKY[usize::try_from(state % 22).expect("small")]);
             }
             values.push(value);
         }
@@ -548,35 +621,41 @@ mod tests {
 
     /// Each value is rendered as a provider key, with neighbours on both
     /// sides, and parsed back as the `phala` CLI would: either every entry
-    /// round-trips exactly (no entry lost, altered or added) or the value is
-    /// one the quoting cannot carry and rendering refuses it.
+    /// round-trips exactly (no entry lost, altered or added), or rendering
+    /// refuses the value and it holds a line break or has no form at all
+    /// that reads back unchanged.
     #[test]
     fn env_values_round_trip_through_the_phala_parser_or_are_refused() {
         let mut refused = 0;
         for value in tricky_values() {
-            let keys = ProviderKeys {
-                anthropic: Some("before#x".to_owned()),
-                google: Some(value.clone()),
-                chutes: Some("after".to_owned()),
-                ..ProviderKeys::default()
-            };
-            match render_env_file(&keys, "node-secret", None) {
-                Ok(body) => {
-                    assert!(!unrepresentable(&value), "{value:?} should be refused");
-                    let expected: Vec<(String, String)> = provider_envs(&keys)
-                        .into_iter()
-                        .chain([("GM_NODE_SECRET", Some("node-secret"))])
-                        .map(|(name, configured)| {
-                            (name.to_owned(), configured.unwrap_or("").to_owned())
-                        })
-                        .collect();
-                    assert_eq!(phala_parse(&body), expected, "value {value:?}\n{body}");
-                }
-                Err(error) => {
-                    refused += 1;
-                    assert!(unrepresentable(&value), "{value:?} refused: {error}");
-                    let message = error.to_string();
-                    assert!(message.contains("GOOGLE_API_KEY"), "{message}");
+            for next in DANGLING_QUOTES {
+                let keys = ProviderKeys {
+                    anthropic: Some("before#x".to_owned()),
+                    google: Some(value.clone()),
+                    chutes: Some(next.to_owned()),
+                    ..ProviderKeys::default()
+                };
+                match render_env_file(&keys, "node-secret", None) {
+                    Ok(body) => {
+                        let expected: Vec<(String, String)> = provider_envs(&keys)
+                            .into_iter()
+                            .chain([("GM_NODE_SECRET", Some("node-secret"))])
+                            .map(|(name, configured)| {
+                                (name.to_owned(), configured.unwrap_or("").to_owned())
+                            })
+                            .collect();
+                        assert_eq!(phala_parse(&body), expected, "value {value:?}\n{body}");
+                    }
+                    Err(error) => {
+                        refused += 1;
+                        assert!(
+                            value.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+                                || !some_form_round_trips(&value),
+                            "{value:?} refused: {error}"
+                        );
+                        let message = error.to_string();
+                        assert!(message.contains("GOOGLE_API_KEY"), "{message}");
+                    }
                 }
             }
         }
@@ -621,8 +700,8 @@ mod tests {
     #[test]
     fn registry_password_and_node_secret_are_checked_too() {
         let keys = ProviderKeys::default();
-        let error = render_env_file(&keys, "node\\", None)
-            .expect_err("trailing backslash")
+        let error = render_env_file(&keys, " node\\", None)
+            .expect_err("leading space and trailing backslash")
             .to_string();
         assert!(error.contains("GM_NODE_SECRET"), "{error}");
         let creds = RegistryCredentials {
