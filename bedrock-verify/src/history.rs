@@ -15,7 +15,7 @@ use tokio::time::{sleep, timeout_at, Instant, Instant as TokioInstant};
 
 use crate::{
     error::{classify, VerificationError},
-    BedrockCredentials, BedrockVerifier, VerificationFailureKind,
+    BedrockCredentials, BedrockVerifier, OnIncomplete, VerificationFailureKind,
 };
 
 const BEDROCK_EVENT_SOURCE: &str = "bedrock.amazonaws.com";
@@ -580,19 +580,31 @@ impl BedrockVerifier {
     /// # Errors
     /// Returns a definitive error for a finding, future anchor, or malformed
     /// response, and a transient error when `CloudTrail` could not complete a read.
+    ///
+    /// `on_incomplete` is called once, as soon as a lookup cannot complete,
+    /// while the remaining lookups still run.
     pub async fn verify_since(
         &self,
         credentials: &BedrockCredentials,
         region: &str,
         anchor: SystemTime,
+        on_incomplete: &OnIncomplete<'_>,
     ) -> anyhow::Result<BedrockHistoryPoll> {
         if !super::valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
-        self.verify_since_at(credentials, region, anchor, SystemTime::now())
-            .await
+        self.verify_since_at_with_limits(
+            credentials,
+            region,
+            anchor,
+            SystemTime::now(),
+            HISTORY_BUDGET,
+            on_incomplete,
+        )
+        .await
     }
 
+    #[cfg(test)]
     pub(super) async fn verify_since_at(
         &self,
         credentials: &BedrockCredentials,
@@ -600,7 +612,7 @@ impl BedrockVerifier {
         anchor: SystemTime,
         now: SystemTime,
     ) -> anyhow::Result<BedrockHistoryPoll> {
-        self.verify_since_at_with_limits(credentials, region, anchor, now, HISTORY_BUDGET)
+        self.verify_since_at_with_limits(credentials, region, anchor, now, HISTORY_BUDGET, &|| {})
             .await
     }
 
@@ -611,7 +623,9 @@ impl BedrockVerifier {
         anchor: SystemTime,
         now: SystemTime,
         limits: HistoryBudgetLimits,
+        on_incomplete: &OnIncomplete<'_>,
     ) -> anyhow::Result<BedrockHistoryPoll> {
+        let mut reported = false;
         let range = verify_range(anchor, now)?;
         let mut audit = BedrockHistoryAudit::new(region);
         let mut poll = BedrockHistoryPoll { lookup_count: 0 };
@@ -637,6 +651,15 @@ impl BedrockVerifier {
                 )
                 .await;
             append_read(&mut audit, read);
+            if !reported
+                && audit
+                    .read_errors
+                    .iter()
+                    .any(|error| error.kind == VerificationFailureKind::Transient)
+            {
+                reported = true;
+                on_incomplete();
+            }
             if !audit.findings.is_empty()
                 || audit
                     .read_errors

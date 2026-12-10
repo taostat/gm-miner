@@ -1625,8 +1625,40 @@ async fn an_sts_error_document_under_a_success_status_is_a_denial() {
     assert!(error.to_string().contains("C0"), "{error:#}");
 }
 
-/// The caller hears about an incomplete check while the sweep continues, so
-/// it can close the region before the sweep returns.
+/// Runs `sweep`, which has one call fail transiently and a later call held
+/// for three seconds, and asserts the caller heard about the failure while
+/// the held call was still outstanding, and only once.
+async fn assert_reported_before_the_sweep_returns<F, Fut>(sweep: F)
+where
+    F: FnOnce(Arc<dyn Fn() + Send + Sync>) -> Fut,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let reported = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&reported);
+    let sweep = tokio::spawn(sweep(Arc::new(move || {
+        seen.fetch_add(1, SeqCst);
+    })));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while reported.load(SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(reported.load(SeqCst), 1);
+    assert!(
+        !sweep.is_finished(),
+        "reported before the held call returned"
+    );
+    assert!(sweep.await.expect("sweep task"), "the sweep fails");
+    assert_eq!(reported.load(SeqCst), 1);
+}
+
+fn held_response() -> ResponseTemplate {
+    ResponseTemplate::new(404)
+        .set_delay(Duration::from_secs(3))
+        .insert_header("x-amzn-ErrorType", "ResourceNotFoundException")
+        .set_body_json(json!({"__type":"ResourceNotFoundException"}))
+}
+
 #[tokio::test]
 async fn an_incomplete_check_is_reported_before_the_sweep_returns() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(10)).await;
@@ -1645,29 +1677,66 @@ async fn an_incomplete_check_is_reported_before_the_sweep_returns() {
             .set_delay(Duration::from_secs(3))
             .set_body_json(json!({"mode":"none"})),
     );
-    let reported = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let seen = Arc::clone(&reported);
-    let sweep = tokio::spawn(async move {
+    assert_reported_before_the_sweep_returns(|report| async move {
         verifier
-            .verify_region(&credentials(), REGION, &selectors(), &move || {
-                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
+            .verify_region(&credentials(), REGION, &selectors(), &*report)
             .await
-    });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while reported.load(std::sync::atomic::Ordering::SeqCst) == 0
-        && tokio::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(reported.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(
-        !sweep.is_finished(),
-        "reported before the delayed read returned"
+            .is_err()
+    })
+    .await;
+}
+
+/// Within one check that makes several calls, the first incomplete call is
+/// reported before the next call returns.
+#[tokio::test]
+async fn an_incomplete_call_inside_a_multi_call_check_is_reported_at_once() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(10)).await;
+    put_override(
+        &fixture,
+        "GET /v1/data_retention/storage/anthropic",
+        json_response(503, json!({"message":"unavailable"})),
     );
-    let result = sweep.await.expect("sweep task");
-    assert!(result.is_err());
-    assert_eq!(reported.load(std::sync::atomic::Ordering::SeqCst), 1);
+    put_override(
+        &fixture,
+        "GET /v1/data_retention/storage/openai",
+        held_response(),
+    );
+    assert_reported_before_the_sweep_returns(|report| async move {
+        verifier
+            .verify_region(&credentials(), REGION, &selectors(), &*report)
+            .await
+            .is_err()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_incomplete_history_lookup_is_reported_before_the_poll_returns() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(10)).await;
+    put_history_responses(
+        &fixture,
+        REGION,
+        "PutModelInvocationLoggingConfiguration",
+        vec![json_response(503, json!({"message":"unavailable"}))],
+    );
+    put_history_responses(
+        &fixture,
+        REGION,
+        "DeleteModelInvocationLoggingConfiguration",
+        vec![cloudtrail_response(Vec::new(), None).set_delay(Duration::from_secs(3))],
+    );
+    assert_reported_before_the_sweep_returns(|report| async move {
+        verifier
+            .verify_since(
+                &credentials(),
+                REGION,
+                SystemTime::now() - Duration::from_secs(60),
+                &*report,
+            )
+            .await
+            .is_err()
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -2203,6 +2272,7 @@ async fn cloudtrail_denial_headers_remain_definitive_when_body_exceeds_history_d
                 deadline: Duration::from_millis(250),
                 max_requests: 1,
             },
+            &|| {},
         )
         .await
         .expect_err("an HTTP 403 must remain definitive after its body stalls");
@@ -2666,6 +2736,7 @@ async fn history_doctor_keeps_findings_and_gate_stops_after_a_finding() {
             now - Duration::from_hours(1),
             now,
             poll_limits,
+            &|| {},
         )
         .await
         .expect_err("a finding remains definitive when the poll budget is also exhausted");
@@ -2703,6 +2774,7 @@ async fn verify_since_stops_after_a_definitive_read_error_before_the_next_lookup
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_hours(2),
+            &|| {},
         ),
     )
     .await
@@ -2753,7 +2825,7 @@ async fn verify_since_stops_after_a_finding_without_reading_the_next_page() {
 
     let error = tokio::time::timeout(
         Duration::from_millis(250),
-        verifier.verify_since(&credentials(), REGION, anchor),
+        verifier.verify_since(&credentials(), REGION, anchor, &|| {}),
     )
     .await
     .expect("the CloudTrail finding returns before the next page")
@@ -2789,6 +2861,7 @@ async fn clean_history_poll_budget_exhaustion_is_transient() {
             now - Duration::from_hours(1),
             now,
             limits,
+            &|| {},
         )
         .await
         .expect_err("a clean poll that cannot finish is incomplete");
@@ -2871,6 +2944,7 @@ async fn cloudtrail_access_denial_is_definitive_and_names_the_permission() {
                 &credentials(),
                 REGION,
                 SystemTime::now() - Duration::from_secs(60),
+                &|| {},
             )
             .await
             .expect_err("the gate cannot pass a denied history read");
@@ -2988,6 +3062,7 @@ async fn cloudtrail_server_errors_are_transient() {
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &|| {},
         )
         .await
         .expect_err("a server error cannot pass verification");
@@ -3032,6 +3107,7 @@ async fn malformed_cloudtrail_event_fails_closed() {
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &|| {},
         )
         .await
         .expect_err("a malformed event cannot pass verification");
@@ -3143,6 +3219,7 @@ async fn cloudtrail_page_preserves_events_before_a_malformed_event() {
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &|| {},
         )
         .await
         .expect_err("the finding remains definitive when a later event is malformed");
@@ -3195,6 +3272,7 @@ async fn cloudtrail_page_preserves_events_after_a_malformed_event() {
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &|| {},
         )
         .await
         .expect_err("the finding remains definitive when an earlier event is malformed");
@@ -3248,6 +3326,7 @@ async fn cloudtrail_page_preserves_findings_with_an_invalid_next_token() {
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &|| {},
         )
         .await
         .expect_err("the finding remains definitive with an invalid NextToken");
@@ -3359,7 +3438,7 @@ async fn verify_since_reads_from_its_anchor() {
         )],
     );
     let error = verifier
-        .verify_since(&credentials(), REGION, anchor)
+        .verify_since(&credentials(), REGION, anchor, &|| {})
         .await
         .expect_err("a change in the queried history fails verification");
     assert_eq!(
@@ -3485,6 +3564,7 @@ async fn verify_since_rejects_a_future_anchor_without_reading_history() {
             &credentials(),
             REGION,
             SystemTime::now() + Duration::from_secs(5),
+            &|| {},
         )
         .await
         .expect_err("a future anchor is invalid");

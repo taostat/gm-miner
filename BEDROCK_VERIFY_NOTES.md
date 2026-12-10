@@ -159,8 +159,10 @@ pass. The checks run on a fast schedule (every 15 seconds) and a full schedule
 only while both results are fresh.
 
 - A check that cannot complete (a timeout, throttling, or an AWS server error)
-  closes its region as soon as that call fails, before the rest of the sweep
-  returns. The region answers 503 until the fast check and the full sweep each
+  closes its region as soon as that call fails, including a call inside a check
+  that makes several, or a CloudTrail lookup, before the rest of the sweep
+  returns. A throttled CloudTrail lookup that succeeds on retry is a completed
+  call. The region answers 503 until the fast check and the full sweep each
   pass a run started after the error; a full sweep alone does not reopen it.
   The full sweep reruns immediately rather than waiting for its schedule.
   Evidence that expires because checks keep failing to complete has the same

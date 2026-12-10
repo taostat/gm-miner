@@ -1071,7 +1071,7 @@ async fn verify_full_region(
                 .checked_sub(settings.change_history_window())
                 .unwrap_or(UNIX_EPOCH);
             verifier
-                .verify_since(credentials, region, anchor)
+                .verify_since(credentials, region, anchor, on_incomplete)
                 .await
                 .map(|_| ())
         },

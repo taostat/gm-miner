@@ -6,7 +6,14 @@ mod history;
 mod signing;
 mod sts;
 
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use error::{classify, is_permission_denial};
@@ -73,6 +80,35 @@ pub struct BedrockTransient {
 /// the sweep continues.
 pub type OnIncomplete<'a> = dyn Fn() + Send + Sync + 'a;
 
+/// How a gate sweep runs: whether it stops at the first finding, and whom
+/// it tells, once, that a check call could not complete. The report is made
+/// after each call rather than at the end, so the caller can close the
+/// region while the rest of the sweep runs.
+struct Gate<'a> {
+    fail_fast: bool,
+    on_incomplete: &'a OnIncomplete<'a>,
+    reported: AtomicBool,
+}
+
+impl<'a> Gate<'a> {
+    fn new(fail_fast: bool, on_incomplete: &'a OnIncomplete<'a>) -> Self {
+        Self {
+            fail_fast,
+            on_incomplete,
+            reported: AtomicBool::new(false),
+        }
+    }
+
+    /// Called after each check call. An incomplete call does not stop the
+    /// sweep, because a later finding must still be found.
+    fn stops(&self, audit: &BedrockAudit) -> bool {
+        if !audit.transient_errors.is_empty() && !self.reported.swap(true, Ordering::Relaxed) {
+            (self.on_incomplete)();
+        }
+        self.fail_fast && !audit.findings.is_empty()
+    }
+}
+
 /// Results collected by a complete regional account sweep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BedrockAudit {
@@ -92,24 +128,6 @@ impl BedrockAudit {
 
     fn finish(&mut self) {
         self.swept_completely = self.transient_errors.is_empty();
-    }
-
-    /// Called after each check: report the first check that could not
-    /// complete through `on_incomplete` straight away, so the caller can act
-    /// before the rest of the sweep runs, and say whether the gate form stops
-    /// here. It stops at the first finding; an incomplete check does not stop
-    /// it, because a later finding must still be found.
-    fn gate_stops(
-        &self,
-        fail_fast: bool,
-        on_incomplete: &OnIncomplete<'_>,
-        reported: &mut bool,
-    ) -> bool {
-        if !*reported && !self.transient_errors.is_empty() {
-            *reported = true;
-            on_incomplete();
-        }
-        fail_fast && !self.findings.is_empty()
     }
 
     /// A finding always wins over a later transient failure. When there are no
@@ -227,7 +245,7 @@ impl BedrockVerifier {
         fail_fast: bool,
         on_incomplete: &OnIncomplete<'_>,
     ) -> Result<BedrockAudit> {
-        let mut reported = false;
+        let gate = Gate::new(fail_fast, on_incomplete);
         if !valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
@@ -241,45 +259,45 @@ impl BedrockVerifier {
         };
 
         self.check_identity(credentials, region, &mut audit).await;
-        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
+        if gate.stops(&audit) {
             return Ok(audit);
         }
         self.check_logging(credentials, region, &mut audit).await;
-        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
+        if gate.stops(&audit) {
             return Ok(audit);
         }
         self.check_account_retention(credentials, region, &mut audit)
             .await;
-        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
+        if gate.stops(&audit) {
             return Ok(audit);
         }
-        self.check_retention_storage(credentials, region, &mut audit, fail_fast)
+        self.check_retention_storage(credentials, region, &mut audit, &gate)
             .await;
-        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
+        if gate.stops(&audit) {
             return Ok(audit);
         }
         self.check_trusted_access(credentials, region, &mut audit, fail_fast)
             .await;
-        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
+        if gate.stops(&audit) {
             return Ok(audit);
         }
         self.check_default_project(credentials, region, &mut audit, fail_fast)
             .await;
-        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
+        if gate.stops(&audit) {
             return Ok(audit);
         }
         self.check_enforced_guardrails(credentials, region, &mut audit, fail_fast)
             .await;
-        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
+        if gate.stops(&audit) {
             return Ok(audit);
         }
         self.check_effective_policy(credentials, &mut audit).await;
-        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
+        if gate.stops(&audit) {
             return Ok(audit);
         }
-        self.check_inference_profiles(credentials, region, selectors, &mut audit, fail_fast)
+        self.check_inference_profiles(credentials, region, selectors, &mut audit, &gate)
             .await;
-        audit.gate_stops(fail_fast, on_incomplete, &mut reported);
+        gate.stops(&audit);
 
         if !fail_fast || audit.findings.is_empty() {
             audit.finish();
@@ -331,7 +349,7 @@ impl BedrockVerifier {
         fail_fast: bool,
         on_incomplete: &OnIncomplete<'_>,
     ) -> Result<()> {
-        let mut reported = false;
+        let gate = Gate::new(fail_fast, on_incomplete);
         if !valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
@@ -344,10 +362,10 @@ impl BedrockVerifier {
             swept_completely: true,
         };
         self.check_logging(credentials, region, &mut audit).await;
-        if !audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
+        if !gate.stops(&audit) {
             self.check_account_retention(credentials, region, &mut audit)
                 .await;
-            audit.gate_stops(fail_fast, on_incomplete, &mut reported);
+            gate.stops(&audit);
         }
         audit.finish();
         audit.into_result()
@@ -615,7 +633,7 @@ impl BedrockVerifier {
         credentials: &BedrockCredentials,
         region: &str,
         audit: &mut BedrockAudit,
-        fail_fast: bool,
+        gate: &Gate<'_>,
     ) {
         for provider in ["anthropic", "openai"] {
             let path = format!("/v1/data_retention/storage/{provider}");
@@ -642,7 +660,7 @@ impl BedrockVerifier {
                     format!("Check the IAM policy for bedrock:GetAccountDataRetentionStorage in {region}."),
                 ),
             }
-            if fail_fast && !audit.findings.is_empty() {
+            if gate.stops(audit) {
                 return;
             }
         }
@@ -932,7 +950,7 @@ impl BedrockVerifier {
         region: &str,
         selectors: &[String],
         audit: &mut BedrockAudit,
-        fail_fast: bool,
+        gate: &Gate<'_>,
     ) {
         let selectors = if selectors.is_empty() {
             vec![DEFAULT_BINDING.to_owned()]
@@ -942,7 +960,7 @@ impl BedrockVerifier {
         for selector in selectors {
             if !valid_selector(&selector) {
                 add_finding(audit, "C8", format!("the configured inference-profile selector {selector:?} has an unsupported path shape"), "Use the catalog-bound inference-profile ID global.amazon.ergo-1.0.", Some(selector));
-                if fail_fast {
+                if gate.fail_fast {
                     return;
                 }
                 continue;
@@ -978,7 +996,7 @@ impl BedrockVerifier {
                     format!("Check the IAM policy for bedrock:GetInferenceProfile on {selector} in {region}."),
                 ),
             }
-            if fail_fast && !audit.findings.is_empty() {
+            if gate.stops(audit) {
                 return;
             }
         }
