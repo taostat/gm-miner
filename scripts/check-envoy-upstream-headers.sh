@@ -54,8 +54,8 @@ class Recorder(BaseHTTPRequestHandler):
     def record(self):
         length = int(self.headers.get("content-length") or 0)
         self.rfile.read(length)
-        names = [name.lower() for name in self.headers.keys()]
-        log.write(json.dumps({"path": self.path, "headers": names}) + "\n")
+        headers = [[name.lower(), value] for name, value in self.headers.items()]
+        log.write(json.dumps({"path": self.path, "headers": headers}) + "\n")
         log.flush()
         body = b'{"ok":true}'
         self.send_response(200)
@@ -188,25 +188,41 @@ send clouds anthropic /v1/messages 200
 python3 -I - "${WORK}/upstream.jsonl" <<'PY'
 import json, sys
 
-forwarded = {"host", "content-type", "content-length", "accept", "user-agent",
-             "anthropic-version", "anthropic-beta", "traceparent"}
-credentials = {"authorization", "x-api-key", "api-key"}
+# One row per `send ... 200` above, in order; each was sent over h1 and h2.
+expected = [
+    ("/v1/responses", "api.openai.com", "authorization", "Bearer o"),
+    ("/api/paas/v4/chat/completions", "api.z.ai", "authorization", "Bearer z"),
+    ("/v1/messages", "api.anthropic.com", "x-api-key", "a"),
+    ("/v1/inference/black-forest-labs/FLUX.1-dev", "api.deepinfra.com", "authorization",
+     "Bearer d"),
+    ("/openai/v1/chat/completions", "gm-resource.openai.azure.com", "api-key", "az"),
+    ("/anthropic/v1/messages", "gm-resource.services.ai.azure.com", "x-api-key", "f"),
+]
+forwarded = [
+    ("accept", "*/*"),
+    ("anthropic-beta", "beta-one"),
+    ("anthropic-beta", "beta-two"),
+    ("anthropic-version", "2023-06-01"),
+    ("content-length", "2"),
+    ("content-type", "application/json"),
+    ("traceparent", "00-00000000000000000000000000000001-0000000000000001-00"),
+]
 records = [json.loads(line) for line in open(sys.argv[1])]
 failures = []
-if len(records) != 12:
-    failures.append(f"expected 12 upstream requests, recorded {len(records)}")
-for record in records:
-    names = record["headers"]
-    extra = sorted(set(names) - forwarded - credentials)
-    if extra:
-        failures.append(f"{record['path']}: forwarded {extra}")
-    if len([name for name in names if name in credentials]) != 1:
-        failures.append(f"{record['path']}: expected one upstream credential, got {names}")
-    if names.count("anthropic-beta") != 2 or "anthropic-version" not in names:
-        failures.append(f"{record['path']}: dropped an anthropic-* header: {names}")
-    if "refused" in record["path"]:
-        failures.append(f"{record['path']}: reached the upstream")
+if len(records) != 2 * len(expected):
+    failures.append(f"expected {2 * len(expected)} upstream requests, recorded {len(records)}")
+for index, record in enumerate(records[: 2 * len(expected)]):
+    path, host, credential, key = expected[index // 2]
+    headers = sorted((name, value) for name, value in record["headers"] if name != "user-agent")
+    want = sorted(forwarded + [("host", host), (credential, key)])
+    agents = [value for name, value in record["headers"] if name == "user-agent"]
+    if record["path"] != path:
+        failures.append(f"request {index}: reached {record['path']}, expected {path}")
+    if headers != want:
+        failures.append(f"{record['path']}: received {headers}, expected {want}")
+    if len(agents) != 1 or not agents[0].startswith("curl/"):
+        failures.append(f"{record['path']}: user-agent {agents}")
 if failures:
     sys.exit("\n".join(failures))
-print(f"ok: {len(records)} upstream requests carried only forwarded headers")
+print(f"ok: {len(records)} upstream requests carried exactly the forwarded headers")
 PY
