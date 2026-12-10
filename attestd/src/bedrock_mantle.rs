@@ -3903,6 +3903,9 @@ mod tests {
         state.refresh_bindings().await.expect("revoke future model");
         tokio::time::pause();
         tokio::time::advance(BINDINGS_ON_DEMAND_MIN_INTERVAL).await;
+        // Paused time auto-advances whenever every task waits on I/O, which
+        // would fire the client's request timeout before the adapter answers.
+        tokio::time::resume();
         let (body, revision) = request_b(false, "11");
         let response = test_adapter_request(&client, &adapter_url, &body, revision).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
