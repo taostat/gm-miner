@@ -474,13 +474,18 @@ impl NearVerifier {
             self.forget_key(target, key).await;
         }
         // Read the body so the connection can return to the pool.
-        let _ = timeout(
+        let read = timeout(
             ERROR_BODY_WAIT,
             Limited::new(body, ERROR_BODY_LIMIT).collect(),
         )
         .await;
         if status == StatusCode::MISDIRECTED_REQUEST {
             return NearError::StaleModelKey;
+        }
+        if let Ok(Ok(collected)) = read {
+            if error::exceeds_context_window(status, &collected.to_bytes()) {
+                return NearError::ContextWindowExceeded { status };
+            }
         }
         NearError::Upstream {
             status,

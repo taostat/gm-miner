@@ -470,3 +470,70 @@ fn generated_content_after_the_usage_chunk_withholds_it() {
     ];
     assert!(run(&events, opener).is_err());
 }
+
+// The shape of inference-proxy's own v4 stream test (tests/e2ee_v4.rs @ e5fc15a).
+#[test]
+fn final_usage_on_the_last_content_delta_is_released_at_the_end() {
+    let (opener, mut upstream) = streamed();
+    let mut last = content("lo", 16);
+    last["choices"][0]["finish_reason"] = "stop".into();
+    let events = vec![
+        upstream.event(&agent_chunk(&serde_json::json!({"content": "Hel"}), None)),
+        upstream.event(&last),
+        upstream.end(),
+    ];
+    let output = run(&events, opener).unwrap();
+    let events: Vec<Value> = output
+        .split("\n\n")
+        .filter_map(|event| event.strip_prefix("data: "))
+        .filter(|event| *event != "[DONE]")
+        .map(|event| serde_json::from_str(event).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3, "{output}");
+    assert!(events[1].get("usage").is_none(), "{output}");
+    assert_eq!(events[1]["choices"][0]["finish_reason"], "stop");
+    assert_eq!(events[2], usage_chunk(16));
+    assert!(output.ends_with("data: [DONE]\n\n"), "{output}");
+}
+
+fn choice_content(index: u64, completion: u64) -> Value {
+    let mut chunk = content("x", 10 + completion);
+    chunk["choices"][0]["index"] = index.into();
+    chunk
+}
+
+#[test]
+fn interleaved_choices_report_usage_per_choice() {
+    let (opener, mut upstream) = streamed();
+    let events = vec![
+        upstream.event(&choice_content(0, 8)),
+        upstream.event(&choice_content(1, 3)),
+        upstream.event(&choice_content(0, 9)),
+        upstream.event(&choice_content(1, 4)),
+        upstream.event(&usage_chunk(23)),
+        upstream.end(),
+    ];
+    let output = run(&events, opener).unwrap();
+    assert!(output.contains("\"total_tokens\":23"), "{output}");
+    let (opener, mut upstream) = streamed();
+    let events = vec![
+        upstream.event(&choice_content(1, 4)),
+        upstream.event(&choice_content(1, 3)),
+    ];
+    assert!(run(&events, opener).is_err());
+}
+
+#[test]
+fn several_choices_need_the_aggregate_usage_chunk() {
+    let (opener, mut upstream) = streamed();
+    let events = vec![
+        upstream.event(&choice_content(1, 4)),
+        upstream.event(&choice_content(0, 9)),
+        upstream.end(),
+    ];
+    let error = run(&events, opener).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("without final usage"),
+        "{error:#}"
+    );
+}

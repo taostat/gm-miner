@@ -538,11 +538,36 @@ fn replayed(entries: &[EventEntry]) -> Register {
     register
 }
 
+fn key_provider(name: &str, id: &str) -> EventEntry {
+    let payload = format!(r#"{{"name":"{name}","id":"{id}"}}"#);
+    runtime_event("key-provider", &hex::encode(payload))
+}
+
 fn identity_events() -> Vec<EventEntry> {
-    ["app-id", "compose-hash", "instance-id", "os-image-hash"]
+    let mut entries: Vec<_> = ["app-id", "compose-hash", "instance-id", "os-image-hash"]
         .iter()
         .map(|name| runtime_event(name, "ab"))
-        .collect()
+        .collect();
+    entries.push(key_provider("kms", NEAR_KMS_ROOT));
+    entries
+}
+
+#[test]
+fn a_td_whose_keys_come_from_another_provider_fails() {
+    let other_root = NEAR_KMS_ROOT.replace("394a", "394b");
+    let no_id = runtime_event("key-provider", &hex::encode(r#"{"name":"kms"}"#));
+    for (provider, expected) in [
+        (key_provider("kms", &other_root), "not NEAR's KMS"),
+        (key_provider("local", NEAR_KMS_ROOT), "not NEAR's KMS"),
+        (key_provider("kms", ""), "not NEAR's KMS"),
+        (no_id, "not dstack's shape"),
+    ] {
+        let mut entries = identity_events();
+        *entries.last_mut().unwrap() = provider;
+        let error =
+            replay_rtmr3(&EventLog::Entries(entries.clone()), &replayed(&entries)).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
 }
 
 #[test]
@@ -575,7 +600,7 @@ fn identity_events_must_each_appear_once_in_order() {
     repeated.push(runtime_event("instance-id", "ef"));
     for (entries, expected) in [
         (swapped, "out of order"),
-        (missing, "does not record os-image-hash"),
+        (missing, "does not record key-provider"),
         (repeated, "twice"),
     ] {
         let error =

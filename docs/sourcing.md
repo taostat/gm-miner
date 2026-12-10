@@ -302,10 +302,19 @@ The verifier then fetches `/v1/attestation/report` with a fresh nonce on that
 connection, and the gateway's Intel TDX quote must bind its signing key, the
 live TLS public key and the nonce. Its RTMR3 event log must replay to the
 quote from dstack runtime events only, each digest recomputed from its name and
-payload, with app-id, compose-hash, instance-id and os-image-hash each recorded
-once in that order (replicas and compose-managers alike). Its compose must
-match MRCONFIGID, and its app id is pinned. The
-connection retires when the gateway's Intel collateral expires.
+payload, with app-id, compose-hash, instance-id, os-image-hash and key-provider
+each recorded once in that order (replicas and compose-managers alike). The
+key provider must be NEAR's dstack KMS, named by its root public key, since that
+KMS derives each app's keys, the model key included. Its compose must match
+MRCONFIGID, and its app id is pinned. The connection retires when the gateway's
+Intel collateral expires.
+
+The gateway's compose and boot measurements are not pinned, and NEAR's ingress
+instances share one TLS certificate and private key, so a fresh quote from one
+instance also vouches for a connection to another. Both are NEAR trust: abusing
+either takes NEAR's TLS private key or a NEAR-signed workload. Buyer content
+stays sealed to the verified model key either way; what such a gateway would
+see is the NEAR API key.
 
 When a model key must be verified, one connection per model fetches the report
 with the model replicas; the others ask for the gateway evidence alone and
@@ -375,13 +384,16 @@ attested model are all that one name. A request whose sealed envelope would
 exceed the gateway's 25 MiB body limit gets 413 before any connection is used.
 
 Only authenticated frames are decrypted and returned. A stream must end with
-the model's signed end frame, and usage is released only with it. The last
-usage chunk stays held across chunks that generate no tokens, such as a web
-search result or an iteration-limit finish. Plaintext
+the model's signed end frame, and usage is released only with it. The latest
+final usage, whether a usage-only chunk or the counts on a single-choice
+answer's last delta, stays held across chunks that generate no tokens, such as
+a web search result or an iteration-limit finish. With several choices only the
+aggregate usage chunk counts, and running usage may not fall within a choice. Plaintext
 events, an unencrypted body, a frame for another request, or a model mismatch
 fail the response. NEAR's unencrypted ids, usage and error bodies are never
-forwarded: an error status passes through with a gm-authored body, a 429 keeps
-a `Retry-After` of at most 300 seconds, and a 2xx or 3xx other than 200 becomes
+forwarded: an error status passes through with a gm-authored body, a refusal
+for exceeding the model's context window keeps the code
+`context_length_exceeded`, a 429 keeps a `Retry-After` of at most 300 seconds, and a 2xx or 3xx other than 200 becomes
 502.
 
 When a chat's authenticated end arrives, the verifier schedules a fetch of

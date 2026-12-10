@@ -2,6 +2,8 @@ use axum::body::Body;
 use axum::http::{header, HeaderValue, Response, StatusCode};
 use tracing::warn;
 
+use crate::gateway_contract::signals_context_window;
+
 /// Why a NEAR request did not complete. Every variant fails closed: nothing
 /// is sent to NEAR unencrypted and no unauthenticated byte reaches the caller.
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +24,9 @@ pub enum NearError {
         status: StatusCode,
         retry_after: Option<u32>,
     },
+    /// NEAR refused the request as longer than the model's context window.
+    #[error("the request exceeds the NEAR model's context window")]
+    ContextWindowExceeded { status: StatusCode },
     /// NEAR no longer serves the pinned model key. The key is dropped and the
     /// next request verifies a fresh one; this one is not replayed.
     #[error("NEAR no longer serves the verified model key; retry")]
@@ -48,6 +53,7 @@ impl NearError {
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::StaleModelKey | Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
             Self::MissingCredential => StatusCode::UNAUTHORIZED,
+            Self::ContextWindowExceeded { status } => *status,
             Self::Upstream { status, .. }
                 if status.is_client_error() || status.is_server_error() =>
             {
@@ -68,6 +74,7 @@ impl NearError {
             Self::Busy => "gm_near_busy",
             Self::MissingCredential => "gm_near_missing_credential",
             Self::Upstream { .. } => "gm_near_upstream_status",
+            Self::ContextWindowExceeded { .. } => "gm_near_context_window_exceeded",
             Self::Attestation(_) => "gm_near_attestation_failed",
             Self::Transport(_) => "gm_near_transport_failed",
             Self::BadResponse(_) => "gm_near_response_rejected",
@@ -75,11 +82,12 @@ impl NearError {
     }
 
     // NEAR's own error bodies are outside the encrypted envelope, so the body
-    // stays gm-authored; the gm gateway reads these `error.code`s as a worker
-    // account failure and reroutes instead of returning the status to the buyer.
-    fn account_code(&self) -> Option<&'static str> {
+    // stays gm-authored; the gm gateway reroutes on these `error.code`s instead
+    // of returning the status to the buyer.
+    fn code(&self) -> Option<&'static str> {
         match self {
             Self::MissingCredential => Some("invalid_api_key"),
+            Self::ContextWindowExceeded { .. } => Some("context_length_exceeded"),
             Self::Upstream { status, .. } => match *status {
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Some("invalid_api_key"),
                 StatusCode::PAYMENT_REQUIRED => Some("insufficient_quota"),
@@ -96,7 +104,7 @@ impl NearError {
         let message = self.to_string();
         warn!(%status, kind = self.kind(), cause = %message, "NEAR request failed closed");
         let mut error = serde_json::json!({"type": self.kind(), "message": message});
-        if let Some(code) = self.account_code() {
+        if let Some(code) = self.code() {
             error["code"] = serde_json::Value::from(code);
         }
         let body = serde_json::json!({ "error": error });
@@ -120,6 +128,31 @@ impl NearError {
         }
         response
     }
+}
+
+/// Whether NEAR's error body refuses a request as too long for the model: its
+/// own limit carries `error.code`, an engine's limit only the engine's message.
+pub(super) fn exceeds_context_window(status: StatusCode, body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        error: Detail,
+    }
+    #[derive(serde::Deserialize)]
+    struct Detail {
+        code: Option<serde_json::Value>,
+        message: Option<String>,
+    }
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return false;
+    }
+    let Ok(Body { error }) = serde_json::from_slice::<Body>(body) else {
+        return false;
+    };
+    error.code.as_ref().and_then(serde_json::Value::as_str) == Some("context_length_exceeded")
+        || error.message.as_deref().is_some_and(signals_context_window)
 }
 
 #[cfg(test)]
@@ -216,5 +249,31 @@ mod tests {
         }
         .into_response();
         assert!(unavailable.headers().get(header::RETRY_AFTER).is_none());
+    }
+
+    #[test]
+    fn only_a_request_status_reads_as_a_context_window_refusal() {
+        let near = br#"{"error":{"message":"x","code":"context_length_exceeded"}}"#;
+        let engine = br#"{"error":{"message":"is longer than the maximum model length"}}"#;
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(exceeds_context_window(status, near));
+            assert!(exceeds_context_window(status, engine));
+        }
+        assert!(!exceeds_context_window(
+            StatusCode::SERVICE_UNAVAILABLE,
+            near
+        ));
+        assert!(!exceeds_context_window(
+            StatusCode::BAD_REQUEST,
+            b"maximum context length"
+        ));
+        assert!(!exceeds_context_window(
+            StatusCode::BAD_REQUEST,
+            br#"{"error":{"message":"request entity too large","code":"too_large"}}"#
+        ));
     }
 }

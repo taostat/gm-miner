@@ -3,12 +3,13 @@
 //! A complete response must be one `encrypted_response` frame. A stream must
 //! be `encrypted_event` frames numbered from zero, all under one salt, then an
 //! `encrypted_end` committing to their count. Running usage is stripped from
-//! content chunks, and the last content-free usage chunk is held until the
-//! authenticated end, so a cut stream never reports billable usage. Outer
+//! content chunks, and the latest final usage is held until the authenticated
+//! end, so a cut stream never reports billable usage. Outer
 //! plaintext (ids, model, usage) is never forwarded; a plaintext payload,
 //! an unknown event or an authenticated abort ends the response.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use anyhow::{bail, ensure, Context, Result};
 use axum::body::Bytes;
@@ -33,6 +34,8 @@ struct Checked {
 
 #[derive(Deserialize)]
 struct Choice {
+    #[serde(default)]
+    index: u64,
     #[serde(default)]
     delta: serde_json::Map<String, Value>,
 }
@@ -118,7 +121,9 @@ pub struct StreamDecryptor {
 /// What the decrypted chunks have shown so far.
 struct Relay {
     model: &'static str,
-    usage_total: u64,
+    /// Running usage per choice index; `None` is the aggregate over choices.
+    usage_totals: HashMap<Option<u64>, u64>,
+    several_choices: bool,
     held_usage: Option<Vec<u8>>,
     id: Option<String>,
 }
@@ -134,7 +139,8 @@ impl StreamDecryptor {
             salt: None,
             relay: Relay {
                 model,
-                usage_total: 0,
+                usage_totals: HashMap::new(),
+                several_choices: false,
                 held_usage: None,
                 id: None,
             },
@@ -250,7 +256,7 @@ impl Relay {
         let usage = self
             .held_usage
             .take()
-            .context("authenticated end without a preceding content-free usage chunk")?;
+            .context("authenticated end without final usage")?;
         emit(output, &usage)?;
         emit(output, b"[DONE]")
     }
@@ -261,25 +267,23 @@ impl Relay {
         if self.id.is_none() {
             self.id = chunk.id;
         }
+        let choices = chunk.choices.as_deref();
+        self.several_choices |= choices.is_some_and(|choices| choices.iter().any(|c| c.index != 0));
         if let Some(usage) = &chunk.usage {
-            let total = usage_total(usage);
-            ensure!(
-                total >= self.usage_total,
-                "cumulative usage fell from {} to {total}",
-                self.usage_total
-            );
-            self.usage_total = total;
+            // vLLM and SGLang report continuous usage per choice index.
+            let lane = match choices {
+                Some([choice]) => Some(choice.index),
+                _ => None,
+            };
+            self.require_rising(lane, usage)?;
         }
-        let content_free = chunk.choices.as_ref().is_some_and(Vec::is_empty);
+        let content_free = choices.is_some_and(<[Choice]>::is_empty);
         if let (Some(usage), true) = (&chunk.usage, content_free) {
             require_billable(usage)?;
             self.held_usage = Some(payload.to_vec());
             return Ok(());
         }
-        let generates = chunk
-            .choices
-            .as_ref()
-            .is_none_or(|choices| choices.iter().any(Choice::generates));
+        let generates = choices.is_none_or(|choices| choices.iter().any(Choice::generates));
         if generates || chunk.usage.is_some() {
             self.held_usage = None;
         }
@@ -289,8 +293,28 @@ impl Relay {
         let Value::Object(mut fields) = serde_json::from_slice(payload)? else {
             bail!("decrypted chunk is not a JSON object");
         };
-        fields.remove("usage");
-        emit(output, &serde_json::to_vec(&fields)?)
+        let usage = fields.remove("usage").unwrap_or_default();
+        emit(output, &serde_json::to_vec(&fields)?)?;
+        // One choice's usage is the whole answer's; with several, only the
+        // aggregate usage chunk is.
+        if !self.several_choices {
+            require_billable(&usage)?;
+            fields.insert("choices".to_owned(), Value::Array(Vec::new()));
+            fields.insert("usage".to_owned(), usage);
+            self.held_usage = Some(serde_json::to_vec(&fields)?);
+        }
+        Ok(())
+    }
+
+    fn require_rising(&mut self, lane: Option<u64>, usage: &Value) -> Result<()> {
+        let total = usage_total(usage);
+        let previous = self.usage_totals.entry(lane).or_default();
+        ensure!(
+            total >= *previous,
+            "cumulative usage fell from {previous} to {total}"
+        );
+        *previous = total;
+        Ok(())
     }
 }
 

@@ -66,7 +66,25 @@ const MODEL_IMAGES: [MeasuredImage; 2] = [
 
 const DSTACK_RUNTIME_EVENT: u32 = 0x0800_0001;
 /// The identity events dstack records in RTMR3, each once and in this order.
-const IDENTITY_EVENTS: [&str; 4] = ["app-id", "compose-hash", "instance-id", "os-image-hash"];
+const IDENTITY_EVENTS: [&str; 5] = [
+    "app-id",
+    "compose-hash",
+    "instance-id",
+    "os-image-hash",
+    "key-provider",
+];
+/// NEAR's dstack KMS root public key (DER SPKI). The KMS derives each app's
+/// keys, including the model key, so a TD under another root could hold it.
+const NEAR_KMS_ROOT: &str = "3059301306072a8648ce3d020106082a8648ce3d03010703420004394aaed2c745e6\
+                             a457cb835f7f47423f57ff3ead71b92abff6bdc14d905b319f2e13961b42c50740da\
+                             e4498d9c51dd7a2e227660c9e5c504083cda06b6c11682";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyProvider {
+    name: String,
+    id: String,
+}
 
 /// The replicas stay raw until a key refresh needs them. NEAR omits the list
 /// when it is empty, as in a gateway-only report.
@@ -587,7 +605,11 @@ fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
             0 => &mut events.app_id,
             1 => &mut events.compose_hash,
             2 => &mut events.instance_id,
-            _ => &mut events.os_image_hash,
+            3 => &mut events.os_image_hash,
+            _ => {
+                require_near_kms(&entry.event_payload)?;
+                continue;
+            }
         };
         *slot = Some(entry.event_payload.to_ascii_lowercase());
     }
@@ -600,6 +622,19 @@ fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
         "event log does not replay to the quoted RTMR3"
     );
     Ok(events)
+}
+
+fn require_near_kms(payload: &str) -> Result<()> {
+    let bytes = hex::decode(payload).context("key-provider payload is not hex")?;
+    let provider: KeyProvider =
+        serde_json::from_slice(&bytes).context("key-provider payload is not dstack's shape")?;
+    ensure!(
+        provider.name == "kms" && provider.id.eq_ignore_ascii_case(NEAR_KMS_ROOT),
+        "TD keys come from key provider {} {}, not NEAR's KMS",
+        provider.name,
+        provider.id
+    );
+    Ok(())
 }
 
 // Every RTMR3 event must be a dstack runtime event, whose digest is

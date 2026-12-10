@@ -1843,6 +1843,36 @@ async fn a_rate_limit_passes_a_bounded_retry_hint_and_no_near_body() {
     }
 }
 
+// NEAR's own limit (cloud-api conversions.rs) and an engine's, which NEAR
+// passes on as a provider_error message.
+const NEAR_CONTEXT_LIMIT: &str = r#"{"error":{"message":"This request needs more context than this model allows for your organization (limit: 100000 tokens).","type":"invalid_request_error","param":null,"code":"context_length_exceeded"}}"#;
+const ENGINE_CONTEXT_LIMIT: &str = r#"{"error":{"message":"This model's maximum context length is 262144 tokens.","type":"provider_error","param":null,"code":null}}"#;
+
+#[tokio::test]
+async fn a_context_window_refusal_keeps_its_code_and_no_near_text() {
+    for body in [NEAR_CONTEXT_LIMIT, ENGINE_CONTEXT_LIMIT] {
+        let (verifier, state) = local_verifier();
+        state.reply_next(Reply::Status(StatusCode::BAD_REQUEST, body));
+        let (status, text) = failure(&verifier, inference_request(CHAT)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(error["error"]["code"], "context_length_exceeded", "{text}");
+        assert!(
+            !text.contains("organization") && !text.contains("262144"),
+            "{text}"
+        );
+    }
+    let (verifier, state) = local_verifier();
+    let other = r#"{"error":{"message":"temperature must be at most 2","code":"invalid_value"}}"#;
+    state.reply_next(Reply::Status(StatusCode::BAD_REQUEST, other));
+    let (status, text) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        !crate::gateway_contract::signals_context_window(&text),
+        "{text}"
+    );
+}
+
 #[tokio::test]
 async fn a_request_too_large_to_seal_under_the_gateway_limit_is_refused_locally() {
     for content_len in [13 * 1024 * 1024, 26 * 1024 * 1024] {
