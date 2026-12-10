@@ -20,7 +20,7 @@ const KEY_PROVIDER: &str = "kms";
 const FEATURES: [&str; 2] = ["kms", "tproxy-net"];
 
 /// The env-var names a release declares, in deploy order.
-const CANONICAL_ALLOWED_ENVS: [&str; 30] = [
+pub const CANONICAL_ALLOWED_ENVS: [&str; 30] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_UPSTREAM",
     "BEDROCK_REGION",
