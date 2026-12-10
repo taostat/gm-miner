@@ -608,16 +608,43 @@ impl LocalConnectionFactory {
     }
 }
 
-// The fixture's TDs serve Qwen; review Qwen's deployment for every target
-// so each one runs through the local lifecycle on the same real evidence.
+// The fixture's TDs serve Qwen. Review its deployment as serving every
+// target, and the two tools in its log as utilities, so each target runs
+// through the local lifecycle on the same real evidence.
 static LOCAL_DEPLOYMENTS: LazyLock<deployment::Allowlist> = LazyLock::new(|| {
+    const QWEN: &str = "Qwen/Qwen3.8-27B";
     let mut file: Value = serde_json::from_str(deployment::ALLOWLIST).unwrap();
-    let qwen = file["targets"]["Qwen/Qwen3.8-27B"].clone();
+    for version in file["versions"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .flat_map(|shas| shas.as_object_mut().unwrap().values_mut())
+    {
+        if let Some(chain) = version.pointer(&format!("/serving/{}", QWEN.replace('/', "~1"))) {
+            let chain = chain.clone();
+            for target in TARGETS {
+                version["serving"][target.model] = chain.clone();
+            }
+        }
+    }
+    let holders = file["targets"][QWEN].clone();
     for target in TARGETS {
-        file["targets"][target.model] = qwen.clone();
+        file["targets"][target.model] = holders.clone();
+    }
+    for (path, sha, service) in [
+        (
+            "prod/rotate-compose-manager-token.yaml",
+            ROTATE_TOKEN,
+            "rotate-token",
+        ),
+        ("prod/sage-pull.yaml", SAGE_PULL, "sage-pull"),
+    ] {
+        file["versions"][path][sha] = serde_json::json!({"kind": "utility", "services": [service]});
     }
     deployment::Allowlist::parse(&file.to_string()).unwrap()
 });
+const ROTATE_TOKEN: &str = "3154095bde664e261c18e034f2c74419014559583e260799f1528fd9bb016371";
+const SAGE_PULL: &str = "f51ae989d8d8159b383a3a9b2f513b5ab894cb29fa6d2017fb1411c4fbe08b9b";
 
 fn local_verifier() -> (NearVerifier, Arc<LocalServerState>) {
     let mut roots = RootCertStore::empty();

@@ -313,17 +313,24 @@ accepted only if all of these hold:
 - NVIDIA NRAS returns a signed, nonce-bound verdict for every GPU listed in
   its evidence.
 
-The launcher compose only starts NEAR's compose-manager; the services that
+The launcher compose only starts NEAR's compose-manager. The services that
 hold the model key and serve the model are deployed after boot and recorded
-in the manager's quoted action log. `attestd/references/near/compose-allowlist.json`,
-emitted offline by gm-provider-audit from the reviewed compose files, lists
-every reviewed compose version, and for each model the services that serve
-it and the versions reviewed to serve it. Every action in the log must be a
-known kind, and every deployed or staged version must be reviewed. For each
-of the model's serving services, the newest retained action that starts or
-stops it must be a `compose_up` of a version reviewed for that model. A
-service stopped since, or with no retained deployment, fails the replica.
-The allow-list is compiled into the image like the other pins.
+in the manager's action log, whose hash the manager's quote binds.
+`attestd/references/near/compose-allowlist.json` is emitted offline by
+gm-provider-audit from the reviewed compose files. It lists each reviewed
+compose version as serving or utility (inert by content), each serving
+version's chain of services for every model it serves, and each model's
+key-holding proxies. A replica passes only if:
+
+- every action in its log is a known kind, and every deployed or staged
+  version is reviewed;
+- no image clean or eviction can remove a serving container;
+- the newest action touching a key holder brought up a version serving the
+  model, and the newest action touching each service of that version's chain
+  brought up a version serving the model through that service.
+
+A chain service stopped since, or with no deployment left in the log, fails
+the replica. The allow-list is compiled into the image like the other pins.
 
 GPU evidence is trusted to NEAR. NRAS proves that each submitted GPU is
 genuine, runs in confidential-computing mode, meets NVIDIA's policy and

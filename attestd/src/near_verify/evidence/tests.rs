@@ -77,15 +77,23 @@ fn a_gateway_event_log_that_does_not_replay_fails() {
 }
 
 #[test]
-fn every_served_replica_passes_and_presents_the_same_key() {
+fn the_served_replicas_pass_only_where_their_log_is_reviewed() {
     let replicas = replicas();
     assert_eq!(replicas.len(), 2);
-    for replica in &replicas {
-        let verified = verify(replica).unwrap();
-        assert!(verified.key.hex().starts_with(KEY));
-        assert!(MODEL_LAUNCHER_COMPOSES.contains(&verified.compose_hash.as_str()));
-        assert!(verified.deployed.contains("prod/"), "{}", verified.deployed);
-    }
+    let verified = verify(&replicas[1]).unwrap();
+    assert!(verified.key.hex().starts_with(KEY));
+    assert!(MODEL_LAUNCHER_COMPOSES.contains(&verified.compose_hash.as_str()));
+    assert!(
+        verified
+            .deployed
+            .contains("prod/qwen3.8-27b-sglang-tp1.yaml@d6fa6c19"),
+        "{}",
+        verified.deployed
+    );
+    // a8a25 ran prod/rotate-compose-manager-token.yaml, which mounts the
+    // Docker socket and so is not reviewed.
+    let error = verify(&replicas[0]).unwrap_err();
+    assert!(format!("{error:#}").contains("unreviewed"), "{error:#}");
 }
 
 #[test]

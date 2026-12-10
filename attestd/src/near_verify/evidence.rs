@@ -424,7 +424,11 @@ fn verify_compose_manager(
         "compose-manager RTMR3 records another instance than the replica's {instance_id}"
     );
     let deployed = deployments.check(&manager.actions, model)?;
-    Ok(deployed.into_iter().collect::<Vec<_>>().join(", "))
+    let deployed = deployed.into_iter().collect::<Vec<_>>().join(", ");
+    Ok(format!(
+        "{deployed} (allow-list revision {})",
+        deployments.revision()
+    ))
 }
 
 fn require_nonce(reported: &str, nonce: &[u8; 32], what: &str) -> Result<()> {
