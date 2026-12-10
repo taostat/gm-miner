@@ -1862,6 +1862,21 @@ async fn only_an_exhausted_near_account_reads_as_a_drain() {
     }
 }
 
+#[tokio::test]
+async fn a_model_the_near_account_may_not_use_is_rerouted() {
+    use crate::gateway_contract::{gateway_status_verdict, GatewayStatusVerdict};
+    let refused = r#"{"error":{"message":"Model 'z-ai/glm-5.3-flash' not found. It's not a valid model name or alias.","type":"invalid_request_error","param":"model","code":null}}"#;
+    let (verifier, state) = local_verifier();
+    state.reply_next(Reply::Status(StatusCode::BAD_REQUEST, refused));
+    let (status, text) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(
+        gateway_status_verdict(status),
+        GatewayStatusVerdict::RerouteModel,
+        "{text}"
+    );
+    assert!(text.contains("gm_near_model_not_permitted"), "{text}");
+}
+
 // A key presented for a model it is not pinned to, such as another model's
 // proxy relabelled by the gateway, is never sealed to.
 #[tokio::test]

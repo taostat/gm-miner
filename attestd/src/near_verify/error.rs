@@ -31,8 +31,11 @@ pub enum NearError {
     /// next request verifies a fresh one; this one is not replayed.
     #[error("NEAR no longer serves the verified model key; retry")]
     StaleModelKey,
-    /// NEAR's credit left on the account cannot hold this request; a smaller
-    /// one may still pass, so it is no account failure.
+    /// The miner's NEAR account may not use this model; another route may.
+    #[error("the miner's NEAR account is not permitted this model")]
+    ModelNotPermitted,
+    /// NEAR's credit left on the account or key cannot hold this request; a
+    /// smaller one may still pass, so it is no account failure.
     #[error("the NEAR account's remaining credit cannot cover this request")]
     RequestOverCredit,
     /// The shared budget for buffered responses is in use; retry.
@@ -54,6 +57,7 @@ impl NearError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::ModelNotPermitted => StatusCode::NOT_FOUND,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::StaleModelKey | Self::Busy | Self::RequestOverCredit => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -79,6 +83,7 @@ impl NearError {
             Self::StaleModelKey => "gm_near_stale_model_key",
             Self::Busy => "gm_near_busy",
             Self::RequestOverCredit => "gm_near_request_over_credit",
+            Self::ModelNotPermitted => "gm_near_model_not_permitted",
             Self::MissingCredential => "gm_near_missing_credential",
             Self::Upstream { .. } => "gm_near_upstream_status",
             Self::ContextWindowExceeded { .. } => "gm_near_context_window_exceeded",
@@ -137,10 +142,16 @@ impl NearError {
     }
 }
 
-/// The refusals in NEAR's error body that the gm gateway must tell apart:
-/// a request too long for the model, whose own limit carries `error.code` and
-/// an engine's only the engine's message, and a request whose hold exceeds the
-/// account's remaining credit, which a smaller request could still pass.
+/// The refusals in NEAR's error body that the gm gateway must tell apart.
+///
+/// A request too long for the model: NEAR's own limit carries `error.code`, an
+/// engine's only the engine's message. A request whose hold exceeds what the
+/// account or key has left, which a smaller request could still pass: cloud-api
+/// types the account case `insufficient_credits`, and a key's per-request
+/// shortfall is the `api_key_limit_exceeded` whose message its per-attempt
+/// admission prefixes `Limit exceeded:`; a key at its limit carries no prefix.
+/// A model the account may not use: chat refuses it as a 400 on `param: model`,
+/// and the verifier always names the attested model, so the buyer did not cause it.
 pub(super) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<NearError> {
     #[derive(serde::Deserialize)]
     struct Body {
@@ -151,21 +162,28 @@ pub(super) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<NearError>
         code: Option<serde_json::Value>,
         #[serde(rename = "type")]
         kind: Option<serde_json::Value>,
+        param: Option<serde_json::Value>,
         message: Option<String>,
     }
     let Body { error } = serde_json::from_slice::<Body>(body).ok()?;
     let text = |field: &Option<serde_json::Value>| field.as_ref()?.as_str().map(str::to_owned);
+    let message = error.message.as_deref().unwrap_or_default();
+    let kind = text(&error.kind);
+    let over_credit = match kind.as_deref() {
+        Some("insufficient_credits") => true,
+        Some("api_key_limit_exceeded") => message.starts_with("Limit exceeded:"),
+        _ => false,
+    };
     match status {
-        StatusCode::PAYMENT_REQUIRED
-            if text(&error.kind).as_deref() == Some("insufficient_credits") =>
-        {
-            Some(NearError::RequestOverCredit)
+        StatusCode::PAYMENT_REQUIRED if over_credit => Some(NearError::RequestOverCredit),
+        StatusCode::BAD_REQUEST if text(&error.param).as_deref() == Some("model") => {
+            Some(NearError::ModelNotPermitted)
         }
         StatusCode::BAD_REQUEST
         | StatusCode::PAYLOAD_TOO_LARGE
         | StatusCode::UNPROCESSABLE_ENTITY
             if text(&error.code).as_deref() == Some("context_length_exceeded")
-                || error.message.as_deref().is_some_and(signals_context_window) =>
+                || signals_context_window(message) =>
         {
             Some(NearError::ContextWindowExceeded { status })
         }
@@ -177,7 +195,9 @@ pub(super) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<NearError>
 #[expect(clippy::unwrap_used, reason = "test bodies are local JSON")]
 mod tests {
     use super::*;
-    use crate::gateway_contract::{gateway_reads_drain, signals_drain};
+    use crate::gateway_contract::{
+        gateway_reads_drain, gateway_status_verdict, signals_drain, GatewayStatusVerdict,
+    };
     use http_body_util::BodyExt as _;
 
     async fn body_text(error: NearError) -> (StatusCode, String) {
@@ -302,37 +322,71 @@ mod tests {
         ));
     }
 
-    // cloud-api authorize.rs (d6f1e32) `refusal`: the 402 bodies it sends.
-    fn near_402(kind: &str) -> String {
-        format!(r#"{{"error":{{"message":"m","type":"{kind}","param":null,"code":null}}}}"#)
+    // cloud-api (d6f1e32) 402 bodies: authorize.rs `refusal` at request entry,
+    // and budget.rs `admission_error_type` for a per-attempt hold.
+    fn near_402(kind: &str, message: &str) -> String {
+        format!(r#"{{"error":{{"message":"{message}","type":"{kind}","param":null,"code":null}}}}"#)
     }
 
-    async fn answered_402(kind: &str) -> (StatusCode, String) {
-        let body = near_402(kind);
-        let error = read_refusal(StatusCode::PAYMENT_REQUIRED, body.as_bytes()).unwrap_or(
-            NearError::Upstream {
-                status: StatusCode::PAYMENT_REQUIRED,
-                retry_after: None,
-            },
-        );
+    async fn answered(status: StatusCode, body: &str) -> (StatusCode, String) {
+        let error = read_refusal(status, body.as_bytes()).unwrap_or(NearError::Upstream {
+            status,
+            retry_after: None,
+        });
         body_text(error).await
     }
 
     #[tokio::test]
-    async fn an_exhausted_account_drains_but_one_unaffordable_request_does_not() {
-        for kind in [
-            "no_credits",
-            "api_key_limit_exceeded",
-            "no_limit_configured",
+    async fn an_exhausted_account_or_key_drains_but_one_unaffordable_request_does_not() {
+        for (kind, message) in [
+            (
+                "no_credits",
+                "No credits available. Please purchase credits to use the API.",
+            ),
+            ("api_key_limit_exceeded", "API key spend limit exceeded."),
+            ("no_limit_configured", "No spending limit configured."),
         ] {
-            let (status, text) = answered_402(kind).await;
+            let (status, text) =
+                answered(StatusCode::PAYMENT_REQUIRED, &near_402(kind, message)).await;
             assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{kind}");
             assert!(gateway_reads_drain(status, &text), "{kind}: {text}");
         }
-        let (status, text) = answered_402("insufficient_credits").await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(!gateway_reads_drain(status, &text), "{text}");
-        assert!(!signals_drain(&text), "{text}");
-        assert!(text.contains("gm_near_request_over_credit"), "{text}");
+        for (kind, message) in [
+            ("insufficient_credits", "Credit limit exceeded. Please purchase more credits."),
+            (
+                "api_key_limit_exceeded",
+                "Limit exceeded: API key spend limit exceeded. Insufficient available budget for this request.",
+            ),
+        ] {
+            let (status, text) =
+                answered(StatusCode::PAYMENT_REQUIRED, &near_402(kind, message)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{kind}");
+            assert!(!gateway_reads_drain(status, &text), "{text}");
+            assert!(!signals_drain(&text), "{text}");
+            assert!(text.contains("gm_near_request_over_credit"), "{text}");
+        }
+    }
+
+    // cloud-api admit_input.rs `model_refusal` for chat: a 400 on `param: model`.
+    #[tokio::test]
+    async fn a_model_the_account_may_not_use_is_rerouted_not_a_buyer_error() {
+        let refused = r#"{"error":{"message":"Model 'Qwen/Qwen3.8-27B' not found. It's not a valid model name or alias.","type":"invalid_request_error","param":"model","code":null}}"#;
+        let (status, text) = answered(StatusCode::BAD_REQUEST, refused).await;
+        assert_eq!(
+            gateway_status_verdict(status),
+            GatewayStatusVerdict::RerouteModel,
+            "{text}"
+        );
+        assert!(
+            !signals_drain(&text) && !signals_context_window(&text),
+            "{text}"
+        );
+        assert!(!text.contains("not a valid model name"), "{text}");
+        let other = r#"{"error":{"message":"bad temperature","type":"invalid_request_error","param":"temperature","code":null}}"#;
+        let (status, _) = answered(StatusCode::BAD_REQUEST, other).await;
+        assert_eq!(
+            gateway_status_verdict(status),
+            GatewayStatusVerdict::BuyerError
+        );
     }
 }

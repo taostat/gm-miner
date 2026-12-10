@@ -316,6 +316,14 @@ either takes NEAR's TLS private key or a NEAR-signed workload. Buyer content
 stays sealed to the verified model key either way; what such a gateway would
 see is the NEAR API key.
 
+NEAR checks request nonces per proxy process, so a gateway could run one sealed
+request on two replicas holding the model key and choose which answer to return.
+Both answers are genuine outputs of the pinned model for the buyer's request;
+the gateway cannot alter either or substitute another model. Choosing between
+them is NEAR trust. The verifier receives one answer and one completion id, so
+it cannot see the other execution; it would show only as a second charge on the
+miner's NEAR account.
+
 When a model key must be verified, one connection per model fetches the report
 with the model replicas; the others ask for the gateway evidence alone and
 reuse that verdict. A replica's key is accepted only if all of these hold:
@@ -396,8 +404,10 @@ aggregate usage chunk counts, and running usage may not fall within a choice. Pl
 events, an unencrypted body, a frame for another request, or a model mismatch
 fail the response. NEAR's unencrypted ids, usage and error bodies are never
 forwarded: an error status passes through with a gm-authored body; a 402 for a request
-whose hold exceeds the account's remaining credit becomes 503, since a smaller
-request could still pass, while every other 402 reads as an exhausted account;
+whose hold exceeds what the account or API key has left becomes 503, since a
+smaller request could still pass, while every other 402 reads as an exhausted
+account; a refusal of a model the account may not use becomes 404, which the gm
+gateway reroutes as this route lacking the model;
 a refusal
 for exceeding the model's context window keeps the code
 `context_length_exceeded`, a 429 keeps a `Retry-After` of at most 300 seconds, and a 2xx or 3xx other than 200 becomes

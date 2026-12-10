@@ -82,3 +82,29 @@ pub(crate) fn signals_context_window(body: &str) -> bool {
         .iter()
         .any(|signal| lower.contains(signal))
 }
+
+/// How `classify_upstream` in the gm repo's `gateway/src/pipeline/retry.rs`
+/// treats a status whose body is no drain: whether the request is rerouted, and
+/// whether the cooldown covers only this miner's route for the model.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GatewayStatusVerdict {
+    /// 400, 413 and 422: the buyer's request is wrong; returned as is.
+    BuyerError,
+    /// 404: this miner's provider lacks the model; rerouted.
+    RerouteModel,
+    /// 5xx: a short per-model cooldown; rerouted.
+    RerouteServerError,
+    /// Other statuses: the miner's provider is rejected; rerouted.
+    RerouteProvider,
+}
+
+#[cfg(test)]
+pub(crate) fn gateway_status_verdict(status: axum::http::StatusCode) -> GatewayStatusVerdict {
+    match status.as_u16() {
+        500..=599 => GatewayStatusVerdict::RerouteServerError,
+        400 | 413 | 422 => GatewayStatusVerdict::BuyerError,
+        404 => GatewayStatusVerdict::RerouteModel,
+        _ => GatewayStatusVerdict::RerouteProvider,
+    }
+}
