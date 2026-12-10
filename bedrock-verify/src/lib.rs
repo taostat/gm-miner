@@ -69,6 +69,10 @@ pub struct BedrockTransient {
     pub message: String,
 }
 
+/// Called once, as soon as a gate check cannot complete, while the rest of
+/// the sweep continues.
+pub type OnIncomplete<'a> = dyn Fn() + Send + Sync + 'a;
+
 /// Results collected by a complete regional account sweep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BedrockAudit {
@@ -88,6 +92,24 @@ impl BedrockAudit {
 
     fn finish(&mut self) {
         self.swept_completely = self.transient_errors.is_empty();
+    }
+
+    /// Called after each check: report the first check that could not
+    /// complete through `on_incomplete` straight away, so the caller can act
+    /// before the rest of the sweep runs, and say whether the gate form stops
+    /// here. It stops at the first finding; an incomplete check does not stop
+    /// it, because a later finding must still be found.
+    fn gate_stops(
+        &self,
+        fail_fast: bool,
+        on_incomplete: &OnIncomplete<'_>,
+        reported: &mut bool,
+    ) -> bool {
+        if !*reported && !self.transient_errors.is_empty() {
+            *reported = true;
+            on_incomplete();
+        }
+        fail_fast && !self.findings.is_empty()
     }
 
     /// A finding always wins over a later transient failure. When there are no
@@ -193,7 +215,7 @@ impl BedrockVerifier {
         region: &str,
         selectors: &[String],
     ) -> Result<BedrockAudit> {
-        self.audit_region_with_mode(credentials, region, selectors, false)
+        self.audit_region_with_mode(credentials, region, selectors, false, &|| {})
             .await
     }
 
@@ -203,7 +225,9 @@ impl BedrockVerifier {
         region: &str,
         selectors: &[String],
         fail_fast: bool,
+        on_incomplete: &OnIncomplete<'_>,
     ) -> Result<BedrockAudit> {
+        let mut reported = false;
         if !valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
@@ -217,44 +241,45 @@ impl BedrockVerifier {
         };
 
         self.check_identity(credentials, region, &mut audit).await;
-        if fail_fast && !audit.findings.is_empty() {
+        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
             return Ok(audit);
         }
         self.check_logging(credentials, region, &mut audit).await;
-        if fail_fast && !audit.findings.is_empty() {
+        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
             return Ok(audit);
         }
         self.check_account_retention(credentials, region, &mut audit)
             .await;
-        if fail_fast && !audit.findings.is_empty() {
+        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
             return Ok(audit);
         }
         self.check_retention_storage(credentials, region, &mut audit, fail_fast)
             .await;
-        if fail_fast && !audit.findings.is_empty() {
+        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
             return Ok(audit);
         }
         self.check_trusted_access(credentials, region, &mut audit, fail_fast)
             .await;
-        if fail_fast && !audit.findings.is_empty() {
+        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
             return Ok(audit);
         }
         self.check_default_project(credentials, region, &mut audit, fail_fast)
             .await;
-        if fail_fast && !audit.findings.is_empty() {
+        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
             return Ok(audit);
         }
         self.check_enforced_guardrails(credentials, region, &mut audit, fail_fast)
             .await;
-        if fail_fast && !audit.findings.is_empty() {
+        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
             return Ok(audit);
         }
         self.check_effective_policy(credentials, &mut audit).await;
-        if fail_fast && !audit.findings.is_empty() {
+        if audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
             return Ok(audit);
         }
         self.check_inference_profiles(credentials, region, selectors, &mut audit, fail_fast)
             .await;
+        audit.gate_stops(fail_fast, on_incomplete, &mut reported);
 
         if !fail_fast || audit.findings.is_empty() {
             audit.finish();
@@ -274,8 +299,9 @@ impl BedrockVerifier {
         credentials: &BedrockCredentials,
         region: &str,
         selectors: &[String],
+        on_incomplete: &OnIncomplete<'_>,
     ) -> Result<()> {
-        self.audit_region_with_mode(credentials, region, selectors, true)
+        self.audit_region_with_mode(credentials, region, selectors, true, on_incomplete)
             .await?
             .into_result()
     }
@@ -292,8 +318,9 @@ impl BedrockVerifier {
         &self,
         credentials: &BedrockCredentials,
         region: &str,
+        on_incomplete: &OnIncomplete<'_>,
     ) -> Result<()> {
-        self.verify_capture_settings_with_mode(credentials, region, true)
+        self.verify_capture_settings_with_mode(credentials, region, true, on_incomplete)
             .await
     }
 
@@ -302,7 +329,9 @@ impl BedrockVerifier {
         credentials: &BedrockCredentials,
         region: &str,
         fail_fast: bool,
+        on_incomplete: &OnIncomplete<'_>,
     ) -> Result<()> {
+        let mut reported = false;
         if !valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
@@ -315,9 +344,10 @@ impl BedrockVerifier {
             swept_completely: true,
         };
         self.check_logging(credentials, region, &mut audit).await;
-        if !fail_fast || audit.findings.is_empty() {
+        if !audit.gate_stops(fail_fast, on_incomplete, &mut reported) {
             self.check_account_retention(credentials, region, &mut audit)
                 .await;
+            audit.gate_stops(fail_fast, on_incomplete, &mut reported);
         }
         audit.finish();
         audit.into_result()
@@ -361,7 +391,7 @@ impl BedrockVerifier {
                 },
             )
             .await?;
-        if !response.status.is_success() {
+        if response.failed(false) {
             return Err(http_error(
                 response.status,
                 &response.body,
@@ -408,7 +438,7 @@ impl BedrockVerifier {
             Err(error) => Err(error),
         };
         match response.and_then(|response| {
-            if !response.status.is_success() {
+            if response.failed(true) {
                 return Err(http_error(
                     response.status,
                     &response.body,
@@ -853,7 +883,7 @@ impl BedrockVerifier {
             Err(error) => Err(error),
         };
         match result {
-            Ok(response) if response.status.is_success() => match serde_json::from_slice::<Value>(&response.body) {
+            Ok(response) if !response.failed(false) => match serde_json::from_slice::<Value>(&response.body) {
                 Ok(value) if value.get("EffectivePolicy").is_some() => add_finding(
                     audit,
                     "C7",
@@ -975,7 +1005,7 @@ impl BedrockVerifier {
                 },
             )
             .await?;
-        if !response.status.is_success() {
+        if response.failed(false) {
             return Err(http_error(
                 response.status,
                 &response.body,
@@ -1206,7 +1236,7 @@ impl BedrockVerifier {
             status,
             error_type,
         } = pending;
-        let denial = is_definitive_denial(status);
+        let denial = is_definitive_denial(status, error_type.as_deref());
         let timeout_fallback = Response {
             status,
             body: Vec::new(),
@@ -1317,6 +1347,22 @@ struct Response {
     error_type: Option<String>,
 }
 
+impl Response {
+    /// A non-success status, or a permission denial in the error-type header
+    /// or the body under any status. AWS should never send a denial with a
+    /// 2xx, but if one arrives it must not read as a passing check.
+    fn failed(&self, xml: bool) -> bool {
+        if !self.status.is_success() {
+            return true;
+        }
+        matches!(
+            http_error(self.status, &self.body, xml, self.error_type.as_deref()),
+            VerificationError::HttpStatus { status, code, body_codes, .. }
+                if is_permission_denial(status, code.as_deref(), &body_codes)
+        )
+    }
+}
+
 struct PendingResponse {
     response: reqwest::Response,
     status: StatusCode,
@@ -1325,12 +1371,14 @@ struct PendingResponse {
 
 impl PendingResponse {
     fn is_definitive_denial(&self) -> bool {
-        is_definitive_denial(self.status)
+        is_definitive_denial(self.status, self.error_type.as_deref())
     }
 }
 
-fn is_definitive_denial(status: StatusCode) -> bool {
-    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+/// Known from the status line and headers alone, before any body is read, so
+/// a body that fails to arrive cannot turn the denial into a retryable error.
+fn is_definitive_denial(status: StatusCode, error_type: Option<&str>) -> bool {
+    is_permission_denial(status, error_type.and_then(error_type_code).as_deref(), &[])
 }
 
 struct AwsRequest<'a> {

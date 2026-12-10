@@ -231,8 +231,8 @@ gmcli set-api-keys \
 
 The image starts the Runtime adapter beside every other route. A region whose first account
 check fails stays refused (HTTP 503) while the rest of the miner keeps serving. A check that
-cannot complete closes the region until both check tiers pass again, and a failed check or stale
-evidence after the region was admitted stops the container. A permission error on a check call is
+cannot complete, or evidence that expires, closes the region until both check tiers pass again; a
+failed check after the region was admitted stops the container. A permission error on a check call is
 a failed check. See
 [Bedrock verifier operator requirements](BEDROCK_VERIFY_NOTES.md).
 Azure OpenAI and Foundry each accept exactly one HMAC slot derived from their single cloud key;

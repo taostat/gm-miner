@@ -148,8 +148,6 @@ mod tests {
         for reason in [
             FatalVerificationReason::FastDefinitive,
             FatalVerificationReason::FullDefinitive,
-            FatalVerificationReason::FastStale,
-            FatalVerificationReason::FullStale,
             FatalVerificationReason::SupervisorStopped,
         ] {
             let (fatal_tx, fatal_rx) = tokio::sync::mpsc::unbounded_channel();

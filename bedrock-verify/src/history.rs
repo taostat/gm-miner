@@ -777,7 +777,7 @@ impl BedrockVerifier {
             } else {
                 budget.run(self.read_response(pending_response)).await??
             };
-            if response.status.is_success() {
+            if !response.failed(false) {
                 return Ok(response);
             }
             let error = super::http_error(
@@ -786,7 +786,11 @@ impl BedrockVerifier {
                 false,
                 response.error_type.as_deref(),
             );
-            if !is_throttling(&error) || retries >= THROTTLE_BACKOFF.len() {
+            // A denial anywhere in the response outranks a throttling code.
+            if super::classify(&error) == VerificationFailureKind::Definitive
+                || !is_throttling(&error)
+                || retries >= THROTTLE_BACKOFF.len()
+            {
                 return Err(error);
             }
             budget.run(sleep(THROTTLE_BACKOFF[retries])).await?;

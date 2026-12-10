@@ -14,7 +14,8 @@ use anyhow::{Context, Result};
 #[cfg(test)]
 use gm_bedrock_verify::VerificationError;
 use gm_bedrock_verify::{
-    classify_verification_error, BedrockCredentials, BedrockVerifier, VerificationFailureKind,
+    classify_verification_error, BedrockCredentials, BedrockVerifier, OnIncomplete,
+    VerificationFailureKind,
 };
 use tokio::{
     sync::{mpsc, watch, Mutex, Notify},
@@ -177,8 +178,6 @@ pub enum FatalVerificationReason {
     AdmissionDefinitive,
     FastDefinitive,
     FullDefinitive,
-    FastStale,
-    FullStale,
     SupervisorStopped,
 }
 
@@ -189,8 +188,6 @@ impl FatalVerificationReason {
             Self::AdmissionDefinitive => "Bedrock Runtime region admission failed definitively",
             Self::FastDefinitive => "Bedrock Runtime fast verification failed definitively",
             Self::FullDefinitive => "Bedrock Runtime full verification failed definitively",
-            Self::FastStale => "Bedrock Runtime fast verification became stale",
-            Self::FullStale => "Bedrock Runtime full verification became stale",
             Self::SupervisorStopped => "Bedrock Runtime verification supervisor stopped",
         }
     }
@@ -221,13 +218,6 @@ impl VerificationTier {
         match self {
             Self::Fast => FatalVerificationReason::FastDefinitive,
             Self::Full => FatalVerificationReason::FullDefinitive,
-        }
-    }
-
-    const fn stale_reason(self) -> FatalVerificationReason {
-        match self {
-            Self::Fast => FatalVerificationReason::FastStale,
-            Self::Full => FatalVerificationReason::FullStale,
         }
     }
 
@@ -344,9 +334,17 @@ where
         .await
         .is_err()
         {
-            let reason = tier.stale_reason();
-            send_fatal(reason).await;
-            return reason;
+            // Evidence expired between checks: the gate already refuses the
+            // region; close it explicitly and check again now.
+            tracing::warn!(
+                region,
+                tier = tier.label(),
+                "Bedrock Runtime verification evidence is stale"
+            );
+            on_transient().await;
+            last_success = None;
+            interval = None;
+            continue;
         }
 
         let started_at = Instant::now();
@@ -367,9 +365,18 @@ where
         .await;
         match outcome {
             CheckOutcome::Stale => {
-                let reason = tier.stale_reason();
-                send_fatal(reason).await;
-                return reason;
+                // A check outlived the evidence it would have renewed. The
+                // region stays closed while it is retried.
+                on_transient().await;
+                let failures = counters.increment(tier);
+                tracing::warn!(
+                    region,
+                    tier = tier.label(),
+                    failures,
+                    "Bedrock Runtime verification check did not finish before its evidence expired"
+                );
+                last_success = None;
+                retry_after = Some(retry_backoff(failures));
             }
             CheckOutcome::Result(Ok(evidence)) => {
                 on_success(started_at, evidence).await;
@@ -865,17 +872,22 @@ async fn run_region_verification(
     let counters = Arc::new(FailureCounters::default());
     let (fast_observation_tx, fast_observation_rx) = watch::channel(None);
 
+    let suspend = suspend_on_transient(&state, &region, &full_refresh);
+    let report_incomplete = incomplete_reporter(suspend.clone());
+
     let fast_state = state.clone();
     let fast_region = region.clone();
     let fast_verifier = Arc::clone(&verifier);
     let fast_credentials = Arc::clone(&credentials);
+    let fast_incomplete = Arc::clone(&report_incomplete);
     let fast_check = move || {
         let verifier = Arc::clone(&fast_verifier);
         let credentials = Arc::clone(&fast_credentials);
         let region = fast_region.clone();
+        let on_incomplete = Arc::clone(&fast_incomplete);
         async move {
             verifier
-                .verify_capture_settings(&credentials, &region)
+                .verify_capture_settings(&credentials, &region, &*on_incomplete)
                 .await
         }
     };
@@ -907,6 +919,7 @@ async fn run_region_verification(
         let credentials = Arc::clone(&full_credentials);
         let history_lock = Arc::clone(&full_history_lock);
         let region = full_region.clone();
+        let on_incomplete = Arc::clone(&report_incomplete);
         async move {
             verify_full_region(
                 &state,
@@ -915,6 +928,7 @@ async fn run_region_verification(
                 &region,
                 settings,
                 &history_lock,
+                &*on_incomplete,
             )
             .await
         }
@@ -936,7 +950,6 @@ async fn run_region_verification(
         async move { send_fatal_if_region_is_served(&state, &region, &fatal_tx, reason).await }
     };
 
-    let suspend = suspend_on_transient(&state, &region, &full_refresh);
     let fast_suspend = suspend.clone();
     let full_suspend = suspend;
 
@@ -985,14 +998,32 @@ pub(crate) fn suspend_on_transient(
     let region = region.to_owned();
     let full_refresh = Arc::clone(full_refresh);
     move || {
+        let at = Instant::now();
         let state = state.clone();
         let region = region.clone();
         let full_refresh = Arc::clone(&full_refresh);
         Box::pin(async move {
-            state.suspend_region(&region, Instant::now()).await;
+            state.suspend_region(&region, at).await;
             full_refresh.notify_one();
         })
     }
+}
+
+/// The verifier's synchronous report that a check could not complete, while
+/// its sweep goes on: run the suspend hook on its own task, timed from the
+/// report.
+pub(crate) fn incomplete_reporter<H>(suspend: H) -> Arc<OnIncomplete<'static>>
+where
+    H: FnMut() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(move || {
+        let mut suspend = suspend.clone();
+        drop(tokio::spawn(suspend()));
+    })
 }
 
 async fn send_fatal_if_region_is_served(
@@ -1025,13 +1056,14 @@ async fn verify_full_region(
     region: &str,
     settings: BedrockVerificationSettings,
     history_lock: &Arc<Mutex<()>>,
+    on_incomplete: &OnIncomplete<'_>,
 ) -> anyhow::Result<Vec<String>> {
     verify_full_sweep_with_selectors(
         state.selectors_for_region(region),
         Arc::clone(history_lock),
         |selectors| async move {
             verifier
-                .verify_region(credentials, region, &selectors)
+                .verify_region(credentials, region, &selectors, on_incomplete)
                 .await
         },
         || async {
@@ -1120,8 +1152,6 @@ mod tests {
         for reason in [
             FatalVerificationReason::FastDefinitive,
             FatalVerificationReason::FullDefinitive,
-            FatalVerificationReason::FastStale,
-            FatalVerificationReason::FullStale,
         ] {
             assert_eq!(
                 served_reason(false, reason),
@@ -1171,7 +1201,10 @@ mod tests {
         JoinHandle<FatalVerificationReason>,
         Arc<FailureCounters>,
         mpsc::UnboundedReceiver<FatalVerificationReason>,
+        Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        let suspensions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&suspensions);
         let counters = Arc::new(FailureCounters::default());
         let (fast_observation_tx, fast_observation_rx) = watch::channel(None);
         let (fatal_tx, fatal_rx) = mpsc::unbounded_channel();
@@ -1190,9 +1223,12 @@ mod tests {
             scripted_check(results),
             |_, ()| async {},
             send_fatal,
-            || async {},
+            move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async {}
+            },
         ));
-        (task, counters, fatal_rx)
+        (task, counters, fatal_rx, suspensions)
     }
 
     async fn advance(duration: Duration) {
@@ -1243,7 +1279,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn definitive_admission_failure_is_sent_as_fatal() {
-        let (task, _, mut fatal_rx) =
+        let (task, _, mut fatal_rx, _) =
             start_tier(VerificationTier::Fast, short_settings(), vec![finding()]);
         assert_eq!(
             fatal_rx.recv().await,
@@ -1257,7 +1293,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn definitive_fast_failure_after_admission_is_sent_as_fatal() {
-        let (task, _, mut fatal_rx) = start_tier(
+        let (task, _, mut fatal_rx, _) = start_tier(
             VerificationTier::Fast,
             short_settings(),
             vec![Ok(()), finding()],
@@ -1276,7 +1312,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn definitive_full_failure_after_admission_is_sent_as_fatal() {
-        let (task, _, mut fatal_rx) = start_tier(
+        let (task, _, mut fatal_rx, _) = start_tier(
             VerificationTier::Full,
             short_settings(),
             vec![Ok(()), finding()],
@@ -1440,7 +1476,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn admission_transients_retry_without_fatal_exit() {
-        let (task, counters, mut fatal_rx) = start_tier(
+        let (task, counters, mut fatal_rx, suspensions) = start_tier(
             VerificationTier::Fast,
             short_settings(),
             vec![incomplete(), incomplete(), incomplete()],
@@ -1450,14 +1486,15 @@ mod tests {
         advance(Duration::from_secs(2)).await;
         advance(Duration::from_secs(4)).await;
         assert_eq!(counters.values().0, 3);
+        assert_eq!(suspensions.load(std::sync::atomic::Ordering::Relaxed), 3);
         assert!(fatal_rx.try_recv().is_err());
         assert!(!task.is_finished());
         task.abort();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn fast_transients_warn_at_threshold_but_fatal_only_at_freshness_deadline() {
-        let (task, counters, mut fatal_rx) = start_tier(
+    async fn fast_transients_close_the_region_and_never_exit() {
+        let (task, counters, mut fatal_rx, suspensions) = start_tier(
             VerificationTier::Fast,
             short_settings(),
             vec![
@@ -1477,50 +1514,16 @@ mod tests {
         advance(Duration::from_secs(4)).await;
         assert_eq!(counters.values().0, 4);
         assert!(fatal_rx.try_recv().is_err());
+        assert_eq!(suspensions.load(std::sync::atomic::Ordering::Relaxed), 4);
         advance(Duration::from_secs(2)).await;
         assert!(fatal_rx.try_recv().is_err());
+        // The evidence expires at 15 s: the region is closed once more and
+        // checked again at once, and the tier keeps running.
         advance(Duration::from_secs(1)).await;
-        assert_eq!(
-            fatal_rx.recv().await,
-            Some(FatalVerificationReason::FastStale)
-        );
-        assert_eq!(
-            task.await.expect("fast transient task"),
-            FatalVerificationReason::FastStale
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn each_transient_error_calls_the_suspend_hook() {
-        let suspensions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = Arc::clone(&suspensions);
-        let (fast_observation_tx, fast_observation_rx) = watch::channel(None);
-        let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run_verification_tier_with(
-            VerificationTier::Fast,
-            "us-east-1".to_owned(),
-            short_settings(),
-            Arc::new(FailureCounters::default()),
-            fast_observation_tx,
-            fast_observation_rx,
-            None,
-            scripted_check(vec![incomplete(), incomplete(), Ok(())]),
-            |_, ()| async {},
-            move |reason| {
-                let _ = fatal_tx.send(reason);
-                async {}
-            },
-            move || {
-                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                async {}
-            },
-        ));
-        tokio::task::yield_now().await;
-        advance(Duration::from_secs(1)).await;
-        advance(Duration::from_secs(2)).await;
-        advance(Duration::from_secs(1)).await;
-        assert_eq!(suspensions.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(suspensions.load(std::sync::atomic::Ordering::Relaxed), 5);
+        advance(Duration::from_secs(600)).await;
         assert!(fatal_rx.try_recv().is_err());
+        assert!(!task.is_finished());
         task.abort();
     }
 
@@ -1586,23 +1589,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stalled_fast_read_fails_at_the_original_freshness_deadline() {
+    async fn stalled_fast_read_closes_the_region_at_the_original_freshness_deadline() {
         let expected_deadline = Instant::now() + short_settings().fast_freshness();
-        let (task, _, mut fatal_rx) =
+        let (task, _, mut fatal_rx, suspensions) =
             start_tier(VerificationTier::Fast, short_settings(), vec![Ok(())]);
         tokio::task::yield_now().await;
         advance(Duration::from_secs(5)).await;
         assert!(!task.is_finished());
         advance(Duration::from_secs(10)).await;
         assert_eq!(Instant::now(), expected_deadline);
-        assert_eq!(
-            fatal_rx.recv().await,
-            Some(FatalVerificationReason::FastStale)
-        );
-        assert_eq!(
-            task.await.expect("stalled fast task"),
-            FatalVerificationReason::FastStale
-        );
+        assert_eq!(suspensions.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(fatal_rx.try_recv().is_err());
+        assert!(!task.is_finished());
+        task.abort();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1628,6 +1627,8 @@ mod tests {
             || async {},
         ));
         let (fast_fatal_tx, mut fast_fatal_rx) = mpsc::unbounded_channel();
+        let fast_suspensions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fast_counted = Arc::clone(&fast_suspensions);
         let fast_task = tokio::spawn(run_verification_tier_with(
             VerificationTier::Fast,
             "us-east-1".to_owned(),
@@ -1642,7 +1643,10 @@ mod tests {
                 let _ = fast_fatal_tx.send(reason);
                 async {}
             },
-            || async {},
+            move || {
+                fast_counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async {}
+            },
         ));
         tokio::task::yield_now().await;
         assert!(observations_rx.changed().await.is_ok());
@@ -1651,32 +1655,27 @@ mod tests {
         assert!(fast_fatal_rx.try_recv().is_err());
         advance(Duration::from_secs(1)).await;
         assert_eq!(
-            fast_fatal_rx.recv().await,
-            Some(FatalVerificationReason::FastStale)
+            fast_suspensions.load(std::sync::atomic::Ordering::Relaxed),
+            1
         );
-        assert_eq!(
-            fast_task.await.expect("fast admission task"),
-            FatalVerificationReason::FastStale
-        );
+        assert!(fast_fatal_rx.try_recv().is_err());
+        assert!(!fast_task.is_finished());
+        fast_task.abort();
         full_task.abort();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn full_tier_staleness_is_fatal() {
-        let (task, _, mut fatal_rx) =
+    async fn full_tier_staleness_closes_the_region() {
+        let (task, _, mut fatal_rx, suspensions) =
             start_tier(VerificationTier::Full, short_settings(), vec![Ok(())]);
         tokio::task::yield_now().await;
         advance(Duration::from_secs(60)).await;
         assert!(!task.is_finished());
         advance(Duration::from_secs(120)).await;
-        assert_eq!(
-            fatal_rx.recv().await,
-            Some(FatalVerificationReason::FullStale)
-        );
-        assert_eq!(
-            task.await.expect("stalled full task"),
-            FatalVerificationReason::FullStale
-        );
+        assert_eq!(suspensions.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(fatal_rx.try_recv().is_err());
+        assert!(!task.is_finished());
+        task.abort();
     }
 
     #[tokio::test(start_paused = true)]

@@ -159,18 +159,23 @@ pass. The checks run on a fast schedule (every 15 seconds) and a full schedule
 only while both results are fresh.
 
 - A check that cannot complete (a timeout, throttling, or an AWS server error)
-  closes its region at once. The region answers 503 until both tiers pass a
-  check started after the error; the full sweep reruns immediately rather than
-  waiting for its schedule. Other regions and routes keep serving.
+  closes its region as soon as that call fails, before the rest of the sweep
+  returns. The region answers 503 until the fast check and the full sweep each
+  pass a run started after the error; a full sweep alone does not reopen it.
+  The full sweep reruns immediately rather than waiting for its schedule.
+  Evidence that expires because checks keep failing to complete has the same
+  effect. Other regions and routes keep serving, and the container keeps
+  running.
 - A permission error on any check call (HTTP 401 or 403, or an AWS code such as
   `AccessDenied`, `AccessDeniedException`, `UnauthorizedOperation` or
-  `UnrecognizedClientException`, under any status) is a failed check, not a
-  retryable one. The verification credential needs every action in the policy
+  `UnrecognizedClientException`, in the `x-amzn-ErrorType` header or the body,
+  under any status) is a failed check, not a retryable one. This holds when the
+  response body cannot be read, and a CloudTrail response that names a denial
+  is not retried as throttling. The verification credential needs every action in the policy
   above for the region to serve.
 - A region that fails before admission stays refused; Bedrock Mantle and every
   other route keep serving.
-- After admission, a failed check, or evidence that goes stale because checks
-  keep failing to complete, stops the adapter, and `start.sh` stops the
+- After admission, a failed check stops the adapter, and `start.sh` stops the
   container with it.
 
 ## Doctor inference probe

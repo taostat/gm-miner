@@ -115,6 +115,10 @@ struct RegionVerificationTimes {
     /// A check hit a transient error at this instant; the region stays closed
     /// until both tiers pass a check started after it.
     suspended_since: Option<TokioInstant>,
+    /// Start of the latest passing fast check. Unlike `fast_verified_at`, a
+    /// full sweep does not advance it, so reopening needs the fast tier's own
+    /// pass.
+    fast_checked_at: Option<TokioInstant>,
 }
 
 impl RegionVerificationTimes {
@@ -136,7 +140,7 @@ impl RegionVerificationTimes {
             return;
         };
         let after = |at: Option<TokioInstant>| at.is_some_and(|at| at > since);
-        if after(self.fast_verified_at) && after(self.full_verified_at) {
+        if after(self.fast_checked_at) && after(self.full_verified_at) {
             self.suspended_since = None;
         }
     }
@@ -201,6 +205,9 @@ impl VerificationGate {
         let times = self.regions.entry(region.to_owned()).or_default();
         if times.fast_verified_at.is_none_or(|previous| at > previous) {
             times.fast_verified_at = Some(at);
+        }
+        if times.fast_checked_at.is_none_or(|previous| at > previous) {
+            times.fast_checked_at = Some(at);
         }
         times.fast_admitted = true;
         self.note_admission(region);
@@ -2113,14 +2120,23 @@ mod tests {
         assert_eq!(status(state.clone()).await, StatusCode::SERVICE_UNAVAILABLE);
 
         let selectors = state.selectors_for_region(REGION).await;
-        state.mark_full_verified(REGION, back(6), &selectors).await;
+        state.mark_full_verified(REGION, back(4), &selectors).await;
+        assert_eq!(
+            status(state.clone()).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a full sweep alone does not stand in for the fast tier's own pass"
+        );
+        state.mark_fast_verified(REGION, back(3)).await;
+        assert_eq!(status(state.clone()).await, StatusCode::OK);
+
+        state.suspend_region(REGION, back(2)).await;
         state.mark_fast_verified(REGION, back(1)).await;
+        state.mark_full_verified(REGION, back(3), &selectors).await;
         assert_eq!(
             status(state.clone()).await,
             StatusCode::SERVICE_UNAVAILABLE,
             "a full sweep started before the error does not reopen the region"
         );
-
         state.mark_full_verified(REGION, back(1), &selectors).await;
         assert_eq!(status(state.clone()).await, StatusCode::OK);
         assert_eq!(
@@ -2129,8 +2145,8 @@ mod tests {
                 .await
                 .expect("upstream request count")
                 .len(),
-            2,
-            "only the two open requests reached the upstream"
+            3,
+            "only the open requests reached the upstream"
         );
     }
 
@@ -2152,6 +2168,27 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), refresh.notified())
             .await
             .expect("the full sweep is woken");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_report_mid_sweep_closes_the_region() {
+        let upstream = MockServer::start().await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        let refresh = Arc::new(tokio::sync::Notify::new());
+        let report = crate::bedrock_runtime_verify::incomplete_reporter(
+            crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, &refresh),
+        );
+        report();
+        tokio::time::timeout(Duration::from_millis(500), refresh.notified())
+            .await
+            .expect("the full sweep is woken");
+        assert!(!state
+            .shared
+            .read()
+            .await
+            .verification_gate
+            .region_is_fresh(REGION, TokioInstant::now()));
     }
 
     #[tokio::test]

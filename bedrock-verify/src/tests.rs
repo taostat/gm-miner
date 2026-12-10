@@ -655,7 +655,7 @@ async fn clean_account_passes_every_check() {
 async fn capture_settings_pass_when_logging_and_retention_are_clean() {
     let (verifier, _, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
     assert!(verifier
-        .verify_capture_settings(&credentials(), REGION)
+        .verify_capture_settings(&credentials(), REGION, &|| {})
         .await
         .is_ok());
 }
@@ -669,7 +669,7 @@ async fn capture_settings_reject_configured_logging() {
         json_response(200, json!({"loggingConfig":{"s3Config":{}}})),
     );
     let error = verifier
-        .verify_capture_settings(&credentials(), REGION)
+        .verify_capture_settings(&credentials(), REGION, &|| {})
         .await
         .expect_err("configured logging is a finding");
     assert_eq!(
@@ -687,7 +687,7 @@ async fn capture_settings_reject_retention_inherit() {
         json_response(200, json!({"mode":"inherit"})),
     );
     let error = verifier
-        .verify_capture_settings(&credentials(), REGION)
+        .verify_capture_settings(&credentials(), REGION, &|| {})
         .await
         .expect_err("only mode none passes");
     assert_eq!(
@@ -705,7 +705,7 @@ async fn capture_settings_classify_access_denied_as_definitive() {
         json_response(403, json!({"message":"denied"})),
     );
     let error = verifier
-        .verify_capture_settings(&credentials(), REGION)
+        .verify_capture_settings(&credentials(), REGION, &|| {})
         .await
         .expect_err("access denied is a definitive failure");
     assert_eq!(
@@ -724,7 +724,7 @@ async fn capture_settings_classify_throttle_server_and_timeout_as_transient() {
             json_response(status, json!({"message":"temporary"})),
         );
         let error = verifier
-            .verify_capture_settings(&credentials(), REGION)
+            .verify_capture_settings(&credentials(), REGION, &|| {})
             .await
             .expect_err("throttling and server failures are transient");
         assert_eq!(
@@ -740,7 +740,7 @@ async fn capture_settings_classify_throttle_server_and_timeout_as_transient() {
         ResponseTemplate::new(200).set_delay(Duration::from_millis(200)),
     );
     let error = verifier
-        .verify_capture_settings(&credentials(), REGION)
+        .verify_capture_settings(&credentials(), REGION, &|| {})
         .await
         .expect_err("a timed out check is transient");
     assert_eq!(
@@ -766,7 +766,7 @@ async fn capture_gate_returns_before_a_delayed_retention_read() {
     );
     let error = tokio::time::timeout(
         Duration::from_millis(250),
-        verifier.verify_capture_settings(&credentials(), REGION),
+        verifier.verify_capture_settings(&credentials(), REGION, &|| {}),
     )
     .await
     .expect("the C1 finding returns before the delayed C2 read")
@@ -1565,7 +1565,7 @@ async fn a_denied_check_read_fails_the_fast_check_definitively() {
                 .set_body_raw("denied", "text/plain"),
         );
         let error = verifier
-            .verify_capture_settings(&credentials(), REGION)
+            .verify_capture_settings(&credentials(), REGION, &|| {})
             .await
             .expect_err("a denied read cannot pass");
         assert_eq!(
@@ -1574,6 +1574,100 @@ async fn a_denied_check_read_fails_the_fast_check_definitively() {
             "{status} {error_type}: {error:#}"
         );
     }
+}
+
+/// A denial named in the header is kept when the body cannot be read, and
+/// counts under a success status too.
+#[tokio::test]
+async fn a_header_denial_is_definitive_whatever_the_body_or_status() {
+    for response in [
+        ResponseTemplate::new(503)
+            .insert_header("x-amzn-ErrorType", "AccessDeniedException")
+            .set_body_raw(vec![b'x'; 2 * 1024 * 1024], "application/json"),
+        ResponseTemplate::new(200)
+            .insert_header("x-amzn-ErrorType", "AccessDeniedException")
+            .set_body_json(json!({})),
+        ResponseTemplate::new(200).set_body_json(json!({"__type":"AccessDeniedException"})),
+    ] {
+        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        put_override(&fixture, "GET /logging/modelinvocations", response);
+        let error = verifier
+            .verify_capture_settings(&credentials(), REGION, &|| {})
+            .await
+            .expect_err("a denied read cannot pass");
+        assert_eq!(
+            crate::classify_verification_error(&error),
+            crate::VerificationFailureKind::Definitive,
+            "{error:#}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_sts_error_document_under_a_success_status_is_a_denial() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_override(
+        &fixture,
+        "POST /",
+        ResponseTemplate::new(200).set_body_raw(
+            "<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>",
+            "text/xml",
+        ),
+    );
+    let error = verifier
+        .verify_region(&credentials(), REGION, &selectors(), &|| {})
+        .await
+        .expect_err("a denied identity read cannot pass");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    assert!(error.to_string().contains("C0"), "{error:#}");
+}
+
+/// The caller hears about an incomplete check while the sweep continues, so
+/// it can close the region before the sweep returns.
+#[tokio::test]
+async fn an_incomplete_check_is_reported_before_the_sweep_returns() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(10)).await;
+    put_override(
+        &fixture,
+        "POST /",
+        ResponseTemplate::new(500).set_body_raw(
+            "<Error><Code>InternalFailure</Code></Error>",
+            "application/xml",
+        ),
+    );
+    put_override(
+        &fixture,
+        "GET /data-retention",
+        ResponseTemplate::new(200)
+            .set_delay(Duration::from_secs(3))
+            .set_body_json(json!({"mode":"none"})),
+    );
+    let reported = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&reported);
+    let sweep = tokio::spawn(async move {
+        verifier
+            .verify_region(&credentials(), REGION, &selectors(), &move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while reported.load(std::sync::atomic::Ordering::SeqCst) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(reported.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        !sweep.is_finished(),
+        "reported before the delayed read returned"
+    );
+    let result = sweep.await.expect("sweep task");
+    assert!(result.is_err());
+    assert_eq!(reported.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1622,7 +1716,7 @@ async fn region_gate_returns_before_a_delayed_retention_read() {
     );
     let error = tokio::time::timeout(
         Duration::from_millis(250),
-        verifier.verify_region(&credentials(), REGION, &selectors()),
+        verifier.verify_region(&credentials(), REGION, &selectors(), &|| {}),
     )
     .await
     .expect("the C1 finding returns before the delayed C2 read")
@@ -1661,7 +1755,7 @@ async fn a_later_finding_remains_definitive_after_an_earlier_transient_read() {
     );
 
     let error = verifier
-        .verify_region(&credentials(), REGION, &selectors())
+        .verify_region(&credentials(), REGION, &selectors(), &|| {})
         .await
         .expect_err("the C1 finding is definitive after a transient C0 read");
     assert_eq!(
@@ -1696,7 +1790,7 @@ async fn region_gate_stops_paginated_reads_after_a_finding() {
 
     let error = tokio::time::timeout(
         Duration::from_millis(250),
-        verifier.verify_region(&credentials(), REGION, &selectors()),
+        verifier.verify_region(&credentials(), REGION, &selectors(), &|| {}),
     )
     .await
     .expect("the C4 finding returns before the next page")
@@ -1727,7 +1821,7 @@ async fn transient_error_on_clean_account_stays_retryable() {
         json_response(429, json!({"__type":"TooManyRequestsException"})),
     );
     let error = verifier
-        .verify_region(&credentials(), REGION, &selectors())
+        .verify_region(&credentials(), REGION, &selectors(), &|| {})
         .await
         .expect_err("the account could not be fully read");
     assert_eq!(
@@ -2841,6 +2935,34 @@ async fn cloudtrail_throttling_retries_after_backoff_then_succeeds() {
     assert!(
         calls[1].duration_since(calls[0]) >= Duration::from_secs(1),
         "the CloudTrail retry must wait at least one second after throttling"
+    );
+}
+
+#[tokio::test]
+async fn cloudtrail_denial_under_a_throttling_code_is_not_retried() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let event_name = "PutModelInvocationLoggingConfiguration";
+    let denied = ResponseTemplate::new(400)
+        .insert_header("x-amzn-errortype", "ThrottlingException")
+        .set_body_json(json!({"__type":"AccessDeniedException"}));
+    put_history_responses(
+        &fixture,
+        REGION,
+        event_name,
+        vec![denied, cloudtrail_response(Vec::new(), None)],
+    );
+    let audits = verifier
+        .audit_history(&credentials(), &[REGION.to_owned()])
+        .await
+        .expect("valid history region");
+    assert_eq!(
+        audits[0].read_errors[0].kind,
+        VerificationFailureKind::Definitive
+    );
+    let fixture = fixture.lock().expect("fixture lock");
+    assert_eq!(
+        fixture.history_calls.get(&format!("{REGION}:{event_name}")),
+        Some(&1)
     );
 }
 
