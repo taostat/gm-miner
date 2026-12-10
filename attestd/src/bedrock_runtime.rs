@@ -110,6 +110,8 @@ struct RegionVerificationTimes {
     full_verified_selectors: BTreeSet<String>,
     fast_admitted: bool,
     full_admitted: bool,
+    /// Both tiers were fresh together at least once, so the region could serve.
+    admitted: bool,
 }
 
 /// Freshness state used to fail closed until both regional checks have passed.
@@ -179,6 +181,16 @@ impl VerificationGate {
             times.fast_verified_at = Some(at);
         }
         times.fast_admitted = true;
+        self.note_admission(region);
+    }
+
+    /// Record that `region` became servable if both tiers are fresh now.
+    fn note_admission(&mut self, region: &str) {
+        if self.region_is_fresh(region, TokioInstant::now()) {
+            if let Some(times) = self.regions.get_mut(region) {
+                times.admitted = true;
+            }
+        }
     }
 
     fn mark_fast_observed(&mut self, region: &str, at: TokioInstant) {
@@ -200,14 +212,14 @@ impl VerificationGate {
             times.full_verified_selectors = selectors.iter().cloned().collect();
         }
         times.full_admitted = true;
+        self.note_admission(region);
     }
 
-    /// Remove the region's evidence and return whether both tiers had ever
-    /// passed for it, that is, whether it was admitted to serve.
+    /// Remove the region's evidence and return whether it was ever servable.
     fn clear_region(&mut self, region: &str) -> bool {
         self.regions
             .remove(region)
-            .is_some_and(|times| times.fast_admitted && times.full_admitted)
+            .is_some_and(|times| times.admitted)
     }
 
     #[cfg(test)]
@@ -2035,6 +2047,28 @@ mod tests {
             .report_fatal_if_region_is_served(REGION, |admitted| reported = Some(admitted))
             .await;
         assert_eq!(reported, Some(false), "fast tier alone is not admission");
+
+        // Both tiers passed, but never fresh together: the first full sweep
+        // started a minute ago, past the 45-second fast freshness, and the
+        // fast tier has not passed since then.
+        let a_minute_ago = TokioInstant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("an instant a minute back");
+        state.mark_fast_verified(REGION, a_minute_ago).await;
+        state.mark_full_verified(REGION, a_minute_ago, &[]).await;
+        {
+            let shared = state.shared.read().await;
+            let times = &shared.verification_gate.regions[REGION];
+            assert!(times.fast_admitted && times.full_admitted);
+        }
+        state
+            .report_fatal_if_region_is_served(REGION, |admitted| reported = Some(admitted))
+            .await;
+        assert_eq!(
+            reported,
+            Some(false),
+            "never fresh together is not admission"
+        );
 
         state.set_region_fresh(REGION, TokioInstant::now()).await;
         state
