@@ -148,6 +148,10 @@ impl NearError {
     }
 }
 
+/// A sealed request whose timestamp is outside NEAR's window: the proxy's own
+/// 400 (inference-proxy e5fc15a `encryption_v4.rs`), caused by clock skew.
+const STALE_TIMESTAMP: &str = "timestamp outside allowed freshness window";
+
 /// The refusals in NEAR's error body that the gm gateway must tell apart.
 ///
 /// A request too long for the model: NEAR's own limit carries `error.code`, an
@@ -159,10 +163,7 @@ impl NearError {
 /// A model the account may not use, or one NEAR now resolves as an alias: chat
 /// refuses either as a 400, on `param: model` or typed `model_alias_rejected`,
 /// and the verifier always names the attested model, so the buyer did not cause it.
-/// A sealed request whose timestamp is outside NEAR's window: the proxy's own
-/// 400 (inference-proxy e5fc15a `encryption_v4.rs`), caused by clock skew.
-const STALE_TIMESTAMP: &str = "timestamp outside allowed freshness window";
-
+/// A sealed request timestamp outside NEAR's window is clock skew, not the buyer's.
 pub(super) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<NearError> {
     #[derive(serde::Deserialize)]
     struct Body {
