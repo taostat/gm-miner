@@ -791,6 +791,7 @@ async fn deploy_preflight<'a>(
         )
     })?;
     keys.validate_upstreams()?;
+    gm_miner_cli::deploy::check_provider_env_values(keys)?;
     Ok(keys)
 }
 
@@ -2092,6 +2093,64 @@ mod tests {
                 "only the root B row with the Bedrock feature reaches Phala deployment"
             );
         }
+    }
+
+    /// A provider key outside its charset stops the deploy in preflight,
+    /// before image versions are fetched or anything is built.
+    #[tokio::test]
+    async fn an_out_of_rule_provider_key_stops_deploy_before_any_build() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/kms-roots"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "roots": [{
+                    "ca_pubkey": "ca-root-a",
+                    "kms_contract_id": "root-a",
+                    "is_default": true,
+                    "allowed_until": null
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let mut cfg = registry_cfg(&server);
+        cfg.provider_keys = Some(ProviderKeys {
+            anthropic: Some("sk-ant-valid".to_owned()),
+            openai: Some("sk-secret value".to_owned()),
+            ..Default::default()
+        });
+        let mut client = RegistryClient::new(cfg.clone());
+        let phala = RecordingPhala {
+            deploy_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let error = cmd_deploy(
+            &cfg,
+            &mut client,
+            &phala,
+            &deploy_args(),
+            &WorkerRegistration::Add {
+                hotkey: "5HK".to_owned(),
+            },
+        )
+        .await
+        .expect_err("an out-of-rule key stops the deploy");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("OPENAI_API_KEY"), "{message}");
+        assert!(!message.contains("sk-secret"), "{message}");
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.path() != "/image-versions"),
+            "no image version is fetched: {requests:?}"
+        );
+        assert_eq!(
+            phala
+                .deploy_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 
     #[test]

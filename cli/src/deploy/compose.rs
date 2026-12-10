@@ -3,8 +3,8 @@
 use anyhow::{bail, Context, Result};
 
 use crate::config::ProviderKeys;
-use crate::deploy::env_values::check_env_value;
 use crate::deploy::registry_auth::RegistryCredentials;
+use crate::env_rules::check_env_value;
 
 /// The compose template, bundled at compile time from
 /// `dstack/docker-compose.yaml` relative to the workspace root.
@@ -37,7 +37,7 @@ const GM_NETWORK_PLACEHOLDER: &str = "__GM_NETWORK__";
 /// name order matches `CANONICAL_ALLOWED_ENVS`.
 ///
 /// Each value is first checked against its row in
-/// [`env_values::ENV_VALUE_RULES`](crate::deploy::env_values::ENV_VALUE_RULES).
+/// [`env_values::ENV_VALUE_RULES`](crate::env_rules::ENV_VALUE_RULES).
 ///
 /// The filesystem write is kept separate so the exact env-file contents can
 /// be asserted in tests without touching disk.
@@ -70,6 +70,20 @@ pub fn render_env_file(
         lines.push('\n');
     }
     Ok(lines)
+}
+
+/// Check every configured provider value against its row in
+/// [`crate::env_rules::ENV_VALUE_RULES`], so a deploy refuses a bad value
+/// before building or creating anything.
+///
+/// # Errors
+/// Returns an error naming the first variable whose value is outside its
+/// rule.
+pub fn check_provider_env_values(env_vars: &ProviderKeys) -> Result<()> {
+    for (name, value) in provider_envs(env_vars) {
+        check_env_value(name, value.unwrap_or(""))?;
+    }
+    Ok(())
 }
 
 fn provider_envs(env_vars: &ProviderKeys) -> Vec<(&'static str, Option<&str>)> {
@@ -145,56 +159,32 @@ fn provider_envs(env_vars: &ProviderKeys) -> Vec<(&'static str, Option<&str>)> {
 /// Write the provider keys + node secret + registry credentials to
 /// `env_path` at mode 0600.
 ///
-/// Uses a temp-file-then-rename so the target file is always at mode 0600
-/// from the moment it exists — no window where a partially-written or
-/// broader-permission file is present on disk.
+/// The contents go to a fresh, randomly named temp file beside `env_path`,
+/// created exclusively at mode 0600, which is then renamed into place. No
+/// file holding them ever exists with broader permissions, and a file or
+/// link already in the directory is never opened.
 pub(crate) fn write_env_file(
     env_path: &std::path::Path,
     env_vars: &ProviderKeys,
     node_secret: &str,
     registry_creds: Option<&RegistryCredentials>,
 ) -> Result<()> {
-    use std::fs;
     use std::io::Write as _;
-    #[cfg(unix)]
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     let lines = render_env_file(env_vars, node_secret, registry_creds)?;
 
     let parent = env_path
         .parent()
         .context("env file path has no parent directory")?;
-    let tmp_path = parent.join(".env.tmp");
-
-    #[cfg(unix)]
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .with_context(|| format!("open {}", tmp_path.display()))?;
-        file.write_all(lines.as_bytes())
-            .with_context(|| format!("write {}", tmp_path.display()))?;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 600 {}", tmp_path.display()))?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .with_context(|| format!("open {}", tmp_path.display()))?;
-        file.write_all(lines.as_bytes())
-            .with_context(|| format!("write {}", tmp_path.display()))?;
-    }
-
-    fs::rename(&tmp_path, env_path)
-        .with_context(|| format!("rename {} -> {}", tmp_path.display(), env_path.display()))
+    let mut file = tempfile::Builder::new()
+        .prefix(".env.")
+        .tempfile_in(parent)
+        .with_context(|| format!("create a temp env file in {}", parent.display()))?;
+    file.write_all(lines.as_bytes())
+        .with_context(|| format!("write {}", file.path().display()))?;
+    file.persist(env_path)
+        .with_context(|| format!("rename temp env file to {}", env_path.display()))?;
+    Ok(())
 }
 
 /// Render the compose template, substituting `${GM_IMAGE_REF...}` with
@@ -466,7 +456,7 @@ mod tests {
             .lines()
             .map(|line| line.split_once('=').expect("NAME=value").0)
             .collect();
-        let ruled: Vec<&str> = crate::deploy::env_values::ENV_VALUE_RULES
+        let ruled: Vec<&str> = crate::env_rules::ENV_VALUE_RULES
             .iter()
             .map(|rule| rule.name)
             .collect();
@@ -650,5 +640,77 @@ mod tests {
                 "{accepted} accepted, {refused} refused"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_is_private_and_never_follows_a_planted_temp_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::NamedTempFile::new().expect("outside file");
+        for planted in [".env.tmp", ".env.0", ".env.a"] {
+            std::os::unix::fs::symlink(outside.path(), dir.path().join(planted))
+                .expect("plant symlink");
+        }
+        let env_path = dir.path().join(".env");
+        let keys = ProviderKeys {
+            google: Some("google-key".to_owned()),
+            ..ProviderKeys::default()
+        };
+        write_env_file(&env_path, &keys, "node-secret-0001", None).expect("write");
+
+        let metadata = std::fs::symlink_metadata(&env_path).expect("env metadata");
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let written = std::fs::read_to_string(&env_path).expect("read env");
+        assert_eq!(
+            written,
+            render_env_file(&keys, "node-secret-0001", None).expect("render")
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path()).expect("outside"),
+            "",
+            "credentials must not reach a planted link's target"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("list dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [".env", ".env.0", ".env.a", ".env.tmp"],
+            "no temp file left"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewriting_an_existing_env_file_keeps_it_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env_path = dir.path().join(".env");
+        std::fs::write(&env_path, "STALE=1\n").expect("stale env");
+        std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        write_env_file(
+            &env_path,
+            &ProviderKeys::default(),
+            "node-secret-0001",
+            None,
+        )
+        .expect("write");
+        let metadata = std::fs::metadata(&env_path).expect("metadata");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert!(!std::fs::read_to_string(&env_path)
+            .expect("read")
+            .contains("STALE"));
     }
 }

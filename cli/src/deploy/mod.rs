@@ -40,13 +40,14 @@ use anyhow::Result;
 
 mod compose;
 mod cvm;
-pub mod env_values;
 mod hashes;
 mod kms_roots;
 mod registry_auth;
 mod version;
 
-pub use compose::{render_compose, render_env_file, COMPOSE_TEMPLATE, PRELAUNCH_SCRIPT};
+pub use compose::{
+    check_provider_env_values, render_compose, render_env_file, COMPOSE_TEMPLATE, PRELAUNCH_SCRIPT,
+};
 pub use cvm::{
     build_phala_deploy_args, delete_phala_cvm, parse_phala_cvm_app_id, parse_phala_cvm_delete,
     parse_phala_cvm_detail, parse_phala_cvm_endpoint, parse_phala_cvm_name, phala_command,

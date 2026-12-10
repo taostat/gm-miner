@@ -3,21 +3,26 @@
 //! Every value `gmcli deploy` writes into the CVM's env file is checked
 //! against [`ENV_VALUE_RULES`] before the file is rendered. A value outside
 //! its variable's charset or length stops the deploy with an error that
-//! names the variable and never the value. The charsets exclude whitespace,
-//! quotes, `#`, `$`, backticks and backslashes, so every accepted value is
-//! written unquoted and reads back unchanged.
+//! names the variable and never the value. Every charset is a short allow
+//! list with no whitespace, quotes, `#`, `$`, backticks or backslashes, so
+//! every accepted value is written unquoted and reads back unchanged.
+//! `gmcli deploy` checks the provider keys before building anything.
 //!
 //! [`ENV_VALUE_RULES`] is the single table; anything else that checks these
-//! values should mirror it row for row.
+//! values reads it, or mirrors it row for row.
 
 use anyhow::{bail, Result};
 
 /// A set of characters a value may be built from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charset {
-    /// Visible ASCII except `'`, `"`, `#`, `$`, `` ` `` and `\`. `;`
-    /// separates several keys for one provider.
+    /// ASCII letters, digits and `-`, `_`, `.`, `~`, `+`, `/`, `=`: one
+    /// secret. Each punctuation character appears in a provider's format
+    /// (see the tests).
     Credential,
+    /// [`Charset::Credential`] plus `;`, which separates several keys for
+    /// one provider.
+    CredentialList,
     /// Lowercase ASCII letters: an upstream selector such as `foundry`.
     Selector,
     /// Lowercase ASCII letters, digits and `-`: a cloud region.
@@ -43,7 +48,10 @@ impl Charset {
     pub fn allows(self, ch: char) -> bool {
         let alnum = ch.is_ascii_alphanumeric();
         match self {
-            Self::Credential => ch.is_ascii_graphic() && !"'\"#$`\\".contains(ch),
+            Self::Credential => alnum || CREDENTIAL_PUNCTUATION.contains(ch),
+            Self::CredentialList => {
+                alnum || CREDENTIAL_PUNCTUATION.contains(ch) || ch == KEY_SEPARATOR
+            }
             Self::Selector => ch.is_ascii_lowercase(),
             Self::Region => ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-',
             Self::Url => alnum || ".-_~:/".contains(ch),
@@ -57,9 +65,9 @@ impl Charset {
 
     fn describe(self) -> &'static str {
         match self {
-            Self::Credential => {
-                "visible ASCII without spaces, quotes, '#', '$', backticks or backslashes \
-                 (separate several keys with ';' and no spaces)"
+            Self::Credential => "letters, digits and - _ . ~ + / =",
+            Self::CredentialList => {
+                "letters, digits and - _ . ~ + / =, with ';' and no spaces between keys"
             }
             Self::Selector => "lowercase letters",
             Self::Region => "lowercase letters, digits and '-'",
@@ -96,40 +104,51 @@ const fn rule(name: &'static str, charset: Charset, max_len: usize) -> EnvValueR
     }
 }
 
+/// Punctuation provider secrets use: `-` and `_` (Anthropic, `OpenAI`,
+/// Google, NEAR, `KubeTEE`), `.` (Chutes, Z.ai), `~` (Microsoft Entra client
+/// secrets), `+`, `/` and `=` (base64 Bedrock API keys).
+const CREDENTIAL_PUNCTUATION: &str = "-_.~+/=";
+
+/// Separates several keys configured for one provider.
+const KEY_SEPARATOR: char = ';';
+
 /// Room for several keys separated by `;`.
 const KEYS_MAX: usize = 4096;
 
+/// Room for one cloud secret.
+const SECRET_MAX: usize = 1024;
+
 /// Every variable the deploy env file can carry, and what its value may be.
 pub const ENV_VALUE_RULES: [EnvValueRule; 33] = [
-    rule("ANTHROPIC_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("ANTHROPIC_API_KEY", Charset::CredentialList, KEYS_MAX),
     rule("ANTHROPIC_UPSTREAM", Charset::Selector, 16),
     rule("BEDROCK_REGION", Charset::Region, 32),
-    rule("BEDROCK_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("BEDROCK_API_KEY", Charset::Credential, SECRET_MAX),
     rule("AZURE_FOUNDRY_ENDPOINT", Charset::Url, 256),
-    rule("AZURE_FOUNDRY_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("AZURE_FOUNDRY_API_KEY", Charset::Credential, SECRET_MAX),
     rule("AZURE_FOUNDRY_TENANT_ID", Charset::AzureId, 128),
     rule("AZURE_FOUNDRY_SUBSCRIPTION_ID", Charset::AzureId, 128),
     rule("AZURE_FOUNDRY_RESOURCE_GROUP", Charset::ResourceGroup, 90),
     rule("AZURE_FOUNDRY_CLIENT_ID", Charset::AzureId, 128),
     rule("AZURE_FOUNDRY_CLIENT_SECRET", Charset::Credential, 256),
-    rule("OPENAI_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("OPENAI_API_KEY", Charset::CredentialList, KEYS_MAX),
     rule("OPENAI_UPSTREAM", Charset::Selector, 16),
     rule("AZURE_OPENAI_ENDPOINT", Charset::Url, 256),
-    rule("AZURE_OPENAI_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("AZURE_OPENAI_API_KEY", Charset::Credential, SECRET_MAX),
     rule("AZURE_TENANT_ID", Charset::AzureId, 128),
     rule("AZURE_SUBSCRIPTION_ID", Charset::AzureId, 128),
     rule("AZURE_RESOURCE_GROUP", Charset::ResourceGroup, 90),
     rule("AZURE_CLIENT_ID", Charset::AzureId, 128),
     rule("AZURE_CLIENT_SECRET", Charset::Credential, 256),
-    rule("GOOGLE_API_KEY", Charset::Credential, KEYS_MAX),
-    rule("CHUTES_API_KEY", Charset::Credential, KEYS_MAX),
-    rule("ZAI_API_KEY", Charset::Credential, KEYS_MAX),
-    rule("MOONSHOT_API_KEY", Charset::Credential, KEYS_MAX),
-    rule("DEEPINFRA_API_KEY", Charset::Credential, KEYS_MAX),
-    rule("KUBETEE_API_KEY", Charset::Credential, KEYS_MAX),
-    rule("ENGY_API_KEY", Charset::Credential, KEYS_MAX),
-    rule("MOONMATH_API_KEY", Charset::Credential, KEYS_MAX),
-    rule("NEAR_API_KEY", Charset::Credential, KEYS_MAX),
+    rule("GOOGLE_API_KEY", Charset::CredentialList, KEYS_MAX),
+    rule("CHUTES_API_KEY", Charset::CredentialList, KEYS_MAX),
+    rule("ZAI_API_KEY", Charset::CredentialList, KEYS_MAX),
+    rule("MOONSHOT_API_KEY", Charset::CredentialList, KEYS_MAX),
+    rule("DEEPINFRA_API_KEY", Charset::CredentialList, KEYS_MAX),
+    rule("KUBETEE_API_KEY", Charset::CredentialList, KEYS_MAX),
+    rule("ENGY_API_KEY", Charset::CredentialList, KEYS_MAX),
+    rule("MOONMATH_API_KEY", Charset::CredentialList, KEYS_MAX),
+    rule("NEAR_API_KEY", Charset::CredentialList, KEYS_MAX),
     // The registry bounds node secrets to 16–128 characters.
     EnvValueRule {
         name: "GM_NODE_SECRET",
@@ -139,7 +158,7 @@ pub const ENV_VALUE_RULES: [EnvValueRule; 33] = [
     },
     rule("DSTACK_DOCKER_REGISTRY", Charset::RegistryHost, 255),
     rule("DSTACK_DOCKER_USERNAME", Charset::RegistryUser, 256),
-    rule("DSTACK_DOCKER_PASSWORD", Charset::Credential, 1024),
+    rule("DSTACK_DOCKER_PASSWORD", Charset::Credential, SECRET_MAX),
 ];
 
 /// Check `value` against the rule for `name`.
@@ -178,8 +197,8 @@ pub fn check_env_value(name: &str, value: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Synthetic values in each provider's published key shape. Every
-    /// character they use must stay inside [`Charset::Credential`].
+    /// Synthetic values in each provider's key shape. Every punctuation
+    /// character [`CREDENTIAL_PUNCTUATION`] allows is used by one of them.
     #[test]
     fn provider_key_shapes_are_accepted() {
         for (name, value) in [
@@ -229,6 +248,32 @@ mod tests {
                 .to_string();
             assert!(error.contains("OPENAI_API_KEY"), "{error}");
             assert!(!error.contains("sk-abc"), "{error}");
+        }
+    }
+
+    /// Punctuation no provider format uses stays out, and `;` is only a
+    /// separator where several keys are allowed.
+    #[test]
+    fn credentials_refuse_punctuation_no_provider_format_needs() {
+        for bad in "!%&()*,:<>?@[]^{|}".chars() {
+            let value = format!("sk-abc{bad}def");
+            assert!(
+                check_env_value("OPENAI_API_KEY", &value).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                check_env_value("BEDROCK_API_KEY", &value).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(check_env_value("OPENAI_API_KEY", "sk-a;sk-b").is_ok());
+        for single in [
+            "BEDROCK_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "AZURE_CLIENT_SECRET",
+            "DSTACK_DOCKER_PASSWORD",
+        ] {
+            assert!(check_env_value(single, "key-a;key-b").is_err(), "{single}");
         }
     }
 
