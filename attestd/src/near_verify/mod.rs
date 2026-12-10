@@ -10,6 +10,7 @@
 //! `evidence`). There is no plaintext path to NEAR, and no request is
 //! re-sent once any byte of it has been written.
 
+mod deployment;
 mod e2ee;
 mod error;
 mod evidence;
@@ -135,6 +136,7 @@ pub struct NearVerifier {
     nras: nras::NrasClient,
     targets: Arc<[TargetState; TARGETS.len()]>,
     revoked: RevokedKeys,
+    deployments: &'static deployment::Allowlist,
     audits: Arc<Semaphore>,
     receipt_delays: &'static [Duration],
     #[cfg(test)]
@@ -199,6 +201,7 @@ impl NearVerifier {
             nras: nras::NrasClient::new()?,
             targets: Arc::default(),
             revoked: Arc::default(),
+            deployments: deployment::compiled()?,
             audits: Arc::new(Semaphore::new(MAX_RECEIPT_AUDITS)),
             receipt_delays: &RECEIPT_DELAYS,
             #[cfg(test)]
@@ -600,9 +603,15 @@ impl NearVerifier {
                     .context("compose-manager quote")
             },)?;
         let nonce = *nonce;
+        let deployments = self.deployments;
         let (mut verified, request, gpus) = blocking(move || {
-            let verified =
-                evidence::verify_replica(&replica, target.model, &nonce, &quote, &manager)?;
+            let verified = evidence::verify_replica(
+                &replica,
+                (target.model, deployments),
+                &nonce,
+                &quote,
+                &manager,
+            )?;
             let (request, gpus) = evidence::gpu_request(&replica, &nonce)?;
             Ok((verified, request, gpus))
         })
@@ -816,7 +825,7 @@ fn log_replica(target: NearTarget, instance: &str, outcome: &Result<VerifiedRepl
             instance = %verified.instance_id,
             key = %verified.key.hex(),
             compose_hash = %verified.compose_hash,
-            latest_deployment = %verified.latest_deployment,
+            deployed = %verified.deployed,
             "NEAR model replica verified"
         ),
         Err(error) => warn!(

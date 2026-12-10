@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::LazyLock;
 
 use super::*;
 use crate::attested_pool::MAX_IDLE_AGE;
@@ -607,6 +608,17 @@ impl LocalConnectionFactory {
     }
 }
 
+// The fixture's TDs serve Qwen; review Qwen's deployment for every target
+// so each one runs through the local lifecycle on the same real evidence.
+static LOCAL_DEPLOYMENTS: LazyLock<deployment::Allowlist> = LazyLock::new(|| {
+    let mut file: Value = serde_json::from_str(deployment::ALLOWLIST).unwrap();
+    let qwen = file["targets"]["Qwen/Qwen3.8-27B"].clone();
+    for target in TARGETS {
+        file["targets"][target.model] = qwen.clone();
+    }
+    deployment::Allowlist::parse(&file.to_string()).unwrap()
+});
+
 fn local_verifier() -> (NearVerifier, Arc<LocalServerState>) {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(TEST_ROOT)).unwrap();
@@ -619,6 +631,7 @@ fn verifier_trusting(roots: RootCertStore) -> (NearVerifier, Arc<LocalServerStat
     let state = Arc::clone(&factory.state);
     let mut verifier = NearVerifier::with_roots(roots).unwrap();
     verifier.test_factory = Some(factory);
+    verifier.deployments = &LOCAL_DEPLOYMENTS;
     verifier.receipt_delays = &[];
     (verifier, state)
 }

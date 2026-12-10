@@ -308,7 +308,30 @@ accepted only if all of these hold:
 - its MRTD, RTMR1 and RTMR2 match a reviewed OS image;
 - its compose-manager quote comes from the same TD, records the same RTMR3
   instance id, and binds its actions and the nonce;
-- NVIDIA NRAS returns a signed, nonce-bound verdict for every GPU.
+- its compose-manager action log passes the reviewed deployment allow-list
+  (below);
+- NVIDIA NRAS returns a signed, nonce-bound verdict for every GPU listed in
+  its evidence.
+
+The launcher compose only starts NEAR's compose-manager; the services that
+hold the model key and serve the model are deployed after boot and recorded
+in the manager's quoted action log. `attestd/references/near/compose-allowlist.json`,
+emitted offline by gm-provider-audit from the reviewed compose files, lists
+every reviewed compose version, and for each model the services that serve
+it and the versions reviewed to serve it. Every action in the log must be a
+known kind, and every deployed or staged version must be reviewed. For each
+of the model's serving services, the newest retained action that starts or
+stops it must be a `compose_up` of a version reviewed for that model. A
+service stopped since, or with no retained deployment, fails the replica.
+The allow-list is compiled into the image like the other pins.
+
+GPU evidence is trusted to NEAR. NRAS proves that each submitted GPU is
+genuine, runs in confidential-computing mode, meets NVIDIA's policy and
+answered this nonce. NEAR's evidence does not bind the GPUs to the replica's
+TD: their nonce is the request nonce that every replica in the report shares,
+and no replica-specific inventory is attested. It therefore does not prove
+that the submitted GPUs are attached to that TD, or that they are all of its
+GPUs.
 
 A key is used only if every replica presenting it passes and it has not been
 revoked. Verified keys are cached per model for ten minutes, or until the

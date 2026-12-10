@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256, Sha384};
 
 use crate::eventlog::{extend, Register};
+use crate::near_verify::deployment::Allowlist;
 use crate::near_verify::e2ee::ModelKey;
 use crate::tee_evidence::decode_hex;
 
@@ -184,8 +185,8 @@ pub struct VerifiedReplica {
     pub key: ModelKey,
     pub instance_id: String,
     pub compose_hash: String,
-    /// The latest `compose_up` the compose manager recorded, for the log.
-    pub latest_deployment: String,
+    /// The reviewed versions that deployed the model's serving services.
+    pub deployed: String,
     /// Unix second the earliest evidence behind it expires; the caller
     /// narrows it as it appraises collateral and GPU evidence.
     pub expires_at: u64,
@@ -235,7 +236,7 @@ pub fn verify_gateway(
 /// Returns an error naming the first failing check.
 pub fn verify_replica(
     replica: &ModelAttestation,
-    model: &str,
+    (model, deployments): (&str, &Allowlist),
     nonce: &[u8; 32],
     quote: &QuoteFields,
     manager_quote: &QuoteFields,
@@ -281,9 +282,9 @@ pub fn verify_replica(
         "replica reports instance {}, but RTMR3 records {instance_id}",
         replica.info.instance_id
     );
-    let latest_deployment = verify_compose_manager(
+    let deployed = verify_compose_manager(
         &replica.compose_manager_attestation,
-        nonce,
+        (model, deployments, nonce),
         (quote, &instance_id),
         manager_quote,
     )
@@ -292,7 +293,7 @@ pub fn verify_replica(
         key,
         instance_id,
         compose_hash,
-        latest_deployment,
+        deployed,
         expires_at: u64::MAX,
     })
 }
@@ -389,7 +390,7 @@ pub fn select_key(
 
 fn verify_compose_manager(
     manager: &ComposeManagerAttestation,
-    nonce: &[u8; 32],
+    (model, deployments, nonce): (&str, &Allowlist, &[u8; 32]),
     (replica_quote, instance_id): (&QuoteFields, &str),
     manager_quote: &QuoteFields,
 ) -> Result<String> {
@@ -422,24 +423,8 @@ fn verify_compose_manager(
         events.instance_id.as_deref() == Some(instance_id),
         "compose-manager RTMR3 records another instance than the replica's {instance_id}"
     );
-    Ok(latest_deployment(&manager.actions))
-}
-
-fn latest_deployment(actions: &[Value]) -> String {
-    let Some(action) = actions
-        .iter()
-        .rev()
-        .find(|action| action.get("action").and_then(Value::as_str) == Some("compose_up"))
-    else {
-        return "none".to_owned();
-    };
-    let field = |name| action.get(name).and_then(Value::as_str).unwrap_or("?");
-    format!(
-        "{}@{} sha256:{}",
-        field("file"),
-        field("commit"),
-        field("file_sha256")
-    )
+    let deployed = deployments.check(&manager.actions, model)?;
+    Ok(deployed.into_iter().collect::<Vec<_>>().join(", "))
 }
 
 fn require_nonce(reported: &str, nonce: &[u8; 32], what: &str) -> Result<()> {
