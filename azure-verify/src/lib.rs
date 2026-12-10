@@ -1918,6 +1918,120 @@ mod tests {
         }
     }
 
+    async fn honest_first_page_linking_to(server: &MockServer, next_link: &str) {
+        override_deployments(
+            server,
+            serde_json::json!({
+                "value": [{"name":"claude-opus-4-6","properties":{"model":{
+                    "format":"Anthropic","name":"claude-opus-4-6"
+                }}}],
+                "nextLink": next_link
+            }),
+        )
+        .await;
+    }
+
+    async fn expect_no_page_2(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/page-2"))
+            .respond_with(ok_json(serde_json::json!({"value": []})))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn next_link_to_another_host_is_refused_without_a_request() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        let port = server.address().port();
+        let listener = std::net::TcpListener::bind(("::1", port))
+            .expect("bind the IPv6 loopback on the management port");
+        let elsewhere = MockServer::builder().listener(listener).start().await;
+        Mock::given(method("GET"))
+            .respond_with(ok_json(serde_json::json!({"value": []})))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+        honest_first_page_linking_to(&server, &format!("http://[::1]:{port}/page-2?x=secret"))
+            .await;
+        let verifier = verifier_for(&server);
+        for result in [
+            verifier.verify_target(&foundry_target()).await,
+            verifier.verify_deployment_bindings(&foundry_target()).await,
+        ] {
+            let message = format!("{:#}", result.expect_err("off-origin nextLink"));
+            assert!(
+                message.contains("outside the management origin") && message.contains("[::1]"),
+                "{message}"
+            );
+            assert!(!message.contains("secret"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn next_link_with_another_scheme_port_or_userinfo_is_refused() {
+        type LinkFor = fn(std::net::SocketAddr, u16) -> String;
+        let other = MockServer::start().await;
+        let other_port = other.address().port();
+        let cases: [(LinkFor, &str); 6] = [
+            (
+                |address, _| format!("http://localhost:{}/page-2", address.port()),
+                "outside the management origin",
+            ),
+            (
+                |address, _| format!("blob:http://{address}/page-2"),
+                "outside the management origin",
+            ),
+            (
+                |address, _| format!("https://{address}/page-2"),
+                "outside the management origin",
+            ),
+            (
+                |address, other_port| format!("http://{}:{other_port}/page-2", address.ip()),
+                "outside the management origin",
+            ),
+            (
+                |address, _| format!("http://user:pw@{address}/page-2"),
+                "userinfo",
+            ),
+            (|_, _| "not a url".to_owned(), "unparseable nextLink"),
+        ];
+        for (next_link, expected) in cases {
+            let empty = serde_json::json!({"value": []});
+            let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+            expect_no_page_2(&server).await;
+            let next_link = next_link(*server.address(), other_port);
+            honest_first_page_linking_to(&server, &next_link).await;
+            let message = format!(
+                "{:#}",
+                verifier_for(&server)
+                    .verify_deployment_bindings(&foundry_target())
+                    .await
+                    .expect_err("nextLink must be refused")
+            );
+            assert!(message.contains(expected), "{next_link}: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn next_link_on_the_management_origin_is_followed_after_normalising() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        Mock::given(method("GET"))
+            .and(path("/page-2"))
+            .respond_with(ok_json(serde_json::json!({"value": []})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let next_link = format!("HTTP://{}/page-2", server.address());
+        honest_first_page_linking_to(&server, &next_link).await;
+        verifier_for(&server)
+            .verify_deployment_bindings(&foundry_target())
+            .await
+            .expect("same-origin nextLink is followed");
+    }
+
     #[tokio::test]
     async fn honest_binding_with_unread_pages_is_transient_and_never_fresh() {
         let empty = serde_json::json!({"value": []});
