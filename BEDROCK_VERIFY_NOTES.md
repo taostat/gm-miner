@@ -156,11 +156,22 @@ For each region named by a registry binding, the adapter runs the account
 checks above before serving that region and answers HTTP 503 for it until they
 pass. The checks run on a fast schedule (every 15 seconds) and a full schedule
 (every 240 seconds); a region is admitted once both have passed, and serves
-only while both results are fresh. A region that fails before admission stays
-refused; Bedrock Mantle and every other route keep serving. After admission, a
-check that reports a finding, or evidence that goes stale because the checks
-cannot complete (a transient error is retried until then), stops the adapter,
-and `start.sh` stops the container with it.
+only while both results are fresh.
+
+- A check that cannot complete (a timeout, throttling, or an AWS server error)
+  closes its region at once. The region answers 503 until both tiers pass a
+  check started after the error; the full sweep reruns immediately rather than
+  waiting for its schedule. Other regions and routes keep serving.
+- A permission error on any check call (HTTP 401 or 403, or an AWS code such as
+  `AccessDenied`, `AccessDeniedException`, `UnauthorizedOperation` or
+  `UnrecognizedClientException`, under any status) is a failed check, not a
+  retryable one. The verification credential needs every action in the policy
+  above for the region to serve.
+- A region that fails before admission stays refused; Bedrock Mantle and every
+  other route keep serving.
+- After admission, a failed check, or evidence that goes stale because checks
+  keep failing to complete, stops the adapter, and `start.sh` stops the
+  container with it.
 
 ## Doctor inference probe
 

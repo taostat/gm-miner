@@ -9,7 +9,7 @@ mod sts;
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use anyhow::{Context as _, Result};
-use error::classify;
+use error::{classify, is_permission_denial};
 use futures_util::StreamExt as _;
 use reqwest::{header::HeaderValue, Client, Method, StatusCode, Url};
 use serde_json::Value;
@@ -1638,10 +1638,12 @@ fn record_error(
     let kind = classify(&error);
     let fix = fix.into();
     let message = match error {
-        VerificationError::HttpStatus { status, code, .. }
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                || code.as_deref() == Some("AccessDeniedException") =>
-        {
+        VerificationError::HttpStatus {
+            status,
+            code,
+            body_codes,
+            ..
+        } if is_permission_denial(status, code.as_deref(), &body_codes) => {
             format!(
                 "AWS denied the read with HTTP {status}{}",
                 code.as_deref()

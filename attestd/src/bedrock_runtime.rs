@@ -112,6 +112,34 @@ struct RegionVerificationTimes {
     full_admitted: bool,
     /// Both tiers were fresh together at least once, so the region could serve.
     admitted: bool,
+    /// A check hit a transient error at this instant; the region stays closed
+    /// until both tiers pass a check started after it.
+    suspended_since: Option<TokioInstant>,
+}
+
+impl RegionVerificationTimes {
+    fn serves(
+        &self,
+        now: TokioInstant,
+        fast_freshness: Duration,
+        full_freshness: Duration,
+    ) -> bool {
+        self.suspended_since.is_none()
+            && self.fast_admitted
+            && self.full_admitted
+            && is_fresh(self.fast_verified_at, now, fast_freshness)
+            && is_fresh(self.full_verified_at, now, full_freshness)
+    }
+
+    fn lift_suspension(&mut self) {
+        let Some(since) = self.suspended_since else {
+            return;
+        };
+        let after = |at: Option<TokioInstant>| at.is_some_and(|at| at > since);
+        if after(self.fast_verified_at) && after(self.full_verified_at) {
+            self.suspended_since = None;
+        }
+    }
 }
 
 /// Freshness state used to fail closed until both regional checks have passed.
@@ -137,12 +165,9 @@ impl VerificationGate {
     /// Return whether both required verification tiers are fresh for a region.
     #[must_use]
     pub fn region_is_fresh(&self, region: &str, now: TokioInstant) -> bool {
-        self.regions.get(region).is_some_and(|times| {
-            times.fast_admitted
-                && times.full_admitted
-                && is_fresh(times.fast_verified_at, now, self.fast_freshness)
-                && is_fresh(times.full_verified_at, now, self.full_freshness)
-        })
+        self.regions
+            .get(region)
+            .is_some_and(|times| times.serves(now, self.fast_freshness, self.full_freshness))
     }
 
     /// Return whether both tiers are fresh and the full sweep verified this selector.
@@ -155,10 +180,7 @@ impl VerificationGate {
     ) -> bool {
         self.regions.get(region).is_some_and(|times| {
             times.full_verified_selectors.contains(selector)
-                && times.fast_admitted
-                && times.full_admitted
-                && is_fresh(times.fast_verified_at, now, self.fast_freshness)
-                && is_fresh(times.full_verified_at, now, self.full_freshness)
+                && times.serves(now, self.fast_freshness, self.full_freshness)
         })
     }
 
@@ -184,8 +206,20 @@ impl VerificationGate {
         self.note_admission(region);
     }
 
-    /// Record that `region` became servable if both tiers are fresh now.
+    /// Close `region` until both tiers pass a check started after `at`.
+    pub(crate) fn suspend(&mut self, region: &str, at: TokioInstant) {
+        let times = self.regions.entry(region.to_owned()).or_default();
+        if times.suspended_since.is_none_or(|since| at > since) {
+            times.suspended_since = Some(at);
+        }
+    }
+
+    /// Lift a suspension both tiers have since cleared, then record that
+    /// `region` became servable if both tiers are fresh now.
     fn note_admission(&mut self, region: &str) {
+        if let Some(times) = self.regions.get_mut(region) {
+            times.lift_suspension();
+        }
         if self.region_is_fresh(region, TokioInstant::now()) {
             if let Some(times) = self.regions.get_mut(region) {
                 times.admitted = true;
@@ -198,6 +232,7 @@ impl VerificationGate {
         if times.fast_verified_at.is_none_or(|previous| at > previous) {
             times.fast_verified_at = Some(at);
         }
+        self.note_admission(region);
     }
 
     pub(crate) fn mark_full_verified(
@@ -419,6 +454,14 @@ impl BedrockRuntimeState {
             .await
             .verification_gate
             .retain_regions(regions);
+    }
+
+    pub(crate) async fn suspend_region(&self, region: &str, at: TokioInstant) {
+        self.shared
+            .write()
+            .await
+            .verification_gate
+            .suspend(region, at);
     }
 
     pub(crate) async fn mark_fast_verified(&self, region: &str, at: TokioInstant) {
@@ -2035,6 +2078,80 @@ mod tests {
             .await
             .expect("upstream request count")
             .is_empty());
+    }
+
+    /// A transient check error closes the region until both tiers pass a
+    /// check started after it; a check already running does not reopen it.
+    #[tokio::test]
+    async fn a_suspended_region_reopens_only_after_both_tiers_pass_again() {
+        let upstream = MockServer::start().await;
+        mount_response(
+            &upstream,
+            200,
+            "application/json",
+            &json!({"model":RESPONSE_MODEL}).to_string(),
+        )
+        .await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        let now = TokioInstant::now();
+        let back = |seconds| {
+            now.checked_sub(Duration::from_secs(seconds))
+                .expect("instant")
+        };
+        state.set_region_fresh(REGION, back(10)).await;
+        let status = |state: BedrockRuntimeState| async move {
+            run_request(
+                state,
+                request(&json!({"model":MODEL}).to_string(), REVISION),
+            )
+            .await
+            .status()
+        };
+        assert_eq!(status(state.clone()).await, StatusCode::OK);
+
+        state.suspend_region(REGION, back(5)).await;
+        assert_eq!(status(state.clone()).await, StatusCode::SERVICE_UNAVAILABLE);
+
+        let selectors = state.selectors_for_region(REGION).await;
+        state.mark_full_verified(REGION, back(6), &selectors).await;
+        state.mark_fast_verified(REGION, back(1)).await;
+        assert_eq!(
+            status(state.clone()).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a full sweep started before the error does not reopen the region"
+        );
+
+        state.mark_full_verified(REGION, back(1), &selectors).await;
+        assert_eq!(status(state.clone()).await, StatusCode::OK);
+        assert_eq!(
+            upstream
+                .received_requests()
+                .await
+                .expect("upstream request count")
+                .len(),
+            2,
+            "only the two open requests reached the upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_transient_hook_closes_the_region_and_wakes_the_full_sweep() {
+        let upstream = MockServer::start().await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        let refresh = Arc::new(tokio::sync::Notify::new());
+        let mut hook =
+            crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, &refresh);
+        hook().await;
+        assert!(!state
+            .shared
+            .read()
+            .await
+            .verification_gate
+            .region_is_fresh(REGION, TokioInstant::now()));
+        tokio::time::timeout(Duration::from_millis(100), refresh.notified())
+            .await
+            .expect("the full sweep is woken");
     }
 
     #[tokio::test]

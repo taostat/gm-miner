@@ -296,7 +296,7 @@ enum PollWait {
     clippy::too_many_arguments,
     reason = "each tier owns independent verification, freshness, observation, and fatal callbacks"
 )]
-async fn run_verification_tier_with<Evidence, F, Fut, S, SFut, R, RFut>(
+async fn run_verification_tier_with<Evidence, F, Fut, S, SFut, R, RFut, T, TFut>(
     tier: VerificationTier,
     region: String,
     settings: BedrockVerificationSettings,
@@ -307,6 +307,7 @@ async fn run_verification_tier_with<Evidence, F, Fut, S, SFut, R, RFut>(
     mut verify: F,
     mut on_success: S,
     mut send_fatal: R,
+    mut on_transient: T,
 ) -> FatalVerificationReason
 where
     F: FnMut() -> Fut + Send,
@@ -316,6 +317,8 @@ where
     SFut: Future<Output = ()> + Send,
     R: FnMut(FatalVerificationReason) -> RFut + Send,
     RFut: Future<Output = ()> + Send,
+    T: FnMut() -> TFut + Send,
+    TFut: Future<Output = ()> + Send,
 {
     let freshness = tier.freshness(settings);
     let interval_duration = tier.interval(settings);
@@ -396,6 +399,7 @@ where
                     send_fatal(reason).await;
                     return reason;
                 }
+                on_transient().await;
                 let failures = counters.increment(tier);
                 log_transient_failure(region.as_str(), tier, failures, settings, &err);
                 retry_after = Some(retry_backoff(failures));
@@ -932,6 +936,10 @@ async fn run_region_verification(
         async move { send_fatal_if_region_is_served(&state, &region, &fatal_tx, reason).await }
     };
 
+    let suspend = suspend_on_transient(&state, &region, &full_refresh);
+    let fast_suspend = suspend.clone();
+    let full_suspend = suspend;
+
     let fast_loop = run_verification_tier_with(
         VerificationTier::Fast,
         region.clone(),
@@ -943,6 +951,7 @@ async fn run_region_verification(
         fast_check,
         move |at, ()| fast_mark(at),
         fast_report,
+        fast_suspend,
     );
     let full_loop = run_verification_tier_with(
         VerificationTier::Full,
@@ -955,11 +964,34 @@ async fn run_region_verification(
         full_check,
         full_mark,
         full_report,
+        full_suspend,
     );
     tokio::pin!(fast_loop, full_loop);
     tokio::select! {
         _ = &mut fast_loop => {}
         _ = &mut full_loop => {}
+    }
+}
+
+/// The hook each tier calls on a transient error: close the region until
+/// both tiers pass again, and ask the full sweep to run now so the region is
+/// not held for the sweep's whole interval.
+pub(crate) fn suspend_on_transient(
+    state: &BedrockRuntimeState,
+    region: &str,
+    full_refresh: &Arc<Notify>,
+) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Clone + Send {
+    let state = state.clone();
+    let region = region.to_owned();
+    let full_refresh = Arc::clone(full_refresh);
+    move || {
+        let state = state.clone();
+        let region = region.clone();
+        let full_refresh = Arc::clone(&full_refresh);
+        Box::pin(async move {
+            state.suspend_region(&region, Instant::now()).await;
+            full_refresh.notify_one();
+        })
     }
 }
 
@@ -1158,6 +1190,7 @@ mod tests {
             scripted_check(results),
             |_, ()| async {},
             send_fatal,
+            || async {},
         ));
         (task, counters, fatal_rx)
     }
@@ -1299,6 +1332,7 @@ mod tests {
             verify,
             |_, ()| async {},
             send_fatal,
+            || async {},
         ));
         tokio::task::yield_now().await;
         advance(Duration::from_secs(60)).await;
@@ -1457,6 +1491,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn each_transient_error_calls_the_suspend_hook() {
+        let suspensions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&suspensions);
+        let (fast_observation_tx, fast_observation_rx) = watch::channel(None);
+        let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_verification_tier_with(
+            VerificationTier::Fast,
+            "us-east-1".to_owned(),
+            short_settings(),
+            Arc::new(FailureCounters::default()),
+            fast_observation_tx,
+            fast_observation_rx,
+            None,
+            scripted_check(vec![incomplete(), incomplete(), Ok(())]),
+            |_, ()| async {},
+            move |reason| {
+                let _ = fatal_tx.send(reason);
+                async {}
+            },
+            move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async {}
+            },
+        ));
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(1)).await;
+        advance(Duration::from_secs(2)).await;
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(suspensions.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(fatal_rx.try_recv().is_err());
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn fast_success_resets_its_counter_and_keeps_the_gate_fresh() {
         let settings = short_settings();
         let gate = Arc::new(tokio::sync::RwLock::new(
@@ -1489,6 +1557,7 @@ mod tests {
             scripted_check(vec![Ok(()), incomplete(), Ok(()), incomplete()]),
             move |at, ()| mark_success(at),
             send_fatal,
+            || async {},
         ));
         tokio::task::yield_now().await;
         advance(Duration::from_secs(5)).await;
@@ -1556,6 +1625,7 @@ mod tests {
                 let _ = full_fatal_tx.send(reason);
                 async {}
             },
+            || async {},
         ));
         let (fast_fatal_tx, mut fast_fatal_rx) = mpsc::unbounded_channel();
         let fast_task = tokio::spawn(run_verification_tier_with(
@@ -1572,6 +1642,7 @@ mod tests {
                 let _ = fast_fatal_tx.send(reason);
                 async {}
             },
+            || async {},
         ));
         tokio::task::yield_now().await;
         assert!(observations_rx.changed().await.is_ok());
@@ -1633,6 +1704,7 @@ mod tests {
                 let _ = fatal_tx.send(reason);
                 async {}
             },
+            || async {},
         ));
 
         tokio::task::yield_now().await;

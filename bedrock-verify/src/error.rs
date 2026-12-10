@@ -129,12 +129,11 @@ pub(crate) fn classify(error: &VerificationError) -> VerificationFailureKind {
         VerificationError::HttpStatus {
             status,
             code,
+            body_codes,
             decodable,
             ..
         } => {
-            if matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                || code.as_deref() == Some("AccessDeniedException")
-            {
+            if is_permission_denial(*status, code.as_deref(), body_codes) {
                 return VerificationFailureKind::Definitive;
             }
             if status_is_transient(*status) || service_code_is_transient(code.as_deref()) {
@@ -153,6 +152,45 @@ pub(crate) fn classify(error: &VerificationError) -> VerificationFailureKind {
         | VerificationError::CloudTrailFutureAnchor
         | VerificationError::Findings(_) => VerificationFailureKind::Definitive,
     }
+}
+
+/// AWS error codes that mean the credential may not make the call. A
+/// verifier that cannot read a setting cannot vouch for it, so these are
+/// definitive whatever HTTP status carries them.
+const PERMISSION_DENIAL_CODES: &[&str] = &[
+    "AccessDenied",
+    "AccessDeniedException",
+    "AuthFailure",
+    "AuthorizationError",
+    "AuthorizationErrorException",
+    "ExpiredToken",
+    "ExpiredTokenException",
+    "IncompleteSignature",
+    "IncompleteSignatureException",
+    "InvalidClientTokenId",
+    "InvalidSignatureException",
+    "MissingAuthenticationToken",
+    "MissingAuthenticationTokenException",
+    "NotAuthorized",
+    "NotAuthorizedException",
+    "SignatureDoesNotMatch",
+    "UnauthorizedException",
+    "UnauthorizedOperation",
+    "UnrecognizedClientException",
+];
+
+/// Whether an AWS error response refuses the credential: HTTP 401 or 403, or
+/// a permission-denial code in the error type header or the body.
+pub(crate) fn is_permission_denial(
+    status: StatusCode,
+    code: Option<&str>,
+    body_codes: &[String],
+) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        || code
+            .into_iter()
+            .chain(body_codes.iter().map(String::as_str))
+            .any(|value| PERMISSION_DENIAL_CODES.contains(&value))
 }
 
 fn service_code_is_transient(code: Option<&str>) -> bool {
@@ -255,6 +293,47 @@ mod tests {
             false,
         ));
         assert_eq!(classify_verification_error(&undecodable), Kind::Transient);
+    }
+
+    /// Revoking a check permission must fail the check, never read as a
+    /// retryable outage, whatever status and body shape carry the denial.
+    #[test]
+    fn permission_denials_are_definitive_under_any_status() {
+        for code in super::PERMISSION_DENIAL_CODES {
+            for status in [
+                reqwest::StatusCode::BAD_REQUEST,
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+            ] {
+                for decodable in [true, false] {
+                    let in_header = anyhow!(VerificationError::status(
+                        status,
+                        Some((*code).to_owned()),
+                        Vec::new(),
+                        decodable,
+                        false,
+                    ));
+                    assert_eq!(
+                        classify_verification_error(&in_header),
+                        Kind::Definitive,
+                        "{code} in the header under {status}"
+                    );
+                    let in_body = anyhow!(VerificationError::status(
+                        status,
+                        None,
+                        vec![(*code).to_owned()],
+                        decodable,
+                        true,
+                    ));
+                    assert_eq!(
+                        classify_verification_error(&in_body),
+                        Kind::Definitive,
+                        "{code} in the body under {status}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

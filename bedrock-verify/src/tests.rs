@@ -1547,6 +1547,35 @@ async fn organizations_access_denied_on_bad_request_has_iam_remediation() {
     );
 }
 
+/// A denied check read fails the fast check outright, even when the denial
+/// arrives under a retryable status with an unreadable body.
+#[tokio::test]
+async fn a_denied_check_read_fails_the_fast_check_definitively() {
+    for (status, error_type) in [
+        (400, "UnauthorizedOperation"),
+        (503, "AccessDeniedException:http://internal.amazon.com/"),
+        (500, "UnrecognizedClientException"),
+    ] {
+        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        put_override(
+            &fixture,
+            "GET /logging/modelinvocations",
+            ResponseTemplate::new(status)
+                .insert_header("x-amzn-ErrorType", error_type)
+                .set_body_raw("denied", "text/plain"),
+        );
+        let error = verifier
+            .verify_capture_settings(&credentials(), REGION)
+            .await
+            .expect_err("a denied read cannot pass");
+        assert_eq!(
+            crate::classify_verification_error(&error),
+            crate::VerificationFailureKind::Definitive,
+            "{status} {error_type}: {error:#}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn timeout_and_undecodable_success_body_are_transient() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_millis(25)).await;
