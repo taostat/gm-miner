@@ -2,18 +2,31 @@
 //!
 //! Each upstream connection to `llm.kubetee.ai` is attested before use and
 //! renewed every 10 minutes. On a new TLS 1.3 connection the proxy fetches a
-//! quote bound to a fresh nonce and verifies it: a `kubetee.attestation.v1`
-//! keyset naming this connection's serving key and unexpired, `report_data`
-//! equal to the v1 statement binding of that keyset and the nonce, Intel
-//! DCAP chain and an `UpToDate` TCB, a TDX report with debug off, the event
-//! log replaying to RTMR0-3, and the serving certificate's key signing the
-//! nonce. A response without the v1 binding fails closed. Chat requests are
-//! then sent on attested connections only, one at a time per connection,
-//! and never after the keyset's deadline.
+//! quote bound to a fresh nonce and verifies it. AMD SNP evidence must also
+//! match an exact measurement/host-data pair in `KubeTEE`'s signed, cached
+//! release-measurement document. Every response needs a
+//! `kubetee.attestation.v2`
+//! quote-bound per-boot key binding (the quote's `report_data` is
+//! `SHA-384(tag ‖ framed(pkix) ‖ framed(nonce) ‖ framed(context)) ‖ 16 zero
+//! bytes` for the in-guest generated key the response names), a keyset naming
+//! this connection's serving key and unexpired, Intel DCAP chain and an
+//! `UpToDate` TCB, a TDX report with debug off, the event log replaying to
+//! RTMR0-3, and a `key_possession` signature over the quote-bound
+//! `report_data` under the very key the quote commits. A response without the
+//! v2 binding fails closed. Chat requests are then sent on attested
+//! connections only, one at a time per connection, and never after the
+//! keyset's deadline. An SNP connection is also used only while the cached
+//! release document is fresh and still admits its chip and release; that is
+//! re-read from the cache at every checkout, with no network call.
 
 pub mod binding;
 pub mod evidence;
+pub mod evidence_snp;
 pub mod pool;
+pub mod reference;
+mod snp_collateral;
+mod snp_platform;
+pub mod snp_receipt;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -35,9 +48,10 @@ use serde_json::Value;
 use tokio::time::{timeout, Instant};
 use tokio_rustls::TlsConnector;
 
+use crate::attested_pool::Approval;
 use crate::tee_evidence;
 use crate::upstream_proxy::{self, retry_attestation, strip_hop_by_hop, UpstreamConnection};
-use evidence::{AttestationPayload, Measurements};
+use evidence::{AttestationPayload, TeeMeasurements};
 use pool::{Lease, Limits, Pool};
 
 pub use crate::upstream_proxy::ATTESTATION_ATTEMPTS;
@@ -57,20 +71,17 @@ pub const MODELS: &str = "/v1/models";
 
 /// Every `KubeTEE` chat model gm sources, by the upstream id its route
 /// names (`kubetee/<id>` in `docs/sourcing.md`).
-pub const TARGETS: [&str; 8] = [
-    "z-ai/glm-5.2",
-    "z-ai/glm-5.3",
-    "z-ai/glm-5.3-flash",
-    "deepseek/deepseek-v4.1-flash",
-    "deepseek/deepseek-v4.1-flash-1017",
-    "moonshotai/kimi-k3",
-    "moonshotai/kimi-k3.1-pro",
-    "xiaomi/mimo-v2.6-pro",
-];
+/// The id is also the gateway model the request carries; `KubeTEE`'s chat
+/// model ids end in `-tee`.
+pub const TARGETS: [&str; 1] = ["moonshotai/kimi-k3.1-pro-tee"];
 
 /// Image models the direct `/v1/images/generations` route serves. They are
 /// listed in model discovery; chat for them is refused.
-pub const IMAGE_MODELS: [&str; 1] = ["black-forest-labs/flux.2-klein-4b"];
+pub const IMAGE_MODELS: [&str; 1] = ["minimaxai/minimax-h3-image-tee"];
+
+/// Video models the direct `/v1/videos` job routes serve. They are listed in
+/// model discovery; chat for them is refused.
+pub const VIDEO_MODELS: [&str; 1] = ["minimaxai/minimax-h3-tee"];
 
 /// Header families the supplier sets that are removed in both directions.
 const SUPPLIER_HEADER_PREFIXES: [&str; 2] = ["x-kubetee-", "x-litellm-"];
@@ -116,9 +127,13 @@ impl QuoteChain for Pccs {
 pub struct Attestation {
     pub pod: String,
     pub peer: SocketAddr,
-    pub measurements: Measurements,
+    pub measurements: TeeMeasurements,
     /// UTC deadline of the served keyset; the connection is not used after it.
     pub keyset_not_after: DateTime<Utc>,
+    /// SNP-only public appraisal inputs. No private signing inputs are stored.
+    pub replay: Option<snp_receipt::AppraisalReplay>,
+    /// SNP-only: holds while the release document still admits this machine.
+    approval: Option<Arc<dyn Approval>>,
 }
 
 #[derive(Clone)]
@@ -129,6 +144,13 @@ pub struct KubeteeVerifier {
     nonce: fn() -> [u8; 32],
     limits: Limits,
     pool: Arc<Pool>,
+    references: Option<reference::ReferenceCache>,
+    crls: Option<Arc<dyn snp_collateral::IntermediateCrlFetch>>,
+    clock: reference::Clock,
+    /// Test-only peer certificate for replaying a captured keyset. Local TLS
+    /// possession still uses the actual local test connection's leaf.
+    #[cfg(test)]
+    tls_binding_leaf: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for KubeteeVerifier {
@@ -145,20 +167,41 @@ impl KubeteeVerifier {
     ///
     /// # Errors
     ///
-    /// Returns an error when the collateral client cannot be built.
+    /// Returns an error when the collateral client, document client, or TLS
+    /// configuration cannot be built.
     pub fn new() -> Result<Self> {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Ok(Self::with_parts(
+        let mut verifier = Self::from_parts(
             roots,
             None,
             Arc::new(Pccs(tee_evidence::collateral_client()?)),
             tee_evidence::random_nonce,
             Limits::default(),
-        ))
+        );
+        verifier.references = Some(
+            reference::ReferenceCache::production()
+                .context("configure KubeTEE signed SNP release membership")?,
+        );
+        verifier.crls = Some(Arc::new(
+            snp_collateral::HttpsIntermediateCrlFetch::new()
+                .context("configure mandatory AMD intermediate revocation collateral")?,
+        ));
+        Ok(verifier)
     }
 
+    #[cfg(test)]
     fn with_parts(
+        roots: RootCertStore,
+        address: Option<SocketAddr>,
+        quote_chain: Arc<dyn QuoteChain>,
+        nonce: fn() -> [u8; 32],
+        limits: Limits,
+    ) -> Self {
+        Self::from_parts(roots, address, quote_chain, nonce, limits)
+    }
+
+    fn from_parts(
         roots: RootCertStore,
         address: Option<SocketAddr>,
         quote_chain: Arc<dyn QuoteChain>,
@@ -176,6 +219,11 @@ impl KubeteeVerifier {
             nonce,
             limits,
             pool: Arc::new(Pool::new(limits.pool_limits())),
+            references: None,
+            crls: None,
+            clock: reference::system_clock(),
+            #[cfg(test)]
+            tls_binding_leaf: None,
         }
     }
 
@@ -233,8 +281,8 @@ impl KubeteeVerifier {
         Ok(Response::from_parts(parts, Body::new(body)))
     }
 
-    /// The upstream model list, narrowed to [`TARGETS`] and [`IMAGE_MODELS`],
-    /// fetched on an attested connection.
+    /// The upstream model list, narrowed to [`TARGETS`], [`IMAGE_MODELS`] and
+    /// [`VIDEO_MODELS`], fetched on an attested connection.
     ///
     /// # Errors
     ///
@@ -285,21 +333,31 @@ impl KubeteeVerifier {
             connection.retire();
         }
         let (connection, attestation, attested_at) = self.connect_and_attest().await?;
-        let connection = pool::Attested {
+        let connection = Self::attested(connection, &attestation, attested_at);
+        // Fresh connections need the same final check as pooled ones: the
+        // keyset may have expired, or the release document may have withdrawn
+        // the machine, while attestation was being completed.
+        if !self.pool.usable(&connection) {
+            connection.retire();
+            bail!("KubeTEE connection expired, lost approval or closed before its first request");
+        }
+        Ok(connection)
+    }
+
+    fn attested(
+        connection: UpstreamConnection,
+        attestation: &Attestation,
+        attested_at: Instant,
+    ) -> pool::Attested {
+        pool::Attested {
             sender: connection.sender,
             driver: connection.driver,
             attested_at,
             idle_since: None,
             expires_at: Some(attestation.keyset_not_after),
             requests: 0,
-        };
-        // Fresh connections need the same final check as pooled ones: the
-        // keyset may have expired while attestation was being completed.
-        if !self.pool.usable(&connection) {
-            connection.retire();
-            bail!("KubeTEE connection expired or closed before its first request");
+            approval: attestation.approval.clone(),
         }
-        Ok(connection)
     }
 
     async fn connect_and_attest(&self) -> Result<(UpstreamConnection, Attestation, Instant)> {
@@ -357,24 +415,32 @@ impl KubeteeVerifier {
         // Keyset deadlines use UTC wall time throughout their lifetime.
         // QuoteChain's time is only the quote appraisal clock (historical in
         // offline fixtures), not a clock for live connection reuse.
-        let binding =
-            evidence::BindingGuard::run(&body, &nonce, connection.leaf.as_ref(), Utc::now())
-                .context("kubetee.attestation.v1 binding")?;
+        #[cfg(test)]
+        let binding_leaf = self
+            .tls_binding_leaf
+            .as_deref()
+            .unwrap_or(connection.leaf.as_ref());
+        #[cfg(not(test))]
+        let binding_leaf = connection.leaf.as_ref();
+        let binding = evidence::BindingGuard::run(&body, &nonce, binding_leaf, (self.clock)())
+            .context("kubetee.attestation.v2 binding")?;
         let payload: AttestationPayload =
             serde_json::from_slice(&body).context("decode KubeTEE attestation response")?;
-        let quote =
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &payload.quote)
-                .context("decode KubeTEE quote")?;
-        let (claims, now) = self.quote_chain.verify(&quote).await?;
-        let measurements = evidence::verify_attestation(
-            &payload,
-            &nonce,
-            connection.leaf.as_ref(),
-            &claims,
-            now,
-            &binding.report_data,
-        )?;
-        binding.ensure_current(Utc::now())?;
+        let root: Value =
+            serde_json::from_slice(&body).context("decode KubeTEE attestation response")?;
+        let (measurements, initdata) = self
+            .verify_measurements(&payload, &root, &nonce, &binding)
+            .await?;
+        let (replay, approval) = if let TeeMeasurements::Snp(snp) = &measurements {
+            initdata.context("SNP attestation has no verified InitData receipt")?;
+            let (replay, approval) = self
+                .appraise_snp_replay(snp, &body, &nonce, binding_leaf)
+                .await?;
+            (Some(replay), Some(approval))
+        } else {
+            (None, None)
+        };
+        binding.ensure_current((self.clock)())?;
         evidence::log_attested(&payload.pod, &measurements);
         Ok((
             Attestation {
@@ -382,9 +448,111 @@ impl KubeteeVerifier {
                 peer: connection.peer,
                 measurements,
                 keyset_not_after: binding.not_after,
+                replay,
+                approval,
             },
             attested_at,
         ))
+    }
+
+    async fn verify_measurements(
+        &self,
+        payload: &AttestationPayload,
+        root: &Value,
+        nonce: &str,
+        binding: &evidence::Binding,
+    ) -> Result<(TeeMeasurements, Option<evidence::VerifiedInitData>)> {
+        // Dispatch on the TEE that produced the hardware evidence (AMD SEV-SNP
+        // `evidence.snp` vs an Intel TDX `quote`); the classifier fails closed
+        // on any inconsistency.
+        let (measurements, initdata) =
+            match evidence::evidence_tee(root).context("kubetee.attestation.v2 evidence shape")? {
+                evidence::EvidenceTee::Snp {
+                    snp,
+                    quote_report_data,
+                    vm_config,
+                } => {
+                    let measurements = evidence::verify_attestation_snp(
+                        payload,
+                        &snp,
+                        quote_report_data.as_deref(),
+                        &vm_config,
+                        nonce,
+                        binding,
+                        (self.clock)(),
+                    )
+                    .context("kubetee.attestation.v2 SNP evidence")?;
+                    let TeeMeasurements::Snp(snp) = &measurements else {
+                        unreachable!("the SNP classifier returned non-SNP measurements");
+                    };
+                    let initdata = evidence::verify_snp_vm_config(&vm_config, snp)?;
+                    (measurements, Some(initdata))
+                }
+                evidence::EvidenceTee::Tdx { quote } => {
+                    let tdx_quote =
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &quote)
+                            .context("decode KubeTEE quote")?;
+                    let (claims, now) = self.quote_chain.verify(&tdx_quote).await?;
+                    (
+                        TeeMeasurements::Tdx(Box::new(evidence::verify_attestation(
+                            payload, nonce, &claims, now, binding,
+                        )?)),
+                        None,
+                    )
+                }
+            };
+        Ok((measurements, initdata))
+    }
+
+    /// Admit `snp` under the signed release document and the ARK-issued CRL.
+    /// Returns the receipt of that admission and the standing approval the
+    /// connection keeps.
+    async fn appraise_snp_replay(
+        &self,
+        snp: &evidence_snp::SnpMeasurements,
+        body: &[u8],
+        nonce: &str,
+        leaf: &[u8],
+    ) -> Result<(snp_receipt::AppraisalReplay, Arc<dyn Approval>)> {
+        let references = self
+            .references
+            .as_ref()
+            .context("KubeTEE SNP reference membership is not configured")?;
+        let matched = references
+            .appraise_snp(snp)
+            .await
+            .context("KubeTEE SNP authenticated reference appraisal")?;
+        let verified_at = (self.clock)();
+        let crl = snp_collateral::appraise_intermediate_crl(
+            &snp.intermediate,
+            self.crls
+                .as_deref()
+                .context("KubeTEE SNP intermediate revocation is not configured")?,
+            verified_at,
+            &self.clock,
+        )
+        .await
+        .context("required ARK-issued ASK intermediate revocation appraisal")?;
+        let receipt = snp_receipt::AppraisalReplay {
+            schema: snp_receipt::SCHEMA.to_owned(),
+            verified_at,
+            caller_nonce: nonce.to_owned(),
+            attestation_response: body.to_vec(),
+            tls_leaf_der: leaf.to_vec(),
+            crl: snp_receipt::CrlReplay {
+                generation: crl.generation,
+                source: crl.source,
+                der: crl.der,
+                last_update: crl.last_update,
+                next_update: crl.next_update,
+            },
+            reference: snp_receipt::ReferenceReplay {
+                version: matched.version,
+                original_document: matched.document,
+                canonical_sha256: hex::encode(matched.canonical_sha256),
+            },
+        };
+        Ok((receipt, references.approval(snp)))
     }
 }
 
@@ -417,8 +585,8 @@ async fn read_models(
     Ok(Response::from_parts(parts, Body::from(served)))
 }
 
-/// The upstream model list with every entry outside [`TARGETS`] and
-/// [`IMAGE_MODELS`] removed.
+/// The upstream model list with every entry outside [`TARGETS`],
+/// [`IMAGE_MODELS`] and [`VIDEO_MODELS`] removed.
 #[must_use]
 pub fn served_targets(list: &Value) -> Value {
     let data = list
@@ -428,10 +596,11 @@ pub fn served_targets(list: &Value) -> Value {
             models
                 .iter()
                 .filter(|model| {
-                    model
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| TARGETS.contains(&id) || IMAGE_MODELS.contains(&id))
+                    model.get("id").and_then(Value::as_str).is_some_and(|id| {
+                        TARGETS.contains(&id)
+                            || IMAGE_MODELS.contains(&id)
+                            || VIDEO_MODELS.contains(&id)
+                    })
                 })
                 .cloned()
                 .collect::<Vec<_>>()

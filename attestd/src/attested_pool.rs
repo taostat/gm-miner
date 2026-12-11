@@ -36,6 +36,12 @@ impl Default for PoolLimits {
     }
 }
 
+/// A condition that admitted a connection and must still hold at every use.
+/// `holds` runs on each checkout and return, so it must not block or do I/O.
+pub trait Approval: Send + Sync + std::fmt::Debug {
+    fn holds(&self) -> bool;
+}
+
 pub struct Attested {
     pub sender: SendRequest<Body>,
     pub driver: JoinHandle<Result<(), hyper::Error>>,
@@ -43,6 +49,9 @@ pub struct Attested {
     pub idle_since: Option<Instant>,
     pub expires_at: Option<DateTime<Utc>>,
     pub requests: usize,
+    /// Checked with the deadlines; a connection whose approval is lost is
+    /// never checked out again.
+    pub approval: Option<Arc<dyn Approval>>,
 }
 
 impl Attested {
@@ -61,6 +70,10 @@ impl Attested {
             && self.requests < limits.requests
             && !self.sender.is_closed()
             && !self.driver.is_finished()
+            && self
+                .approval
+                .as_ref()
+                .is_none_or(|approval| approval.holds())
     }
 
     pub fn retire(self) {
@@ -225,6 +238,7 @@ mod tests {
                 idle_since: None,
                 expires_at,
                 requests: 0,
+                approval: None,
             },
             peer,
         )
@@ -244,6 +258,35 @@ mod tests {
         let (expired, _peer) = connection(Some(Utc::now() - chrono::Duration::seconds(1))).await;
         pool.give_back(expired);
         assert_eq!(pool.idle(), 0);
+    }
+
+    #[derive(Debug)]
+    struct Switch(std::sync::atomic::AtomicBool);
+
+    impl Approval for Switch {
+        fn holds(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_approval_retires_a_connection_at_checkout_and_at_return() {
+        let approval = Arc::new(Switch(true.into()));
+        let pool = Pool::default();
+        let (mut idle, idle_peer) = connection(None).await;
+        idle.approval = Some(approval.clone());
+        pool.give_back(idle);
+        let (mut leased, leased_peer) = connection(None).await;
+        leased.approval = Some(approval.clone());
+        assert!(pool.usable(&leased));
+
+        approval.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!pool.usable(&leased));
+        assert!(pool.take().is_none());
+        assert_closed(idle_peer).await;
+        pool.give_back(leased);
+        assert_eq!(pool.idle(), 0);
+        assert_closed(leased_peer).await;
     }
 
     #[tokio::test]

@@ -11,23 +11,39 @@
   same day from Phala's PCCS. Tests verify the quote offline at a fixed time
   inside its validity window.
 
-`ec_session_leaf.der` and `ec_session_leaf_key.pk8` are a throwaway P-256
-certificate/key pair (self-signed; the key protects nothing) for the
-`ES256` TLS-possession proof tests: a per-boot serving key is EC P-256, so
-the proof carries ECDSA over SHA-256 rather than RS256.
-
 `test_ca.der`, `test_leaf.der` and `test_leaf_key.pk8` are a throwaway PKI for
 the tests' local TLS upstream: a root trusted only by those tests and an RSA
 leaf for `llm.kubetee.ai` it signed. The key protects nothing.
 
-`ec_short_der_leaf.der` and `ec_short_der_signature.der` are a deterministic,
-valid P-256/SHA-256 possession proof whose DER encoding is exactly 64 bytes.
-This catches dispatch that mistakes every 64-byte signature for raw `r||s`.
-`generate_short_der_fixture.py` reproduces them with Python `cryptography`:
-it chooses an on-curve point R with a 29-byte x-coordinate r and a 29-byte s,
-then derives Q = r^-1(sR - SHA256(nonce)G). No random signing or search for
-short signature integers is involved. The nonce is the recorded fixture nonce.
-A fixed throwaway Ed25519 issuer signs a certificate containing Q; its chain
-is not trusted or used by this possession-proof unit test. The private key
-for Q is not known. This fixture proves signature encoding handling only,
-not a supplier attestation or TLS handshake.
+`custody_leaf.der` and `custody_leaf_key.pk8` are a throwaway self-signed
+P-256 certificate/key pair for `llm.kubetee.ai` (the key protects nothing).
+Synthetic v2 bindings use this key as the per-boot key, so the binding leaf
+carries the quote-bound key, as TLS-key custody requires. Generated with:
+
+```bash
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -outform DER -out custody_leaf_key.pk8
+openssl req -x509 -new -key custody_leaf_key.pk8 -keyform DER -subj "/CN=llm.kubetee.ai" \
+  -addext "subjectAltName=DNS:llm.kubetee.ai" -addext "basicConstraints=critical,CA:FALSE" \
+  -not_before 20260101000000Z -not_after 21270101000000Z -outform DER -out custody_leaf.der
+```
+
+## `snp/`
+
+- `v2-snp-custody.json`: one `GET https://llm.kubetee.ai/v1/attestation?nonce=<nonce>`
+  response on AMD SEV-SNP, captured verbatim 2026-12-08T10:34:54Z (pod
+  `litellm-b7b8c4497-f8p85`), and `custody-session-leaf.der`, the leaf of the
+  same TLS connection. The leaf's key is the statement's per-boot key.
+- `tee-measurements-v74.json`: the signed release document at
+  `https://kubetee.ai/.well-known/tee-measurements.json` (version 74) that lists
+  that capture's `(measurement, host_data)` pair.
+- `collateral/amd-genoa-crl.der`: AMD's ARK-issued CRL for that capture's
+  processor generation, `https://kdsintf.amd.com/vcek/v1/Genoa/crl`, fetched
+  2026-12-11 (`lastUpdate` 2026-11-24, `nextUpdate` 2027-01-09). The other
+  files in `collateral/` are a synthetic issuer and its CRLs.
+- `appraisal-receipt-v1.json`: the receipt the verifier writes when it admits
+  that capture at 2026-12-08T11:00:00Z with the document and CRL above. A test
+  regenerates it and compares; to record a new one after a format change, run
+  `GM_WRITE_SNP_RECEIPT_FIXTURE=1 cargo test -p gm-miner-attestd an_admitted_snp_connection_yields`
+  twice.
+- `v2-snp-live.json` and `session-leaf.der`: an earlier capture served under a
+  TLS key that is not its per-boot key. It fails TLS-key custody.

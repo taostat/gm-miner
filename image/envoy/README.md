@@ -111,8 +111,8 @@ These apply to every provider route unless its file says otherwise.
   also strips caller-supplied retry headers, and the adapter disables its HTTP
   transport retry policy.
 - **No retry** on non-idempotent paths (DeepInfra `/v1/inference/`, KubeTEE
-  image generation, Engy `/v2/video_generation`, and DeepInfra's `/v1/videos`
-  and `/v1/videos/` routes),
+  image generation, Engy `/v2/video_generation`, and DeepInfra's and KubeTEE's
+  `/v1/videos` and `/v1/videos/` routes),
   on the loopback NEAR, Chutes-verifier, KubeTEE-verifier
   and attestation routes (a retry would mask a local failure), or on
   benchmark (it would distort the measurement). Caller-supplied `x-envoy-retry-*`
