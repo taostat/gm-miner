@@ -477,14 +477,7 @@ static_resources:
                               ["black-forest-labs/FLUX.2-klein-4B"] = true,
                             },
                             kubetee = {
-                              ["z-ai/glm-5.2"] = true,
-                              ["z-ai/glm-5.3"] = true,
-                              ["z-ai/glm-5.3-flash"] = true,
-                              ["deepseek/deepseek-v4.1-flash"] = true,
-                              ["deepseek/deepseek-v4.1-flash-1017"] = true,
-                              ["moonshotai/kimi-k3"] = true,
                               ["moonshotai/kimi-k3.1-pro"] = true,
-                              ["xiaomi/mimo-v2.6-pro"] = true,
                             },
                           }
 

@@ -55,22 +55,9 @@ const LITELLM_SESSION_ID_HEADER: &str = "x-litellm-session-id";
 pub const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
 pub const MODELS: &str = "/v1/models";
 
-/// Every `KubeTEE` chat model gm sources, by the upstream id its route
+/// The only `KubeTEE` chat model gm sources, by the upstream id its route
 /// names (`kubetee/<id>` in `docs/sourcing.md`).
-pub const TARGETS: [&str; 8] = [
-    "z-ai/glm-5.2",
-    "z-ai/glm-5.3",
-    "z-ai/glm-5.3-flash",
-    "deepseek/deepseek-v4.1-flash",
-    "deepseek/deepseek-v4.1-flash-1017",
-    "moonshotai/kimi-k3",
-    "moonshotai/kimi-k3.1-pro",
-    "xiaomi/mimo-v2.6-pro",
-];
-
-/// Image models the direct `/v1/images/generations` route serves. They are
-/// listed in model discovery; chat for them is refused.
-pub const IMAGE_MODELS: [&str; 1] = ["black-forest-labs/flux.2-klein-4b"];
+pub const TARGETS: [&str; 1] = ["moonshotai/kimi-k3.1-pro"];
 
 /// Header families the supplier sets that are removed in both directions.
 const SUPPLIER_HEADER_PREFIXES: [&str; 2] = ["x-kubetee-", "x-litellm-"];
@@ -233,8 +220,8 @@ impl KubeteeVerifier {
         Ok(Response::from_parts(parts, Body::new(body)))
     }
 
-    /// The upstream model list, narrowed to [`TARGETS`] and [`IMAGE_MODELS`],
-    /// fetched on an attested connection.
+    /// The upstream model list, narrowed to [`TARGETS`], fetched on an attested
+    /// connection.
     ///
     /// # Errors
     ///
@@ -417,8 +404,7 @@ async fn read_models(
     Ok(Response::from_parts(parts, Body::from(served)))
 }
 
-/// The upstream model list with every entry outside [`TARGETS`] and
-/// [`IMAGE_MODELS`] removed.
+/// The upstream model list with every entry outside [`TARGETS`] removed.
 #[must_use]
 pub fn served_targets(list: &Value) -> Value {
     let data = list
@@ -431,7 +417,7 @@ pub fn served_targets(list: &Value) -> Value {
                     model
                         .get("id")
                         .and_then(Value::as_str)
-                        .is_some_and(|id| TARGETS.contains(&id) || IMAGE_MODELS.contains(&id))
+                        .is_some_and(|id| TARGETS.contains(&id))
                 })
                 .cloned()
                 .collect::<Vec<_>>()

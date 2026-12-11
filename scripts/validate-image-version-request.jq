@@ -88,7 +88,6 @@ def expected_features:
     "deepinfra-native-images",
     "engy-video-v2",
     "kubetee-attested-chat",
-    "kubetee-no-retry-images",
     "upstream-key-slots",
     "upstream-model-hop",
     "video-jobs-v1"

@@ -772,7 +772,6 @@ fn direct_routes_preserve_native_paths_and_tls_pins() {
             "generativelanguage.googleapis.com",
             "/v1beta/models/gemini:generateContent",
         ),
-        ("kubetee", "llm.kubetee.ai", "/v1/images/generations"),
         ("engy", "api.engy.ai", "/v1/chat/completions"),
         ("moonmath", "zro.moonmath.ai", "/v1/chat/completions"),
     ] {
@@ -782,20 +781,7 @@ fn direct_routes_preserve_native_paths_and_tls_pins() {
         assert!(selected["route"].get("regex_rewrite").is_none());
         assert_tls(&parsed, provider, host);
     }
-    let kubetee = cluster(&parsed, "kubetee");
-    assert_eq!(
-        kubetee["transport_socket"]["typed_config"]["common_tls_context"]["tls_params"]
-            ["tls_minimum_protocol_version"],
-        "TLSv1_3"
-    );
-    for provider in [
-        "anthropic",
-        "openai",
-        "gemini",
-        "kubetee",
-        "engy",
-        "moonmath",
-    ] {
+    for provider in ["anthropic", "openai", "gemini", "engy", "moonmath"] {
         assert_eq!(
             cluster(&parsed, provider)["typed_extension_protocol_options"]
                 ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]["explicit_http_config"]
@@ -955,13 +941,11 @@ fn kubetee_chat_and_models_reach_only_the_measured_verifier() {
         assert!(selected["route"].get("retry_policy").is_none(), "{path}");
         assert!(selected["route"].get("host_rewrite_literal").is_none());
     }
-    let images = route(&parsed, "kubetee", "/v1/images/generations");
-    assert_eq!(images["route"]["cluster"], "kubetee");
-    assert!(images["route"].get("retry_policy").is_none());
     for path in [
         "/v1/completions",
         "/v1/embeddings",
         "/v1/responses",
+        "/v1/images/generations",
         "/v1/videos",
         "/v1/videos/video-id",
     ] {
@@ -1026,11 +1010,18 @@ fn kubetee_chat_gate_admits_exactly_the_verifier_targets() {
         );
     }
     for model in [
+        Some("z-ai/glm-5.2"),
+        Some("z-ai/glm-5.3"),
+        Some("z-ai/glm-5.3-flash"),
+        Some("deepseek/deepseek-v4.1-flash"),
+        Some("deepseek/deepseek-v4.1-flash-1017"),
+        Some("moonshotai/kimi-k3"),
+        Some("xiaomi/mimo-v2.6-pro"),
         Some("minimax/h3"),
         Some("mistralai/mistral-large-4"),
         Some("ornith/ornith-1.5-397b"),
         Some("black-forest-labs/flux.2-klein-4b"),
-        Some("z-ai/glm-5.3,z-ai/glm-5.2"),
+        Some("moonshotai/kimi-k3.1-pro,moonshotai/kimi-k3.1-pro"),
         Some(""),
         None,
     ] {
@@ -1044,11 +1035,7 @@ fn kubetee_chat_gate_admits_exactly_the_verifier_targets() {
             "{model:?}"
         );
     }
-    for (path, selector) in [
-        ("/v1/images/generations", Some("z-ai/glm-5.3")),
-        ("/v1/models", Some("z-ai/glm-5.3")),
-        ("/v1/models", None),
-    ] {
+    for (path, selector) in [("/v1/models", Some("z-ai/glm-5.3")), ("/v1/models", None)] {
         let lua = kubetee_request(&rendered, path, selector);
         let headers =
             forwarded(&lua).expect("a selector off the chat path is dropped, not refused");
@@ -1085,7 +1072,7 @@ fn internal_headers_are_stripped_without_changing_provider_or_near_routing() {
         "benchmark",
     ] {
         let selector = if provider == "kubetee" {
-            "z-ai/glm-5.3"
+            "moonshotai/kimi-k3.1-pro"
         } else {
             "Qwen/Qwen3.8-27B"
         };

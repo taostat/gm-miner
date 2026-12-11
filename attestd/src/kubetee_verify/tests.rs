@@ -286,8 +286,9 @@ fn an_es256_proof_over_the_rsa_session_key_fails_closed() {
 }
 
 #[test]
-fn the_model_list_is_narrowed_to_the_chat_and_image_models() {
+fn the_model_list_is_narrowed_to_the_single_chat_model() {
     let list = serde_json::json!({"object": "list", "data": [
+        {"id": "moonshotai/kimi-k3.1-pro", "object": "model"},
         {"id": "z-ai/glm-5.3", "object": "model"},
         {"id": "minimax/h3", "object": "model"},
         {"id": "black-forest-labs/flux.2-klein-4b", "object": "model"},
@@ -298,11 +299,7 @@ fn the_model_list_is_narrowed_to_the_chat_and_image_models() {
     let served = served_targets(&list);
     assert_eq!(
         served["data"],
-        serde_json::json!([
-            {"id": "z-ai/glm-5.3", "object": "model"},
-            {"id": "black-forest-labs/flux.2-klein-4b", "object": "model"},
-            {"id": "xiaomi/mimo-v2.6-pro", "object": "model"},
-        ])
+        serde_json::json!([{"id": "moonshotai/kimi-k3.1-pro", "object": "model"}])
     );
     assert_eq!(
         served_targets(&serde_json::json!({}))["data"],
@@ -607,9 +604,13 @@ async fn handle(
             .map(HeaderValue::as_bytes)
             == Some(b"Bearer kt".as_slice());
         let list = serde_json::json!({"object": "list", "data": [
+            {"id": "moonshotai/kimi-k3.1-pro", "object": "model"},
             {"id": "z-ai/glm-5.3", "object": "model"},
             {"id": "minimax/h3", "object": "model"},
             {"id": "black-forest-labs/flux.2-klein-4b", "object": "model"},
+            {"id": "deepseek/deepseek-v4.1-flash", "object": "model"},
+            {"id": "moonshotai/kimi-k3", "object": "model"},
+            {"id": "xiaomi/mimo-v2.6-pro", "object": "model"},
         ]});
         return Ok(if matches!(upstream.chat, Chat::StalledModelList) {
             stalled(list.to_string().as_bytes())
@@ -736,7 +737,7 @@ fn counts(upstream: &Upstream) -> (usize, usize, usize) {
 #[tokio::test]
 async fn a_chat_streams_through_unchanged_without_supplier_headers() {
     let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
-    let response = verifier.forward(chat(TARGETS[2])).await.unwrap();
+    let response = verifier.forward(chat(TARGETS[0])).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(response.headers().keys().all(|name| {
         !name.as_str().starts_with("x-kubetee-") && !name.as_str().starts_with("x-litellm-")
@@ -830,8 +831,8 @@ async fn retiring_an_expired_connection_attests_again_before_chat_or_models() {
 #[tokio::test]
 async fn an_attested_connection_is_reused_without_attesting_again() {
     let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
-    for selector in [TARGETS[0], TARGETS[1], TARGETS[5]] {
-        assert_eq!(round_trip(&verifier, selector).await.1, SSE.as_bytes());
+    for _ in 0..3 {
+        assert_eq!(round_trip(&verifier, TARGETS[0]).await.1, SSE.as_bytes());
     }
     assert_eq!(counts(&upstream), (1, 1, 3));
     assert_eq!(verifier.idle_connections(), 1);
@@ -923,18 +924,22 @@ async fn off_list_requests_are_refused_before_any_connection() {
     let mut two_selectors = chat(TARGETS[0]);
     two_selectors
         .headers_mut()
-        .append(SELECTOR_HEADER, HeaderValue::from_static("z-ai/glm-5.3"));
-    let mut other_body_model = chat(TARGETS[1]);
-    *other_body_model.body_mut() = Body::from(r#"{"model":"minimax/h3"}"#);
-    let mut no_body_model = chat(TARGETS[1]);
+        .append(SELECTOR_HEADER, HeaderValue::from_static(TARGETS[0]));
+    let mut other_body_model = chat(TARGETS[0]);
+    *other_body_model.body_mut() = Body::from(r#"{"model":"z-ai/glm-5.3"}"#);
+    let mut no_body_model = chat(TARGETS[0]);
     *no_body_model.body_mut() = Body::from(r#"{"messages":[]}"#);
-    let mut not_json = chat(TARGETS[1]);
-    *not_json.body_mut() = Body::from("model=z-ai/glm-5.3");
+    let mut not_json = chat(TARGETS[0]);
+    *not_json.body_mut() = Body::from("model=moonshotai/kimi-k3.1-pro");
     for request in [
         other_body_model,
         no_body_model,
         not_json,
         chat("minimax/h3"),
+        chat("z-ai/glm-5.3"),
+        chat("moonshotai/kimi-k3"),
+        chat("deepseek/deepseek-v4.1-flash"),
+        chat("xiaomi/mimo-v2.6-pro"),
         chat("black-forest-labs/flux.2-klein-4b"),
         wrong_path,
         wrong_method,
@@ -1068,7 +1073,7 @@ async fn a_failed_chat_is_never_retried_and_its_connection_is_retired() {
 #[tokio::test]
 async fn an_upstream_error_status_passes_through() {
     let (verifier, _) = serve(Evidence::Genuine, Chat::Unauthorized, limits()).await;
-    let (status, body) = round_trip(&verifier, TARGETS[1]).await;
+    let (status, body) = round_trip(&verifier, TARGETS[0]).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body, "{\"error\":\"unauthorized\"}".as_bytes());
 }
@@ -1087,10 +1092,7 @@ async fn the_model_list_is_fetched_on_an_attested_connection_and_narrowed() {
     let list: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         list["data"],
-        serde_json::json!([
-            {"id": "z-ai/glm-5.3", "object": "model"},
-            {"id": "black-forest-labs/flux.2-klein-4b", "object": "model"},
-        ])
+        serde_json::json!([{"id": "moonshotai/kimi-k3.1-pro", "object": "model"}])
     );
     let keyless = Request::builder().uri(MODELS).body(Body::empty()).unwrap();
     let response = verifier.models(keyless).await.unwrap();

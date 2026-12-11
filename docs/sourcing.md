@@ -5,7 +5,7 @@ A **route** is how your worker fulfils it: which host it calls, with which key.
 
 One buyer product can have several routes, and none of them is the canonical one.
 `zai/glm-5.2` is the open GLM weights; Z.ai runs an API for them, and so do
-DeepInfra, Engy, KubeTEE, Moonmath and NEAR. The product id names the model, not the
+DeepInfra, Engy and Moonmath. The product id names the model, not the
 company you buy it from. Buyers see the product they asked for either way.
 
 Routes differ on more than price — latency, availability, region, context window,
@@ -55,21 +55,8 @@ explains the table and how to set each upstream up.
 | `ornith/ornith-1.5-397b` | `engy/ornith-1.5-397b` | retired by Engy | `--engy` |
 | `zai/glm-5.3` | `engy/glm-5.3` | `api.engy.ai` | `--engy` |
 | `zai/glm-5.3-flash` | `engy/glm-5.3-flash` | `api.engy.ai` | `--engy` |
-| `zai/glm-5.2-tee` | `kubetee/z-ai/glm-5.2` | `llm.kubetee.ai` | `--kubetee` |
-| `zai/glm-5.3-flash-tee` | `kubetee/z-ai/glm-5.3-flash` | `llm.kubetee.ai` | `--kubetee` |
-| `zai/glm-5.3-tee` | `kubetee/z-ai/glm-5.3` | `llm.kubetee.ai` | `--kubetee` |
-| `minimax/h3` | `kubetee/minimax/h3` | retired by KubeTEE (2026-11-03) | `--kubetee` |
 | `minimax/h3` | `engy/MiniMax-H3` | `api.engy.ai` (`/v2/video_generation`) | `--engy` |
-| `qwen/qwen3.8-flash-next` | `kubetee/qwen/qwen3.8-flash-next` | retired by KubeTEE | `--kubetee` |
-| `deepseek/deepseek-v4-flash-0731` | `kubetee/deepseek/deepseek-v4-flash-0731` | retired by KubeTEE (2026-09-24) | `--kubetee` |
-| `deepseek/deepseek-v4.1-flash-tee` | `kubetee/deepseek/deepseek-v4.1-flash` | `llm.kubetee.ai` | `--kubetee` |
-| `deepseek/deepseek-v4.1-flash-1017-tee` | `kubetee/deepseek/deepseek-v4.1-flash-1017` | `llm.kubetee.ai` | `--kubetee` |
-| `moonshot/kimi-k3-tee` | `kubetee/moonshotai/kimi-k3` | `llm.kubetee.ai` | `--kubetee` |
 | `moonshot/kimi-k3.1-pro-tee` | `kubetee/moonshotai/kimi-k3.1-pro` | `llm.kubetee.ai` | `--kubetee` |
-| `mistral/mistral-large-4-tee` | `kubetee/mistralai/mistral-large-4` | retired by KubeTEE (2026-11-03) | `--kubetee` |
-| `ornith/ornith-1.5-397b-tee` | `kubetee/ornith/ornith-1.5-397b` | retired by KubeTEE (2026-11-03) | `--kubetee` |
-| `xiaomi/mimo-v2.6-pro-ultraspeed-tee` | `kubetee/xiaomi/mimo-v2.6-pro` | `llm.kubetee.ai` | `--kubetee` |
-| `bfl/flux.2-klein-4b` | `kubetee/black-forest-labs/flux.2-klein-4b` | `llm.kubetee.ai` | `--kubetee` |
 | `moonshot/kimi-k3` | `engy/kimi-k3` | `api.engy.ai` | `--engy` |
 | `moonshot/kimi-k3.1-pro` | `engy/kimi-k3.1-pro` | `api.engy.ai` | `--engy` |
 | `amazon/ergo-1.0` | `engy/ergo-1.0` | `api.engy.ai` | `--engy` |
@@ -101,21 +88,6 @@ Engy's `MiniMax-H3` route additionally requires the approved image feature
 `--engy` key. Engy keeps video prompts and finished clips until the task is deleted, even
 when account-level zero data retention is enabled; the gateway deletes the task after the
 buyer's one-hour artifact window.
-
-### FLUX.2 Klein image generation
-
-`flux.2-klein-4b` is the buyer product. KubeTEE serves it using its
-OpenAI-compatible `POST /v1/images/generations` endpoint and the source model
-id shown in the route table. The existing `--kubetee` key and Envoy route carry
-the request; no separate image key or model-specific miner transport is needed.
-The buyer price is per generated image.
-
-The KubeTEE source route remains disabled until workers using the no-retry
-image route are the only eligible KubeTEE workers. Older miner images use a
-retrying catch-all route, which can replay a paid generation after a reset.
-After the updated image is deployed and older workers are excluded, activate
-the KubeTEE registry route and miners can declare it with
-`gmcli declare-product --provider kubetee --model black-forest-labs/flux.2-klein-4b --discount-pct <pct>`.
 
 ### Gemini image products
 
@@ -274,11 +246,7 @@ gmcli declare-product --provider deepinfra --model deepseek-ai/DeepSeek-V4.1-Fla
 gmcli declare-product --provider deepinfra --model Qwen/Qwen3.6-35B-A3B --discount-pct 5
 gmcli declare-product --provider deepinfra --model Qwen/Qwen3.8-27B --discount-pct 5
 gmcli declare-product --provider deepinfra --model openai/gpt-oss-20b --discount-pct 5
-gmcli declare-product --provider kubetee --model z-ai/glm-5.2 --discount-pct 5
-gmcli declare-product --provider kubetee --model z-ai/glm-5.3 --discount-pct 5
-gmcli declare-product --provider kubetee --model z-ai/glm-5.3-flash --discount-pct 5
-gmcli declare-product --provider kubetee --model deepseek/deepseek-v4.1-flash --discount-pct 5
-gmcli declare-product --provider kubetee --model black-forest-labs/flux.2-klein-4b --discount-pct 5
+gmcli declare-product --provider kubetee --model moonshotai/kimi-k3.1-pro --discount-pct 5
 gmcli declare-product --provider near --model z-ai/glm-5.3-flash --discount-pct 5
 gmcli declare-product --provider moonmath --model glm-5.2 --discount-pct 5
 gmcli declare-product --provider moonmath --model kimi-k3 --discount-pct 5
@@ -381,14 +349,11 @@ before the response leaves the worker. The verifier logs the replica's pod name
 and measured registers (MRTD, MRCONFIGID, RTMR0-3) for each attested
 connection.
 
-The verifier serves only the chat models compiled into the image:
-`z-ai/glm-5.2`, `z-ai/glm-5.3`, `z-ai/glm-5.3-flash`,
-`deepseek/deepseek-v4.1-flash`, `deepseek/deepseek-v4.1-flash-1017`,
-`moonshotai/kimi-k3`, `moonshotai/kimi-k3.1-pro` and `xiaomi/mimo-v2.6-pro`. Envoy answers a chat request for any other KubeTEE model
-with 400, and the verifier refuses a request whose body names a model other than
-the one selected. Image generation keeps its direct route. Its `GET /v1/models`
-answer is KubeTEE's own list narrowed to those chat models and the image model
-`black-forest-labs/flux.2-klein-4b` served by the direct route. Discovery does not establish registry admission. Each attestation
+The verifier serves only the chat model compiled into the image:
+`moonshotai/kimi-k3.1-pro`. Envoy answers a chat request for any other KubeTEE
+model with 400, and the verifier refuses a request whose body names a model
+other than the one selected. Its `GET /v1/models` answer is narrowed to that
+chat model. Discovery does not establish registry admission. Each attestation
 and model-list response is read within 60 seconds, body included. Adding a
 KubeTEE chat model requires a new image build and the normal image-approval
 process.

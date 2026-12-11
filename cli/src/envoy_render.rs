@@ -566,7 +566,6 @@ clusters:
 
         assert!(!removes_session(route("kubetee", "/v1/chat/completions")));
         assert!(removes_session(route("kubetee", "/v1/models")));
-        assert!(removes_session(route("kubetee", "/v1/images/generations")));
         assert!(removes_session(route("openai", "/")));
     }
 
@@ -683,7 +682,7 @@ clusters:
         let session_id = "0123456789abcdef".repeat(4);
 
         for (provider, selector, want_session) in [
-            ("kubetee", Some("z-ai/glm-5.2"), true),
+            ("kubetee", Some("moonshotai/kimi-k3.1-pro"), true),
             ("openai", None, false),
         ] {
             let mut values = vec![

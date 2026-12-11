@@ -51,14 +51,13 @@ pub struct AdminImageVersionRequest {
 /// Features this release's image supports. Stamped verbatim onto every
 /// published whitelist row. These are registry features, unrelated to the
 /// `app_compose` `features` that [`crate::compose_hash`] measures.
-pub const IMAGE_FEATURES: [&str; 9] = [
+pub const IMAGE_FEATURES: [&str; 8] = [
     "upstream-key-slots",
     "upstream-model-hop",
     BEDROCK_MANTLE_IMAGE_FEATURE,
     "deepinfra-native-images",
     "chutes-verified-chat",
     "kubetee-attested-chat",
-    "kubetee-no-retry-images",
     "video-jobs-v1",
     "engy-video-v2",
 ];
@@ -445,7 +444,6 @@ mod tests {
                 "deepinfra-native-images",
                 "chutes-verified-chat",
                 "kubetee-attested-chat",
-                "kubetee-no-retry-images",
                 "video-jobs-v1",
                 "engy-video-v2"
             ]),

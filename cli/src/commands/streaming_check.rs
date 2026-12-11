@@ -843,8 +843,7 @@ fn non_empty(value: Option<&str>) -> bool {
 
 struct ProbeModels {
     /// One or more models to probe per provider. Sourcing providers may
-    /// declare several routes (e.g. `z-ai/glm-5.2` and
-    /// `deepseek/deepseek-v4-flash-0731`); each gets its own check.
+    /// declare several routes. Each offered route gets its own check.
     models: std::collections::HashMap<Provider, Vec<ProbeModel>>,
 }
 
@@ -867,8 +866,7 @@ impl ProbeModels {
 /// `/miners/me`) so cloud-backed offers probe their real upstream deployment.
 ///
 /// Sourcing providers report supply health for every **offered** model from
-/// `/miners/me` (e.g. GLM-5.2 and
-/// deepseek-v4-flash-0731), independent of buyer-catalog availability. If
+/// `/miners/me`, independent of buyer-catalog availability. If
 /// nothing is declared, [`fallback_model`] is used at print time. The check
 /// must never fail the deploy it advises on.
 fn resolve_probe_models(
@@ -1061,9 +1059,7 @@ fn fallback_model(provider: &Provider) -> &'static str {
         Provider::Zai | Provider::Engy | Provider::Moonmath => "glm-5.2",
         Provider::Moonshot => "kimi-k3",
         Provider::DeepInfra => "zai-org/GLM-5.2",
-        // Last resort only when `/miners/me` has no kubetee offer. Prefer GLM
-        // over kimi; flash is probed once declared (see #185 / sources).
-        Provider::Kubetee => "z-ai/glm-5.2",
+        Provider::Kubetee => "moonshotai/kimi-k3.1-pro",
         Provider::Near => "Qwen/Qwen3.8-27B",
         Provider::Benchmark => "benchmark",
     }
@@ -1452,7 +1448,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(header("x-gm-provider", "kubetee"))
-            .and(header("x-gm-upstream-model", "z-ai/glm-5.3"))
+            .and(header("x-gm-upstream-model", "moonshotai/kimi-k3.1-pro"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
@@ -1470,13 +1466,13 @@ mod tests {
         };
         let probe = ProviderProbe {
             provider: Provider::Kubetee,
-            model: "zai/glm-5.3-tee".to_owned(),
+            model: "moonshot/kimi-k3.1-pro-tee".to_owned(),
             slot: None,
             fallback: false,
             execution_policy: None,
             model_binding_revision: None,
             path: "/v1/chat/completions",
-            body: serde_json::json!({"model": "z-ai/glm-5.3", "stream": true}),
+            body: serde_json::json!({"model": "moonshotai/kimi-k3.1-pro", "stream": true}),
         };
         run_provider_probe(&target, &probe)
             .await
@@ -1920,11 +1916,9 @@ mod tests {
         };
         let probe = build_probe(Provider::Kubetee, &model, None);
         assert_eq!(probe.path, "/v1/chat/completions");
-        assert_eq!(
-            probe.body["model"],
-            Value::String("z-ai/glm-5.2".to_owned())
-        );
-        assert_eq!(probe.model, "z-ai/glm-5.2");
+        assert_eq!(probe.body["model"], "moonshotai/kimi-k3.1-pro");
+        assert_eq!(probe.model, "moonshotai/kimi-k3.1-pro");
+        assert!(gm_miner_attestd::kubetee_verify::TARGETS.contains(&model.wire_model()));
     }
 
     fn catalog_row(provider: &str, model: &str, capabilities: Value) -> Product {
@@ -2040,13 +2034,18 @@ mod tests {
                 "wan-2.6-t2v",
                 serde_json::json!({"video_generation": true, "api": "openai_videos"}),
             ),
-            catalog_row("zai", "glm-5.3", Value::Null),
+            catalog_row("moonshot", "kimi-k3.1-pro-tee", Value::Null),
         ];
         let routes = [
             route("engy", "MiniMax-H3", "minimax", "h3"),
             route("deepinfra", "google/veo-3.1-fast", "google", "veo-3.1-fast"),
             route("deepinfra", "Wan-AI/Wan2.6-T2V", "wan-ai", "wan-2.6-t2v"),
-            route("kubetee", "z-ai/glm-5.3", "zai", "glm-5.3"),
+            route(
+                "kubetee",
+                "moonshotai/kimi-k3.1-pro",
+                "moonshot",
+                "kimi-k3.1-pro-tee",
+            ),
         ];
         let excluded = non_chat_probe_exclusions(&catalog, &routes);
         let expected = [
@@ -2165,35 +2164,32 @@ mod tests {
     }
 
     #[test]
-    fn declared_models_include_every_offered_kubetee_route() {
+    fn declared_models_include_every_offered_deepinfra_route() {
         let mut declared = std::collections::HashMap::new();
         declared.insert(
-            (Provider::Kubetee, "moonshotai/kimi-k3".to_owned()),
+            (Provider::DeepInfra, "moonshotai/Kimi-K3".to_owned()),
             DeclaredOffer {
                 upstream_model: None,
                 is_offered: false,
             },
         );
         declared.insert(
-            (Provider::Kubetee, "z-ai/glm-5.2".to_owned()),
+            (Provider::DeepInfra, "zai-org/GLM-5.2".to_owned()),
             DeclaredOffer {
                 upstream_model: None,
                 is_offered: true,
             },
         );
         declared.insert(
-            (
-                Provider::Kubetee,
-                "deepseek/deepseek-v4-flash-0731".to_owned(),
-            ),
+            (Provider::DeepInfra, "Qwen/Qwen3.8-27B".to_owned()),
             DeclaredOffer {
                 upstream_model: None,
                 is_offered: true,
             },
         );
-        let models = declared_models_for_provider(&declared, &Provider::Kubetee);
+        let models = declared_models_for_provider(&declared, &Provider::DeepInfra);
         let ids: Vec<_> = models.iter().map(|m| m.canonical.as_str()).collect();
-        assert_eq!(ids, vec!["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"]);
+        assert_eq!(ids, vec!["Qwen/Qwen3.8-27B", "zai-org/GLM-5.2"]);
     }
 
     #[test]
@@ -2215,33 +2211,27 @@ mod tests {
         };
         let models = catalog.models_for(&Provider::Kubetee);
         assert_eq!(models.len(), 1);
-        assert_eq!(models[0].canonical, "z-ai/glm-5.2");
+        assert_eq!(models[0].canonical, "moonshotai/kimi-k3.1-pro");
         assert!(models[0].fallback);
         let probe = build_probe(Provider::Kubetee, &models[0], None);
-        assert_eq!(probe.model_label(), "z-ai/glm-5.2 [fallback]");
+        assert_eq!(probe.model_label(), "moonshotai/kimi-k3.1-pro [fallback]");
     }
 
     #[test]
-    fn catalog_outage_still_checks_every_declared_kubetee_route() {
-        let mut declared = std::collections::HashMap::new();
-        for model in ["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"] {
-            declared.insert(
-                (Provider::Kubetee, model.to_owned()),
-                DeclaredOffer {
-                    upstream_model: None,
-                    is_offered: true,
-                },
-            );
-        }
-
-        let canonical = std::collections::HashMap::new();
-        let catalog = resolve_probe_models(&[Provider::Kubetee], &canonical, &declared);
+    fn catalog_outage_still_checks_the_declared_kubetee_route() {
+        let model = "moonshotai/kimi-k3.1-pro";
+        let declared = HashMap::from([(
+            (Provider::Kubetee, model.to_owned()),
+            DeclaredOffer {
+                upstream_model: None,
+                is_offered: true,
+            },
+        )]);
+        let catalog = resolve_probe_models(&[Provider::Kubetee], &HashMap::new(), &declared);
         let models = catalog.models_for(&Provider::Kubetee);
-        let ids: Vec<_> = models
-            .iter()
-            .map(|model| model.canonical.as_str())
-            .collect();
-        assert_eq!(ids, vec!["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"]);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].wire_model(), model);
+        assert!(!models[0].fallback);
     }
 
     #[test]
@@ -2407,9 +2397,9 @@ mod tests {
     #[test]
     fn offered_provider_without_a_local_key_is_reported_once() {
         let mut declared = std::collections::HashMap::new();
-        for model in ["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"] {
+        for model in ["Qwen/Qwen3.8-27B", "zai-org/GLM-5.2"] {
             declared.insert(
-                (Provider::Kubetee, model.to_owned()),
+                (Provider::DeepInfra, model.to_owned()),
                 DeclaredOffer {
                     upstream_model: None,
                     is_offered: true,
@@ -2432,7 +2422,7 @@ mod tests {
         );
 
         let missing = offered_providers_missing_local(&declared, &[Provider::OpenAI]);
-        assert_eq!(missing, vec![Provider::Kubetee]);
+        assert_eq!(missing, vec![Provider::DeepInfra]);
     }
 
     #[test]
@@ -2456,27 +2446,29 @@ mod tests {
     }
 
     #[test]
-    fn kubetee_supply_routes_win_over_a_catalog_row() {
+    fn deepinfra_supply_routes_win_over_a_catalog_row() {
         let mut declared = std::collections::HashMap::new();
-        for model in ["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"] {
+        for model in ["Qwen/Qwen3.8-27B", "zai-org/GLM-5.2"] {
             declared.insert(
-                (Provider::Kubetee, model.to_owned()),
+                (Provider::DeepInfra, model.to_owned()),
                 DeclaredOffer {
                     upstream_model: None,
                     is_offered: true,
                 },
             );
         }
-        let canonical =
-            std::collections::HashMap::from([(Provider::Kubetee, vec!["z-ai/glm-5.2".to_owned()])]);
+        let canonical = std::collections::HashMap::from([(
+            Provider::DeepInfra,
+            vec!["zai-org/GLM-5.2".to_owned()],
+        )]);
 
-        let catalog = resolve_probe_models(&[Provider::Kubetee], &canonical, &declared);
-        let models = catalog.models_for(&Provider::Kubetee);
+        let catalog = resolve_probe_models(&[Provider::DeepInfra], &canonical, &declared);
+        let models = catalog.models_for(&Provider::DeepInfra);
         let ids: Vec<_> = models
             .iter()
             .map(|model| model.canonical.as_str())
             .collect();
-        assert_eq!(ids, vec!["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"]);
+        assert_eq!(ids, vec!["Qwen/Qwen3.8-27B", "zai-org/GLM-5.2"]);
     }
 
     #[test]
