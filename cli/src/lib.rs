@@ -27,4 +27,5 @@ pub mod table;
 pub mod terms;
 pub mod types;
 pub mod wizard;
+pub mod worker_tls;
 pub mod workers;

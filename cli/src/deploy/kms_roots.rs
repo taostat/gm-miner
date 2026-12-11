@@ -59,6 +59,25 @@ pub async fn fetch_approved_kms_roots(client: &RegistryClient) -> Result<Vec<Kms
     approved_kms_roots(roots)
 }
 
+/// Fetch every CA public key listed by the registry, including roots with an expiry date.
+///
+/// Existing workers can continue to use a root after it stops authorizing new CVMs.
+///
+/// # Errors
+/// Returns an error if the endpoint cannot be read or no listed root has a CA public key.
+pub async fn fetch_kms_root_public_keys(client: &RegistryClient) -> Result<Vec<String>> {
+    let roots = fetch_kms_roots(client).await?;
+    let keys = roots
+        .into_iter()
+        .filter_map(|root| root.ca_pubkey)
+        .filter(|key| !key.trim().is_empty())
+        .collect::<Vec<_>>();
+    if keys.is_empty() {
+        bail!("GET {KMS_ROOTS_PATH} lists no KMS root with a CA public key");
+    }
+    Ok(keys)
+}
+
 fn approved_kms_roots(roots: Vec<KmsRoot>) -> Result<Vec<KmsRoot>> {
     let mut approved = Vec::new();
     for root in roots
@@ -202,7 +221,8 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
-        approved_kms_roots, resolve_kms_contract_id, resolve_kms_root, select_kms_root, KmsRoot,
+        approved_kms_roots, fetch_kms_root_public_keys, resolve_kms_contract_id, resolve_kms_root,
+        select_kms_root, KmsRoot,
     };
     use crate::{
         client::RegistryClient,
@@ -296,6 +316,43 @@ mod tests {
             !requests[0].headers.contains_key("authorization"),
             "the public KMS roots endpoint must not receive the miner JWT"
         );
+    }
+
+    #[tokio::test]
+    async fn fetches_keys_for_all_listed_roots_including_expiring_roots() {
+        let server = MockServer::start().await;
+        mount_roots(
+            &server,
+            vec![
+                root(Some("current"), true, None),
+                root(Some("expiring"), false, Some("2027-01-01T00:00:00Z")),
+            ],
+        )
+        .await;
+        let client = RegistryClient::new(config(&server));
+
+        let keys = fetch_kms_root_public_keys(&client)
+            .await
+            .expect("all published root keys are returned");
+
+        assert_eq!(keys, ["abcd", "abcd"]);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_registry_root_list_without_any_public_key() {
+        let server = MockServer::start().await;
+        let mut missing_key = root(Some("without-key"), true, None);
+        missing_key["ca_pubkey"] = Value::Null;
+        mount_roots(&server, vec![missing_key]).await;
+        let client = RegistryClient::new(config(&server));
+
+        let error = fetch_kms_root_public_keys(&client)
+            .await
+            .expect_err("a root key is required");
+
+        assert!(error
+            .to_string()
+            .contains("no KMS root with a CA public key"));
     }
 
     #[test]

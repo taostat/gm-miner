@@ -3098,6 +3098,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rustls",
+ "rustls-webpki",
  "semver 1.0.28",
  "serde",
  "serde-saphyr",
@@ -3115,6 +3116,7 @@ dependencies = [
  "tracing-subscriber",
  "webpki-roots",
  "wiremock",
+ "x509-parser 0.18.1",
 ]
 
 [[package]]

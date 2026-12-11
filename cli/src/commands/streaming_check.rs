@@ -15,15 +15,16 @@ use gm_miner_cli::{
         VIDEO_JOBS_HEADER,
     },
     config::{Config, ProviderKeys, WorkerRecord},
-    deploy::{fetch_supported_versions, normalize_hash, ImageVersion},
+    deploy::{fetch_kms_root_public_keys, fetch_supported_versions, normalize_hash, ImageVersion},
     slots::parse_key_slots,
     types::{
         MinerStatus, Product, ProductCatalogResponse, Provider, SourceProduct, WorkerEntry,
         WorkerListResponse,
     },
+    worker_tls::WorkerTlsPin,
     workers::{endpoint_mismatch, endpoint_serves_cvm, first_live_worker_id},
 };
-use reqwest::Url;
+use reqwest::{Client, Url};
 use serde_json::Value;
 
 use crate::commands::deploy::fetch_hotkey;
@@ -64,6 +65,8 @@ enum StreamingVerdict {
 struct StreamingTarget {
     endpoint: String,
     node_secret: String,
+    /// The tracked CVM `app_id` the worker certificate must be issued for.
+    app_id: String,
     /// Exact provider/model coverage reported for the selected worker.
     /// `None` is reserved for the immediate post-deploy advisory, where the
     /// just-used configuration is authoritative. `Some(empty)` means registry
@@ -168,8 +171,8 @@ struct ProbeRouteAuthorization {
 /// provider and per offered sourcing route. Per-route failures are reported
 /// inline and do not panic.
 pub(crate) async fn cmd_check_streaming(cfg: Config) -> Result<()> {
-    let target = resolve_primary_worker(&cfg).await?;
-    run_streaming_checks(&cfg, &target).await;
+    let (target, pin) = resolve_primary_worker(&cfg).await?;
+    run_streaming_checks(&cfg, &target, &pin).await;
     Ok(())
 }
 
@@ -181,13 +184,26 @@ pub(crate) async fn cmd_check_streaming(cfg: Config) -> Result<()> {
 pub(crate) async fn deploy_streaming_advisory(
     cfg: &Config,
     endpoint: &str,
+    app_id: &str,
     node_secret: &str,
+    kms_root_key: &str,
     bedrock_policy_image_capable: bool,
 ) {
     println!("\nStreaming self-test (advisory) ...");
+    let pin = match WorkerTlsPin::new(app_id, &[kms_root_key]) {
+        Ok(pin) => pin,
+        Err(error) => {
+            println!(
+                "  [--] worker certificate pin could not be built: {error}; \
+                 the node secret was not sent"
+            );
+            return;
+        }
+    };
     let target = StreamingTarget {
         endpoint: endpoint.to_owned(),
         node_secret: node_secret.to_owned(),
+        app_id: app_id.to_owned(),
         provider_models: None,
         worker_backends: cfg
             .provider_keys
@@ -196,10 +212,10 @@ pub(crate) async fn deploy_streaming_advisory(
             .unwrap_or_default(),
         bedrock_policy_image_capable,
     };
-    run_streaming_checks(cfg, &target).await;
+    run_streaming_checks(cfg, &target, &pin).await;
 }
 
-async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget) {
+async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget, pin: &WorkerTlsPin) {
     let configured = if target.provider_models.is_none() {
         match configured_providers(cfg.provider_keys.as_ref()) {
             Ok(providers) => providers,
@@ -219,6 +235,16 @@ async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget) {
         report_empty_provider_coverage(target, &configured);
         return;
     }
+    let client = match build_data_plane_probe_client(pin) {
+        Ok(client) => client,
+        Err(error) => {
+            println!(
+                "  [!!] verified worker client could not be built: {error}; \
+                 the node secret was not sent"
+            );
+            return;
+        }
+    };
     if declared.is_none() {
         warn_unreadable_declarations(&providers);
     }
@@ -256,7 +282,7 @@ async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget) {
         }
     }
     for provider in providers {
-        check_provider_streaming(cfg, target, provider, &model_catalog, &excluded).await;
+        check_provider_streaming(&client, cfg, target, provider, &model_catalog, &excluded).await;
     }
 }
 
@@ -326,6 +352,7 @@ fn warn_unreadable_declarations(providers: &[Provider]) {
 }
 
 async fn check_provider_streaming(
+    client: &Client,
     cfg: &Config,
     target: &StreamingTarget,
     provider: Provider,
@@ -387,7 +414,7 @@ async fn check_provider_streaming(
         let mut probe = build_probe(provider.clone(), &selected.model, route.slot);
         probe.execution_policy = route.execution_policy;
         probe.model_binding_revision = route.model_binding_revision;
-        let result = run_provider_probe(target, &probe).await;
+        let result = run_provider_probe(client, target, &probe).await;
         print_probe_result(&probe, result);
     }
 }
@@ -454,7 +481,7 @@ fn probe_route_authorization(
     })
 }
 
-async fn resolve_primary_worker(cfg: &Config) -> Result<StreamingTarget> {
+async fn resolve_primary_worker(cfg: &Config) -> Result<(StreamingTarget, WorkerTlsPin)> {
     let local = cfg
         .active_network_entry()
         .map(|entry| entry.workers.as_slice())
@@ -481,6 +508,13 @@ async fn resolve_primary_worker(cfg: &Config) -> Result<StreamingTarget> {
     let workers: WorkerListResponse = resp.json().await.context("parse worker list response")?;
 
     let mut target = pick_target_worker(local, &workers.workers)?;
+    let kms_root_keys = fetch_kms_root_public_keys(&client).await.context(
+        "could not fetch registry KMS roots to verify the worker certificate; the node secret \
+         was not sent",
+    )?;
+    let key_refs = kms_root_keys.iter().map(String::as_str).collect::<Vec<_>>();
+    let pin = WorkerTlsPin::new(&target.app_id, &key_refs)
+        .context("could not build the worker certificate check; the node secret was not sent")?;
     if target
         .worker_backends
         .get(&Provider::Anthropic)
@@ -510,7 +544,7 @@ async fn resolve_primary_worker(cfg: &Config) -> Result<StreamingTarget> {
             }
         }
     }
-    Ok(target)
+    Ok((target, pin))
 }
 
 /// Pick which worker `check-streaming` probes: the oldest worker the
@@ -563,6 +597,7 @@ fn pick_target_worker(local: &[WorkerRecord], live: &[WorkerEntry]) -> Result<St
     Ok(StreamingTarget {
         endpoint: worker.endpoint.clone(),
         node_secret: record.node_secret.clone(),
+        app_id: record.app_id.clone(),
         provider_models: Some(worker_provider_models(worker)),
         worker_backends: record
             .backends
@@ -1132,11 +1167,11 @@ fn probe_prompt() -> &'static str {
 }
 
 async fn run_provider_probe(
+    client: &Client,
     target: &StreamingTarget,
     probe: &ProviderProbe,
 ) -> Result<Vec<Duration>> {
     let url = endpoint_url(&target.endpoint, probe.path)?;
-    let client = build_data_plane_probe_client()?;
     let started = Instant::now();
     let mut request = client
         .post(url.clone())
@@ -1400,11 +1435,41 @@ fn print_probe_result(probe: &ProviderProbe, result: Result<Vec<Duration>>) {
             }
         },
         Err(err) => {
+            let detail = if is_worker_certificate_rejection(&err) {
+                format!(
+                    "worker certificate could not be verified; the node secret was not sent: {err}"
+                )
+            } else {
+                format!("check failed: {err}")
+            };
             println!(
-                "  [!!] {provider}/{model}: check failed: {err}\n       Confirm the worker is reachable, this provider is configured on the deployed CVM, and the probe model/deployment exists."
+                "  [!!] {provider}/{model}: {detail}\n       Confirm the worker is reachable, this provider is configured on the deployed CVM, and the probe model/deployment exists."
             );
         }
     }
+}
+
+fn is_worker_certificate_rejection(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        // `std::io::Error::source` skips the error it wraps, and the TLS
+        // connector nests one I/O error inside another, so unwrap them here.
+        let mut current: &(dyn std::error::Error + 'static) = cause;
+        loop {
+            if let Some(tls_error) = current.downcast_ref::<rustls::Error>() {
+                return matches!(
+                    tls_error,
+                    rustls::Error::General(_) | rustls::Error::InvalidCertificate(_)
+                );
+            }
+            match current
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+            {
+                Some(inner) => current = inner,
+                None => return false,
+            }
+        }
+    })
 }
 
 fn timing_summary(offsets: &[Duration]) -> String {
@@ -1439,6 +1504,10 @@ mod tests {
     const TEST_APPROVED_BEDROCK_MODEL: &str = "future-approved-bedrock-model";
     const TEST_BEDROCK_BINDING_REVISION: u64 = 7;
 
+    fn plain_http_client() -> Client {
+        build_http_client().expect("build plain HTTP test client")
+    }
+
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
     }
@@ -1464,6 +1533,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: server.uri(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: None,
             worker_backends: HashMap::new(),
             bedrock_policy_image_capable: false,
@@ -1478,9 +1548,131 @@ mod tests {
             path: "/v1/chat/completions",
             body: serde_json::json!({"model": "z-ai/glm-5.3", "stream": true}),
         };
-        run_provider_probe(&target, &probe)
+        run_provider_probe(&plain_http_client(), &target, &probe)
             .await
             .expect("a KubeTEE probe carries its selector");
+    }
+
+    #[tokio::test]
+    async fn run_provider_probe_rejects_an_unverified_certificate_before_sending_the_secret() {
+        let (address, received) = spawn_non_matching_tls_server()
+            .await
+            .expect("start non-matching TLS server");
+        let pin = WorkerTlsPin::new(&"43".repeat(20), &[TEST_ROOT_SPKI])
+            .expect("build non-matching worker pin");
+        let client = build_data_plane_probe_client(&pin).expect("build verified client");
+        let target = StreamingTarget {
+            endpoint: format!("https://{address}"),
+            node_secret: "s3cret".to_owned(),
+            app_id: "43".repeat(20),
+            provider_models: None,
+            worker_backends: HashMap::new(),
+            bedrock_policy_image_capable: false,
+        };
+        let probe = ProviderProbe {
+            provider: Provider::OpenAI,
+            model: "test-model".to_owned(),
+            slot: None,
+            fallback: false,
+            execution_policy: None,
+            model_binding_revision: None,
+            path: "/v1/chat/completions",
+            body: serde_json::json!({"model": "test-model", "stream": true}),
+        };
+
+        let error = run_provider_probe(&client, &target, &probe)
+            .await
+            .expect_err("an unverified certificate must fail before an HTTP request");
+        assert!(is_worker_certificate_rejection(&error), "{error:#}");
+        assert_eq!(
+            received.await.expect("TLS server reports received bytes"),
+            Vec::<u8>::new()
+        );
+    }
+
+    const TEST_ROOT_SPKI: &str = "3059301306072a8648ce3d020106082a8648ce3d03010703420004e8e325a477b0bf22800dc927a46c68638938d283fe73d1f9028eeac7028193f3470122193875f598b7addc503e534712ab437b4120776bbac32ddf8897f844ee";
+
+    async fn spawn_non_matching_tls_server() -> std::io::Result<(
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Receiver<Vec<u8>>,
+    )> {
+        use std::{net::SocketAddr, sync::Arc};
+
+        use rcgen::{generate_simple_self_signed, CertifiedKey};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::{net::TcpListener, sync::oneshot};
+        use tokio_rustls::TlsAcceptor;
+
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(["127.0.0.1".to_owned()])
+                .expect("generate non-matching certificate");
+        let certificates = vec![CertificateDer::from(cert.der().to_vec())];
+        let private_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("select TLS protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certificates, private_key)
+            .expect("build non-matching TLS server config");
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address: SocketAddr = listener.local_addr()?;
+        let (sender, receiver) = oneshot::channel();
+        tokio::spawn(async move {
+            let received = match listener.accept().await {
+                Ok((stream, _)) => match acceptor.accept(stream).await {
+                    Ok(mut tls) => read_test_http_request(&mut tls).await,
+                    Err(_) => Vec::new(),
+                },
+                Err(_) => Vec::new(),
+            };
+            let _ = sender.send(received);
+        });
+        Ok((address, receiver))
+    }
+
+    async fn read_test_http_request<T>(tls: &mut T) -> Vec<u8>
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 2048];
+        loop {
+            let count = match tls.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            request.extend_from_slice(&chunk[..count]);
+            if test_request_is_complete(&request) {
+                let response =
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+                let _ = tls.write_all(response).await;
+                let _ = tls.shutdown().await;
+                break;
+            }
+        }
+        request
+    }
+
+    fn test_request_is_complete(request: &[u8]) -> bool {
+        let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n") else {
+            return false;
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]);
+        let body_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or_default();
+        request.len() >= header_end.saturating_add(4).saturating_add(body_length)
     }
 
     #[test]
@@ -1638,6 +1830,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: server.uri(),
             node_secret: node_secret.to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::from([(
                 Provider::Anthropic,
                 ProviderModelCoverage {
@@ -1680,10 +1873,11 @@ mod tests {
         probe.execution_policy = route.execution_policy;
         probe.model_binding_revision = route.model_binding_revision;
         assert_eq!(probe.body["model"], TEST_APPROVED_BEDROCK_MODEL);
-        run_provider_probe(&target, &probe)
+        run_provider_probe(&plain_http_client(), &target, &probe)
             .await
             .expect("mock requires execution policy and verified slot");
         check_provider_streaming(
+            &plain_http_client(),
             &Config::default(),
             &stale_image,
             Provider::Anthropic,
@@ -1701,6 +1895,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: "https://worker.example.org".to_owned(),
             node_secret: "just-deployed-node-secret".to_owned(),
+            app_id: String::new(),
             provider_models: None,
             worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
             bedrock_policy_image_capable: true,
@@ -1734,6 +1929,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: server.uri(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::from([(
                 Provider::Anthropic,
                 unscoped_coverage(&[TEST_APPROVED_BEDROCK_MODEL]),
@@ -1752,6 +1948,7 @@ mod tests {
             models: HashMap::from([(Provider::Anthropic, vec![bedrock_model()])]),
         };
         check_provider_streaming(
+            &plain_http_client(),
             &cfg,
             &target,
             Provider::Anthropic,
@@ -1783,6 +1980,7 @@ mod tests {
                 .is_none()
         );
         check_provider_streaming(
+            &plain_http_client(),
             &missing_key,
             &target,
             Provider::Anthropic,
@@ -1799,6 +1997,7 @@ mod tests {
         let foundry = StreamingTarget {
             endpoint: server.uri(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::from([(
                 Provider::Anthropic,
                 unscoped_coverage(&[TEST_APPROVED_BEDROCK_MODEL]),
@@ -1807,6 +2006,7 @@ mod tests {
             bedrock_policy_image_capable: false,
         };
         check_provider_streaming(
+            &plain_http_client(),
             &cfg,
             &foundry,
             Provider::Anthropic,
@@ -1847,6 +2047,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: server.uri(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::from([(
                 Provider::Anthropic,
                 unscoped_coverage(&[TEST_APPROVED_BEDROCK_MODEL]),
@@ -1862,7 +2063,7 @@ mod tests {
         assert_eq!(route.execution_policy, None);
         let mut probe = build_probe(Provider::Anthropic, &selected.model, route.slot);
         probe.execution_policy = route.execution_policy;
-        run_provider_probe(&target, &probe)
+        run_provider_probe(&plain_http_client(), &target, &probe)
             .await
             .expect("direct request has no execution policy");
     }
@@ -2288,6 +2489,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: "https://worker.example.org".to_owned(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::from([(
                 Provider::Near,
                 unscoped_coverage(&["z-ai/glm-5.3-flash"]),
@@ -2595,6 +2797,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: "https://worker.example.org".to_owned(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::from([(
                 Provider::Engy,
                 unscoped_coverage(&["qwen3.8-27b"]),
@@ -2649,6 +2852,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: "https://worker.example.org".to_owned(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::from([(
                 Provider::Engy,
                 unscoped_coverage(&["qwen3.8-27b"]),
@@ -2682,6 +2886,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: "https://worker.example.org".to_owned(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::from([(
                 Provider::Engy,
                 ProviderModelCoverage {
@@ -2747,6 +2952,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: "https://worker.example.org".to_owned(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::from([(
                 Provider::Engy,
                 ProviderModelCoverage {
@@ -2788,6 +2994,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: "https://worker.example.org".to_owned(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::from([(
                 Provider::Anthropic,
                 unscoped_coverage(&["claude-sonnet-4-6"]),
@@ -2795,7 +3002,6 @@ mod tests {
             worker_backends: HashMap::from([(Provider::Anthropic, "direct".to_owned())]),
             bedrock_policy_image_capable: false,
         };
-
         let selected = models_for_target(
             &target,
             &Provider::Anthropic,
@@ -2811,6 +3017,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: "https://worker.example.org".to_owned(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: None,
             worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
             bedrock_policy_image_capable: false,
@@ -2877,6 +3084,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: "https://worker.example.org".to_owned(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: None,
             worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
             bedrock_policy_image_capable: false,
@@ -2926,6 +3134,7 @@ mod tests {
             let target = StreamingTarget {
                 endpoint: "https://worker.example.org".to_owned(),
                 node_secret: "secret".to_owned(),
+                app_id: String::new(),
                 provider_models: Some(HashMap::from([(
                     provider.clone(),
                     unscoped_coverage(&[model]),
@@ -2951,6 +3160,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: "https://worker.example.org".to_owned(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::from([(
                 Provider::Engy,
                 unscoped_coverage(&["qwen3.8-27b"]),
@@ -2975,6 +3185,7 @@ mod tests {
         let target = StreamingTarget {
             endpoint: "https://worker.example.org".to_owned(),
             node_secret: "secret".to_owned(),
+            app_id: String::new(),
             provider_models: Some(HashMap::new()),
             worker_backends: HashMap::new(),
             bedrock_policy_image_capable: false,
@@ -3021,7 +3232,7 @@ mod tests {
     fn pick_target_worker_refuses_an_endpoint_on_another_cvm() {
         for endpoint in [
             data_plane_endpoint("01J0B"),
-            "https://attacker.example.org".to_owned(),
+            "https://other.example.org".to_owned(),
             "http://01j0a-8080s.dstack-prod5.phala.network".to_owned(),
         ] {
             let local = vec![local_record("01J0A")];
