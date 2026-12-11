@@ -482,10 +482,11 @@ are not relabelled. Ordinary DeepInfra chat retains the OpenAI path rewrite.
 ### DeepInfra OpenAI-compatible image transport
 
 The `deepinfra-openai-images` image feature routes `POST /v1/images/generations`
-to `api.deepinfra.com/v1/openai/images/generations` without retries. GM supplies
-`ByteDance/Seedream-5.5` in the request body. To serve `bytedance/seedream-5.5`,
-deploy an approved worker image carrying this feature. Check `gmcli sources`
-for the published route and worker eligibility.
+to `api.deepinfra.com/v1/openai/images/generations` without retries. The curated
+source for `bytedance/seedream-5.5` starts disabled pending verification of
+output dimensions and seed handling. Once enabled, GM sends
+`ByteDance/Seedream-5.5` in the request body to a worker on an approved image
+carrying this feature. Check `gmcli sources` for route availability.
 
 ### DeepInfra GLM-5.3 and Flash
 

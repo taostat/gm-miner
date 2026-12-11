@@ -176,6 +176,8 @@ send direct deepinfra /v1/inference/black-forest-labs/FLUX.1-dev 200
 send direct deepinfra /v1/images/generations 503
 send direct deepinfra '/v1/images/generations?client=a%20b' 503
 send direct deepinfra '/v1/images/generations/?client=test' 503
+# A child path keeps its suffix and the catch-all's one retry on 503.
+send direct deepinfra /v1/images/generations/extra 503
 send direct openai /v1/images/generations 200
 send direct zai /v1/../../refused 400
 send direct deepinfra /v1/./inference/refused 400
@@ -194,7 +196,7 @@ send clouds anthropic /v1/messages 200
 python3 -I - "${WORK}/upstream.jsonl" <<'PY'
 import json, sys
 
-# One row per forwarded request above, in order, over both h1 and h2.
+# Each row accounts for two upstream dispatches (h1 and h2).
 expected = [
     ("/v1/responses", "api.openai.com", "authorization", "Bearer o"),
     ("/api/paas/v4/chat/completions", "api.z.ai", "authorization", "Bearer z"),
@@ -204,6 +206,9 @@ expected = [
     ("/v1/openai/images/generations", "api.deepinfra.com", "authorization", "Bearer d"),
     ("/v1/openai/images/generations?client=a%20b", "api.deepinfra.com", "authorization", "Bearer d"),
     ("/v1/openai/images/generations?client=test", "api.deepinfra.com", "authorization", "Bearer d"),
+    # Each request to the child path makes two attempts.
+    ("/v1/openai/images/generations/extra", "api.deepinfra.com", "authorization", "Bearer d"),
+    ("/v1/openai/images/generations/extra", "api.deepinfra.com", "authorization", "Bearer d"),
     ("/v1/images/generations", "api.openai.com", "authorization", "Bearer o"),
     ("/openai/v1/chat/completions", "gm-resource.openai.azure.com", "api-key", "az"),
     ("/anthropic/v1/messages", "gm-resource.services.ai.azure.com", "x-api-key", "f"),

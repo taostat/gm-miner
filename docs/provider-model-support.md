@@ -166,7 +166,7 @@ their presence here does not establish registry admission.
 | `Qwen3.6 27B TEE` | Chutes: `chutes/Qwen/Qwen3.6-27B-TEE` (`--chutes`) |
 | `Qwen3.6 35B A3B` | Engy: `engy/qwen3.6-35b-a3b` (`--engy`); DeepInfra: `deepinfra/Qwen/Qwen3.6-35B-A3B` (`--deepinfra`) |
 | `Qwen3.8 27B` | Engy: `engy/qwen3.8-27b` (`--engy`); DeepInfra: `deepinfra/Qwen/Qwen3.8-27B` (`--deepinfra`) |
-| `Seedream 5.5` | DeepInfra: `deepinfra/ByteDance/Seedream-5.5` (`--deepinfra`) |
+| `Seedream 5.5` | DeepInfra (**disabled in catalog**): `deepinfra/ByteDance/Seedream-5.5` (`--deepinfra`) |
 | `Veo 3.1 Fast` | DeepInfra (**disabled in catalog**): `deepinfra/google/veo-3.1-fast` (`--deepinfra`) |
 | `Wan 2.6 T2V` | DeepInfra (**disabled in catalog**): `deepinfra/Wan-AI/Wan2.6-T2V` (`--deepinfra`) |
 
@@ -177,11 +177,11 @@ shape, `POST /v1/images/generations` with `response_format: "b64_json"`.
 DeepInfra serves FLUX through native
 `POST /v1/inference/black-forest-labs/FLUX-2-klein-4b` after gateway adaptation.
 That native route requires an approved image carrying `deepinfra-native-images`;
-the miner forwards that native request unchanged without retries. DeepInfra
-serves Seedream 5.5 from `ByteDance/Seedream-5.5`; the miner rewrites its image
-path to `/v1/openai/images/generations` and never retries generation requests.
-The image version lists this transport as `deepinfra-openai-images`. Check
-`gmcli sources` for route availability.
+the miner forwards that native request unchanged without retries. The Seedream
+route starts disabled pending verification of output dimensions and seed handling.
+Once enabled, it requires an approved image with `deepinfra-openai-images`.
+The miner rewrites the image POST to `/v1/openai/images/generations` and sends
+it once. Check `gmcli sources` for route availability.
 
 Gemini image-generation SKUs use the native
 `POST /v1beta/models/{model}:generateContent` request shape. Envoy forwards

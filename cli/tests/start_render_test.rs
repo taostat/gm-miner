@@ -1443,6 +1443,7 @@ fn deepinfra_image_posts_select_the_no_retry_route() {
     }
     for (method, path) in [
         ("GET", "/v1/images/generations"),
+        ("POST", "/v1/images/generations/extra"),
         ("POST", "/v1/images/generations-extra"),
         ("POST", "/v1/chat/completions"),
     ] {
