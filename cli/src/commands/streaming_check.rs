@@ -1742,25 +1742,32 @@ mod tests {
             .await;
 
         let mut client = RegistryClient::new(config_for(&server));
-        let started_at = Instant::now();
-        let outcome = poll_worker_admission(
-            &mut client,
-            "hotkey",
-            "worker-1",
-            &known_baseline(None),
-            Duration::from_millis(2),
-            Duration::from_millis(25),
+        // Keep the interval longer than the timeout so the deadline falls during sleep, not a read.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            poll_worker_admission(
+                &mut client,
+                "hotkey",
+                "worker-1",
+                &known_baseline(None),
+                Duration::from_secs(3600),
+                Duration::from_secs(2),
+            ),
         )
         .await;
-        let elapsed = started_at.elapsed();
+        let outcome = outcome.expect("poll_worker_admission should honor the 2-second timeout");
         assert!(matches!(outcome, AdmissionPollOutcome::TimedOut(_)));
         assert_eq!(
             admission_outcome_line("worker-1", &outcome, Duration::from_secs(180)),
             "the registry has not finished checking worker worker-1 after 180 s; run `gmcli check-streaming`"
         );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "poll took {elapsed:?}, expected less than 2 seconds"
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .expect("request recording")
+                .len(),
+            1,
         );
     }
 
