@@ -86,6 +86,7 @@ def expected_features:
     "bedrock-mantle-model-bindings-v1",
     "chutes-verified-chat",
     "deepinfra-native-images",
+    "deepinfra-openai-images",
     "engy-video-v2",
     "kubetee-attested-chat",
     "kubetee-no-retry-images",

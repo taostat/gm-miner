@@ -1402,6 +1402,60 @@ fn deepinfra_keeps_http1_and_its_native_path_rewrite() {
 }
 
 #[test]
+fn deepinfra_image_posts_select_the_no_retry_route() {
+    let (status, _, stderr, rendered) = render_envoy([("DEEPINFRA_API_KEY", "di-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    let parsed = config(&rendered);
+    let vhost = &ingress(&parsed)["route_config"]["virtual_hosts"][0];
+    let select = |method: &str, path: &str| {
+        &matching_route(
+            &parsed,
+            path,
+            &[
+                ("x-gm-provider".to_owned(), "deepinfra".to_owned()),
+                (":method".to_owned(), method.to_owned()),
+            ],
+        )["route"]
+    };
+    for path in [
+        "/v1/images/generations",
+        "/v1/images/generations?client=test",
+        "/v1/images/generations/",
+        "/v1/images/generations/?client=test",
+    ] {
+        let action = select("POST", path);
+        assert_eq!(action["cluster"], "deepinfra", "{path}");
+        assert_eq!(
+            action["host_rewrite_literal"], "api.deepinfra.com",
+            "{path}"
+        );
+        assert_eq!(
+            action["prefix_rewrite"], "/v1/openai/images/generations",
+            "{path}"
+        );
+        assert_eq!(action["timeout"], "300s", "{path}");
+        for policy in ["retry_policy", "hedge_policy"] {
+            assert!(
+                vhost.get(policy).is_none() && action.get(policy).is_none(),
+                "{policy} on {path}"
+            );
+        }
+    }
+    for (method, path) in [
+        ("GET", "/v1/images/generations"),
+        ("POST", "/v1/images/generations/extra"),
+        ("POST", "/v1/images/generations-extra"),
+        ("POST", "/v1/chat/completions"),
+    ] {
+        assert_eq!(
+            select(method, path)["retry_policy"]["num_retries"],
+            1,
+            "{method} {path}"
+        );
+    }
+}
+
+#[test]
 fn deepinfra_video_routes_precede_the_openai_rewrite_catch_all() {
     let (status, _, stderr, rendered) = render_envoy([("DEEPINFRA_API_KEY", "di-key")]);
     assert!(status.success(), "render failed: {stderr}");
