@@ -6,7 +6,8 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
 };
 
 use dstack_attest::{
@@ -19,6 +20,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
     CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme,
 };
+use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use x509_parser::{
     certificate::X509Certificate, der_parser::asn1_rs::OctetString, oid_registry::Oid,
@@ -27,6 +29,34 @@ use x509_parser::{
 
 /// PCCS endpoint used to fetch Intel DCAP collateral.
 pub const DEFAULT_PCCS_URL: &str = "https://pccs.phala.network";
+
+const QUOTE_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(20);
+const OS_REFERENCES_JSON: &str = include_str!("os_references.json");
+
+static OS_REFERENCES: LazyLock<Result<OsReferenceTable, String>> =
+    LazyLock::new(|| parse_os_reference_table(OS_REFERENCES_JSON));
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OsReferenceTable {
+    schema_version: u32,
+    references: Vec<OsMeasurementReference>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OsMeasurementReference {
+    source: String,
+    source_sha256: String,
+    os_image_hash: String,
+    image: String,
+    cpu_count: u32,
+    memory_size: u64,
+    mrtd: String,
+    rtmr0: String,
+    rtmr1: String,
+    rtmr2: String,
+}
 
 /// A registry-approved measured image version.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +85,14 @@ pub struct AttestedWorker {
     pub compose_hash: String,
     /// Lowercase hexadecimal measured OS image hash.
     pub os_image_hash: String,
+    /// Lowercase hexadecimal quoted TD measurement.
+    pub mrtd: String,
+    /// Lowercase hexadecimal quoted RTMR0.
+    pub rtmr0: String,
+    /// Lowercase hexadecimal quoted RTMR1.
+    pub rtmr1: String,
+    /// Lowercase hexadecimal quoted RTMR2.
+    pub rtmr2: String,
     /// TDX quote TCB status.
     pub tcb_status: String,
     /// Whether the TDX debug attribute is set.
@@ -154,7 +192,7 @@ pub fn check_expectation(
         .iter()
         .any(|(compose, os)| compose == &observed_compose && os == &observed_os_image)
     {
-        return Ok(());
+        return check_os_measurements(claims);
     }
 
     let approved_pairs = format_approved_pairs(&approved);
@@ -190,6 +228,90 @@ pub fn check_expectation(
         &format!("compose_hash={observed_compose:?}, os_image_hash={observed_os_image:?}"),
         &format!("both fields from one approved image version: {approved_pairs}"),
     ))
+}
+
+fn check_os_measurements(claims: &AttestedWorker) -> Result<(), String> {
+    let references = match &*OS_REFERENCES {
+        Ok(references) => references,
+        Err(error) => {
+            return Err(format!(
+                "os_measurements reference table error for os_image_hash {:?}: {error}; no node key was sent on this connection",
+                claims.os_image_hash
+            ));
+        }
+    };
+    let matching_reference = references.references.iter().any(|reference| {
+        reference.os_image_hash == claims.os_image_hash
+            && reference.mrtd == claims.mrtd
+            && reference.rtmr0 == claims.rtmr0
+            && reference.rtmr1 == claims.rtmr1
+            && reference.rtmr2 == claims.rtmr2
+    });
+    if !matching_reference {
+        return Err(format!(
+            "os_measurements mismatch for os_image_hash {:?}: no reference matches the quoted MRTD/RTMR0-2 for that OS image (unsupported VM size or OS build); no node key was sent on this connection",
+            claims.os_image_hash
+        ));
+    }
+    Ok(())
+}
+
+fn parse_os_reference_table(json: &str) -> Result<OsReferenceTable, String> {
+    let table: OsReferenceTable = serde_json::from_str(json)
+        .map_err(|error| format!("parse cli/src/os_references.json: {error}"))?;
+    if table.schema_version != 1 {
+        return Err(format!(
+            "cli/src/os_references.json has unsupported schema_version {}; expected 1",
+            table.schema_version
+        ));
+    }
+    if table.references.is_empty() {
+        return Err("cli/src/os_references.json has no OS measurement references".to_owned());
+    }
+
+    for (index, reference) in table.references.iter().enumerate() {
+        let row = index + 1;
+        if reference.source.is_empty() || reference.image.is_empty() {
+            return Err(format!(
+                "cli/src/os_references.json reference row {row} has an empty source or image"
+            ));
+        }
+        if !is_lowercase_hex(&reference.source_sha256, 64) {
+            return Err(format!(
+                "cli/src/os_references.json reference row {row} source_sha256 must be 64 lowercase hexadecimal characters"
+            ));
+        }
+        if reference.cpu_count == 0 || reference.memory_size == 0 {
+            return Err(format!(
+                "cli/src/os_references.json reference row {row} must have a nonzero VM size"
+            ));
+        }
+        if !is_lowercase_hex(&reference.os_image_hash, 64) {
+            return Err(format!(
+                "cli/src/os_references.json reference row {row} os_image_hash must be 64 lowercase hexadecimal characters"
+            ));
+        }
+        for (name, value) in [
+            ("mrtd", &reference.mrtd),
+            ("rtmr0", &reference.rtmr0),
+            ("rtmr1", &reference.rtmr1),
+            ("rtmr2", &reference.rtmr2),
+        ] {
+            if !is_lowercase_hex(value, 96) {
+                return Err(format!(
+                    "cli/src/os_references.json reference row {row} {name} must be 96 lowercase hexadecimal characters"
+                ));
+            }
+        }
+    }
+    Ok(table)
+}
+
+fn is_lowercase_hex(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn expectation_error(field: &str, observed: &str, expected: &str) -> String {
@@ -327,7 +449,7 @@ impl ServerCertVerifier for WorkerCertVerifier {
 fn extract_attestation(cert: &X509Certificate<'_>) -> Result<VersionedAttestation, TlsError> {
     if let Some(bytes) = ext_octet_string(cert, PHALA_RATLS_ATTESTATION_OID)? {
         return VersionedAttestation::from_bytes(&bytes)
-            .map_err(|error| ratls_error(format!("decode dstack attestation: {error}")));
+            .map_err(|error| ratls_error(format!("decode dstack attestation: {error:#}")));
     }
 
     let Some(quote) = ext_octet_string(cert, PHALA_RATLS_TDX_QUOTE_OID)? else {
@@ -339,7 +461,7 @@ fn extract_attestation(cert: &X509Certificate<'_>) -> Result<VersionedAttestatio
         ratls_error("split-form TDX quote has no paired event log extension".to_owned())
     })?;
     Ok(Attestation::from_tdx_quote(quote, &event_log)
-        .map_err(|error| ratls_error(format!("decode split-form dstack attestation: {error}")))?
+        .map_err(|error| ratls_error(format!("decode split-form dstack attestation: {error:#}")))?
         .into_versioned())
 }
 
@@ -390,11 +512,23 @@ fn verify_dstack_attestation_blocking(
         .build()
         .map_err(|error| format!("build RA-TLS verification runtime: {error}"))?;
     let verified = runtime.block_on(async {
-        attestation
-            .into_v1()
-            .verify_with_ra_pubkey(spki_der, Some(pccs_url))
-            .await
-            .map_err(|error| format!("dstack RA-TLS attestation verification: {error}"))
+        match tokio::time::timeout(
+            QUOTE_VERIFICATION_TIMEOUT,
+            attestation
+                .into_v1()
+                .verify_with_ra_pubkey(spki_der, Some(pccs_url)),
+        )
+        .await
+        {
+            Ok(Ok(verified)) => Ok(verified),
+            Ok(Err(error)) => Err(format!(
+                "dstack RA-TLS attestation verification: {error:#}"
+            )),
+            Err(_) => Err(format!(
+                "dstack RA-TLS quote verification using PCCS URL {pccs_url} timed out after {} seconds",
+                QUOTE_VERIFICATION_TIMEOUT.as_secs()
+            )),
+        }
     })?;
 
     let tdx_report = verified
@@ -407,7 +541,7 @@ fn verify_dstack_attestation_blocking(
         .ok_or_else(|| "worker attestation has no TD10 or TD15 report".to_owned())?;
     let app_info = verified
         .decode_app_info(false)
-        .map_err(|error| format!("decode app info from worker event log: {error}"))?;
+        .map_err(|error| format!("decode app info from worker event log: {error:#}"))?;
     let app_id = nonempty_hex(&app_info.app_id, "app-id")?;
     if find_runtime_event(&verified.runtime_events, "compose-hash").is_none() {
         return Err("worker RTMR3 event log has no compose-hash event".to_owned());
@@ -424,6 +558,10 @@ fn verify_dstack_attestation_blocking(
         app_id,
         compose_hash,
         os_image_hash,
+        mrtd: hex::encode(td_report.mr_td),
+        rtmr0: hex::encode(td_report.rt_mr0),
+        rtmr1: hex::encode(td_report.rt_mr1),
+        rtmr2: hex::encode(td_report.rt_mr2),
         tcb_status: tdx_report.status.clone(),
         debug: td_report.td_attributes[0] & 1 != 0,
     })
@@ -470,6 +608,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use dstack_attest::attestation::TdxAttestationExt as _;
 
     const APP_ID: &str = "e1125346854e02364fbc123c593076a53a76bb10";
     const COMPOSE_HASH: &str = "0d75dcd1311506ec717f9bac9628e4edfed8023115ea7e78aa0a1086a8b67a79";
@@ -501,6 +640,61 @@ mod tests {
         )
     }
 
+    fn reference_by_source(source: &str) -> &'static OsMeasurementReference {
+        OS_REFERENCES
+            .as_ref()
+            .expect("parse OS measurement reference table")
+            .references
+            .iter()
+            .find(|reference| reference.source == source)
+            .expect("find expected OS measurement reference")
+    }
+
+    fn dstack_065_small_reference() -> &'static OsMeasurementReference {
+        reference_by_source("miner-dstack-0.6.5-4771a29e-tdx-small.json")
+    }
+
+    fn dstack_065_fixture_reference() -> &'static OsMeasurementReference {
+        reference_by_source("miner-dstack-0.6.5-4771a29e.json")
+    }
+
+    #[test]
+    fn os_reference_table_parses_and_has_valid_rows_for_each_os_image_hash() {
+        let table = parse_os_reference_table(OS_REFERENCES_JSON)
+            .expect("parse and validate cli/src/os_references.json");
+        assert_eq!(table.schema_version, 1);
+        assert!(!table.references.is_empty());
+        for reference in &table.references {
+            assert!(is_lowercase_hex(&reference.os_image_hash, 64));
+            assert!(is_lowercase_hex(&reference.mrtd, 96));
+            assert!(is_lowercase_hex(&reference.rtmr0, 96));
+            assert!(is_lowercase_hex(&reference.rtmr1, 96));
+            assert!(is_lowercase_hex(&reference.rtmr2, 96));
+        }
+    }
+
+    #[test]
+    fn dstack_065_fixture_quote_registers_match_its_os_reference_offline() {
+        let (_, cert) = X509Certificate::from_der(DSTACK_065_CERT).expect("parse fixture cert");
+        let attestation = extract_attestation(&cert).expect("extract fixture attestation");
+        let quote_bytes = attestation
+            .into_v1()
+            .tdx_quote_bytes()
+            .expect("fixture attestation contains TDX quote bytes");
+        let quote = dcap_qvl::quote::Quote::parse(&quote_bytes).expect("parse fixture TDX quote");
+        let td_report = quote
+            .report
+            .as_td10()
+            .expect("fixture quote has TD10 report");
+        let reference = dstack_065_fixture_reference();
+
+        assert_eq!(reference.os_image_hash, DSTACK_065_OS_IMAGE_HASH);
+        assert_eq!(hex::encode(td_report.mr_td), reference.mrtd);
+        assert_eq!(hex::encode(td_report.rt_mr0), reference.rtmr0);
+        assert_eq!(hex::encode(td_report.rt_mr1), reference.rtmr1);
+        assert_eq!(hex::encode(td_report.rt_mr2), reference.rtmr2);
+    }
+
     #[test]
     fn extracts_split_form_app_compose_and_measured_os_image_hash() {
         assert_eq!(
@@ -522,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn dstack_verifier_checks_key_binding_before_pccs_access() {
+    fn dstack_verifier_rejects_wrong_key_before_pccs_access() {
         let (_, cert) = X509Certificate::from_der(DSTACK_065_CERT).expect("parse fixture cert");
         let attestation = extract_attestation(&cert).expect("extract fixture quote");
         let verifier = DstackQuoteVerifier {
@@ -535,17 +729,29 @@ mod tests {
             binding_error.contains("report data mismatch"),
             "{binding_error}"
         );
+    }
 
-        let collateral_error = verifier
+    /// This is the only test exercising the full production quote-verification
+    /// path; run it manually when Intel collateral access is available.
+    #[test]
+    #[ignore = "fetches Intel collateral from the live PCCS"]
+    fn production_dstack_verifier_accepts_dstack_065_fixture_with_live_collateral() {
+        let (_, cert) = X509Certificate::from_der(DSTACK_065_CERT).expect("parse fixture cert");
+        let attestation = extract_attestation(&cert).expect("extract fixture attestation");
+        let claims = DstackQuoteVerifier::default()
             .verify(attestation, cert.public_key().raw)
-            .expect_err("fixture collateral must not verify as current");
-        let collateral_error_lowercase = collateral_error.to_ascii_lowercase();
-        assert!(
-            (collateral_error_lowercase.contains("collateral")
-                || collateral_error_lowercase.contains("pccs"))
-                && !collateral_error_lowercase.contains("report data mismatch"),
-            "{collateral_error}"
-        );
+            .expect("verify fixture quote against live Intel collateral");
+        let reference = dstack_065_fixture_reference();
+
+        assert_eq!(claims.app_id, APP_ID);
+        assert_eq!(claims.compose_hash, COMPOSE_HASH);
+        assert_eq!(claims.os_image_hash, DSTACK_065_OS_IMAGE_HASH);
+        assert!(!claims.debug);
+        assert_eq!(claims.mrtd, reference.mrtd);
+        assert_eq!(claims.rtmr0, reference.rtmr0);
+        assert_eq!(claims.rtmr1, reference.rtmr1);
+        assert_eq!(claims.rtmr2, reference.rtmr2);
+        assert_ne!(claims.tcb_status, "");
     }
 
     #[derive(Debug)]
@@ -566,10 +772,15 @@ mod tests {
     }
 
     fn claims() -> AttestedWorker {
+        let reference = dstack_065_small_reference();
         AttestedWorker {
             app_id: APP_ID.to_owned(),
             compose_hash: COMPOSE_HASH.to_owned(),
-            os_image_hash: SPLIT_OS_IMAGE_HASH.to_owned(),
+            os_image_hash: DSTACK_065_OS_IMAGE_HASH.to_owned(),
+            mrtd: reference.mrtd.clone(),
+            rtmr0: reference.rtmr0.clone(),
+            rtmr1: reference.rtmr1.clone(),
+            rtmr2: reference.rtmr2.clone(),
             tcb_status: "UpToDate".to_owned(),
             debug: false,
         }
@@ -580,7 +791,7 @@ mod tests {
             app_id: format!("app_{APP_ID}"),
             approved: vec![ApprovedImage {
                 compose_hash: COMPOSE_HASH.to_owned(),
-                os_image_hash: SPLIT_OS_IMAGE_HASH.to_owned(),
+                os_image_hash: DSTACK_065_OS_IMAGE_HASH.to_owned(),
             }],
         }
     }
@@ -675,7 +886,7 @@ mod tests {
                 },
                 ApprovedImage {
                     compose_hash: "other-compose".to_owned(),
-                    os_image_hash: SPLIT_OS_IMAGE_HASH.to_owned(),
+                    os_image_hash: DSTACK_065_OS_IMAGE_HASH.to_owned(),
                 },
             ],
         };
@@ -687,6 +898,62 @@ mod tests {
         );
         assert!(message.contains("compose_hash="), "{message}");
         assert!(message.contains("os_image_hash="), "{message}");
+    }
+
+    fn assert_os_measurements_rejected(claims: &AttestedWorker, expected: &WorkerExpectation) {
+        let message = check_expectation(claims, expected)
+            .expect_err("unreferenced OS measurements must be rejected");
+        assert!(message.starts_with("os_measurements"), "{message}");
+        assert!(message.contains(&claims.os_image_hash), "{message}");
+        assert!(
+            message.contains("no reference matches the quoted MRTD/RTMR0-2"),
+            "{message}"
+        );
+        assert!(message.ends_with("; no node key was sent on this connection"));
+    }
+
+    #[test]
+    fn check_expectation_requires_all_quoted_os_boot_registers_to_match() {
+        check_expectation(&claims(), &expectation()).expect("matching OS registers pass");
+
+        let mutations: [ClaimMutation; 4] = [
+            ("MRTD", |claim: &mut AttestedWorker| {
+                claim.mrtd = "0".repeat(96);
+            }),
+            ("RTMR0", |claim: &mut AttestedWorker| {
+                claim.rtmr0 = "0".repeat(96);
+            }),
+            ("RTMR1", |claim: &mut AttestedWorker| {
+                claim.rtmr1 = "0".repeat(96);
+            }),
+            ("RTMR2", |claim: &mut AttestedWorker| {
+                claim.rtmr2 = "0".repeat(96);
+            }),
+        ];
+        for (_, mutate) in mutations {
+            let mut observed = claims();
+            mutate(&mut observed);
+            assert_os_measurements_rejected(&observed, &expectation());
+        }
+
+        let other_os_reference = reference_by_source("miner-dstack-0.5.15-4597735f-tdx-small.json");
+        let mut observed = claims();
+        observed.mrtd.clone_from(&other_os_reference.mrtd);
+        observed.rtmr0.clone_from(&other_os_reference.rtmr0);
+        observed.rtmr1.clone_from(&other_os_reference.rtmr1);
+        observed.rtmr2.clone_from(&other_os_reference.rtmr2);
+        assert_os_measurements_rejected(&observed, &expectation());
+
+        let mut no_reference_claims = claims();
+        no_reference_claims.os_image_hash = "0".repeat(64);
+        let no_reference_expectation = WorkerExpectation {
+            approved: vec![ApprovedImage {
+                compose_hash: COMPOSE_HASH.to_owned(),
+                os_image_hash: no_reference_claims.os_image_hash.clone(),
+            }],
+            ..expectation()
+        };
+        assert_os_measurements_rejected(&no_reference_claims, &no_reference_expectation);
     }
 
     #[test]

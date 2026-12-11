@@ -1590,9 +1590,15 @@ mod tests {
 
     const TEST_APPROVED_BEDROCK_MODEL: &str = "future-approved-bedrock-model";
     const TEST_BEDROCK_BINDING_REVISION: u64 = 7;
-    const TEST_APP_ID: &str = "tracked-worker-app";
-    const TEST_COMPOSE_HASH: &str = "approved-compose-hash";
-    const TEST_OS_IMAGE_HASH: &str = "approved-os-image-hash";
+    const TEST_APP_ID: &str = "e1125346854e02364fbc123c593076a53a76bb10";
+    const TEST_COMPOSE_HASH: &str =
+        "0d75dcd1311506ec717f9bac9628e4edfed8023115ea7e78aa0a1086a8b67a79";
+    const TEST_OS_IMAGE_HASH: &str =
+        "4771a29e03e93f0e2d5e37174cd8bb1112942c9689deb36b16c5df9e183d8623";
+    const TEST_MRTD: &str = "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70";
+    const TEST_RTMR0: &str = "68102e7b524af310f7b7d426ce75481e36c40f5d513a9009c046e9d37e31551f0134d954b496a3357fd61d03f07ffe96";
+    const TEST_RTMR1: &str = "2f72a4db2f7de90adeabe55607b0c1cf209fc243bc773f5862d1b00d3bb198e835e99d502e90a24005f0d1368dd24f29";
+    const TEST_RTMR2: &str = "3d9910a33a26a769c5146dea31bea0d2924a7746ad09e121dabe709eddd5c647716f4d89279e0e24d8dbb93f9cdb605b";
     const DSTACK_065_CERT: &[u8] =
         include_bytes!("../../tests/fixtures/ratls_dstack_0_6_5_cert.der");
     type ClaimMismatch = (&'static str, fn(&mut AttestedWorker));
@@ -1773,6 +1779,10 @@ mod tests {
             app_id: TEST_APP_ID.to_owned(),
             compose_hash: TEST_COMPOSE_HASH.to_owned(),
             os_image_hash: TEST_OS_IMAGE_HASH.to_owned(),
+            mrtd: TEST_MRTD.to_owned(),
+            rtmr0: TEST_RTMR0.to_owned(),
+            rtmr1: TEST_RTMR1.to_owned(),
+            rtmr2: TEST_RTMR2.to_owned(),
             tcb_status: "UpToDate".to_owned(),
             debug: false,
         }
@@ -1921,6 +1931,41 @@ mod tests {
             assert!(request.is_empty(), "{field}: server received {request}");
             assert!(!request.contains(node_secret), "{field}: {request}");
         }
+    }
+
+    #[tokio::test]
+    async fn run_provider_probe_sends_no_key_for_unreferenced_os_measurements() {
+        let (addr, received) =
+            spawn_recording_https_server(Some(fixture_attestation_extension_value())).await;
+        let node_secret = "distinctive-worker-node-secret-for-test";
+        let mut claims = matching_test_claims();
+        claims.rtmr0 = "0".repeat(96);
+        let (verifier, _) = test_verifier_with_claims(claims);
+        let mut target = tls_test_target(format!("https://127.0.0.1:{}", addr.port()), node_secret);
+        target.verifier = verifier;
+
+        let error = run_provider_probe(&target, &tls_test_probe())
+            .await
+            .expect_err("unreferenced OS registers must stop the provider probe");
+        assert!(
+            error.downcast_ref::<CertificateRejected>().is_some(),
+            "{error:#}"
+        );
+        assert!(
+            format!("{error:#}").contains("os_measurements"),
+            "{error:#}"
+        );
+        let recorded = received
+            .lock()
+            .expect("read recorded request bytes")
+            .clone();
+        let request = String::from_utf8_lossy(&recorded);
+        assert!(
+            request.is_empty(),
+            "server received request bytes: {request}"
+        );
+        assert!(!request.contains(node_secret));
+        assert!(!request.contains("x-gm-node-key"));
     }
 
     #[tokio::test]

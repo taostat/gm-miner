@@ -3304,6 +3304,7 @@ dependencies = [
  "chrono",
  "clap",
  "data-encoding",
+ "dcap-qvl 0.6.3",
  "dirs",
  "dstack-attest",
  "fd-lock",
