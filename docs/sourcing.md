@@ -56,26 +56,27 @@ explains the table and how to set each upstream up.
 | `zai/glm-5.3` | `engy/glm-5.3` | `api.engy.ai` | `--engy` |
 | `zai/glm-5.3-flash` | `engy/glm-5.3-flash` | `api.engy.ai` | `--engy` |
 | `zai/glm-5.2-tee` | `kubetee/z-ai/glm-5.2` | retired by KubeTEE | `--kubetee` |
-| `zai/glm-5.3-flash-tee` | `kubetee/z-ai/glm-5.3-flash-tee` | `llm.kubetee.ai` | `--kubetee` |
-| `zai/glm-5.3-flash-tee` | `kubetee/z-ai/glm-5.3-flash` | renamed `kubetee/z-ai/glm-5.3-flash-tee` (2026-12-09) | `--kubetee` |
-| `zai/glm-5.3-tee` | `kubetee/z-ai/glm-5.3-tee` | `llm.kubetee.ai` | `--kubetee` |
-| `zai/glm-5.3-tee` | `kubetee/z-ai/glm-5.3` | renamed `kubetee/z-ai/glm-5.3-tee` (2026-12-09) | `--kubetee` |
+| `zai/glm-5.3-flash-tee` | `kubetee/z-ai/glm-5.3-flash-tee` | retired by KubeTEE (2026-12-11) | `--kubetee` |
+| `zai/glm-5.3-flash-tee` | `kubetee/z-ai/glm-5.3-flash` | retired by KubeTEE | `--kubetee` |
+| `zai/glm-5.3-tee` | `kubetee/z-ai/glm-5.3-tee` | retired by KubeTEE (2026-12-11) | `--kubetee` |
+| `zai/glm-5.3-tee` | `kubetee/z-ai/glm-5.3` | retired by KubeTEE | `--kubetee` |
 | `minimax/h3` | `kubetee/minimax/h3` | retired by KubeTEE (2026-11-03) | `--kubetee` |
+| `minimax/h3` | `kubetee/minimaxai/minimax-h3-tee` | `llm.kubetee.ai` (`/v1/videos`) | `--kubetee` |
 | `minimax/h3` | `engy/MiniMax-H3` | `api.engy.ai` (`/v2/video_generation`) | `--engy` |
 | `qwen/qwen3.8-flash-next` | `kubetee/qwen/qwen3.8-flash-next` | retired by KubeTEE | `--kubetee` |
 | `deepseek/deepseek-v4-flash-0731` | `kubetee/deepseek/deepseek-v4-flash-0731` | retired by KubeTEE (2026-09-24) | `--kubetee` |
 | `deepseek/deepseek-v4.1-flash-tee` | `kubetee/deepseek/deepseek-v4.1-flash` | retired by KubeTEE | `--kubetee` |
-| `deepseek/deepseek-v4.1-flash-1017-tee` | `kubetee/deepseek/deepseek-v4.1-flash-1017-tee` | `llm.kubetee.ai` | `--kubetee` |
-| `deepseek/deepseek-v4.1-flash-1017-tee` | `kubetee/deepseek/deepseek-v4.1-flash-1017` | renamed `kubetee/deepseek/deepseek-v4.1-flash-1017-tee` (2026-12-09) | `--kubetee` |
-| `moonshot/kimi-k3-tee` | `kubetee/moonshotai/kimi-k3-tee` | `llm.kubetee.ai` | `--kubetee` |
-| `moonshot/kimi-k3-tee` | `kubetee/moonshotai/kimi-k3` | renamed `kubetee/moonshotai/kimi-k3-tee` (2026-12-09) | `--kubetee` |
+| `deepseek/deepseek-v4.1-flash-1017-tee` | `kubetee/deepseek/deepseek-v4.1-flash-1017-tee` | retired by KubeTEE (2026-12-11) | `--kubetee` |
+| `deepseek/deepseek-v4.1-flash-1017-tee` | `kubetee/deepseek/deepseek-v4.1-flash-1017` | retired by KubeTEE | `--kubetee` |
+| `moonshot/kimi-k3-tee` | `kubetee/moonshotai/kimi-k3-tee` | retired by KubeTEE (2026-12-11) | `--kubetee` |
+| `moonshot/kimi-k3-tee` | `kubetee/moonshotai/kimi-k3` | retired by KubeTEE | `--kubetee` |
 | `moonshot/kimi-k3.1-pro-tee` | `kubetee/moonshotai/kimi-k3.1-pro-tee` | `llm.kubetee.ai` | `--kubetee` |
 | `moonshot/kimi-k3.1-pro-tee` | `kubetee/moonshotai/kimi-k3.1-pro` | renamed `kubetee/moonshotai/kimi-k3.1-pro-tee` (2026-12-09) | `--kubetee` |
 | `mistral/mistral-large-4-tee` | `kubetee/mistralai/mistral-large-4` | retired by KubeTEE (2026-11-03) | `--kubetee` |
 | `ornith/ornith-1.5-397b-tee` | `kubetee/ornith/ornith-1.5-397b` | retired by KubeTEE (2026-11-03) | `--kubetee` |
-| `xiaomi/mimo-v2.6-pro-ultraspeed-tee` | `kubetee/xiaomi/mimo-v2.6-pro-tee` | `llm.kubetee.ai` | `--kubetee` |
-| `xiaomi/mimo-v2.6-pro-ultraspeed-tee` | `kubetee/xiaomi/mimo-v2.6-pro` | renamed `kubetee/xiaomi/mimo-v2.6-pro-tee` (2026-12-09) | `--kubetee` |
-| `bfl/flux.2-klein-4b` | `kubetee/black-forest-labs/flux.2-klein-4b` | `llm.kubetee.ai` | `--kubetee` |
+| `xiaomi/mimo-v2.6-pro-ultraspeed-tee` | `kubetee/xiaomi/mimo-v2.6-pro-tee` | retired by KubeTEE (2026-12-10) | `--kubetee` |
+| `xiaomi/mimo-v2.6-pro-ultraspeed-tee` | `kubetee/xiaomi/mimo-v2.6-pro` | retired by KubeTEE (2026-12-10) | `--kubetee` |
+| `bfl/flux.2-klein-4b` | `kubetee/black-forest-labs/flux.2-klein-4b` | retired by KubeTEE (2026-12-11) | `--kubetee` |
 | `moonshot/kimi-k3` | `engy/kimi-k3` | `api.engy.ai` | `--engy` |
 | `moonshot/kimi-k3.1-pro` | `engy/kimi-k3.1-pro` | `api.engy.ai` | `--engy` |
 | `amazon/ergo-1.0` | `engy/ergo-1.0` | `api.engy.ai` | `--engy` |
@@ -107,21 +108,22 @@ Engy's `MiniMax-H3` route additionally requires the approved image feature
 `--engy` key. Engy keeps video prompts and finished clips until the task is deleted, even
 when account-level zero data retention is enabled; the gateway deletes the task after the
 buyer's one-hour artifact window.
+KubeTEE's `minimaxai/minimax-h3-tee` route uses the gateway's OpenAI-compatible
+asynchronous jobs (`POST /v1/videos`, `GET /v1/videos/{id}`,
+`GET /v1/videos/{id}/content`) and the existing `--kubetee` key. Like image
+generation, these requests take the direct route to `llm.kubetee.ai`, not the
+chat verifier, and are never retried. The route needs `video-jobs-v1` and a
+published registry route before miners can declare it with
+`gmcli declare-product --provider kubetee --model minimaxai/minimax-h3-tee --discount-pct <pct>`.
 
-### FLUX.2 Klein image generation
+### KubeTEE image generation
 
-`flux.2-klein-4b` is the buyer product. KubeTEE serves it using its
-OpenAI-compatible `POST /v1/images/generations` endpoint and the source model
-id shown in the route table. The existing `--kubetee` key and Envoy route carry
-the request; no separate image key or model-specific miner transport is needed.
-The buyer price is per generated image.
-
-The KubeTEE source route remains disabled until workers using the no-retry
-image route are the only eligible KubeTEE workers. Older miner images use a
-retrying catch-all route, which can replay a paid generation after a reset.
-After the updated image is deployed and older workers are excluded, activate
-the KubeTEE registry route and miners can declare it with
-`gmcli declare-product --provider kubetee --model black-forest-labs/flux.2-klein-4b --discount-pct <pct>`.
+KubeTEE serves `minimaxai/minimax-h3-image-tee` on its OpenAI-compatible
+`POST /v1/images/generations` endpoint. The existing `--kubetee` key and the
+no-retry Envoy image route (image feature `kubetee-no-retry-images`) carry the
+request; no separate image key or model-specific miner transport is needed.
+The catalog has no buyer product for this model yet, so no KubeTEE image route
+is declarable. KubeTEE no longer serves `black-forest-labs/flux.2-klein-4b`.
 
 ### Gemini image products
 
@@ -280,10 +282,7 @@ gmcli declare-product --provider deepinfra --model deepseek-ai/DeepSeek-V4.1-Fla
 gmcli declare-product --provider deepinfra --model Qwen/Qwen3.6-35B-A3B --discount-pct 5
 gmcli declare-product --provider deepinfra --model Qwen/Qwen3.8-27B --discount-pct 5
 gmcli declare-product --provider deepinfra --model openai/gpt-oss-20b --discount-pct 5
-gmcli declare-product --provider kubetee --model z-ai/glm-5.3-tee --discount-pct 5
-gmcli declare-product --provider kubetee --model z-ai/glm-5.3-flash-tee --discount-pct 5
-gmcli declare-product --provider kubetee --model deepseek/deepseek-v4.1-flash-1017-tee --discount-pct 5
-gmcli declare-product --provider kubetee --model black-forest-labs/flux.2-klein-4b --discount-pct 5
+gmcli declare-product --provider kubetee --model moonshotai/kimi-k3.1-pro-tee --discount-pct 5
 gmcli declare-product --provider near --model z-ai/glm-5.3-flash --discount-pct 5
 gmcli declare-product --provider moonmath --model glm-5.2 --discount-pct 5
 gmcli declare-product --provider moonmath --model kimi-k3 --discount-pct 5
@@ -404,16 +403,15 @@ before the response leaves the worker. The verifier logs the replica's pod name
 and measured registers (MRTD, MRCONFIGID, RTMR0-3) for each attested
 connection.
 
-The verifier serves only the chat models compiled into the image:
-`z-ai/glm-5.3-tee`, `z-ai/glm-5.3-flash-tee`,
-`deepseek/deepseek-v4.1-flash-1017-tee`, `moonshotai/kimi-k3-tee`,
-`moonshotai/kimi-k3.1-pro-tee` and `xiaomi/mimo-v2.6-pro-tee`. A route
+The verifier serves only the chat model compiled into the image,
+`moonshotai/kimi-k3.1-pro-tee`. A route
 `kubetee/<id>` sends `<id>` to `llm.kubetee.ai` as the model, unchanged; the
 gateway's chat model ids end in `-tee`. Envoy answers a chat request for any other KubeTEE model
 with 400, and the verifier refuses a request whose body names a model other than
-the one selected. Image generation keeps its direct route. Its `GET /v1/models`
-answer is KubeTEE's own list narrowed to those chat models and the image model
-`black-forest-labs/flux.2-klein-4b` served by the direct route. Discovery does not establish registry admission. Each attestation
+the one selected. Image generation and video jobs keep their direct routes. Its
+`GET /v1/models` answer is KubeTEE's own list narrowed to that chat model, the
+image model `minimaxai/minimax-h3-image-tee` and the video model
+`minimaxai/minimax-h3-tee` served by the direct routes. Discovery does not establish registry admission. Each attestation
 and model-list response is read within 60 seconds, body included. Adding a
 KubeTEE chat model requires a new image build and the normal image-approval
 process.

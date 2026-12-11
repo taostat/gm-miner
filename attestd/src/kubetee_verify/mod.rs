@@ -70,18 +70,15 @@ pub const MODELS: &str = "/v1/models";
 /// names (`kubetee/<id>` in `docs/sourcing.md`).
 /// The id is also the gateway model the request carries; `KubeTEE`'s chat
 /// model ids end in `-tee`.
-pub const TARGETS: [&str; 6] = [
-    "z-ai/glm-5.3-tee",
-    "z-ai/glm-5.3-flash-tee",
-    "deepseek/deepseek-v4.1-flash-1017-tee",
-    "moonshotai/kimi-k3-tee",
-    "moonshotai/kimi-k3.1-pro-tee",
-    "xiaomi/mimo-v2.6-pro-tee",
-];
+pub const TARGETS: [&str; 1] = ["moonshotai/kimi-k3.1-pro-tee"];
 
 /// Image models the direct `/v1/images/generations` route serves. They are
 /// listed in model discovery; chat for them is refused.
-pub const IMAGE_MODELS: [&str; 1] = ["black-forest-labs/flux.2-klein-4b"];
+pub const IMAGE_MODELS: [&str; 1] = ["minimaxai/minimax-h3-image-tee"];
+
+/// Video models the direct `/v1/videos` job routes serve. They are listed in
+/// model discovery; chat for them is refused.
+pub const VIDEO_MODELS: [&str; 1] = ["minimaxai/minimax-h3-tee"];
 
 /// Header families the supplier sets that are removed in both directions.
 const SUPPLIER_HEADER_PREFIXES: [&str; 2] = ["x-kubetee-", "x-litellm-"];
@@ -277,8 +274,8 @@ impl KubeteeVerifier {
         Ok(Response::from_parts(parts, Body::new(body)))
     }
 
-    /// The upstream model list, narrowed to [`TARGETS`] and [`IMAGE_MODELS`],
-    /// fetched on an attested connection.
+    /// The upstream model list, narrowed to [`TARGETS`], [`IMAGE_MODELS`] and
+    /// [`VIDEO_MODELS`], fetched on an attested connection.
     ///
     /// # Errors
     ///
@@ -585,8 +582,8 @@ async fn read_models(
     Ok(Response::from_parts(parts, Body::from(served)))
 }
 
-/// The upstream model list with every entry outside [`TARGETS`] and
-/// [`IMAGE_MODELS`] removed.
+/// The upstream model list with every entry outside [`TARGETS`],
+/// [`IMAGE_MODELS`] and [`VIDEO_MODELS`] removed.
 #[must_use]
 pub fn served_targets(list: &Value) -> Value {
     let data = list
@@ -596,10 +593,11 @@ pub fn served_targets(list: &Value) -> Value {
             models
                 .iter()
                 .filter(|model| {
-                    model
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| TARGETS.contains(&id) || IMAGE_MODELS.contains(&id))
+                    model.get("id").and_then(Value::as_str).is_some_and(|id| {
+                        TARGETS.contains(&id)
+                            || IMAGE_MODELS.contains(&id)
+                            || VIDEO_MODELS.contains(&id)
+                    })
                 })
                 .cloned()
                 .collect::<Vec<_>>()

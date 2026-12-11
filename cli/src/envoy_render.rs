@@ -683,7 +683,7 @@ clusters:
         let session_id = "0123456789abcdef".repeat(4);
 
         for (provider, selector, want_session) in [
-            ("kubetee", Some("z-ai/glm-5.3-tee"), true),
+            ("kubetee", Some("moonshotai/kimi-k3.1-pro-tee"), true),
             ("openai", None, false),
         ] {
             let mut values = vec![

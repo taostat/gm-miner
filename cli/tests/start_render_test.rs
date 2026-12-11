@@ -958,13 +958,7 @@ fn kubetee_chat_and_models_reach_only_the_measured_verifier() {
     let images = route(&parsed, "kubetee", "/v1/images/generations");
     assert_eq!(images["route"]["cluster"], "kubetee");
     assert!(images["route"].get("retry_policy").is_none());
-    for path in [
-        "/v1/completions",
-        "/v1/embeddings",
-        "/v1/responses",
-        "/v1/videos",
-        "/v1/videos/video-id",
-    ] {
+    for path in ["/v1/completions", "/v1/embeddings", "/v1/responses"] {
         assert!(
             route(&parsed, "kubetee", path)
                 .get("direct_response")
@@ -979,6 +973,78 @@ fn kubetee_chat_and_models_reach_only_the_measured_verifier() {
         ["lb_endpoints"][0]["endpoint"]["address"]["socket_address"];
     assert_eq!(endpoint["address"], bind.ip().to_string());
     assert_eq!(endpoint["port_value"], bind.port());
+}
+
+#[test]
+fn kubetee_video_routes_use_the_direct_cluster_without_retries() {
+    let (status, _, stderr, rendered) = render_envoy([("KUBETEE_API_KEY", "kt-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    let parsed = config(&rendered);
+    for path in [
+        "/v1/videos",
+        "/v1/videos/video-id",
+        "/v1/videos/video-id/content?variant=video",
+    ] {
+        let selected = route(&parsed, "kubetee", path);
+        assert_eq!(selected["route"]["cluster"], "kubetee", "{path}");
+        assert_eq!(
+            selected["route"]["host_rewrite_literal"], "llm.kubetee.ai",
+            "{path}"
+        );
+        assert_eq!(selected["route"]["timeout"], "1800s", "{path}");
+        assert!(selected["route"].get("retry_policy").is_none(), "{path}");
+        assert!(selected["route"].get("regex_rewrite").is_none(), "{path}");
+    }
+}
+
+#[test]
+fn kubetee_video_requests_strip_retry_headers_and_the_selector() {
+    let (status, _, stderr, rendered) = render_envoy([("KUBETEE_API_KEY", "kt-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    for (method, path) in [
+        ("POST", "/v1/videos"),
+        ("GET", "/v1/videos/video-id"),
+        ("GET", "/v1/videos/video-id/content?variant=video"),
+    ] {
+        let lua = run_request(
+            &rendered,
+            &[
+                (":method", method),
+                (":path", path),
+                ("x-gm-provider", "kubetee"),
+                ("x-gm-node-key", "test-node-secret-0001"),
+                ("x-gm-upstream-model", "minimaxai/minimax-h3-tee"),
+                ("authorization", "Bearer caller-key"),
+                ("x-envoy-retry-on", "5xx"),
+                ("x-envoy-retry-grpc-on", "unavailable"),
+                ("x-envoy-max-retries", "4"),
+                ("x-envoy-hedge-on-per-try-timeout", "true"),
+            ],
+            &[("GM_KUBETEE_KEY_SLOT_1", "kt-key")],
+        );
+        let headers = forwarded(&lua).expect("a video request reaches its route");
+        assert_eq!(
+            headers.get::<String>("authorization").expect("auth"),
+            "Bearer kt-key",
+            "{method} {path}"
+        );
+        for name in [
+            "x-envoy-retry-on",
+            "x-envoy-retry-grpc-on",
+            "x-envoy-max-retries",
+            "x-envoy-hedge-on-per-try-timeout",
+            "x-gm-node-key",
+            "x-gm-upstream-model",
+        ] {
+            assert!(
+                headers
+                    .get::<Option<String>>(name)
+                    .expect("header")
+                    .is_none(),
+                "{method} {path} retained {name}"
+            );
+        }
+    }
 }
 
 fn kubetee_request(rendered: &str, path: &str, selector: Option<&str>) -> Lua {
@@ -1027,10 +1093,15 @@ fn kubetee_chat_gate_admits_exactly_the_verifier_targets() {
     }
     for model in [
         Some("minimax/h3"),
+        Some("minimaxai/minimax-h3-tee"),
+        Some("minimaxai/minimax-h3-image-tee"),
         Some("mistralai/mistral-large-4"),
         Some("ornith/ornith-1.5-397b"),
         Some("black-forest-labs/flux.2-klein-4b"),
-        Some("z-ai/glm-5.3-tee,z-ai/glm-5.3-flash-tee"),
+        Some("moonshotai/kimi-k3.1-pro"),
+        Some("z-ai/glm-5.3-tee"),
+        Some("xiaomi/mimo-v2.6-pro-tee"),
+        Some("moonshotai/kimi-k3.1-pro-tee,moonshotai/kimi-k3.1-pro-tee"),
         Some(""),
         None,
     ] {
@@ -1045,8 +1116,11 @@ fn kubetee_chat_gate_admits_exactly_the_verifier_targets() {
         );
     }
     for (path, selector) in [
-        ("/v1/images/generations", Some("z-ai/glm-5.3-tee")),
-        ("/v1/models", Some("z-ai/glm-5.3-tee")),
+        (
+            "/v1/images/generations",
+            Some("moonshotai/kimi-k3.1-pro-tee"),
+        ),
+        ("/v1/models", Some("moonshotai/kimi-k3.1-pro-tee")),
         ("/v1/models", None),
     ] {
         let lua = kubetee_request(&rendered, path, selector);
@@ -1119,7 +1193,7 @@ fn internal_headers_are_stripped_without_changing_provider_or_near_routing() {
         "benchmark",
     ] {
         let selector = if provider == "kubetee" {
-            "z-ai/glm-5.3-tee"
+            "moonshotai/kimi-k3.1-pro-tee"
         } else {
             "Qwen/Qwen3.8-27B"
         };

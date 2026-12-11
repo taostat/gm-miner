@@ -238,7 +238,7 @@ await_listener() {
 }
 
 kubetee_runtime() {
-  local container port ok=0 target='x-gm-upstream-model: z-ai/glm-5.3-tee'
+  local container port ok=0 target='x-gm-upstream-model: moonshotai/kimi-k3.1-pro-tee'
   container="$(serve kubetee-runtime KUBETEE_API_KEY k)"
   port="$(docker port "${container}" 8080/tcp | head -n 1 | sed 's/.*://')"
   await_listener "${port}"

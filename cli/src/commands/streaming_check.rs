@@ -1061,9 +1061,9 @@ fn fallback_model(provider: &Provider) -> &'static str {
         Provider::Zai | Provider::Engy | Provider::Moonmath => "glm-5.2",
         Provider::Moonshot => "kimi-k3",
         Provider::DeepInfra => "zai-org/GLM-5.2",
-        // Last resort only when `/miners/me` has no kubetee offer. Prefer GLM
-        // over kimi; flash is probed once declared (see #185 / sources).
-        Provider::Kubetee => "z-ai/glm-5.3-tee",
+        // Last resort only when `/miners/me` has no kubetee offer: the one
+        // KubeTEE chat model gm sources.
+        Provider::Kubetee => "moonshotai/kimi-k3.1-pro-tee",
         Provider::Near => "Qwen/Qwen3.8-27B",
         Provider::Benchmark => "benchmark",
     }
@@ -1452,7 +1452,10 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(header("x-gm-provider", "kubetee"))
-            .and(header("x-gm-upstream-model", "z-ai/glm-5.3-tee"))
+            .and(header(
+                "x-gm-upstream-model",
+                "moonshotai/kimi-k3.1-pro-tee",
+            ))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
@@ -1470,13 +1473,13 @@ mod tests {
         };
         let probe = ProviderProbe {
             provider: Provider::Kubetee,
-            model: "zai/glm-5.3-tee".to_owned(),
+            model: "moonshot/kimi-k3.1-pro-tee".to_owned(),
             slot: None,
             fallback: false,
             execution_policy: None,
             model_binding_revision: None,
             path: "/v1/chat/completions",
-            body: serde_json::json!({"model": "z-ai/glm-5.3-tee", "stream": true}),
+            body: serde_json::json!({"model": "moonshotai/kimi-k3.1-pro-tee", "stream": true}),
         };
         run_provider_probe(&target, &probe)
             .await
@@ -1922,9 +1925,9 @@ mod tests {
         assert_eq!(probe.path, "/v1/chat/completions");
         assert_eq!(
             probe.body["model"],
-            Value::String("z-ai/glm-5.3-tee".to_owned())
+            Value::String("moonshotai/kimi-k3.1-pro-tee".to_owned())
         );
-        assert_eq!(probe.model, "z-ai/glm-5.3-tee");
+        assert_eq!(probe.model, "moonshotai/kimi-k3.1-pro-tee");
     }
 
     fn catalog_row(provider: &str, model: &str, capabilities: Value) -> Product {
@@ -2201,7 +2204,7 @@ mod tests {
         // A route `kubetee/<name>-tee` reaches the gateway as `<name>-tee`.
         let mut declared = std::collections::HashMap::new();
         declared.insert(
-            (Provider::Kubetee, "z-ai/glm-5.3-tee".to_owned()),
+            (Provider::Kubetee, "moonshotai/kimi-k3.1-pro-tee".to_owned()),
             DeclaredOffer {
                 upstream_model: None,
                 is_offered: true,
@@ -2211,8 +2214,8 @@ mod tests {
         assert_eq!(models.len(), 1);
         let probe = build_probe(Provider::Kubetee, &models[0], None);
         assert_eq!(probe.path, "/v1/chat/completions");
-        assert_eq!(probe.body["model"], "z-ai/glm-5.3-tee");
-        assert_eq!(probe.model, "z-ai/glm-5.3-tee");
+        assert_eq!(probe.body["model"], "moonshotai/kimi-k3.1-pro-tee");
+        assert_eq!(probe.model, "moonshotai/kimi-k3.1-pro-tee");
     }
 
     #[test]
@@ -2234,10 +2237,13 @@ mod tests {
         };
         let models = catalog.models_for(&Provider::Kubetee);
         assert_eq!(models.len(), 1);
-        assert_eq!(models[0].canonical, "z-ai/glm-5.3-tee");
+        assert_eq!(models[0].canonical, "moonshotai/kimi-k3.1-pro-tee");
         assert!(models[0].fallback);
         let probe = build_probe(Provider::Kubetee, &models[0], None);
-        assert_eq!(probe.model_label(), "z-ai/glm-5.3-tee [fallback]");
+        assert_eq!(
+            probe.model_label(),
+            "moonshotai/kimi-k3.1-pro-tee [fallback]"
+        );
     }
 
     #[test]
