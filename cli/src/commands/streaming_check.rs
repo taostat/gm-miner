@@ -1435,17 +1435,19 @@ fn print_probe_result(probe: &ProviderProbe, result: Result<Vec<Duration>>) {
             }
         },
         Err(err) => {
-            let detail = if is_worker_certificate_rejection(&err) {
-                format!(
-                    "worker certificate could not be verified; the node secret was not sent: {err}"
-                )
-            } else {
-                format!("check failed: {err}")
-            };
+            let detail = probe_failure_detail(&err);
             println!(
                 "  [!!] {provider}/{model}: {detail}\n       Confirm the worker is reachable, this provider is configured on the deployed CVM, and the probe model/deployment exists."
             );
         }
+    }
+}
+
+fn probe_failure_detail(err: &anyhow::Error) -> String {
+    if is_worker_certificate_rejection(err) {
+        format!("worker certificate could not be verified; the node secret was not sent: {err:#}")
+    } else {
+        format!("check failed: {err}")
     }
 }
 
@@ -1583,7 +1585,13 @@ mod tests {
         let error = run_provider_probe(&client, &target, &probe)
             .await
             .expect_err("an unverified certificate must fail before an HTTP request");
-        assert!(is_worker_certificate_rejection(&error), "{error:#}");
+        let detail = probe_failure_detail(&error);
+        assert!(
+            detail.starts_with(
+                "worker certificate could not be verified; the node secret was not sent"
+            ) && detail.contains("does not include the serverAuth EKU"),
+            "{detail}"
+        );
         assert_eq!(
             received.await.expect("TLS server reports received bytes"),
             Vec::<u8>::new()

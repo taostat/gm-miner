@@ -354,6 +354,9 @@ pub(crate) mod test_support {
         pub(crate) leaf_server_auth: bool,
         pub(crate) direct_leaf: bool,
         pub(crate) malformed_app_id: bool,
+        /// Sign the leaf with a second App CA that has no app id, and present
+        /// the App CA that does carry the app id first, outside the leaf's path.
+        pub(crate) leaf_from_other_app_ca: bool,
     }
 
     impl Default for ChainOptions {
@@ -364,6 +367,7 @@ pub(crate) mod test_support {
                 leaf_server_auth: true,
                 direct_leaf: false,
                 malformed_app_id: false,
+                leaf_from_other_app_ca: false,
             }
         }
     }
@@ -402,8 +406,16 @@ pub(crate) mod test_support {
                 .custom_extensions
                 .push(app_id_extension(app_id, false));
         }
+        let other_app_key = test_key();
+        let other_app_params = ca_params("Dstack App CA", 0);
+        let other_app_cert = other_app_params
+            .signed_by(&other_app_key, &root_issuer)
+            .expect("generate second App CA certificate");
+        let other_app_issuer = Issuer::from_params(&other_app_params, &other_app_key);
         let issuer = if options.direct_leaf {
             &root_issuer
+        } else if options.leaf_from_other_app_ca {
+            &other_app_issuer
         } else {
             &app_issuer
         };
@@ -414,6 +426,9 @@ pub(crate) mod test_support {
         let mut certificates = vec![CertificateDer::from(leaf_cert.der().to_vec())];
         if !options.direct_leaf {
             certificates.push(CertificateDer::from(app_cert.der().to_vec()));
+        }
+        if options.leaf_from_other_app_ca {
+            certificates.push(CertificateDer::from(other_app_cert.der().to_vec()));
         }
         certificates.push(CertificateDer::from(root_cert.der().to_vec()));
         TestChain {
@@ -627,6 +642,24 @@ mod tests {
                 verify_generated(&pin_for(&invalid), &invalid, unix_time(2026, 12, 10)).is_err()
             );
         }
+    }
+
+    /// The App CA whose app id is checked must be the one the leaf actually
+    /// chains through. Here it is presented first and carries the right app
+    /// id, but the leaf is signed by a second App CA without one; both chain
+    /// to the pinned root. Calibrated: this chain verifies if the
+    /// verified-path check is removed.
+    #[test]
+    fn rejects_an_app_id_carried_by_an_app_ca_outside_the_leafs_path() {
+        let chain = generate_chain(
+            TEST_APP_ID,
+            ChainOptions {
+                leaf_from_other_app_ca: true,
+                ..ChainOptions::default()
+            },
+        );
+        verify_generated(&pin_for(&chain), &chain, unix_time(2026, 12, 10))
+            .expect_err("the app id must be on the leaf's own issuer");
     }
 
     #[test]

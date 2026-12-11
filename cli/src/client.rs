@@ -80,6 +80,9 @@ pub fn build_http_client() -> Result<Client> {
 /// requires the App CA certificate to name the worker's tracked app ID. It does not compare the
 /// certificate name with the endpoint host because the worker certificate has no matching SAN.
 ///
+/// It connects to the worker directly and ignores proxy environment variables: an HTTPS proxy's
+/// own certificate would otherwise be checked against the worker pin.
+///
 /// The client keeps the timeout, user-agent, no-redirect, HTTP/1-only, and no-idle-pool settings
 /// used for streaming probes. Do not use it for registry requests.
 ///
@@ -104,6 +107,7 @@ pub fn build_data_plane_probe_client(pin: &crate::worker_tls::WorkerTlsPin) -> R
         .pool_max_idle_per_host(0)
         .retry(reqwest::retry::never())
         .https_only(true)
+        .no_proxy()
         .use_preconfigured_tls(tls)
         .build()
         .context("build data-plane probe http client")
