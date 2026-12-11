@@ -700,7 +700,6 @@ async fn cmd_deploy_with_kms(
     println!("Registering worker with the registry ...");
     let (hotkey, baseline_snapshot) =
         resolve_worker_admission_context(cfg, client, registration).await;
-    let registered_after = Utc::now();
     record.worker_id = register_worker(
         client,
         registration,
@@ -715,11 +714,8 @@ async fn cmd_deploy_with_kms(
         },
     )
     .await?;
-    let baseline = admission_baseline_for_registered_worker(
-        baseline_snapshot.as_ref(),
-        &record.worker_id,
-        registered_after,
-    );
+    let baseline =
+        admission_baseline_for_registered_worker(baseline_snapshot.as_ref(), &record.worker_id);
     record.provisional_secondary = false;
     persist_worker_record(cfg.active_network(), record.clone())?;
     print_deploy_summary(&record.worker_id, &actual.app_id, registration);

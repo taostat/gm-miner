@@ -10,22 +10,22 @@ use gm_miner_cli::{
     deploy::{fetch_all_versions, ImageVersion},
     table,
     types::{MinerStatus, ProductOfferStatus, Provider, WorkerEntry, WorkerListResponse},
-    workers::{relative_suffix, worker_detail_lines},
+    workers::worker_detail_lines,
 };
-use reqwest::{Response, StatusCode};
+use reqwest::{header::DATE, Response, StatusCode};
 
 use crate::commands::status_error;
 
 pub(crate) const ADMISSION_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const ADMISSION_POLL_TIMEOUT: Duration = Duration::from_secs(180);
 
-const OFFER_HEADERS: [&str; 7] = [
+const OFFER_HEADERS: [&str; 4] = ["PROVIDER", "MODEL", "ON WORKER", "ELIGIBLE"];
+const GATEWAY_TRAFFIC_HEADERS: [&str; 6] = [
     "PROVIDER",
     "MODEL",
-    "ON WORKER",
-    "ELIGIBLE",
     "TTFT (ms)",
     "TPS",
+    "SUCCESS (%)",
     "REQUESTS",
 ];
 
@@ -55,17 +55,17 @@ pub(crate) async fn worker_attestation_snapshot(
 
 /// Resolve the pre-registration baseline using the ID returned by registration.
 /// A successfully-read snapshot with no matching worker is a known empty
-/// baseline; a failed snapshot needs a timestamp-based freshness check.
+/// baseline; if the snapshot failed, the first successful poll records its
+/// timestamp as the baseline and waits for a later attestation.
 pub(crate) fn admission_baseline_for_registered_worker(
     snapshot: Option<&HashMap<String, Option<String>>>,
     registered_worker_id: &str,
-    registered_after: DateTime<Utc>,
 ) -> AdmissionBaseline {
     match snapshot {
         Some(snapshot) => {
             AdmissionBaseline::Known(snapshot.get(registered_worker_id).cloned().flatten())
         }
-        None => AdmissionBaseline::Unknown { registered_after },
+        None => AdmissionBaseline::ObserveFirst,
     }
 }
 
@@ -200,15 +200,14 @@ fn worker_view_lines(
     now: DateTime<Utc>,
 ) -> Vec<String> {
     let mut lines = worker_detail_lines(worker, versions, consecutive_ok_required, now);
-    let checked_at = worker.last_attestation_at.as_deref().unwrap_or("never");
-    let relative = worker
-        .last_attestation_at
-        .as_deref()
-        .map_or_else(String::new, |at| relative_suffix(at, now));
-    lines.push(format!("  last checked: {checked_at}{relative}"));
+    lines.push(last_successful_attestation_line(
+        worker.last_attestation_at.as_deref(),
+        now,
+    ));
     lines.push("  Offers:".to_owned());
     lines.extend(render_offer_table(worker, offers));
     lines.extend(offer_detail_lines(worker, offers));
+    lines.extend(render_gateway_traffic(worker));
     lines
 }
 
@@ -217,21 +216,40 @@ fn render_offer_table(worker: &WorkerEntry, offers: &[ProductOfferStatus]) -> Ve
         .iter()
         .filter(|offer| offer.is_offered)
         .map(|offer| {
-            let metrics = metrics_for_offer(worker, offer);
             vec![
                 offer.provider.clone(),
                 offer.model.clone(),
                 yes_no(worker_serves_offer(worker, offer)),
                 yes_no(offer.is_eligible),
-                format_ttft(metrics.and_then(|row| row.ttft_ewma_ms)),
-                format_tps(metrics.and_then(|row| row.tps_ewma)),
-                metrics
-                    .and_then(|row| row.requests_total)
-                    .map_or_else(|| "-".to_owned(), |count| count.to_string()),
             ]
         })
         .collect::<Vec<_>>();
     table::render(&OFFER_HEADERS, &rows)
+}
+
+fn render_gateway_traffic(worker: &WorkerEntry) -> Vec<String> {
+    if worker.metrics.is_empty() {
+        return vec!["  Gateway traffic: none recorded for this worker yet".to_owned()];
+    }
+    let rows = worker
+        .metrics
+        .iter()
+        .map(|metric| {
+            vec![
+                metric.provider.as_deref().unwrap_or("-").to_owned(),
+                metric.model.as_deref().unwrap_or("-").to_owned(),
+                format_ttft(metric.ttft_ewma_ms),
+                format_tps(metric.tps_ewma),
+                format_success_rate(metric.success_rate),
+                metric
+                    .requests_total
+                    .map_or_else(|| "-".to_owned(), |count| count.to_string()),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut lines = vec!["  Gateway traffic:".to_owned()];
+    lines.extend(table::render(&GATEWAY_TRAFFIC_HEADERS, &rows));
+    lines
 }
 
 fn offer_detail_lines(worker: &WorkerEntry, offers: &[ProductOfferStatus]) -> Vec<String> {
@@ -303,16 +321,6 @@ fn offer_model_ids(offer: &ProductOfferStatus) -> Vec<&str> {
     ids
 }
 
-fn metrics_for_offer<'a>(
-    worker: &'a WorkerEntry,
-    offer: &ProductOfferStatus,
-) -> Option<&'a gm_miner_cli::types::WorkerMetrics> {
-    worker.metrics.iter().find(|metric| {
-        metric.provider.as_deref() == Some(offer.provider.as_str())
-            && metric.model.as_deref() == Some(offer.model.as_str())
-    })
-}
-
 fn yes_no(value: bool) -> String {
     if value { "yes" } else { "no" }.to_owned()
 }
@@ -341,6 +349,43 @@ fn format_tps(value: Option<f64>) -> String {
             }
         },
     )
+}
+
+fn format_success_rate(value: Option<f64>) -> String {
+    value.map_or_else(|| "-".to_owned(), |rate| format!("{:.1}%", rate * 100.0))
+}
+
+fn last_successful_attestation_line(timestamp: Option<&str>, now: DateTime<Utc>) -> String {
+    let Some(timestamp) = timestamp else {
+        return "  last successful attestation: never".to_owned();
+    };
+    let Ok(at) = DateTime::parse_from_rfc3339(timestamp) else {
+        return format!("  last successful attestation: {timestamp} (age unknown)");
+    };
+    let seconds = now
+        .signed_duration_since(at.with_timezone(&Utc))
+        .num_seconds();
+    if seconds < 0 {
+        format!(
+            "  last successful attestation: {timestamp} (in {})",
+            format_elapsed(seconds.unsigned_abs())
+        )
+    } else {
+        format!(
+            "  last successful attestation: {timestamp} ({} ago)",
+            format_elapsed(seconds.unsigned_abs())
+        )
+    }
+}
+
+fn format_elapsed(seconds: u64) -> String {
+    let (count, unit) = match seconds {
+        0..60 => (seconds, "second"),
+        60..3_600 => (seconds / 60, "minute"),
+        3_600..86_400 => (seconds / 3_600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
 fn missing_provider_key_lines(
@@ -425,7 +470,7 @@ fn non_empty(value: Option<&str>) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AdmissionBaseline {
     Known(Option<String>),
-    Unknown { registered_after: DateTime<Utc> },
+    ObserveFirst,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -457,6 +502,9 @@ fn admission_stop_condition(
     now: DateTime<Utc>,
 ) -> AdmissionStopCondition {
     let Some(worker) = worker else {
+        if matches!(baseline, AdmissionBaseline::ObserveFirst) {
+            return AdmissionStopCondition::KeepPolling;
+        }
         return AdmissionStopCondition::Absent {
             worker_id: worker_id.to_owned(),
         };
@@ -475,18 +523,7 @@ fn admission_stop_condition(
     if worker.status == "unreachable" {
         return AdmissionStopCondition::Unreachable;
     }
-    let fresh_attestation =
-        worker
-            .last_attestation_at
-            .as_deref()
-            .is_some_and(|last| match baseline {
-                AdmissionBaseline::Known(previous) => previous.as_deref() != Some(last),
-                AdmissionBaseline::Unknown { registered_after } => {
-                    let cutoff = *registered_after - chrono::Duration::seconds(120);
-                    DateTime::parse_from_rfc3339(last)
-                        .is_ok_and(|timestamp| timestamp.with_timezone(&Utc) > cutoff)
-                }
-            });
+    let fresh_attestation = is_fresh_attestation(worker.last_attestation_at.as_deref(), baseline);
     if worker.status == "active" && fresh_attestation {
         return AdmissionStopCondition::FreshAttestation;
     }
@@ -503,11 +540,61 @@ fn admission_stop_condition(
     AdmissionStopCondition::KeepPolling
 }
 
+fn parse_rfc3339(timestamp: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(timestamp)
+        .ok()
+        .map(|timestamp| timestamp.with_timezone(&Utc))
+}
+
+fn is_fresh_attestation(timestamp: Option<&str>, baseline: &AdmissionBaseline) -> bool {
+    let Some(timestamp) = timestamp.and_then(parse_rfc3339) else {
+        return false;
+    };
+    match baseline {
+        AdmissionBaseline::Known(Some(previous)) => {
+            parse_rfc3339(previous).is_some_and(|previous| timestamp > previous)
+        }
+        AdmissionBaseline::Known(None) => true,
+        AdmissionBaseline::ObserveFirst => false,
+    }
+}
+
+fn registry_time_from_date_header(date: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc2822(date)
+        .ok()
+        .map(|date| date.with_timezone(&Utc))
+}
+
 enum AdmissionPollOutcome {
     Checked(Box<WorkerEntry>, u32),
     Stopped(AdmissionStopCondition),
-    TimedOut,
+    TimedOut { baseline_observed: bool },
     RegistryError(String),
+}
+
+struct PollResponse {
+    status: StatusCode,
+    date: Option<String>,
+    body: Vec<u8>,
+}
+
+async fn fetch_poll_response(client: &mut RegistryClient, path: &str) -> Result<PollResponse> {
+    let response = client
+        .get_with_status(path)
+        .await
+        .with_context(|| format!("GET {path}"))?;
+    let status = response.status();
+    let date = response
+        .headers()
+        .get(DATE)
+        .and_then(|date| date.to_str().ok())
+        .map(str::to_owned);
+    let body = response
+        .bytes()
+        .await
+        .context("read worker list response body")?
+        .to_vec();
+    Ok(PollResponse { status, date, body })
 }
 
 async fn poll_worker_admission(
@@ -520,31 +607,38 @@ async fn poll_worker_admission(
 ) -> AdmissionPollOutcome {
     let path = format!("/miners/{hotkey}/workers");
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut baseline = baseline.clone();
+    let mut baseline_observed = false;
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return AdmissionPollOutcome::TimedOut;
+            return AdmissionPollOutcome::TimedOut { baseline_observed };
         }
-        let response = client.get_with_status(&path).await;
-        if tokio::time::Instant::now() >= deadline {
-            return AdmissionPollOutcome::TimedOut;
-        }
+        let response = tokio::time::timeout_at(deadline, fetch_poll_response(client, &path)).await;
         match response {
-            Err(error) if is_transient_registry_error(&error) => {}
-            Err(error) => return AdmissionPollOutcome::RegistryError(format!("{error:#}")),
-            Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
+            Err(_) => return AdmissionPollOutcome::TimedOut { baseline_observed },
+            Ok(Err(error)) if is_transient_registry_error(&error) => {}
+            Ok(Err(error)) => return AdmissionPollOutcome::RegistryError(format!("{error:#}")),
+            Ok(Ok(_)) if tokio::time::Instant::now() >= deadline => {
+                return AdmissionPollOutcome::TimedOut { baseline_observed };
+            }
+            Ok(Ok(response)) if response.status == StatusCode::UNAUTHORIZED => {
                 return AdmissionPollOutcome::RegistryError(
                     "authentication expired — run `gmcli login` again".to_owned(),
                 );
             }
-            Ok(response) if response.status().is_server_error() => {}
-            Ok(response) => {
-                let status = response.status();
-                if !status.is_success() {
+            Ok(Ok(response)) if response.status.is_server_error() => {}
+            Ok(Ok(response)) => {
+                if !response.status.is_success() {
                     return AdmissionPollOutcome::RegistryError(
-                        response_error(&path, status, response).await.to_string(),
+                        status_error(
+                            &path,
+                            response.status,
+                            &String::from_utf8_lossy(&response.body),
+                        )
+                        .to_string(),
                     );
                 }
-                let list = match response.json::<WorkerListResponse>().await {
+                let list = match serde_json::from_slice::<WorkerListResponse>(&response.body) {
                     Ok(list) => list,
                     Err(error) => {
                         return AdmissionPollOutcome::RegistryError(format!(
@@ -553,13 +647,24 @@ async fn poll_worker_admission(
                     }
                 };
                 if tokio::time::Instant::now() >= deadline {
-                    return AdmissionPollOutcome::TimedOut;
+                    return AdmissionPollOutcome::TimedOut { baseline_observed };
                 }
                 let worker = list
                     .workers
                     .iter()
                     .find(|worker| worker.worker_id == worker_id);
-                let condition = admission_stop_condition(worker, worker_id, baseline, Utc::now());
+                if matches!(baseline, AdmissionBaseline::ObserveFirst) {
+                    if let Some(worker) = worker {
+                        baseline = AdmissionBaseline::Known(worker.last_attestation_at.clone());
+                        baseline_observed = true;
+                    }
+                }
+                let now = response
+                    .date
+                    .as_deref()
+                    .and_then(registry_time_from_date_header)
+                    .unwrap_or_else(Utc::now);
+                let condition = admission_stop_condition(worker, worker_id, &baseline, now);
                 match condition {
                     AdmissionStopCondition::KeepPolling => {}
                     AdmissionStopCondition::FreshAttestation => {
@@ -577,7 +682,7 @@ async fn poll_worker_admission(
 
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return AdmissionPollOutcome::TimedOut;
+            return AdmissionPollOutcome::TimedOut { baseline_observed };
         }
         tokio::time::sleep(interval.min(remaining)).await;
     }
@@ -588,7 +693,10 @@ fn is_transient_registry_error(error: &anyhow::Error) -> bool {
         cause
             .downcast_ref::<reqwest::Error>()
             .is_some_and(|request| {
-                request.is_connect() || request.is_timeout() || request.is_request()
+                request.is_connect()
+                    || request.is_timeout()
+                    || request.is_request()
+                    || request.is_body()
             })
     })
 }
@@ -632,7 +740,11 @@ fn admission_outcome_line(
                 format!("the registry is still checking worker {worker_id}")
             }
         },
-        AdmissionPollOutcome::TimedOut => format!(
+        AdmissionPollOutcome::TimedOut { baseline_observed: true } => format!(
+            "the registry has not reported a newer attestation for worker {worker_id} after {} s; a check completed before the first successful poll was used as the baseline and is reported as a timeout; run `gmcli check-streaming`",
+            timeout.as_secs()
+        ),
+        AdmissionPollOutcome::TimedOut { baseline_observed: false } => format!(
             "the registry has not finished checking worker {worker_id} after {} s; run `gmcli check-streaming`",
             timeout.as_secs()
         ),
@@ -672,8 +784,8 @@ mod tests {
     use super::{
         admission_baseline_for_registered_worker, admission_outcome_line, admission_stop_condition,
         check_streaming_lines, format_tps, format_ttft, offer_detail_lines, poll_worker_admission,
-        render_offer_table, worker_serves_offer, worker_view_lines, AdmissionBaseline,
-        AdmissionPollOutcome, AdmissionStopCondition, ADMISSION_POLL_TIMEOUT,
+        render_gateway_traffic, render_offer_table, worker_serves_offer, worker_view_lines,
+        AdmissionBaseline, AdmissionPollOutcome, AdmissionStopCondition, ADMISSION_POLL_TIMEOUT,
     };
 
     const NOW: &str = "2026-12-11T12:00:00Z";
@@ -771,6 +883,14 @@ mod tests {
             AdmissionStopCondition::Absent {
                 worker_id: "worker-1".to_owned()
             }
+        );
+    }
+
+    #[test]
+    fn observe_first_baseline_keeps_polling_until_worker_appears() {
+        assert_eq!(
+            admission_stop_condition(None, "worker-1", &AdmissionBaseline::ObserveFirst, now(),),
+            AdmissionStopCondition::KeepPolling
         );
     }
 
@@ -932,12 +1052,9 @@ mod tests {
             ),
         ]);
         let baseline =
-            admission_baseline_for_registered_worker(Some(&snapshot), registered_worker_id, now());
-        let baseline_if_local_id_were_used = admission_baseline_for_registered_worker(
-            Some(&snapshot),
-            pre_registration_record_id,
-            now(),
-        );
+            admission_baseline_for_registered_worker(Some(&snapshot), registered_worker_id);
+        let baseline_if_local_id_were_used =
+            admission_baseline_for_registered_worker(Some(&snapshot), pre_registration_record_id);
         assert_eq!(
             baseline,
             AdmissionBaseline::Known(Some(BASELINE.to_owned()))
@@ -965,34 +1082,67 @@ mod tests {
     }
 
     #[test]
-    fn unknown_baseline_requires_recent_attestation_after_clock_skew_margin() {
-        let baseline = admission_baseline_for_registered_worker(None, "worker-1", now());
+    fn unavailable_snapshot_uses_observe_first_baseline() {
+        let baseline = admission_baseline_for_registered_worker(None, "worker-1");
+        assert_eq!(baseline, AdmissionBaseline::ObserveFirst);
+        let active = worker_json("worker-1", "active", Some(BASELINE), None, None);
+        let worker: WorkerEntry = serde_json::from_value(active).expect("decode worker");
         assert_eq!(
-            baseline,
-            AdmissionBaseline::Unknown {
-                registered_after: now()
-            }
+            admission_stop_condition(Some(&worker), "worker-1", &baseline, now()),
+            AdmissionStopCondition::KeepPolling
         );
+    }
 
-        for (timestamp, expected) in [
-            (
-                "2026-12-11T11:57:59.999Z",
-                AdmissionStopCondition::KeepPolling,
+    #[test]
+    fn older_attestation_timestamp_is_not_fresh() {
+        let older = worker_json(
+            "worker-1",
+            "active",
+            Some("2026-12-11T10:59:59Z"),
+            None,
+            None,
+        );
+        let worker: WorkerEntry = serde_json::from_value(older).expect("decode worker");
+        assert_eq!(
+            admission_stop_condition(
+                Some(&worker),
+                "worker-1",
+                &known_baseline(Some(BASELINE)),
+                now(),
             ),
-            ("2026-12-11T11:58:00Z", AdmissionStopCondition::KeepPolling),
-            (
-                "2026-12-11T11:58:00.001Z",
-                AdmissionStopCondition::FreshAttestation,
+            AdmissionStopCondition::KeepPolling
+        );
+    }
+
+    #[test]
+    fn same_instant_with_different_offset_is_not_fresh() {
+        let same_instant = worker_json(
+            "worker-1",
+            "active",
+            Some("2026-12-11T12:00:00+01:00"),
+            None,
+            None,
+        );
+        let worker: WorkerEntry = serde_json::from_value(same_instant).expect("decode worker");
+        assert_eq!(
+            admission_stop_condition(
+                Some(&worker),
+                "worker-1",
+                &known_baseline(Some(BASELINE)),
+                now(),
             ),
-        ] {
-            let active = worker_json("worker-1", "active", Some(timestamp), None, None);
-            let worker: WorkerEntry = serde_json::from_value(active).expect("decode worker");
-            assert_eq!(
-                admission_stop_condition(Some(&worker), "worker-1", &baseline, now()),
-                expected,
-                "attestation time {timestamp}"
-            );
-        }
+            AdmissionStopCondition::KeepPolling
+        );
+    }
+
+    #[test]
+    fn malformed_current_attestation_timestamp_is_not_fresh() {
+        let malformed = worker_json("worker-1", "active", Some("not-a-timestamp"), None, None);
+        let worker: WorkerEntry = serde_json::from_value(malformed).expect("decode worker");
+        assert_eq!(
+            admission_stop_condition(Some(&worker), "worker-1", &known_baseline(None), now(),),
+            AdmissionStopCondition::KeepPolling
+        );
     }
 
     #[test]
@@ -1058,6 +1208,230 @@ mod tests {
             assert_eq!(consecutive_ok_required, 7);
         }
         assert_eq!(responses.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn observe_first_baseline_waits_for_worker_then_later_attestation() {
+        let server = MockServer::start().await;
+        let responses = Arc::new(AtomicUsize::new(0));
+        let responder = Arc::clone(&responses);
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(move |_request: &Request| {
+                let response_number = responder.fetch_add(1, Ordering::SeqCst);
+                let worker = match response_number {
+                    0 => worker_json("another-worker", "active", Some(BASELINE), None, None),
+                    1 => worker_json("worker-1", "active", Some(BASELINE), None, None),
+                    _ => worker_json(
+                        "worker-1",
+                        "active",
+                        Some("2026-12-11T11:00:01Z"),
+                        None,
+                        None,
+                    ),
+                };
+                ResponseTemplate::new(200).set_body_json(list_body(&[worker]))
+            })
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &AdmissionBaseline::ObserveFirst,
+            Duration::from_millis(1),
+            Duration::from_millis(250),
+        )
+        .await;
+
+        assert!(matches!(outcome, AdmissionPollOutcome::Checked(_, _)));
+        assert_eq!(responses.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn observe_first_timeout_explains_a_check_finished_before_first_poll() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(list_body(&[worker_json(
+                    "worker-1",
+                    "active",
+                    Some(BASELINE),
+                    None,
+                    None,
+                )])),
+            )
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &AdmissionBaseline::ObserveFirst,
+            Duration::from_millis(1),
+            Duration::from_millis(20),
+        )
+        .await;
+        let message = admission_outcome_line("worker-1", &outcome, Duration::from_secs(20));
+
+        assert!(matches!(
+            outcome,
+            AdmissionPollOutcome::TimedOut {
+                baseline_observed: true
+            }
+        ));
+        assert!(message.contains("completed before the first successful poll"));
+    }
+
+    #[tokio::test]
+    async fn admission_poll_uses_registry_date_for_first_probe_hold() {
+        let server = MockServer::start().await;
+        let registry_time = DateTime::parse_from_rfc2822("Wed, 11 Dec 2024 12:00:00 GMT")
+            .expect("valid HTTP date")
+            .with_timezone(&Utc);
+        let next_probe_at = (registry_time + chrono::Duration::seconds(120))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("date", "Wed, 11 Dec 2024 12:00:00 GMT")
+                    .set_body_json(list_body(&[worker_json(
+                        "worker-1",
+                        "pending",
+                        None,
+                        Some(&next_probe_at),
+                        None,
+                    )])),
+            )
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(None),
+            Duration::from_millis(1),
+            Duration::from_millis(100),
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            AdmissionPollOutcome::Stopped(AdmissionStopCondition::HeldUntil { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn admission_poll_falls_back_to_local_time_for_invalid_date() {
+        let server = MockServer::start().await;
+        let next_probe_at = (Utc::now() + chrono::Duration::seconds(120)).to_rfc3339();
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("date", "not an HTTP date")
+                    .set_body_json(list_body(&[worker_json(
+                        "worker-1",
+                        "pending",
+                        None,
+                        Some(&next_probe_at),
+                        None,
+                    )])),
+            )
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(None),
+            Duration::from_millis(1),
+            Duration::from_millis(100),
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            AdmissionPollOutcome::Stopped(AdmissionStopCondition::HeldUntil { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn admission_poll_stops_with_parse_error_for_malformed_json() {
+        let server = MockServer::start().await;
+        let responses = Arc::new(AtomicUsize::new(0));
+        let responder = Arc::clone(&responses);
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(move |_request: &Request| {
+                responder.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_string("{")
+            })
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(None),
+            Duration::from_millis(1),
+            Duration::from_millis(100),
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            AdmissionPollOutcome::RegistryError(error)
+                if error.contains("parse worker list response")
+        ));
+        assert_eq!(responses.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn admission_poll_deadline_covers_a_slow_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(500))
+                    .set_body_json(list_body(&[worker_json(
+                        "worker-1", "pending", None, None, None,
+                    )])),
+            )
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let started_at = Instant::now();
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(None),
+            Duration::from_millis(1),
+            Duration::from_millis(50),
+        )
+        .await;
+        let elapsed = started_at.elapsed();
+
+        assert!(matches!(outcome, AdmissionPollOutcome::TimedOut { .. }));
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "poll took {elapsed:?}, expected less than 300 ms"
+        );
     }
 
     #[tokio::test]
@@ -1151,7 +1525,7 @@ mod tests {
         )
         .await;
         let elapsed = started_at.elapsed();
-        assert!(matches!(outcome, AdmissionPollOutcome::TimedOut));
+        assert!(matches!(outcome, AdmissionPollOutcome::TimedOut { .. }));
         assert!(
             elapsed < Duration::from_secs(2),
             "poll took {elapsed:?}, expected less than 2 seconds"
@@ -1224,8 +1598,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn registry_offer_view_renders_metrics_coverage_eligibility_and_details() {
+    fn registry_offer_view_fixtures() -> (WorkerEntry, Vec<ProductOfferStatus>) {
         let mut worker = worker("active");
         worker
             .supported_models
@@ -1252,10 +1625,10 @@ mod tests {
             },
             {
                 "provider": "deepinfra",
-                "model": "zai-org/GLM-5.2",
+                "model": "GLM-5.2-upstream",
                 "ttft_ewma_ms": null,
                 "tps_ewma": 4.26,
-                "success_rate": 1.0,
+                "success_rate": null,
                 "requests_total": 3
             }
         ]))
@@ -1296,24 +1669,50 @@ mod tests {
                 "is_eligible": false
             })),
         ];
+        (worker, offers)
+    }
+
+    #[test]
+    fn registry_offer_view_separates_coverage_eligibility_and_gateway_traffic() {
+        let (worker, offers) = registry_offer_view_fixtures();
 
         let rows = render_offer_table(&worker, &offers);
         assert_uniform(&rows);
+        assert!(rows[0].contains("PROVIDER"));
+        assert!(rows[0].contains("MODEL"));
         assert!(rows[0].contains("ON WORKER"));
         assert!(rows[0].contains("ELIGIBLE"));
-        assert!(rows[0].contains("TTFT (ms)"));
-        assert!(rows[0].contains("TPS"));
-        assert!(rows[0].contains("REQUESTS"));
-        assert!(rows[2].contains("claude-sonnet-4-6"));
-        assert!(rows[2].contains("yes"));
-        assert!(rows[2].contains("13"));
-        assert!(rows[2].contains("0.1"));
-        assert!(rows[2].contains('7'));
-        assert!(rows[3].contains("zai-org/GLM-5.2"));
-        assert!(rows[3].contains("yes"));
-        assert!(rows[3].contains('-'));
-        assert!(rows[3].contains("4.3"));
-        assert!(rows[3].contains('3'));
+        assert!(!rows[0].contains("TTFT"));
+        assert!(!rows[0].contains("TPS"));
+        assert!(!rows[0].contains("REQUESTS"));
+        assert_eq!(
+            rows[2].split_whitespace().collect::<Vec<_>>(),
+            ["anthropic", "claude-sonnet-4-6", "yes", "yes"]
+        );
+        assert_eq!(
+            rows[3].split_whitespace().collect::<Vec<_>>(),
+            ["deepinfra", "zai-org/GLM-5.2", "yes", "yes"]
+        );
+        assert_eq!(
+            rows[4].split_whitespace().collect::<Vec<_>>(),
+            ["openai", "gpt-5.5", "no", "no"]
+        );
+        assert_eq!(
+            rows[5].split_whitespace().collect::<Vec<_>>(),
+            ["google", "gemini-2.5-pro", "no", "yes"]
+        );
+
+        let traffic = render_gateway_traffic(&worker);
+        assert_eq!(traffic[0], "  Gateway traffic:");
+        assert_uniform(&traffic[1..]);
+        assert_eq!(
+            traffic[3].split_whitespace().collect::<Vec<_>>(),
+            ["anthropic", "claude-sonnet-4-6", "13", "0.1", "90.0%", "7"]
+        );
+        assert_eq!(
+            traffic[4].split_whitespace().collect::<Vec<_>>(),
+            ["deepinfra", "GLM-5.2-upstream", "-", "4.3", "-", "3"]
+        );
 
         let details = offer_detail_lines(&worker, &offers);
         assert!(details.iter().any(|line| {
@@ -1323,6 +1722,50 @@ mod tests {
             .iter()
             .any(|line| line == "  google/gemini-2.5-pro: not served by this worker"));
         assert!(!details.iter().any(|line| line.contains("withdrawn-model")));
+    }
+
+    #[test]
+    fn slot_coverage_table_cells_distinguish_coverage_from_eligibility() {
+        for (slot_status, slot_model, is_eligible, expected_on_worker, expected_eligible) in [
+            ("unverified", "supplier-model", true, "no", "yes"),
+            ("verified", "different-model", true, "no", "yes"),
+            ("verified", "supplier-model", false, "yes", "no"),
+        ] {
+            let mut worker = worker("active");
+            worker.provider_slot_status.insert(
+                "deepinfra".to_owned(),
+                std::collections::BTreeMap::from([(
+                    "slot-a".to_owned(),
+                    serde_json::from_value(serde_json::json!({
+                        "status": slot_status,
+                        "models": [slot_model]
+                    }))
+                    .expect("decode provider slot"),
+                )]),
+            );
+            let offer = offer(serde_json::json!({
+                "provider": "deepinfra",
+                "model": "buyer-product",
+                "upstream_model": "supplier-model",
+                "is_offered": true,
+                "is_eligible": is_eligible
+            }));
+            let rows = render_offer_table(&worker, &[offer]);
+            assert!(rows[0].contains("PROVIDER"));
+            assert!(rows[0].contains("MODEL"));
+            assert!(rows[0].contains("ON WORKER"));
+            assert!(rows[0].contains("ELIGIBLE"));
+            assert_eq!(
+                rows[2].split_whitespace().collect::<Vec<_>>(),
+                [
+                    "deepinfra",
+                    "buyer-product",
+                    expected_on_worker,
+                    expected_eligible
+                ],
+                "slot status {slot_status} and model {slot_model}"
+            );
+        }
     }
 
     #[test]
@@ -1366,15 +1809,24 @@ mod tests {
 
     #[test]
     fn worker_view_shows_last_attestation_and_attestation_error_once() {
-        let mut worker = worker("failed_attestation");
-        worker.last_attestation_at = Some("2026-12-11T12:00:30Z".to_owned());
-        worker.attestation_error = Some("image hash mismatch".to_owned());
+        let mut failed_worker = worker("failed_attestation");
+        failed_worker.last_attestation_at = Some("2026-12-11T11:59:30Z".to_owned());
+        failed_worker.attestation_error = Some("image hash mismatch".to_owned());
 
-        let lines = worker_view_lines(&worker, &[], None, 0, now());
+        let lines = worker_view_lines(&failed_worker, &[], None, 0, now());
 
         assert!(lines
             .iter()
-            .any(|line| line == "  last checked: 2026-12-11T12:00:30Z (in 30s)"));
+            .any(|line| line
+                == "  last successful attestation: 2026-12-11T11:59:30Z (30 seconds ago)"));
+        assert!(!lines.iter().any(|line| line.contains("due now")));
+        let never_lines = worker_view_lines(&worker("pending"), &[], None, 0, now());
+        assert!(never_lines
+            .iter()
+            .any(|line| line == "  last successful attestation: never"));
+        assert!(never_lines
+            .iter()
+            .any(|line| line == "  Gateway traffic: none recorded for this worker yet"));
         assert_eq!(
             lines
                 .iter()
@@ -1413,6 +1865,39 @@ mod tests {
         assert!(lines[0].contains("Nothing was checked"));
     }
 
+    fn assert_new_worker_offer_and_traffic(lines: &[String], newest_index: usize) {
+        let offer_headers = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains("PROVIDER") && line.contains("ON WORKER"))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let header = *offer_headers.get(1).expect("new worker offer table");
+        assert_uniform(&lines[header..header + 3]);
+        assert_eq!(
+            lines[header + 2].split_whitespace().collect::<Vec<_>>(),
+            ["anthropic", "claude-sonnet-4-6", "yes", "yes"]
+        );
+        assert!(lines
+            .iter()
+            .any(|line| line == "  Gateway traffic: none recorded for this worker yet"));
+        let traffic_heading = lines
+            .iter()
+            .enumerate()
+            .skip(newest_index)
+            .find(|(_, line)| line.as_str() == "  Gateway traffic:")
+            .map(|(index, _)| index)
+            .expect("gateway traffic heading for new worker");
+        let traffic_header = traffic_heading + 1;
+        assert_uniform(&lines[traffic_header..traffic_header + 3]);
+        assert_eq!(
+            lines[traffic_header + 2]
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["anthropic", "claude-sonnet-4-6", "15", "22.3", "87.5%", "8"]
+        );
+    }
+
     #[tokio::test]
     async fn check_streaming_end_to_end_renders_registry_offer_view() {
         let server = MockServer::start().await;
@@ -1448,6 +1933,7 @@ mod tests {
             "model": "claude-sonnet-4-6",
             "ttft_ewma_ms": 15.4,
             "tps_ewma": 22.26,
+            "success_rate": 0.875,
             "requests_total": 8
         }]);
         let mut oldest = worker_json(
@@ -1483,29 +1969,7 @@ mod tests {
             .expect("oldest worker heading");
         let newest_index = worker_order.get(1).copied().expect("newest worker heading");
         assert!(oldest_index < newest_index);
-        let offer_headers = lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| line.contains("PROVIDER") && line.contains("ON WORKER"))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        let header = offer_headers
-            .get(1)
-            .copied()
-            .expect("new worker offer table");
-        assert_uniform(&lines[header..header + 3]);
-        assert_eq!(
-            lines[header + 2].split_whitespace().collect::<Vec<_>>(),
-            [
-                "anthropic",
-                "claude-sonnet-4-6",
-                "yes",
-                "yes",
-                "15",
-                "22.3",
-                "8"
-            ]
-        );
+        assert_new_worker_offer_and_traffic(&lines, newest_index);
         assert!(lines
             .last()
             .is_some_and(|line| line.contains("registry's latest checks")));

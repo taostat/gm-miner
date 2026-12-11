@@ -135,19 +135,6 @@ pub struct Product {
     pub capabilities: Option<ProductCapabilities>,
 }
 
-impl Product {
-    /// Image, video, and audio-output-only products are excluded from chat-only probes.
-    #[must_use]
-    pub fn has_no_chat_surface(&self) -> bool {
-        self.capabilities.as_ref().is_some_and(|capabilities| {
-            capabilities.generates_images()
-                || capabilities.video_generation
-                || capabilities.api.as_deref() == Some("openai_videos")
-                || capabilities.audio_output_only == Some(true)
-        })
-    }
-}
-
 /// The subset of `GET /products` `capabilities` the CLI reads. `api` is a
 /// string, not an enum, so a registry that adds an api this build predates
 /// still decodes the whole catalog.

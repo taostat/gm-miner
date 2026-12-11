@@ -301,9 +301,11 @@ enum Command {
         gmcli --network testnet doctor")]
     Doctor,
 
-    /// Show the registry's latest checks for each worker: status, attestation
-    /// error, served models, key slots, offer eligibility and reasons, and
-    /// gateway TTFT/TPS.
+    /// Show each worker's status and image, last successful attestation, any
+    /// attestation error, recovery details and unverified key slots; each
+    /// offered product's worker coverage and eligibility with ineligibility
+    /// reasons and hints; and the worker's recorded gateway traffic by
+    /// provider/model.
     ///
     /// No requests are sent to the worker.
     #[command(after_help = "Examples:\n  \
