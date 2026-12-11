@@ -572,6 +572,7 @@ enum AdmissionPollOutcome {
 #[derive(Default)]
 struct AdmissionPollObservations {
     worker_observed: bool,
+    last_observed_status: Option<String>,
     attestation: AdmissionAttestationObservation,
     observe_first_attestation_baseline: bool,
     last_poll_error: Option<String>,
@@ -694,12 +695,14 @@ async fn poll_response_step(
             return PollStep::RegistryError(format!("parse worker list response: {error}"));
         }
     };
+    observations.last_poll_error = None;
     let worker = list
         .workers
         .iter()
         .find(|worker| worker.worker_id == worker_id);
     if let Some(worker) = worker {
         observations.worker_observed = true;
+        observations.last_observed_status = Some(worker.status.clone());
         if let Some(timestamp) = worker.last_attestation_at.as_deref() {
             observe_attestation(observations, timestamp, baseline);
         }
@@ -849,6 +852,14 @@ fn admission_outcome_line(
                 .last_poll_error
                 .as_deref()
                 .unwrap_or("request timed out")
+        ),
+        AdmissionPollOutcome::TimedOut(AdmissionPollObservations {
+            worker_observed: true,
+            last_observed_status: Some(status),
+            last_poll_error: Some(error),
+            ..
+        }) => format!(
+            "worker {worker_id} was last seen {status} before reads failed (last error: {error}); run `gmcli check-streaming`"
         ),
         AdmissionPollOutcome::TimedOut(observations)
             if observations.attestation == AdmissionAttestationObservation::Never =>
@@ -1061,6 +1072,7 @@ mod tests {
 
         let unchanged_observe_first = AdmissionPollOutcome::TimedOut(AdmissionPollObservations {
             worker_observed: true,
+            last_observed_status: Some("pending".to_owned()),
             attestation: AdmissionAttestationObservation::Present,
             observe_first_attestation_baseline: true,
             last_poll_error: None,
@@ -1749,6 +1761,44 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "poll took {elapsed:?}, expected less than 2 seconds"
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_poll_timeout_after_observation_reports_last_status_and_read_error() {
+        let server = MockServer::start().await;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let responder = Arc::clone(&requests);
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(move |_request: &Request| {
+                if responder.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(200).set_body_json(list_body(&[worker_json(
+                        "worker-1", "pending", None, None, None,
+                    )]))
+                } else {
+                    ResponseTemplate::new(503)
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(None),
+            Duration::from_millis(2),
+            Duration::from_millis(100),
+        )
+        .await;
+
+        assert!(matches!(outcome, AdmissionPollOutcome::TimedOut(_)));
+        assert!(requests.load(Ordering::SeqCst) > 2);
+        assert_eq!(
+            admission_outcome_line("worker-1", &outcome, Duration::from_secs(180)),
+            "worker worker-1 was last seen pending before reads failed (last error: GET /miners/hotkey/workers returned 503 Service Unavailable); run `gmcli check-streaming`"
         );
     }
 

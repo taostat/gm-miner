@@ -131,30 +131,6 @@ pub struct Product {
     pub model: String,
     pub status: String,
     pub retail_price: RetailPrice,
-    #[serde(default)]
-    pub capabilities: Option<ProductCapabilities>,
-}
-
-/// The subset of `GET /products` `capabilities` the CLI reads. `api` is a
-/// string, not an enum, so a registry that adds an api this build predates
-/// still decodes the whole catalog.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct ProductCapabilities {
-    #[serde(default)]
-    pub image_generation: bool,
-    #[serde(default)]
-    pub video_generation: bool,
-    #[serde(default)]
-    pub audio_output_only: Option<bool>,
-    #[serde(default)]
-    pub api: Option<String>,
-}
-
-impl ProductCapabilities {
-    #[must_use]
-    pub fn generates_images(&self) -> bool {
-        self.image_generation || self.api.as_deref() == Some("openai_images")
-    }
 }
 
 /// Per-product retail price block returned by `GET /products`. The CLI
