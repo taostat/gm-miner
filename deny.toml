@@ -45,16 +45,18 @@ ignore = [
     # which dcap-qvl 0.3 enables; fixes exist only in >=0.26, which reqwest
     # 0.12 cannot take. The workspace's own clients keep the system resolver
     # (no_hickory_dns), so hickory only resolves the hosts dcap-qvl's
-    # collateral client contacts: the PCCS and any CRL distribution point or
-    # redirect it follows. No path parses zone files or SVCB text, and hickory
+    # collateral client contacts (the PCCS and any CRL distribution point or
+    # redirect it follows) and, in attestd, dstack-sdk's optional HTTP(S)
+    # guest-agent endpoint; the default Unix-socket transport resolves no
+    # names. No path parses zone files or SVCB text, and hickory
     # is built without its DNSSEC features, so the validation flaws are not
     # compiled in.
     { id = "RUSTSEC-2026-0118", reason = "DNSSEC NSEC3 validation; hickory built without DNSSEC features" },
-    { id = "RUSTSEC-2026-0119", reason = "name compression cost when encoding messages; only collateral-fetch lookups use hickory, no fix reachable from reqwest 0.12" },
+    { id = "RUSTSEC-2026-0119", reason = "name compression cost when encoding messages; only collateral-fetch and optional guest-agent lookups use hickory, no fix reachable from reqwest 0.12" },
     { id = "RUSTSEC-2026-0487", reason = "SVCB/HTTPS zone text parsing; no path parses zone text" },
     { id = "RUSTSEC-2026-0489", reason = "SVCB/HTTPS zone text parsing; no path parses zone text" },
     { id = "RUSTSEC-2026-0490", reason = "zone file lexer; no path parses zone files" },
-    { id = "RUSTSEC-2026-0491", reason = "memory over-reservation on a spoofed DNS header during collateral-fetch lookups; bounded per response, no fix reachable from reqwest 0.12" },
+    { id = "RUSTSEC-2026-0491", reason = "memory over-reservation on a spoofed DNS header during collateral-fetch or optional guest-agent lookups; bounded per response, no fix reachable from reqwest 0.12" },
     { id = "RUSTSEC-2026-0504", reason = "DNSSEC validation; hickory built without DNSSEC features" },
     { id = "RUSTSEC-2026-0505", reason = "DNSSEC validation; hickory built without DNSSEC features" },
     { id = "RUSTSEC-2026-0511", reason = "DNSSEC validation; hickory built without DNSSEC features" },
