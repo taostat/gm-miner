@@ -1,6 +1,25 @@
 //! Signed `KubeTEE` SNP release-measurement membership.
+//!
+//! What bounds how long a document admits anything:
+//!
+//! - its own `not_after`, when it has one, read against the wall clock on
+//!   every admission. A host clock set back extends it; nothing here detects
+//!   that. [`REQUIRE_NOT_AFTER_ENV`] refuses documents without one.
+//! - [`DEFAULT_MAX_STALENESS`] since the last authenticated refresh, on the
+//!   monotonic clock.
+//! - a newer signed document. One that validates replaces the cached one; one
+//!   that is signed, names a higher version and then fails validation stops
+//!   all admissions at once. A document whose signature does not verify
+//!   changes nothing, so only the staleness bound applies to it.
+//! - the version high-water mark. Within a process a lower version never
+//!   replaces a higher one. With [`STATE_DIR_ENV`] set the mark is also kept
+//!   on disk, so a restart cannot be served an older signed document. That
+//!   does not cover a host with no state yet (a first run, or a wiped state
+//!   directory): it adopts the first signed version it is served.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -39,6 +58,14 @@ pub const DEFAULT_MAX_STALENESS: Duration = Duration::from_secs(10 * 60);
 /// Operator override of [`DEFAULT_MAX_STALENESS`], in whole seconds. It can
 /// only shorten the bound, and not below one refresh interval.
 pub const MAX_STALENESS_ENV: &str = "KUBETEE_TEE_MEASUREMENTS_MAX_STALENESS_SECONDS";
+/// Directory for the persisted version high-water mark. Unset keeps the mark
+/// in memory only. When set it must be an absolute path to an existing,
+/// writable directory on storage that survives a restart.
+pub const STATE_DIR_ENV: &str = "KUBETEE_TEE_MEASUREMENTS_STATE_DIR";
+/// The high-water mark file inside [`STATE_DIR_ENV`]: the version in decimal.
+pub const STATE_FILE: &str = "tee-measurements-version";
+/// `true` refuses every document without a `not_after`. Default `false`.
+pub const REQUIRE_NOT_AFTER_ENV: &str = "KUBETEE_TEE_MEASUREMENTS_REQUIRE_NOT_AFTER";
 
 /// The wall clock every validity deadline is read against.
 pub(crate) type Clock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
@@ -290,16 +317,50 @@ fn document_machine_identities(document: &Value) -> Result<MachineIdentities> {
     Ok(MachineIdentities { active, revoked })
 }
 
+/// A document whose signature verified under the pinned key, before any
+/// other check. Its version, when it names one, is therefore the signer's.
+struct SignedDocument {
+    version: Option<u64>,
+    document: Value,
+    canonical: Vec<u8>,
+    original: Vec<u8>,
+}
+
+impl SignedDocument {
+    fn authenticate(bytes: &[u8], verifying_key: &VerifyingKey) -> Result<Self> {
+        validate_document_number_lexemes(bytes)?;
+        let mut document = crate::strict_json::parse_unique_json(bytes)
+            .context("parse KubeTEE measurement document as duplicate-free JSON")?;
+        let canonical = authenticated_canonical(&mut document, verifying_key)?;
+        Ok(Self {
+            version: document
+                .get("version")
+                .and_then(Value::as_u64)
+                .filter(|version| *version > 0),
+            document,
+            canonical,
+            original: bytes.to_vec(),
+        })
+    }
+}
+
 impl AuthenticatedDocument {
     pub(crate) fn parse_at(
         bytes: &[u8],
         verifying_key: &VerifyingKey,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Self> {
-        validate_document_number_lexemes(bytes)?;
-        let mut document = crate::strict_json::parse_unique_json(bytes)
-            .context("parse KubeTEE measurement document as duplicate-free JSON")?;
-        let canonical = authenticated_canonical(&mut document, verifying_key)?;
+        Self::validate(SignedDocument::authenticate(bytes, verifying_key)?, now)
+    }
+
+    /// Every check on a document whose signature already verified.
+    fn validate(signed: SignedDocument, now: chrono::DateTime<chrono::Utc>) -> Result<Self> {
+        let SignedDocument {
+            document,
+            canonical,
+            original,
+            ..
+        } = signed;
         for (field, expected) in [
             ("schema", "kubetee.tee-measurements/2"),
             ("status", "active"),
@@ -380,7 +441,7 @@ impl AuthenticatedDocument {
             version,
             not_after,
             canonical,
-            original: bytes.to_vec(),
+            original,
             measurements,
             machine_identities,
             policy,
@@ -760,13 +821,166 @@ struct Cached {
     refreshed_at: Instant,
 }
 
+enum Head {
+    /// No signed document has been seen.
+    Empty,
+    Admitting(Cached),
+    /// A signed document at `version` superseded whatever was cached and then
+    /// failed validation. Nothing is admitted until a valid document at that
+    /// version or later arrives.
+    Refused {
+        version: u64,
+        reason: String,
+    },
+}
+
+impl Head {
+    fn version(&self) -> Option<u64> {
+        match self {
+            Self::Empty => None,
+            Self::Admitting(cached) => Some(cached.document.version),
+            Self::Refused { version, .. } => Some(*version),
+        }
+    }
+}
+
+/// The highest signed document version this host has accepted or been told
+/// of, kept across restarts when a state directory is configured.
+struct HighWater {
+    path: Option<PathBuf>,
+    mark: std::sync::Mutex<Mark>,
+}
+
+#[derive(Clone, Copy)]
+enum Mark {
+    /// The state file has not been read without error yet.
+    Unread,
+    Known(Option<u64>),
+}
+
+impl HighWater {
+    fn new(directory: Option<PathBuf>) -> Self {
+        Self {
+            mark: std::sync::Mutex::new(if directory.is_some() {
+                Mark::Unread
+            } else {
+                Mark::Known(None)
+            }),
+            path: directory.map(|directory| directory.join(STATE_FILE)),
+        }
+    }
+
+    /// The mark, reading the state file on first use. An absent file in an
+    /// existing directory is a first run. Anything else that is not a stored
+    /// version is an error, and stays one until the state is repaired.
+    fn floor(&self) -> Result<Option<u64>> {
+        let mut mark = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Mark::Known(loaded) = *mark {
+            return Ok(loaded);
+        }
+        let path = self
+            .path
+            .as_deref()
+            .context("KubeTEE measurement version state has no path")?;
+        let loaded = Self::read(path)?;
+        *mark = Mark::Known(loaded);
+        Ok(loaded)
+    }
+
+    fn read(path: &Path) -> Result<Option<u64>> {
+        let directory = path
+            .parent()
+            .context("KubeTEE measurement version state has no directory")?;
+        ensure!(
+            std::fs::metadata(directory)
+                .with_context(|| format!("read {STATE_DIR_ENV} {}", directory.display()))?
+                .is_dir(),
+            "{STATE_DIR_ENV} {} is not a directory",
+            directory.display()
+        );
+        let stored = match std::fs::read_to_string(path) {
+            Ok(stored) => stored,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("read KubeTEE measurement version state {}", path.display())
+                })
+            }
+        };
+        let digits = stored.strip_suffix('\n').unwrap_or(&stored);
+        ensure!(
+            !digits.is_empty()
+                && !digits.starts_with('0')
+                && digits.bytes().all(|byte| byte.is_ascii_digit()),
+            "KubeTEE measurement version state {} is corrupt",
+            path.display()
+        );
+        digits.parse().map(Some).with_context(|| {
+            format!(
+                "KubeTEE measurement version state {} is corrupt",
+                path.display()
+            )
+        })
+    }
+
+    /// Raise the mark to `version`, on disk first when it is persisted. The
+    /// file is written beside its destination, synced, renamed over it, and
+    /// the directory synced.
+    fn raise(&self, version: u64) -> Result<()> {
+        if self.floor()?.is_some_and(|mark| mark >= version) {
+            return Ok(());
+        }
+        if let Some(path) = self.path.as_deref() {
+            let write = || -> std::io::Result<()> {
+                let temporary = path.with_extension("tmp");
+                let mut file = std::fs::File::create(&temporary)?;
+                writeln!(file, "{version}")?;
+                file.sync_all()?;
+                std::fs::rename(&temporary, path)?;
+                if let Some(directory) = path.parent() {
+                    std::fs::File::open(directory)?.sync_all()?;
+                }
+                Ok(())
+            };
+            write().with_context(|| {
+                format!(
+                    "persist KubeTEE measurement version {version} to {}",
+                    path.display()
+                )
+            })?;
+        }
+        *self.mark.lock().unwrap_or_else(PoisonError::into_inner) = Mark::Known(Some(version));
+        Ok(())
+    }
+}
+
+/// Operator settings of the document cache.
+#[derive(Clone, Debug)]
+struct Settings {
+    max_staleness: Duration,
+    require_not_after: bool,
+    state_dir: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            max_staleness: DEFAULT_MAX_STALENESS,
+            require_not_after: false,
+            state_dir: None,
+        }
+    }
+}
+
 struct ReferenceInner {
-    document: RwLock<Option<Cached>>,
+    document: RwLock<Head>,
     refresh: Mutex<()>,
     refresh_generation: AtomicU64,
     fetcher: Arc<dyn DocumentFetch>,
     verifying_key: VerifyingKey,
     max_staleness: Duration,
+    require_not_after: bool,
+    high_water: HighWater,
     clock: Clock,
 }
 
@@ -775,10 +989,14 @@ impl ReferenceInner {
     /// fresh: inside its own `not_after` and within `max_staleness` of the
     /// last authenticated refresh. Reads the cache only; no network.
     fn with_fresh<T>(&self, admit: impl FnOnce(&AuthenticatedDocument) -> Result<T>) -> Result<T> {
-        let cached = self.document.read().unwrap_or_else(PoisonError::into_inner);
-        let cached = cached
-            .as_ref()
-            .context("KubeTEE has no authenticated SNP reference document")?;
+        let head = self.document.read().unwrap_or_else(PoisonError::into_inner);
+        let cached = match &*head {
+            Head::Empty => bail!("KubeTEE has no authenticated SNP reference document"),
+            Head::Refused { version, reason } => bail!(
+                "KubeTEE signed measurement document version {version} is in force and is not valid: {reason}"
+            ),
+            Head::Admitting(cached) => cached,
+        };
         ensure!(
             cached.refreshed_at.elapsed() < self.max_staleness,
             "KubeTEE measurement document was last refreshed more than {} seconds ago",
@@ -786,6 +1004,15 @@ impl ReferenceInner {
         );
         ensure_unexpired(cached.document.not_after, (self.clock)())?;
         admit(&cached.document)
+    }
+
+    fn validate(&self, signed: SignedDocument) -> Result<AuthenticatedDocument> {
+        let document = AuthenticatedDocument::validate(signed, (self.clock)())?;
+        ensure!(
+            !self.require_not_after || document.not_after.is_some(),
+            "KubeTEE measurement document has no not_after and {REQUIRE_NOT_AFTER_ENV} is set"
+        );
+        Ok(document)
     }
 }
 
@@ -822,6 +1049,34 @@ impl Approval for SnpApproval {
     }
 }
 
+fn require_not_after_from(value: Option<&str>) -> Result<bool> {
+    match value {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => bail!("{REQUIRE_NOT_AFTER_ENV} must be true or false"),
+    }
+}
+
+fn state_dir_from(value: Option<&str>) -> Result<Option<PathBuf>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let directory = PathBuf::from(value);
+    ensure!(
+        directory.is_absolute(),
+        "{STATE_DIR_ENV} must be an absolute path"
+    );
+    Ok(Some(directory))
+}
+
+fn env_value(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => bail!("{name} is not valid Unicode"),
+    }
+}
+
 fn max_staleness_from(value: Option<&str>) -> Result<Duration> {
     let Some(value) = value else {
         return Ok(DEFAULT_MAX_STALENESS);
@@ -850,24 +1105,18 @@ impl ReferenceCache {
     /// insecure, or when the TLS 1.3 client or pinned signing key cannot be
     /// constructed.
     pub fn production() -> Result<Self> {
-        let url = match std::env::var(DOCUMENT_URL_ENV) {
-            Ok(url) => url,
-            Err(std::env::VarError::NotPresent) => DOCUMENT_URL.to_owned(),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                bail!("{DOCUMENT_URL_ENV} is not valid Unicode")
-            }
+        let url = env_value(DOCUMENT_URL_ENV)?.unwrap_or_else(|| DOCUMENT_URL.to_owned());
+        let settings = Settings {
+            max_staleness: max_staleness_from(env_value(MAX_STALENESS_ENV)?.as_deref())?,
+            require_not_after: require_not_after_from(
+                env_value(REQUIRE_NOT_AFTER_ENV)?.as_deref(),
+            )?,
+            state_dir: state_dir_from(env_value(STATE_DIR_ENV)?.as_deref())?,
         };
-        let max_staleness = match std::env::var(MAX_STALENESS_ENV) {
-            Ok(value) => max_staleness_from(Some(&value))?,
-            Err(std::env::VarError::NotPresent) => max_staleness_from(None)?,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                bail!("{MAX_STALENESS_ENV} is not valid Unicode")
-            }
-        };
-        let cache = Self::with_parts(
+        let cache = Self::with_settings(
             Arc::new(HttpsDocumentFetch::new(&url)?),
             pinned_verifying_key()?,
-            max_staleness,
+            settings,
             system_clock(),
         );
         cache.spawn_refresh();
@@ -884,20 +1133,36 @@ impl ReferenceCache {
         )
     }
 
+    #[cfg(test)]
     fn with_parts(
         fetcher: Arc<dyn DocumentFetch>,
         verifying_key: VerifyingKey,
         max_staleness: Duration,
         clock: Clock,
     ) -> Self {
+        let settings = Settings {
+            max_staleness,
+            ..Settings::default()
+        };
+        Self::with_settings(fetcher, verifying_key, settings, clock)
+    }
+
+    fn with_settings(
+        fetcher: Arc<dyn DocumentFetch>,
+        verifying_key: VerifyingKey,
+        settings: Settings,
+        clock: Clock,
+    ) -> Self {
         Self {
             inner: Arc::new(ReferenceInner {
-                document: RwLock::new(None),
+                document: RwLock::new(Head::Empty),
                 refresh: Mutex::new(()),
                 refresh_generation: AtomicU64::new(0),
                 fetcher,
                 verifying_key,
-                max_staleness,
+                max_staleness: settings.max_staleness,
+                require_not_after: settings.require_not_after,
+                high_water: HighWater::new(settings.state_dir),
                 clock,
             }),
         }
@@ -940,39 +1205,101 @@ impl ReferenceCache {
             // least as old as the request that returned it.
             let refreshed_at = Instant::now();
             let bytes = self.inner.fetcher.fetch().await?;
-            let candidate = AuthenticatedDocument::parse_at(
-                &bytes,
-                &self.inner.verifying_key,
-                (self.inner.clock)(),
-            )?;
-            let mut current = self
-                .inner
-                .document
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(current) = current.as_mut() {
-                if current.document.canonical == candidate.canonical {
-                    current.refreshed_at = refreshed_at;
-                    return Ok(());
-                }
-                ensure!(
-                    candidate.version > current.document.version,
-                    "KubeTEE measurement document version {} does not advance cached version {}",
-                    candidate.version,
-                    current.document.version
-                );
-            }
-            *current = Some(Cached {
-                document: candidate,
-                refreshed_at,
-            });
-            Ok(())
+            self.adopt(&bytes, refreshed_at)
         }
         .await;
         self.inner
             .refresh_generation
             .fetch_add(1, AtomicOrdering::Release);
         result
+    }
+
+    /// Decide what fetched `bytes` do to the cache. Bytes whose signature
+    /// does not verify change nothing. A signed document below the version
+    /// high-water mark, or not above a different cached one, is refused. A
+    /// signed document that is newer than the cache and fails validation
+    /// replaces it and admits nothing.
+    fn adopt(&self, bytes: &[u8], refreshed_at: Instant) -> Result<()> {
+        let inner = &self.inner;
+        let signed = SignedDocument::authenticate(bytes, &inner.verifying_key)?;
+        let floor = inner.high_water.floor()?;
+        let signed_version = signed.version;
+        let canonical = signed.canonical.clone();
+        let candidate = match inner.validate(signed) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                let Some(version) = signed_version else {
+                    return Err(error);
+                };
+                let mut head = inner
+                    .document
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if head
+                    .version()
+                    .max(floor)
+                    .is_none_or(|known| version > known)
+                {
+                    *head = Head::Refused {
+                        version,
+                        reason: format!("{error:#}"),
+                    };
+                    drop(head);
+                    inner.high_water.raise(version)?;
+                }
+                return Err(error);
+            }
+        };
+        {
+            let mut head = inner
+                .document
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            match &mut *head {
+                Head::Admitting(current) if current.document.canonical == canonical => {
+                    current.refreshed_at = refreshed_at;
+                    return Ok(());
+                }
+                Head::Admitting(current) => ensure!(
+                    candidate.version > current.document.version,
+                    "KubeTEE measurement document version {} does not advance cached version {}",
+                    candidate.version,
+                    current.document.version
+                ),
+                Head::Refused { version, .. } => ensure!(
+                    candidate.version >= *version,
+                    "KubeTEE measurement document version {} is below refused signed version {version}",
+                    candidate.version
+                ),
+                Head::Empty => {}
+            }
+        }
+        ensure!(
+            floor.is_none_or(|mark| candidate.version >= mark),
+            "KubeTEE measurement document version {} is below the highest version {} this host has accepted",
+            candidate.version,
+            floor.unwrap_or_default()
+        );
+        // Only this refresh, under the refresh lock, writes the cache, so
+        // the mark is on disk before the document it covers admits anything.
+        if let Err(error) = inner.high_water.raise(candidate.version) {
+            *inner
+                .document
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Head::Refused {
+                version: candidate.version,
+                reason: format!("{error:#}"),
+            };
+            return Err(error);
+        }
+        *inner
+            .document
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Head::Admitting(Cached {
+            document: candidate,
+            refreshed_at,
+        });
+        Ok(())
     }
 
     fn contains(&self, measurement: &[u8; 48], host_data: &[u8; 32]) -> bool {
@@ -1095,7 +1422,7 @@ impl ReferenceCache {
             .inner
             .document
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Cached {
+            .unwrap_or_else(PoisonError::into_inner) = Head::Admitting(Cached {
             document,
             refreshed_at: Instant::now(),
         });
@@ -1313,25 +1640,365 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_malformed_new_document_preserves_the_last_known_good_allowlist() {
+    async fn a_newer_signed_document_that_fails_validation_stops_admissions() {
         let measurement = [0x81; 48];
         let host_data = [0x91; 32];
-        let first = signed_document(cache_document(1, vec![release(measurement, host_data)]));
+        let listed = || vec![release(measurement, host_data)];
         let mut malformed_entry = release([0x82; 48], [0x92; 32]);
-        malformed_entry["measurement"] = serde_json::Value::from("00");
-        let malformed = signed_document(cache_document(2, vec![malformed_entry]));
-        let fetcher = QueueFetch::new(vec![Ok(first), Ok(malformed)]);
-        let cache = ReferenceCache::with_fetcher(fetcher.clone(), signing_key().verifying_key());
+        malformed_entry["measurement"] = Value::from("00");
+        let mut retired = cache_document(2, listed());
+        retired["status"] = Value::from("retired");
+        let mut unknown_schema = cache_document(2, listed());
+        unknown_schema["schema"] = Value::from("kubetee.tee-measurements/3");
+        for (newer, expected) in [
+            (cache_document(2, vec![malformed_entry]), "96 hexadecimal"),
+            (retired, "status is not active"),
+            (unknown_schema, "schema is not"),
+        ] {
+            let fetcher = QueueFetch::new(vec![
+                Ok(signed_document(cache_document(1, listed()))),
+                Ok(signed_document(newer)),
+                Ok(signed_document(cache_document(1, listed()))),
+                Ok(signed_document(cache_document(2, listed()))),
+            ]);
+            let cache =
+                ReferenceCache::with_fetcher(fetcher.clone(), signing_key().verifying_key());
+            cache.refresh().await.unwrap();
+            assert!(cache.contains(&measurement, &host_data));
 
-        cache.ensure_member(&measurement, &host_data).await.unwrap();
+            let error = cache.refresh().await.unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(!cache.contains(&measurement, &host_data), "{expected}");
+
+            let error = cache.refresh().await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("below refused signed version 2"),
+                "{error:#}"
+            );
+            assert!(!cache.contains(&measurement, &host_data), "{expected}");
+
+            cache.refresh().await.unwrap();
+            assert!(cache.contains(&measurement, &host_data), "{expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_signed_document_that_is_not_newer_changes_nothing() {
+        let measurement = [0x81; 48];
+        let host_data = [0x91; 32];
+        for version in [4, 5] {
+            let mut retired = cache_document(version, vec![]);
+            retired["status"] = Value::from("retired");
+            let fetcher = QueueFetch::new(vec![
+                Ok(signed_document(cache_document(
+                    5,
+                    vec![release(measurement, host_data)],
+                ))),
+                Ok(signed_document(retired)),
+            ]);
+            let cache = ReferenceCache::with_fetcher(fetcher, signing_key().verifying_key());
+            cache.refresh().await.unwrap();
+            cache.refresh().await.unwrap_err();
+            assert!(
+                cache.contains(&measurement, &host_data),
+                "version {version}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_whose_signature_fails_leaves_the_cached_one_in_force() {
+        let measurement = [0x81; 48];
+        let host_data = [0x91; 32];
+        let mut retired = cache_document(9, vec![]);
+        retired["status"] = Value::from("retired");
+        let mut forged: Value = serde_json::from_slice(&signed_document(retired)).unwrap();
+        forged["version"] = Value::from(10);
+        let fetcher = QueueFetch::new(vec![
+            Ok(signed_document(cache_document(
+                1,
+                vec![release(measurement, host_data)],
+            ))),
+            Ok(serde_json::to_vec(&forged).unwrap()),
+            Ok(b"not a document".to_vec()),
+        ]);
+        let cache = ReferenceCache::with_fetcher(fetcher, signing_key().verifying_key());
+        cache.refresh().await.unwrap();
+
         let error = cache.refresh().await.unwrap_err();
-        assert!(format!("{error:#}").contains("96 hexadecimal"), "{error:#}");
-        cache.ensure_member(&measurement, &host_data).await.unwrap();
-        assert_eq!(
-            fetcher.calls(),
-            2,
-            "a cached hit fetched nothing after the bad document"
+        assert!(format!("{error:#}").contains("signature"), "{error:#}");
+        assert!(cache.contains(&measurement, &host_data));
+        cache.refresh().await.unwrap_err();
+        assert!(cache.contains(&measurement, &host_data));
+    }
+
+    struct StateDir(PathBuf);
+
+    impl StateDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let directory = std::env::temp_dir().join(format!(
+                "gm-kubetee-state-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            Self(directory)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join(STATE_FILE)
+        }
+
+        fn mark(&self) -> String {
+            std::fs::read_to_string(self.file()).unwrap()
+        }
+
+        #[cfg(unix)]
+        fn set_mode(&self, mode: u32) {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    impl Drop for StateDir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            self.set_mode(0o700);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const STATE_MEASUREMENT: [u8; 48] = [0x81; 48];
+    const STATE_HOST_DATA: [u8; 32] = [0x91; 32];
+
+    fn state_document(version: u64) -> Vec<u8> {
+        signed_document(cache_document(
+            version,
+            vec![release(STATE_MEASUREMENT, STATE_HOST_DATA)],
+        ))
+    }
+
+    /// A fresh process: a new cache over the state directory at `directory`.
+    fn started(directory: &Path, responses: Vec<Result<Vec<u8>>>) -> ReferenceCache {
+        ReferenceCache::with_settings(
+            QueueFetch::new(responses),
+            signing_key().verifying_key(),
+            Settings {
+                state_dir: Some(directory.to_owned()),
+                ..Settings::default()
+            },
+            system_clock(),
+        )
+    }
+
+    fn admits(cache: &ReferenceCache) -> bool {
+        cache.contains(&STATE_MEASUREMENT, &STATE_HOST_DATA)
+    }
+
+    #[tokio::test]
+    async fn a_first_run_adopts_the_first_verified_version_and_persists_it() {
+        let state = StateDir::new();
+        let cache = started(&state.0, vec![Ok(state_document(7)), Ok(state_document(9))]);
+        assert!(!state.file().exists());
+        cache.refresh().await.unwrap();
+        assert!(admits(&cache));
+        assert_eq!(state.mark(), "7\n");
+        cache.refresh().await.unwrap();
+        assert_eq!(state.mark(), "9\n");
+        assert!(!state.file().with_extension("tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn a_restart_refuses_an_older_signed_document_and_accepts_the_same_version() {
+        let state = StateDir::new();
+        let first = started(&state.0, vec![Ok(state_document(9))]);
+        first.refresh().await.unwrap();
+        drop(first);
+
+        let restarted = started(
+            &state.0,
+            vec![
+                Ok(state_document(8)),
+                Ok(state_document(9)),
+                Ok(state_document(8)),
+            ],
         );
+        let error = restarted.refresh().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("version 8 is below the highest version 9"),
+            "{error:#}"
+        );
+        assert!(!admits(&restarted));
+
+        restarted.refresh().await.unwrap();
+        assert!(admits(&restarted));
+        assert_eq!(state.mark(), "9\n");
+
+        restarted.refresh().await.unwrap_err();
+        assert_eq!(state.mark(), "9\n");
+    }
+
+    #[tokio::test]
+    async fn a_refused_newer_document_raises_the_persisted_mark() {
+        let state = StateDir::new();
+        let mut retired = cache_document(12, vec![]);
+        retired["status"] = Value::from("retired");
+        let cache = started(
+            &state.0,
+            vec![Ok(state_document(9)), Ok(signed_document(retired))],
+        );
+        cache.refresh().await.unwrap();
+        cache.refresh().await.unwrap_err();
+        assert!(!admits(&cache));
+        assert_eq!(state.mark(), "12\n");
+
+        let restarted = started(&state.0, vec![Ok(state_document(9))]);
+        restarted.refresh().await.unwrap_err();
+        assert!(!admits(&restarted));
+    }
+
+    #[tokio::test]
+    async fn a_missing_state_directory_admits_nothing() {
+        let state = StateDir::new();
+        let missing = state.0.join("absent");
+        let cache = started(&missing, vec![Ok(state_document(9)), Ok(state_document(9))]);
+        let error = cache.refresh().await.unwrap_err();
+        assert!(format!("{error:#}").contains(STATE_DIR_ENV), "{error:#}");
+        assert!(!admits(&cache));
+
+        std::fs::create_dir(&missing).unwrap();
+        cache.refresh().await.unwrap();
+        assert!(admits(&cache));
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_state_file_admits_nothing() {
+        for corrupt in [
+            &b""[..],
+            b"\n",
+            b"nine\n",
+            b"09\n",
+            b"0\n",
+            b"9 \n",
+            b"9\n\n",
+            b"-9\n",
+            b"+9\n",
+            b"18446744073709551616\n",
+            b"\xff\xfe",
+        ] {
+            let state = StateDir::new();
+            std::fs::write(state.file(), corrupt).unwrap();
+            let cache = started(&state.0, vec![Ok(state_document(9)), Ok(state_document(9))]);
+            for _ in 0..2 {
+                let error = cache.refresh().await.unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("version state"),
+                    "{corrupt:?}: {error:#}"
+                );
+                assert!(!admits(&cache), "{corrupt:?}");
+            }
+            assert_eq!(std::fs::read(state.file()).unwrap(), corrupt);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_file_that_is_not_a_file_admits_nothing() {
+        let state = StateDir::new();
+        std::fs::create_dir(state.file()).unwrap();
+        let cache = started(&state.0, vec![Ok(state_document(9))]);
+        cache.refresh().await.unwrap_err();
+        assert!(!admits(&cache));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_only_state_directory_admits_no_document_it_cannot_record() {
+        let state = StateDir::new();
+        let first = started(&state.0, vec![Ok(state_document(9))]);
+        first.refresh().await.unwrap();
+        drop(first);
+        state.set_mode(0o500);
+        if std::fs::File::create(state.0.join("probe")).is_ok() {
+            // Running as a user that ignores directory modes.
+            return;
+        }
+
+        let restarted = started(
+            &state.0,
+            vec![
+                Ok(state_document(9)),
+                Ok(state_document(10)),
+                Ok(state_document(10)),
+            ],
+        );
+        restarted.refresh().await.unwrap();
+        assert!(admits(&restarted), "an unchanged mark needs no write");
+
+        let error = restarted.refresh().await.unwrap_err();
+        assert!(format!("{error:#}").contains("persist"), "{error:#}");
+        assert!(!admits(&restarted));
+        assert_eq!(state.mark(), "9\n");
+
+        state.set_mode(0o700);
+        restarted.refresh().await.unwrap();
+        assert!(admits(&restarted));
+        assert_eq!(state.mark(), "10\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_first_run_in_a_read_only_state_directory_admits_nothing() {
+        let state = StateDir::new();
+        state.set_mode(0o500);
+        if std::fs::File::create(state.0.join("probe")).is_ok() {
+            return;
+        }
+        let cache = started(&state.0, vec![Ok(state_document(9))]);
+        cache.refresh().await.unwrap_err();
+        assert!(!admits(&cache));
+    }
+
+    #[tokio::test]
+    async fn requiring_not_after_refuses_a_document_without_one() {
+        let mut open_ended = cache_document(1, vec![release(STATE_MEASUREMENT, STATE_HOST_DATA)]);
+        open_ended.as_object_mut().unwrap().remove("not_after");
+        let open_ended = signed_document(open_ended);
+        for (require_not_after, admitted) in [(false, true), (true, false)] {
+            let cache = ReferenceCache::with_settings(
+                QueueFetch::new(vec![Ok(open_ended.clone()), Ok(state_document(2))]),
+                signing_key().verifying_key(),
+                Settings {
+                    require_not_after,
+                    ..Settings::default()
+                },
+                system_clock(),
+            );
+            assert_eq!(cache.refresh().await.is_ok(), admitted);
+            assert_eq!(admits(&cache), admitted);
+            cache.refresh().await.unwrap();
+            assert!(admits(&cache));
+        }
+    }
+
+    #[test]
+    fn the_state_and_not_after_settings_are_strict() {
+        assert!(!Settings::default().require_not_after);
+        assert_eq!(Settings::default().state_dir, None);
+        assert!(!require_not_after_from(None).unwrap());
+        assert!(!require_not_after_from(Some("false")).unwrap());
+        assert!(require_not_after_from(Some("true")).unwrap());
+        for refused in ["", "1", "TRUE", "yes", " true"] {
+            assert!(require_not_after_from(Some(refused)).is_err(), "{refused}");
+        }
+        assert_eq!(state_dir_from(None).unwrap(), None);
+        assert_eq!(
+            state_dir_from(Some("/var/lib/gm")).unwrap(),
+            Some(PathBuf::from("/var/lib/gm"))
+        );
+        for refused in ["", "state", "./state"] {
+            assert!(state_dir_from(Some(refused)).is_err(), "{refused}");
+        }
     }
 
     #[test]

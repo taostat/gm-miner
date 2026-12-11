@@ -415,6 +415,33 @@ document each time it is taken from or returned to the pool, without a
 network call, and is closed once its chip, release, guest policy or TCB is no
 longer admitted or the document is expired or stale.
 
+A newer signed document replaces the cached one only when its version is
+higher. A signed document with a higher version that fails validation (for
+example a status other than `active`, or an unknown schema) stops all
+admissions at once, until a valid document at that version or later arrives.
+A document whose signature does not verify changes nothing; the staleness
+bound applies to it.
+
+Two optional settings harden this, both off by default:
+
+- `KUBETEE_TEE_MEASUREMENTS_STATE_DIR` is an absolute path to an existing,
+  writable directory that survives a restart. The verifier keeps the highest
+  signed version it has accepted or refused there, in
+  `tee-measurements-version` (written to a temporary file, synced, renamed).
+  A signed document below that version is refused and admits nothing, also
+  after a restart; the same version is accepted. A missing directory, a file
+  that is not a plain decimal version, or a version that cannot be written
+  admits nothing. An existing directory without the file is a first run and
+  adopts the first verified version, so a host with no state yet (a new host,
+  or a state directory that was wiped) is not protected against an older
+  signed document. Unset, the rule holds only within one process.
+- `KUBETEE_TEE_MEASUREMENTS_REQUIRE_NOT_AFTER=true` refuses every document
+  that has no `not_after`. The document published today has none, so this
+  setting refuses it.
+
+`not_after` is read against the host's wall clock: a clock set back extends
+it. The staleness bound uses the monotonic clock.
+
 Each admitted AMD SEV-SNP connection has a receipt
 (`gm.kubetee.snp-appraisal-receipt/1`): the attestation response as served,
 the nonce sent, the connection's TLS leaf, AMD's CRL and the signed release
