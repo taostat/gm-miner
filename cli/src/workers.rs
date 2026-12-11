@@ -26,6 +26,50 @@ pub fn first_live_worker_id(live: &[WorkerEntry]) -> Option<&str> {
         .map(|w| w.worker_id.as_str())
 }
 
+/// Whether `endpoint` is the data-plane URL of the Phala CVM `app_id`.
+///
+/// `gmcli deploy` registers every worker at the dstack TLS-passthrough URL
+/// `https://<app_id>-8080s.<node>.phala.network`, and the registry refuses any
+/// other shape, so the host's first label names the CVM behind the worker.
+/// Comparing it with the `app_id` gmcli tracked for the worker tells whether
+/// the registry's worker still runs on that CVM before anything is sent to,
+/// or done to, the worker on the strength of the local record.
+#[must_use]
+pub fn endpoint_serves_cvm(endpoint: &str, app_id: &str) -> bool {
+    let app_id = app_id.trim().to_ascii_lowercase();
+    if app_id.is_empty() {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let Some((first_label, node_domain)) = host.split_once('.') else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.port().is_none()
+        && node_domain.ends_with(".phala.network")
+        && first_label == format!("{app_id}-8080s")
+}
+
+/// The refusal both `check-streaming` and `worker remove` print when the
+/// registry's endpoint for a worker is not the CVM tracked for it locally.
+#[must_use]
+pub fn endpoint_mismatch(worker_id: &str, endpoint: &str, tracked_app_id: &str) -> String {
+    let tracked = if tracked_app_id.trim().is_empty() {
+        "no CVM app_id".to_owned()
+    } else {
+        format!("CVM app_id {tracked_app_id}")
+    };
+    format!(
+        "the registry's endpoint for worker {worker_id} does not belong to the CVM gmcli \
+         tracks for it.\n  registered: {endpoint}\n  tracked:    {tracked}"
+    )
+}
+
 /// Whether the locally-tracked `tracked` is a *secondary* worker — one that
 /// `deploy` / `register-image` must refuse, because routing it through
 /// `POST /miners/register` would overwrite worker #1's endpoint and secret.
@@ -230,8 +274,9 @@ pub fn relative_suffix(timestamp: &str, now: DateTime<Utc>) -> String {
 )]
 mod tests {
     use super::{
-        first_live_worker_id, image_label, is_secondary_live, worker_detail_lines,
-        worker_health_lines, DateTime, ImageVersion, Utc, WorkerEntry, WorkerRecord,
+        endpoint_serves_cvm, first_live_worker_id, image_label, is_secondary_live,
+        worker_detail_lines, worker_health_lines, DateTime, ImageVersion, Utc, WorkerEntry,
+        WorkerRecord,
     };
 
     fn worker_entry(status: &str) -> WorkerEntry {
@@ -607,5 +652,36 @@ mod tests {
             "not reported yet"
         );
         assert_eq!(image_label(&running(Some("")), None), "not reported yet");
+    }
+
+    #[test]
+    fn endpoint_serves_only_the_tracked_cvm() {
+        let app_id = "0123456789abcdef0123456789abcdef01234567";
+        for endpoint in [
+            format!("https://{app_id}-8080s.dstack-pha-prod9.phala.network"),
+            format!(
+                "https://{}-8080s.DSTACK-prod5.phala.network/",
+                app_id.to_uppercase()
+            ),
+        ] {
+            assert!(endpoint_serves_cvm(&endpoint, app_id), "{endpoint}");
+        }
+        for endpoint in [
+            format!("http://{app_id}-8080s.dstack-prod5.phala.network"),
+            format!("https://{app_id}-8080s.dstack-prod5.phala.network:8443"),
+            format!("https://{app_id}-8080.dstack-prod5.phala.network"),
+            format!("https://{app_id}-8080s.phala.network"),
+            format!("https://{app_id}-8080s.dstack-prod5.phala.network.evil.example"),
+            format!("https://{app_id}-8080s.evilphala.network"),
+            format!("https://x{app_id}-8080s.dstack-prod5.phala.network"),
+            "https://fedcba9876543210fedcba9876543210fedcba98-8080s.dstack-prod5.phala.network"
+                .to_owned(),
+            "not a url".to_owned(),
+        ] {
+            assert!(!endpoint_serves_cvm(&endpoint, app_id), "{endpoint}");
+        }
+        let endpoint = format!("https://{app_id}-8080s.dstack-prod5.phala.network");
+        assert!(!endpoint_serves_cvm(&endpoint, ""));
+        assert!(!endpoint_serves_cvm(&endpoint, "  "));
     }
 }

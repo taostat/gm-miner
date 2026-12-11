@@ -17,6 +17,7 @@
 //!                      (the hidden `list-products` alias runs the same code)
 //!   pricing          — rank your offers against the eligible field
 //!   sources          — list sourcing routes with capability vs admission status
+//!   payout-address   — set, confirm and show a coldkey-authorised Base USDC address
 //!   update           — upgrade gmcli in place to the latest release
 //!   worker add       — attach a new data-plane CVM under the existing hotkey
 //!   worker list      — list the hotkey's live workers and the image version each runs
@@ -69,6 +70,10 @@ use crate::commands::keys::SetApiKeysArgs;
 use crate::commands::notifications::{
     cmd_notifications_confirm, cmd_notifications_list, cmd_notifications_off,
     cmd_notifications_set, cmd_notifications_status,
+};
+use crate::commands::payout_address::{
+    cmd_payout_address_confirm, cmd_payout_address_set, cmd_payout_address_show,
+    interactive_terminal, validate_address_shape,
 };
 use crate::commands::persist::{cmd_login, ensure_fresh_token, load_config};
 use crate::commands::pricing::cmd_pricing;
@@ -177,18 +182,20 @@ enum Command {
     /// Deploy the miner to Phala Cloud with trust-correct hash verification.
     ///
     /// Reads provider API keys from ~/.gmcli/config.json (set them first
-    /// with `gmcli set-api-keys`), fetches the registry-approved image
-    /// version, builds and pushes the miner image to a public registry,
-    /// submits the compose stack to Phala Cloud, verifies the deployed CVM's
-    /// measured hashes match the registry approval, then registers the
-    /// image automatically.
+    /// with `gmcli set-api-keys`), selects the registry-approved image for
+    /// this gmcli release (no Docker build), submits the compose stack to
+    /// Phala Cloud, verifies the deployed CVM's measured hashes match the
+    /// registry approval, then registers the image automatically.
+    /// `--image-repo` instead builds and pushes your own image, which needs
+    /// Docker and a public registry.
     ///
     /// Authentication uses a Phala Cloud API key — set
     /// `PHALA_API_KEY` / `PHALA_CLOUD_API_KEY`, pass `--phala-api-key`, or
-    /// run `phala auth login` before deploying.
+    /// run `phala login` before deploying.
     #[command(after_help = "Examples:\n  \
-        gmcli deploy --image-repo ghcr.io/<owner>/gm-miner\n  \
-        gmcli deploy --image-ref ghcr.io/<owner>/gm-miner@sha256:...")]
+        gmcli deploy\n\n\
+        Advanced (build and push your own image):\n  \
+        gmcli deploy --image-repo ghcr.io/<owner>/gm-miner")]
     Deploy {
         #[command(flatten)]
         flags: Box<DeployFlags>,
@@ -249,6 +256,15 @@ enum Command {
         /// Name of the environment variable holding the semicolon-separated keys.
         #[arg(long = "env-var")]
         env_var: String,
+    },
+
+    /// Check the container environment, then run the entrypoint with only the
+    /// checked variables and the image's own.
+    #[command(hide = true)]
+    StartEnv {
+        /// The entrypoint and its arguments.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<std::ffi::OsString>,
     },
 
     /// Render the Envoy config from the base template and upstream files.
@@ -478,10 +494,11 @@ enum Command {
 
     /// Show how your offers rank on price against the eligible field.
     ///
-    /// Buyers route to the cheapest eligible offer, so an offer that is
-    /// eligible but dearer than the field still wins no traffic. Reports your
-    /// rank, the size of the field, and its best/median cost per product —
-    /// plus the products others serve and you do not. No other miner is named.
+    /// Price is one input to routing: depending on the routing strategy, an
+    /// eligible offer dearer than the field is reached later or less often.
+    /// Reports your rank, the size of the field, and its best/median cost per
+    /// product — plus the products others serve and you do not. No other
+    /// miner is named.
     #[command(after_help = "Examples:\n  \
         gmcli pricing\n  \
         gmcli --network testnet pricing")]
@@ -573,6 +590,12 @@ enum Command {
         #[command(subcommand)]
         command: NotificationsCommand,
     },
+
+    /// Set, confirm or show the coldkey-authorised Base USDC payout address.
+    PayoutAddress {
+        #[command(subcommand)]
+        command: PayoutAddressCommand,
+    },
 }
 
 /// Phala CVM sizes with OS measurement references in the registry.
@@ -635,9 +658,9 @@ pub(crate) struct DeployFlags {
     #[arg(long, default_value = "gm-miner-1")]
     pub(crate) app_name: String,
 
-    /// Staging directory for the rendered compose + env files (the full
-    /// path used verbatim). Defaults to `dist/<app_name>` relative to
-    /// the current directory.
+    /// Staging directory for the rendered compose and pre-launch files (the
+    /// full path used verbatim). Defaults to `dist/<app_name>` relative to
+    /// the current directory. The secrets env file is never written here.
     #[arg(long)]
     pub(crate) dist_dir: Option<std::path::PathBuf>,
 
@@ -852,6 +875,22 @@ enum NotificationsCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum PayoutAddressCommand {
+    /// Request a payout-address challenge and print the btcli command to sign it.
+    Set {
+        /// Base EVM address (`0x` plus 40 hexadecimal characters).
+        address: String,
+    },
+    /// Submit the coldkey signature returned by `btcli wallet sign`.
+    Confirm {
+        /// Signature over the exact message printed by `payout-address set`.
+        signature: String,
+    },
+    /// Show the current address, pending challenge and append-only history.
+    Show,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     if std::env::args_os().len() == 1 && std::io::stdout().is_terminal() {
@@ -935,6 +974,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             cmd_publish_image_version(&context.config()?, *flags).await
         }
         Command::SlotEnv { provider, env_var } => cmd_slot_env(&provider, &env_var),
+        Command::StartEnv { command } => cmd_start_env(&command),
         Command::RenderEnvoy {
             template_dir,
             out,
@@ -944,6 +984,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Pricing => cmd_pricing(&mut context.client().await?).await,
         Command::Sources => cmd_sources(&mut context.client().await?).await,
         Command::Notifications { command } => dispatch_notifications(command, &context).await,
+        Command::PayoutAddress { command } => dispatch_payout_address(command, &context).await,
         // Upgrades must work with expired tokens or a damaged config.
         Command::Update => cmd_update().await,
         Command::Earnings { .. } => cmd_earnings(&context.config()?).await,
@@ -990,6 +1031,30 @@ async fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
+/// Route payout-address commands. Set validates the address before loading or
+/// refreshing credentials, so malformed input never causes an HTTP request.
+async fn dispatch_payout_address(
+    command: PayoutAddressCommand,
+    context: &DispatchContext,
+) -> Result<()> {
+    match command {
+        PayoutAddressCommand::Set { address } => {
+            validate_address_shape(&address)?;
+            let _outcome = cmd_payout_address_set(
+                &mut context.client().await?,
+                &address,
+                interactive_terminal(),
+            )
+            .await?;
+            Ok(())
+        }
+        PayoutAddressCommand::Confirm { signature } => {
+            cmd_payout_address_confirm(&mut context.client().await?, &signature).await
+        }
+        PayoutAddressCommand::Show => cmd_payout_address_show(&mut context.client().await?).await,
+    }
+}
+
 fn cmd_slot_env(provider: &Provider, env_var: &str) -> Result<()> {
     if matches!(provider, Provider::Benchmark) {
         anyhow::bail!("benchmark does not use upstream key slots");
@@ -1004,6 +1069,30 @@ fn cmd_slot_env(provider: &Provider, env_var: &str) -> Result<()> {
         gm_miner_cli::slots::render_slot_env_exports(provider.as_str(), &raw, &node_secret)?
     );
     Ok(())
+}
+
+/// Replace this process with `command`, run with only the variables
+/// [`check_start_env`](gm_miner_cli::start_env::check_start_env) keeps.
+fn cmd_start_env(command: &[std::ffi::OsString]) -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
+
+    let checked = gm_miner_cli::start_env::check_start_env(std::env::vars_os())?;
+    if !checked.dropped.is_empty() {
+        eprintln!(
+            "[start-env] not passing {} variable(s) the miner does not read: {}",
+            checked.dropped.len(),
+            checked.dropped.join(", ")
+        );
+    }
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("start-env needs a command to run"))?;
+    let error = std::process::Command::new(program)
+        .args(args)
+        .env_clear()
+        .envs(checked.kept)
+        .exec();
+    Err(anyhow::Error::new(error).context(format!("run {}", program.to_string_lossy())))
 }
 
 fn parse_selection(raw: &str) -> Result<(String, String), String> {
@@ -2419,6 +2508,7 @@ mod tests {
                 registered_hotkey: Some(HotkeyRecord {
                     ss58: "5Test".to_owned(),
                     name: None,
+                    wallet_name: None,
                     verified: false,
                 }),
                 ..Default::default()

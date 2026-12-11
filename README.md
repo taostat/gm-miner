@@ -41,7 +41,7 @@ Three steps to a running miner.
 
    ```sh
    npm i -g phala
-   phala auth login          # or set PHALA_API_KEY
+   phala login               # or set PHALA_API_KEY
    ```
 
    A new miner needs a funded Phala Cloud account — sign up at <https://cloud.phala.network> and
@@ -79,7 +79,7 @@ Three steps to a running miner.
    ```
 
    `gmcli init` walks you through hotkey → login → provider keys → deploy → declare products,
-   detecting and skipping anything already done. That's it.
+   then offers optional payout-address setup. It skips lifecycle steps already done. That's it.
 
 ## Manual setup (advanced)
 
@@ -407,7 +407,8 @@ gmcli worker list
 
 Each worker gets an `image` line such as `v0.5.22 (supported)`,
 `v0.5.21 (deprecated — grace ends epoch 26273)` or `v0.5.11 (revoked)`. A deprecated image keeps
-serving until its grace epoch; a revoked one is not routed. `unknown image (compose <hash>)` means the registry has no record of that
+serving until its grace epoch; a revoked one is not routed. To move a worker to a newer image,
+see [Updating a running worker](#updating-a-running-worker). `unknown image (compose <hash>)` means the registry has no record of that
 image; `not reported yet` means the worker has not reported its compose hash yet.
 `standing ambiguous` means the registry has published that compose hash under more than one OS
 image with different standings, and the worker list does not say which OS image the worker runs.
@@ -436,11 +437,72 @@ never registered; that record is dropped locally and its CVM deleted the same wa
 that stopped before Phala reported an `app_id` leaves a record gmcli cannot delete a CVM for;
 discard it with `--keep-cvm` and check `phala cvms list` for a CVM under that name.
 
+## Updating a running worker
+
+A running worker keeps the image and provider keys it was deployed with. A new gmcli release,
+a new or rotated provider key, or a `deprecated — grace ends epoch N` line in
+`gmcli worker list` each mean replacing the worker's CVM: gmcli does not change a running CVM
+in place, and `phala deploy` cannot reuse a CVM name.
+
+Start the same way in every case:
+
+```sh
+gmcli update              # deploy selects the approved image for this gmcli release
+gmcli set-api-keys ...    # only if keys change
+gmcli doctor
+phala cvms list           # note the app_id of the CVM you are replacing
+```
+
+Your declared offers and prices belong to your hotkey, not to a CVM, so they carry over
+unchanged. When rotating a key, keep the old key valid at the provider until the replacement
+CVM is serving, then revoke it.
+
+**Without a serving gap.** Add the replacement as a new worker, wait until `gmcli worker list`
+shows it `active`, then remove the old one, which also deletes its CVM:
+
+```sh
+gmcli worker add --app-name <new-name>
+gmcli worker list
+gmcli worker remove <old_worker_id>
+```
+
+This works for worker #1 too: once it is removed, the oldest remaining worker becomes worker #1.
+
+**Worker #1, under a new name.** Deploy under a new `--app-name`:
+
+```sh
+gmcli deploy --app-name <new-name>
+```
+
+The old CVM keeps serving until the new one passes hash verification. The deploy then moves
+worker #1's registry entry (same `worker_id`, fresh node secret) to the new CVM, and the worker
+serves nothing until the registry has attested and probed it and `gmcli worker list` shows it
+`active` again. The old CVM keeps running, and billing, until you delete it by the `app_id` you
+noted:
+
+```sh
+phala cvms delete <old_app_id>
+```
+
+Do not use `gmcli worker remove` for the old CVM. Worker #1's `worker_id` now points at the new
+CVM, so removing it would deregister the worker you just deployed.
+
+**Worker #1, in place.** Delete the CVM, then deploy under the same `--app-name` (omit the flag
+if you never passed one; it defaults to `gm-miner-1`):
+
+```sh
+phala cvms delete <app_id>
+gmcli deploy --app-name <same-name>
+```
+
+The worker is offline from the delete until the new CVM is attested and `gmcli worker list`
+shows it `active`. gmcli reuses the worker's `worker_id` and node secret.
+
 ## Command reference
 
 | Command | Description |
 |---|---|
-| `gmcli init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products |
+| `gmcli init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products → optional payout address |
 | `gmcli login` | Device-code OAuth login; stores credentials in `~/.gmcli/config.json` |
 | `gmcli register-hotkey` | Record the serving hotkey (`--hotkey-ss58` or assisted via btcli) |
 | `gmcli deploy` | Full deploy: fetch approved image, launch Phala CVM, verify hashes, register worker |
@@ -458,6 +520,9 @@ discard it with `--keep-cvm` and check `phala cvms list` for a CVM under that na
 | `gmcli notifications confirm <code>` | Verify the channel with its six-digit code (expires after 15 minutes) |
 | `gmcli notifications status` | Channel fingerprint, verification/expiry state and delivery health, including auto-disable |
 | `gmcli notifications off` | Remove the notification channel |
+| `gmcli payout-address set <0x…>` | Request a coldkey challenge for a Base USDC address and print the exact `btcli wallet sign` command; gmcli never signs |
+| `gmcli payout-address confirm <signature>` | Submit the coldkey signature returned by `btcli wallet sign` |
+| `gmcli payout-address show` | Show the current payout address, any pending challenge and history |
 | `gmcli doctor` | Preflight checklist (network, login, keys, Phala CLI + key, hotkey) |
 | `gmcli check-streaming` | Probe streaming through one selected worker: its verified provider/model coverage, including each offered sourcing route and upstream key slot |
 | `gmcli update` | Upgrade gmcli in place to the latest release (no login required) |
@@ -478,7 +543,9 @@ GMCLI_CONFIG_DIR=/path/to/dir gmcli login
 ```
 
 The `GM_REGISTRY_URL` env var overrides the registry API URL for a single run without
-persisting it.
+persisting it. Stored login tokens are sent only to the registry they were issued for,
+over https (plain http only to localhost); to use a different registry, run
+`gmcli login --api-url <url>` for it first.
 
 ## Troubleshooting
 
@@ -491,6 +558,7 @@ deploy needs and names the command that fixes each red item.
 | "no Phala credential" | Set `PHALA_API_KEY` or run `gmcli deploy` and paste the key at the prompt |
 | "no credit balance" from Phala | Top up at <https://cloud.phala.network> (Dashboard → Deposit) |
 | "hotkey isn't registered" | Run `gmcli register-hotkey`, then re-deploy |
+| "a Phala CVM named '…' already exists" on deploy | The worker is still running; see [Updating a running worker](#updating-a-running-worker) |
 | Foundry miner restart-loops right after deploy | Azure attached an Application Insights connection to the resource; delete it — see [Foundry setup](docs/foundry-setup.md) |
 | Token expired prompt on every command | Run `gmcli login` to refresh |
 | Wrong network (testnet vs mainnet) | Pass `--network mainnet` or `--network testnet` |

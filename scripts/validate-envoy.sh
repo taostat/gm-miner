@@ -260,4 +260,111 @@ kubetee_runtime() {
 }
 PROVIDER=kubetee kubetee_runtime || failed=1
 
+# Counts what reaches a fake Gemini upstream that reads each request in full,
+# records "<method> <path>", then resets the connection before any response
+# byte. A POST must be dispatched exactly once; the GET proves the harness
+# observes a retry when the route allows one.
+gemini_runtime() {
+  local upstream container port dispatches ok=0
+  dispatches="${WORK}/gemini-dispatches.log"
+  : >"${dispatches}"
+  python3 - "${WORK}/gemini-upstream.port" "${dispatches}" <<'PY' &
+import socket
+import struct
+import sys
+
+port_file, log_file = sys.argv[1], sys.argv[2]
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("0.0.0.0", 0))
+server.listen(16)
+# Exit on its own if this script dies before stopping it.
+server.settimeout(120)
+with open(port_file, "w", encoding="utf-8") as handle:
+    handle.write(str(server.getsockname()[1]))
+while True:
+    conn, _ = server.accept()
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    length = 0
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        if name.strip().lower() == "content-length":
+            length = int(value.strip())
+    while len(body) < length:
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        body += chunk
+    method, path = lines[0].split(" ")[:2]
+    with open(log_file, "a", encoding="utf-8") as handle:
+        handle.write(f"{method} {path}\n")
+    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    conn.close()
+PY
+  upstream=$!
+  for _ in $(seq 50); do
+    [[ -s "${WORK}/gemini-upstream.port" ]] && break
+    sleep 0.1
+  done
+  render gemini-runtime GM_NETWORK=testnet GOOGLE_API_KEY=g
+  python3 - "${WORK}/configs/gemini-runtime.yaml" "$(cat "${WORK}/gemini-upstream.port")" <<'PY'
+import json
+import sys
+
+path, port = sys.argv[1], int(sys.argv[2])
+with open(path, encoding="utf-8") as config_file:
+    config = json.load(config_file)
+for cluster in config["static_resources"]["clusters"]:
+    if cluster["name"] == "gemini":
+        cluster.pop("transport_socket")
+        cluster["typed_extension_protocol_options"][
+            "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
+        ]["explicit_http_config"] = {"http_protocol_options": {}}
+        address = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"][
+            "address"
+        ]["socket_address"]
+        address["address"] = "host.docker.internal"
+        address["port_value"] = port
+with open(path, "w", encoding="utf-8") as config_file:
+    json.dump(config, config_file)
+PY
+  container="$(docker run -d --rm -e ENVOY_UID=0 -e GOOGLE_API_KEY=g \
+    --add-host host.docker.internal:host-gateway \
+    -v "${WORK}/configs:/configs:ro" \
+    -v "${WORK}/ratls:/tmp/gm-ratls:ro" \
+    -p 127.0.0.1::8080 \
+    "${ENVOY_IMAGE}" -c /configs/gemini-runtime.yaml)"
+  port="$(docker port "${container}" 8080/tcp | head -n 1 | sed 's/.*://')"
+  await_listener "${port}"
+  : >"${dispatches}"
+  expect "generation reset" 502 "envoy_upstream_error" \
+    "$(request "${port}" POST /v1beta/models/gemini-3.1-flash-image:generateContent \
+      -H 'content-type: application/json' -H 'x-envoy-retry-on: reset,5xx' \
+      -H 'x-envoy-max-retries: 3' --data '{"contents":[]}')" || ok=1
+  expect "model list reset" 502 "envoy_upstream_error" \
+    "$(request "${port}" GET /v1beta/models)" || ok=1
+  local posts gets
+  posts="$(grep -c '^POST /v1beta/models/gemini-3.1-flash-image:generateContent$' \
+    "${dispatches}" || true)"
+  gets="$(grep -c '^GET /v1beta/models$' "${dispatches}" || true)"
+  if [[ "${posts}" == 1 && "${gets}" == 2 ]]; then
+    echo "ok: gemini-runtime POST dispatched once, GET retried once"
+  else
+    echo "FAIL: gemini-runtime dispatches: POST ${posts} (want 1), GET ${gets} (want 2)" >&2
+    cat "${dispatches}" >&2
+    ok=1
+  fi
+  docker stop "${container}" >/dev/null
+  kill "${upstream}" 2>/dev/null || true
+  return "${ok}"
+}
+PROVIDER=gemini gemini_runtime || failed=1
+
 exit "${failed}"

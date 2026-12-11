@@ -17,9 +17,11 @@ mod checks;
 mod config;
 mod endpoint;
 mod error;
+mod history;
 mod periodic;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use serde_json::Value;
@@ -34,11 +36,13 @@ use crate::checks::{
 };
 use crate::config::{configured_targets_from_env, PeriodicAzureVerifySettings};
 use crate::endpoint::{parse_azure_endpoint, AzureEndpoint};
+use crate::history::{assess_events, doctor_read_range, read_activity_log, HistoryReadRange};
 use crate::periodic::run_periodic_azure_verification;
 
 pub use crate::arm::{AzureVerifier, LOGIN_BASE_URL, MANAGEMENT_BASE_URL};
 pub use crate::binding::AzureDeployment;
 pub use crate::config::{AzureProvider, AzureVerifyConfig};
+pub use crate::history::{AzureChangeKind, AzureChangeRecord};
 
 /// The child collections an operator can attach a prompt-content sink to. Both
 /// must be empty on the account and on every project.
@@ -84,12 +88,27 @@ pub struct AzureAudit {
     pub swept_completely: bool,
     /// One message per violation, each ending in the fix.
     pub findings: Vec<String>,
+    /// Change records doctor lists after the capture findings.
+    pub change_history: Vec<AzureChangeRecord>,
+    /// True only when the complete Activity Log response was read.
+    pub change_history_read: bool,
     /// Deployments actually read, including any pages before a paging failure.
     pub deployments: Vec<AzureDeployment>,
     /// The instant at which the complete deployment binding was successfully
     /// checked. The full audit may perform slower policy reads afterwards, so
     /// this must be captured at the binding check rather than at audit return.
     binding_verified_at: Option<Instant>,
+    /// When the account resource and its diagnostic settings were both read
+    /// successfully. Later collection, history, deployment, and policy reads do
+    /// not make this direct observation newer.
+    capture_settings_verified_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VerificationTimestamps {
+    pub(crate) binding: Instant,
+    pub(crate) capture: Instant,
+    pub(crate) direct_capture: Instant,
 }
 
 /// A target that passed the boot gate, including the binding timestamp that
@@ -98,21 +117,60 @@ pub struct AzureAudit {
 pub struct AzureVerifiedTarget {
     config: AzureVerifyConfig,
     binding_verified_at: watch::Sender<Instant>,
+    /// Last direct account capture settings check, or a full sweep that includes it.
+    fast_capture_verified_at: watch::Sender<Instant>,
+    /// Last completed full owner-capture sweep.
     capture_verified_at: watch::Sender<Instant>,
 }
 
 impl AzureVerifiedTarget {
+    #[cfg(test)]
     fn new(
         config: AzureVerifyConfig,
         binding_verified_at: Instant,
         capture_verified_at: Instant,
     ) -> Self {
+        Self::new_with_fast_capture(
+            config,
+            binding_verified_at,
+            capture_verified_at,
+            capture_verified_at,
+        )
+    }
+
+    fn new_with_fast_capture(
+        config: AzureVerifyConfig,
+        binding_verified_at: Instant,
+        fast_capture_verified_at: Instant,
+        capture_verified_at: Instant,
+    ) -> Self {
         Self {
             config,
             binding_verified_at: watch::channel(binding_verified_at).0,
+            fast_capture_verified_at: watch::channel(fast_capture_verified_at).0,
             capture_verified_at: watch::channel(capture_verified_at).0,
         }
     }
+}
+
+/// Publish a newer direct capture observation atomically, preserving the
+/// latest timestamp when the fast poll and full sweep finish concurrently.
+pub(crate) fn publish_fast_capture_observation(
+    fast_capture_verified_at: &watch::Sender<Instant>,
+    observed_at: Instant,
+) -> Instant {
+    let mut latest_observation = observed_at;
+    fast_capture_verified_at.send_if_modified(|current| {
+        if observed_at > *current {
+            *current = observed_at;
+            latest_observation = observed_at;
+            true
+        } else {
+            latest_observation = *current;
+            false
+        }
+    });
+    latest_observation
 }
 
 /// Live deployment freshness, including delays between boot and listener startup.
@@ -120,6 +178,7 @@ impl AzureVerifiedTarget {
 pub struct AzureBindingReadiness {
     targets: Vec<AzureVerifiedTarget>,
     binding_window: std::time::Duration,
+    fast_capture_window: std::time::Duration,
     capture_window: std::time::Duration,
 }
 
@@ -130,6 +189,7 @@ impl AzureBindingReadiness {
         self.targets.iter().all(|target| {
             let now = Instant::now();
             now < *target.binding_verified_at.borrow() + self.binding_window
+                && now < *target.fast_capture_verified_at.borrow() + self.fast_capture_window
                 && now < *target.capture_verified_at.borrow() + self.capture_window
         })
     }
@@ -144,8 +204,11 @@ impl AzureAudit {
             projects_swept: 0,
             swept_completely: true,
             findings: Vec::new(),
+            change_history: Vec::new(),
+            change_history_read: false,
             deployments: Vec::new(),
             binding_verified_at: None,
+            capture_settings_verified_at: None,
         }
     }
 
@@ -205,15 +268,19 @@ pub async fn verify_azure_config_from_env() -> Result<Vec<AzureVerifiedTarget>> 
         tracing::info!("no Azure-backed upstream configured; nothing to verify");
         return Ok(Vec::new());
     }
-    let verifier = AzureVerifier::new()?;
+    let settings = PeriodicAzureVerifySettings::from_env()?;
+    let verifier =
+        AzureVerifier::new()?.with_change_history_window(settings.change_history_window());
     let mut verified_targets = Vec::with_capacity(targets.len());
     for target in &targets {
-        let (binding_verified_at, capture_verified_at) =
-            verifier.verify_target_with_timestamps(target).await?;
-        verified_targets.push(AzureVerifiedTarget::new(
+        let timestamps = verifier
+            .verify_target_with_evidence_timestamps(target)
+            .await?;
+        verified_targets.push(AzureVerifiedTarget::new_with_fast_capture(
             target.clone(),
-            binding_verified_at,
-            capture_verified_at,
+            timestamps.binding,
+            timestamps.direct_capture,
+            timestamps.capture,
         ));
     }
     Ok(verified_targets)
@@ -238,6 +305,7 @@ pub async fn spawn_periodic_azure_verification_from_env(
             AzureBindingReadiness {
                 targets: Vec::new(),
                 binding_window: std::time::Duration::ZERO,
+                fast_capture_window: std::time::Duration::ZERO,
                 capture_window: std::time::Duration::ZERO,
             },
         ));
@@ -247,10 +315,12 @@ pub async fn spawn_periodic_azure_verification_from_env(
     let readiness = AzureBindingReadiness {
         targets: verified_targets.clone(),
         binding_window: settings.deployment_interval.saturating_mul(2),
+        fast_capture_window: settings.fast_capture_freshness_window(),
         capture_window: settings.capture_freshness_window(),
     };
     tracing::info!(
         interval_secs = settings.interval.as_secs(),
+        fast_capture_interval_secs = settings.fast_capture_interval.as_secs(),
         transient_failure_warning_threshold = settings.transient_failure_limit,
         targets = verified_targets.len(),
         "starting periodic Azure owner-capture verification",
@@ -272,12 +342,18 @@ async fn refresh_expired_bindings(
     targets: &mut [AzureVerifiedTarget],
     settings: PeriodicAzureVerifySettings,
 ) -> Result<()> {
+    let verifier = verifier
+        .clone()
+        .with_change_history_window(settings.change_history_window());
     let binding_window = settings.deployment_interval.saturating_mul(2);
     let deadline = Instant::now() + binding_window;
     loop {
         let Some(target) = targets.iter_mut().find(|target| {
             let now = Instant::now();
             now >= *target.binding_verified_at.borrow() + binding_window
+                || now
+                    >= *target.fast_capture_verified_at.borrow()
+                        + settings.fast_capture_freshness_window()
                 || now >= *target.capture_verified_at.borrow() + settings.capture_freshness_window()
         }) else {
             return Ok(());
@@ -285,15 +361,27 @@ async fn refresh_expired_bindings(
         let now = Instant::now();
         let capture_expired =
             now >= *target.capture_verified_at.borrow() + settings.capture_freshness_window();
+        let fast_capture_expired = now
+            >= *target.fast_capture_verified_at.borrow() + settings.fast_capture_freshness_window();
         if capture_expired {
-            let (binding_verified_at, capture_verified_at) = tokio::time::timeout_at(
+            let timestamps = tokio::time::timeout_at(
                 deadline,
-                verifier.verify_target_with_timestamps(&target.config),
+                verifier.verify_target_with_evidence_timestamps(&target.config),
             )
             .await
             .map_err(|_| anyhow::anyhow!("boot owner-capture refresh timed out"))??;
-            target.binding_verified_at.send_replace(binding_verified_at);
-            target.capture_verified_at.send_replace(capture_verified_at);
+            target.binding_verified_at.send_replace(timestamps.binding);
+            publish_fast_capture_observation(
+                &target.fast_capture_verified_at,
+                timestamps.direct_capture,
+            );
+            target.capture_verified_at.send_replace(timestamps.capture);
+        } else if fast_capture_expired {
+            let verified_at =
+                tokio::time::timeout_at(deadline, verifier.verify_capture_settings(&target.config))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("boot capture settings refresh timed out"))??;
+            publish_fast_capture_observation(&target.fast_capture_verified_at, verified_at);
         } else {
             tokio::time::timeout_at(
                 deadline,
@@ -339,6 +427,15 @@ impl AzureVerifier {
         &self,
         config: &AzureVerifyConfig,
     ) -> Result<(Instant, Instant)> {
+        self.verify_target_with_evidence_timestamps(config)
+            .await
+            .map(|timestamps| (timestamps.binding, timestamps.capture))
+    }
+
+    pub(crate) async fn verify_target_with_evidence_timestamps(
+        &self,
+        config: &AzureVerifyConfig,
+    ) -> Result<VerificationTimestamps> {
         // The worker only needs the first definitive finding. `audit_target`
         // remains the complete collect-everything path used by doctor.
         let audit = self.audit_target_with_mode(config, true).await?;
@@ -346,10 +443,16 @@ impl AzureVerifier {
         let host = audit.host.clone();
         let resource_id = audit.resource_id.clone().unwrap_or_default();
         let binding_verified_at = audit.binding_verified_at;
+        let capture_settings_verified_at = audit.capture_settings_verified_at;
         audit.into_result()?;
         let binding_verified_at = binding_verified_at.ok_or_else(|| {
             anyhow::anyhow!(
                 "Azure owner-capture verification passed without a deployment binding timestamp"
+            )
+        })?;
+        let capture_settings_verified_at = capture_settings_verified_at.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Azure owner-capture verification passed without a direct capture-settings timestamp"
             )
         })?;
         tracing::info!(
@@ -358,15 +461,51 @@ impl AzureVerifier {
             resource_id = %resource_id,
             "Azure owner-capture verification passed",
         );
-        Ok((binding_verified_at, Instant::now()))
+        Ok(VerificationTimestamps {
+            binding: binding_verified_at,
+            capture: Instant::now(),
+            direct_capture: capture_settings_verified_at,
+        })
     }
 
-    /// Poll only the deployment binding between full owner-capture sweeps.
+    /// Check the direct account settings used for owner-capture verification.
     ///
-    /// Deployment evidence must remain bound to its account, so each poll also
-    /// checks the account binding. Child capture settings stay on the full sweep.
-    /// The deployment list may span several ARM pages. A catalog-named
-    /// deployment serving another model stops the data plane when observed.
+    /// This reads the bound account resource and its diagnostic-settings list.
+    /// The account resource check includes the `raiMonitorConfig` and
+    /// `userOwnedStorage` properties. Collection, deployment, policy, and
+    /// Activity Log reads remain part of the full owner-capture sweep.
+    ///
+    /// # Errors
+    /// Returns an error when the account cannot be bound, either ARM read fails,
+    /// or an account capture setting is present.
+    pub(crate) async fn verify_capture_settings(
+        &self,
+        config: &AzureVerifyConfig,
+    ) -> Result<Instant> {
+        let endpoint = parse_azure_endpoint(config.provider, &config.endpoint)?;
+        let account = self
+            .fetch_arm_account(config, &endpoint, ArmRequestClass::CaptureSettings)
+            .await?;
+        let resource_id = assert_account_binding(config.provider, &endpoint, &account)?;
+        let diagnostics = self
+            .fetch_diagnostic_settings(
+                config,
+                &endpoint,
+                resource_id,
+                ArmRequestClass::CaptureSettings,
+            )
+            .await?;
+        assert_no_diagnostic_capture(config.provider, "account", resource_id, &diagnostics)?;
+        Ok(Instant::now())
+    }
+
+    /// Poll only the deployment binding on its configured cadence.
+    ///
+    /// Deployment evidence remains bound to its account, so each poll also checks
+    /// the account binding. Foundry child capture collections stay on the full
+    /// owner-capture sweep.
+    /// The deployment list may span several ARM pages. A catalog-named deployment
+    /// serving another model is a definitive binding violation.
     ///
     /// # Errors
     /// Returns a definitive binding error or the transport error that prevented
@@ -433,7 +572,7 @@ impl AzureVerifier {
         // TODO: add the client-certificate assertion auth variant for
         // deployments that do not want a client secret in the encrypted CVM env.
         let account = self
-            .fetch_arm_account(config, endpoint, ArmRequestClass::Capture)
+            .fetch_arm_account(config, endpoint, ArmRequestClass::CaptureSettings)
             .await?;
         let resource_id = match assert_account_binding(config.provider, endpoint, &account) {
             Ok(resource_id) => resource_id.to_owned(),
@@ -466,6 +605,9 @@ impl AzureVerifier {
             fail_fast,
         )
         .await?;
+
+        self.check_change_history(config, endpoint, &resource_id, audit, fail_fast)
+            .await?;
 
         let findings_before = audit.findings.len();
         let deployment_read = if fail_fast {
@@ -535,6 +677,47 @@ impl AzureVerifier {
                 return Err(failure);
             }
         } else if let Some(failure) = deployment_read.failure {
+            return Err(failure);
+        }
+        Ok(())
+    }
+
+    async fn check_change_history(
+        &self,
+        config: &AzureVerifyConfig,
+        endpoint: &AzureEndpoint,
+        resource_id: &str,
+        audit: &mut AzureAudit,
+        fail_fast: bool,
+    ) -> Result<()> {
+        let now = SystemTime::now();
+        let cutoff = now
+            .checked_sub(self.change_history_window)
+            .unwrap_or(UNIX_EPOCH);
+        let range = if fail_fast {
+            HistoryReadRange {
+                start: cutoff,
+                end: now,
+            }
+        } else {
+            doctor_read_range(now)
+        };
+        let read = read_activity_log(self, config, endpoint, range).await;
+        audit.change_history_read = read.failure.is_none();
+        let assessment = assess_events(
+            read.items,
+            config.provider,
+            resource_id,
+            cutoff,
+            self.change_history_window,
+            &config.resource_group,
+        );
+        for finding in assessment.findings {
+            audit.findings.push(finding);
+            Self::stop_on_finding(audit, fail_fast)?;
+        }
+        audit.change_history.extend(assessment.records);
+        if let Some(failure) = read.failure {
             return Err(failure);
         }
         Ok(())
@@ -639,15 +822,24 @@ impl AzureVerifier {
     ) -> Result<()> {
         let provider = sweep.config.provider;
         let label = swept.scope.label();
+        let diagnostic_request_class = match swept.scope {
+            ArmScope::Account => ArmRequestClass::CaptureSettings,
+            ArmScope::Project(_) => ArmRequestClass::Capture,
+        };
         let diagnostics = self
-            .fetch_diagnostic_settings(sweep.config, sweep.endpoint, &swept.resource_id)
+            .fetch_diagnostic_settings(
+                sweep.config,
+                sweep.endpoint,
+                &swept.resource_id,
+                diagnostic_request_class,
+            )
             .await?;
-        audit.record(assert_no_diagnostic_capture(
-            provider,
-            &label,
-            &swept.resource_id,
-            &diagnostics,
-        ));
+        let diagnostic_check =
+            assert_no_diagnostic_capture(provider, &label, &swept.resource_id, &diagnostics);
+        if matches!(swept.scope, ArmScope::Account) && diagnostic_check.is_ok() {
+            audit.capture_settings_verified_at = Some(Instant::now());
+        }
+        audit.record(diagnostic_check);
         Self::stop_on_finding(audit, fail_fast)?;
         if !swept.has_child_collections {
             return Ok(());
@@ -886,8 +1078,8 @@ fn deployments_for_policy(deployments: &ArmDeploymentList, policy_name: &str) ->
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
-    use wiremock::matchers::{header, method, path, query_param};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::matchers::{header, method, path, path_regex, query_param};
+    use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 
     use super::*;
     use crate::arm::AzureHttpStatusError;
@@ -917,6 +1109,47 @@ mod tests {
             .to_string();
         assert!(err.contains("a connection is attached"), "{err}");
         assert!(err.contains("a diagnostic setting is attached"), "{err}");
+    }
+
+    #[test]
+    fn concurrent_fast_capture_observations_keep_the_maximum_timestamp() {
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 256;
+
+        let baseline = Instant::now();
+        let (fast_capture_verified_at, _) = watch::channel(baseline);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS + 1));
+        let writers = (0..WRITERS)
+            .map(|writer| {
+                let fast_capture_verified_at = fast_capture_verified_at.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    for round in 0..ROUNDS {
+                        barrier.wait();
+                        let offset = (round * WRITERS + writer + 1) as u64;
+                        publish_fast_capture_observation(
+                            &fast_capture_verified_at,
+                            baseline + std::time::Duration::from_millis(offset),
+                        );
+                        barrier.wait();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for round in 0..ROUNDS {
+            barrier.wait();
+            barrier.wait();
+            let maximum_offset = (round * WRITERS + WRITERS) as u64;
+            assert_eq!(
+                *fast_capture_verified_at.borrow(),
+                baseline + std::time::Duration::from_millis(maximum_offset),
+                "concurrent writers must preserve the latest direct observation in round {round}"
+            );
+        }
+        for writer in writers {
+            writer.join().expect("timestamp writer thread completes");
+        }
     }
 
     /// A check that PASSED must not leave a finding behind — otherwise the gate
@@ -1086,12 +1319,14 @@ mod tests {
         )];
         let settings = PeriodicAzureVerifySettings {
             interval: std::time::Duration::from_secs(30),
+            fast_capture_interval: std::time::Duration::from_secs(30),
             deployment_interval: std::time::Duration::from_millis(40),
             transient_failure_limit: 3,
         };
         let readiness = AzureBindingReadiness {
             targets: targets.clone(),
             binding_window: settings.deployment_interval * 2,
+            fast_capture_window: settings.fast_capture_freshness_window(),
             capture_window: settings.capture_freshness_window(),
         };
         assert!(!readiness.is_fresh());
@@ -1109,11 +1344,77 @@ mod tests {
     }
 
     async fn mount_get(server: &MockServer, at: &str, response: ResponseTemplate) {
+        if at == ACCOUNT_PATH {
+            mount_activity_log(server).await;
+        }
         Mock::given(method("GET"))
             .and(path(at.to_owned()))
             .respond_with(response)
             .mount(server)
             .await;
+    }
+
+    async fn mount_activity_log(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/subscriptions/[^/]+/providers/Microsoft\.Insights/eventtypes/management/values$",
+            ))
+            .respond_with(ok_json(serde_json::json!({"value": []})))
+            .with_priority(10)
+            .mount(server)
+            .await;
+    }
+
+    async fn override_activity_log(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/subscriptions/[^/]+/providers/Microsoft\.Insights/eventtypes/management/values$",
+            ))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    fn capture_history_event(
+        operation: &str,
+        operation_id: &str,
+        resource_tail: &str,
+        status: &str,
+        timestamp: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "authorization": {"action": operation},
+            "operationId": operation_id,
+            "resourceId": format!("{ACCOUNT_PATH}/{resource_tail}"),
+            "status": {"value": status},
+            "eventTimestamp": timestamp
+        })
+    }
+
+    #[derive(Debug)]
+    struct EventWithinRequestedRange {
+        event_timestamp: String,
+    }
+
+    impl Match for EventWithinRequestedRange {
+        fn matches(&self, request: &Request) -> bool {
+            let filter = request
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == "$filter")
+                .map(|(_, value)| value.into_owned());
+            filter
+                .as_deref()
+                .and_then(|filter| {
+                    filter
+                        .split_once("eventTimestamp ge '")?
+                        .1
+                        .split_once('\'')
+                        .map(|v| v.0)
+                })
+                .is_some_and(|start| start <= self.event_timestamp.as_str())
+        }
     }
 
     fn ok_json(body: serde_json::Value) -> ResponseTemplate {
@@ -1617,6 +1918,120 @@ mod tests {
         }
     }
 
+    async fn honest_first_page_linking_to(server: &MockServer, next_link: &str) {
+        override_deployments(
+            server,
+            serde_json::json!({
+                "value": [{"name":"claude-opus-4-6","properties":{"model":{
+                    "format":"Anthropic","name":"claude-opus-4-6"
+                }}}],
+                "nextLink": next_link
+            }),
+        )
+        .await;
+    }
+
+    async fn expect_no_page_2(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/page-2"))
+            .respond_with(ok_json(serde_json::json!({"value": []})))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn next_link_to_another_host_is_refused_without_a_request() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        let port = server.address().port();
+        let listener = std::net::TcpListener::bind(("::1", port))
+            .expect("bind the IPv6 loopback on the management port");
+        let elsewhere = MockServer::builder().listener(listener).start().await;
+        Mock::given(method("GET"))
+            .respond_with(ok_json(serde_json::json!({"value": []})))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+        honest_first_page_linking_to(&server, &format!("http://[::1]:{port}/page-2?x=secret"))
+            .await;
+        let verifier = verifier_for(&server);
+        for result in [
+            verifier.verify_target(&foundry_target()).await,
+            verifier.verify_deployment_bindings(&foundry_target()).await,
+        ] {
+            let message = format!("{:#}", result.expect_err("off-origin nextLink"));
+            assert!(
+                message.contains("outside the management origin") && message.contains("[::1]"),
+                "{message}"
+            );
+            assert!(!message.contains("secret"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn next_link_with_another_scheme_port_or_userinfo_is_refused() {
+        type LinkFor = fn(std::net::SocketAddr, u16) -> String;
+        let other = MockServer::start().await;
+        let other_port = other.address().port();
+        let cases: [(LinkFor, &str); 6] = [
+            (
+                |address, _| format!("http://localhost:{}/page-2", address.port()),
+                "outside the management origin",
+            ),
+            (
+                |address, _| format!("blob:http://{address}/page-2"),
+                "outside the management origin",
+            ),
+            (
+                |address, _| format!("https://{address}/page-2"),
+                "outside the management origin",
+            ),
+            (
+                |address, other_port| format!("http://{}:{other_port}/page-2", address.ip()),
+                "outside the management origin",
+            ),
+            (
+                |address, _| format!("http://user:pw@{address}/page-2"),
+                "userinfo",
+            ),
+            (|_, _| "not a url".to_owned(), "unparseable nextLink"),
+        ];
+        for (next_link, expected) in cases {
+            let empty = serde_json::json!({"value": []});
+            let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+            expect_no_page_2(&server).await;
+            let next_link = next_link(*server.address(), other_port);
+            honest_first_page_linking_to(&server, &next_link).await;
+            let message = format!(
+                "{:#}",
+                verifier_for(&server)
+                    .verify_deployment_bindings(&foundry_target())
+                    .await
+                    .expect_err("nextLink must be refused")
+            );
+            assert!(message.contains(expected), "{next_link}: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn next_link_on_the_management_origin_is_followed_after_normalising() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        Mock::given(method("GET"))
+            .and(path("/page-2"))
+            .respond_with(ok_json(serde_json::json!({"value": []})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let next_link = format!("HTTP://{}/page-2", server.address());
+        honest_first_page_linking_to(&server, &next_link).await;
+        verifier_for(&server)
+            .verify_deployment_bindings(&foundry_target())
+            .await
+            .expect("same-origin nextLink is followed");
+    }
+
     #[tokio::test]
     async fn honest_binding_with_unread_pages_is_transient_and_never_fresh() {
         let empty = serde_json::json!({"value": []});
@@ -1722,6 +2137,7 @@ mod tests {
         let target = AzureVerifiedTarget::new(foundry_target(), boot, boot);
         let settings = PeriodicAzureVerifySettings {
             interval: std::time::Duration::from_millis(20),
+            fast_capture_interval: std::time::Duration::from_millis(20),
             deployment_interval: std::time::Duration::from_secs(60),
             transient_failure_limit: 3,
         };
@@ -1729,6 +2145,7 @@ mod tests {
         let readiness = AzureBindingReadiness {
             targets: vec![target.clone()],
             binding_window: std::time::Duration::from_secs(600),
+            fast_capture_window: settings.fast_capture_freshness_window(),
             capture_window: settings.capture_freshness_window(),
         };
         let (failure_tx, mut failure_rx) = mpsc::unbounded_channel();
@@ -1736,6 +2153,7 @@ mod tests {
             verifier_for(&server),
             target.config.clone(),
             target.capture_verified_at.clone(),
+            target.fast_capture_verified_at.clone(),
             settings,
             failure_tx,
         ));
@@ -1776,6 +2194,26 @@ mod tests {
 
         task.abort();
         let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_success_does_not_make_an_old_full_sweep_fresh() {
+        let boot = Instant::now();
+        let target = AzureVerifiedTarget::new(foundry_target(), boot, boot);
+        let readiness = AzureBindingReadiness {
+            targets: vec![target.clone()],
+            binding_window: std::time::Duration::from_secs(600),
+            capture_window: std::time::Duration::from_secs(120),
+            fast_capture_window: std::time::Duration::from_secs(90),
+        };
+
+        tokio::time::advance(std::time::Duration::from_secs(120)).await;
+        target.fast_capture_verified_at.send_replace(Instant::now());
+
+        assert!(
+            !readiness.is_fresh(),
+            "a fast-tier success must not refresh the last complete full sweep"
+        );
     }
 
     fn throttled() -> ResponseTemplate {
@@ -2502,5 +2940,395 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.contains("the sweep stopped early")));
+    }
+
+    #[tokio::test]
+    async fn clean_activity_log_passes_the_gate() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        let verifier = verifier_for(&server);
+
+        verifier
+            .verify_target(&foundry_target())
+            .await
+            .expect("empty Activity Log passes");
+        let report = verifier
+            .audit_target(&foundry_target())
+            .await
+            .expect("clean account report");
+        assert!(report.change_history_read);
+        assert_eq!(report.change_history.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn recent_capture_setting_event_fails_the_gate() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        let timestamp = crate::history::format_utc_timestamp(
+            SystemTime::now() - std::time::Duration::from_secs(120),
+        );
+        let operation = "Microsoft.Insights/diagnosticSettings/write";
+        let event = capture_history_event(
+            operation,
+            "diagnostic-change",
+            "providers/Microsoft.Insights/diagnosticSettings/telemetry",
+            "Succeeded",
+            &timestamp,
+        );
+        override_activity_log(&server, ok_json(serde_json::json!({"value": [event]}))).await;
+
+        let error = verifier_for(&server)
+            .verify_target(&foundry_target())
+            .await
+            .expect_err("recent capture-setting record fails verification");
+
+        assert!(error.to_string().contains(operation), "{error:#}");
+        assert!(error.to_string().contains("diagnosticSettings/telemetry"));
+        assert!(error.to_string().contains(&timestamp));
+        assert!(error.to_string().contains("It is no longer reported after"));
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Definitive
+        );
+        let requests = server.received_requests().await.expect("captured requests");
+        let request = requests
+            .iter()
+            .find(|request| {
+                request
+                    .url
+                    .path()
+                    .ends_with("/eventtypes/management/values")
+            })
+            .expect("Activity Log request");
+        let filter = request
+            .url
+            .query_pairs()
+            .find(|(key, _)| key == "$filter")
+            .map(|(_, value)| value.into_owned())
+            .expect("Activity Log filter");
+        assert!(
+            filter.starts_with("eventTimestamp ge '")
+                && filter.contains(" and eventTimestamp le '")
+        );
+        assert!(filter.ends_with("and resourceGroupName eq 'rg'"));
+        let select = request
+            .url
+            .query_pairs()
+            .find(|(key, _)| key == "$select")
+            .map(|(_, value)| value.into_owned());
+        assert_eq!(
+            select.as_deref(),
+            Some("authorization,correlationId,eventTimestamp,operationId,operationName,resourceId,status")
+        );
+        let api_version = request
+            .url
+            .query_pairs()
+            .find(|(key, _)| key == "api-version")
+            .map(|(_, value)| value.into_owned());
+        assert_eq!(api_version.as_deref(), Some("2015-04-01"));
+        assert!(request
+            .url
+            .query()
+            .is_some_and(|query| query.contains("%27") && query.contains("%20")));
+    }
+
+    #[tokio::test]
+    async fn recent_connection_write_and_delete_both_fail_the_gate() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        let write_time = crate::history::format_utc_timestamp(
+            SystemTime::now() - std::time::Duration::from_secs(120),
+        );
+        let delete_time = crate::history::format_utc_timestamp(
+            SystemTime::now() - std::time::Duration::from_secs(60),
+        );
+        let events = [
+            capture_history_event(
+                "Microsoft.CognitiveServices/accounts/connections/write",
+                "connection-write",
+                "connections/telemetry",
+                "Succeeded",
+                &write_time,
+            ),
+            capture_history_event(
+                "Microsoft.CognitiveServices/accounts/connections/delete",
+                "connection-delete",
+                "connections/telemetry",
+                "Succeeded",
+                &delete_time,
+            ),
+        ];
+        override_activity_log(&server, ok_json(serde_json::json!({"value": events}))).await;
+
+        let error = verifier_for(&server)
+            .verify_target(&foundry_target())
+            .await
+            .expect_err("both recent connection changes fail verification");
+
+        assert!(error.to_string().contains("connections/telemetry"));
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Definitive
+        );
+    }
+
+    #[tokio::test]
+    async fn late_activity_log_event_is_seen_on_a_later_sweep() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        let settings = PeriodicAzureVerifySettings {
+            interval: std::time::Duration::from_secs(4 * 60),
+            fast_capture_interval: std::time::Duration::from_secs(4 * 60),
+            deployment_interval: std::time::Duration::from_secs(60),
+            transient_failure_limit: 3,
+        };
+        let event_time = crate::history::format_utc_timestamp(
+            SystemTime::now()
+                - settings.capture_freshness_window()
+                - std::time::Duration::from_secs(20 * 60),
+        );
+        let event = capture_history_event(
+            "Microsoft.CognitiveServices/accounts/connections/write",
+            "late-connection-write",
+            "connections/late",
+            "Succeeded",
+            &event_time,
+        );
+        let request_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let response_count = request_count.clone();
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/subscriptions/[^/]+/providers/Microsoft\.Insights/eventtypes/management/values$",
+            ))
+            .and(EventWithinRequestedRange {
+                event_timestamp: event_time,
+            })
+            .respond_with(move |_: &Request| {
+                let body = if response_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    serde_json::json!({"value": []})
+                } else {
+                    serde_json::json!({"value": [event.clone()]})
+                };
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let verifier =
+            verifier_for(&server).with_change_history_window(settings.change_history_window());
+
+        verifier
+            .verify_target(&foundry_target())
+            .await
+            .expect("first response has no events");
+        let error = verifier
+            .verify_target(&foundry_target())
+            .await
+            .expect_err("event returned on later read fails verification");
+
+        assert!(error.to_string().contains("connections/late"), "{error:#}");
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn history_pages_are_read_and_partial_findings_remain_definitive() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        let timestamp = crate::history::format_utc_timestamp(
+            SystemTime::now() - std::time::Duration::from_secs(120),
+        );
+        let event = capture_history_event(
+            "Microsoft.CognitiveServices/accounts/connections/delete",
+            "paged-connection-delete",
+            "connections/telemetry",
+            "Started",
+            &timestamp,
+        );
+        override_activity_log(
+            &server,
+            ok_json(serde_json::json!({
+                "value": [],
+                "nextLink": format!("{}/activity-page-2", server.uri())
+            })),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/activity-page-2",
+            ok_json(serde_json::json!({"value": [event]})),
+        )
+        .await;
+
+        let error = verifier_for(&server)
+            .verify_target(&foundry_target())
+            .await
+            .expect_err("an event on the next page fails the gate");
+        assert!(error.to_string().contains("connections/telemetry"));
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Definitive
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partial_history_finding_survives_a_later_page_failure() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        let timestamp = crate::history::format_utc_timestamp(
+            SystemTime::now() - std::time::Duration::from_secs(120),
+        );
+        let event = capture_history_event(
+            "Microsoft.CognitiveServices/accounts/connections/write",
+            "partial-connection-write",
+            "connections/telemetry",
+            "Succeeded",
+            &timestamp,
+        );
+        override_activity_log(
+            &server,
+            ok_json(serde_json::json!({
+                "value": [event],
+                "nextLink": format!("{}/activity-page-2", server.uri())
+            })),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/activity-page-2",
+            ResponseTemplate::new(503).set_body_string("temporary failure"),
+        )
+        .await;
+        let verifier = verifier_for(&server);
+
+        let error = verifier
+            .verify_target(&foundry_target())
+            .await
+            .expect_err("a history finding is definitive despite the next-page error");
+        assert!(error.to_string().contains("connections/telemetry"));
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Definitive
+        );
+
+        let report = verifier
+            .audit_target(&foundry_target())
+            .await
+            .expect("doctor keeps a finding from the completed page");
+        assert!(!report.change_history_read);
+        assert!(report.findings[0].contains("connections/telemetry"));
+        assert!(report
+            .findings
+            .iter()
+            .any(|finding| finding.contains("503")));
+    }
+
+    #[tokio::test]
+    async fn a_clean_history_page_followed_by_a_page_failure_does_not_pass() {
+        let empty = serde_json::json!({"value": []});
+        let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+        override_activity_log(
+            &server,
+            ok_json(serde_json::json!({
+                "value": [],
+                "nextLink": format!("{}/activity-page-2", server.uri())
+            })),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/activity-page-2",
+            ResponseTemplate::new(503).set_body_string("temporary failure"),
+        )
+        .await;
+
+        let error = verifier_for(&server)
+            .verify_target(&foundry_target())
+            .await
+            .expect_err("an incomplete history read is not a passing sweep");
+        assert_eq!(
+            classify_verification_error(&error),
+            VerificationFailureKind::Transient
+        );
+    }
+
+    #[tokio::test]
+    async fn history_read_failures_keep_their_classification_and_permission_context() {
+        for (status, expected) in [
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                VerificationFailureKind::Definitive,
+            ),
+            (
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                VerificationFailureKind::Transient,
+            ),
+            (
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                VerificationFailureKind::Transient,
+            ),
+        ] {
+            let empty = serde_json::json!({"value": []});
+            let server = foundry_arm(empty.clone(), ok_json(empty)).await;
+            override_activity_log(
+                &server,
+                ResponseTemplate::new(status).set_body_string("Activity Log unavailable"),
+            )
+            .await;
+            let error = verifier_for(&server)
+                .verify_target_with_timestamps(&foundry_target())
+                .await
+                .expect_err("an unreadable Activity Log is not successful verification");
+
+            assert_eq!(classify_verification_error(&error), expected);
+            if status == reqwest::StatusCode::FORBIDDEN {
+                assert!(error
+                    .to_string()
+                    .contains("Microsoft.Insights/eventtypes/values/read"));
+                assert!(error.to_string().contains("grant `Reader`"), "{error:#}");
+                assert!(error.to_string().contains("Monitoring Reader"), "{error:#}");
+                assert!(error.to_string().contains("resource group"), "{error:#}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_log_403_shows_role_assignment_command_for_both_providers() {
+        for config in [openai_target(), foundry_target()] {
+            let empty = serde_json::json!({"value": []});
+            let server = match config.provider {
+                AzureProvider::OpenAi => openai_arm().await,
+                AzureProvider::Foundry => foundry_arm(empty.clone(), ok_json(empty)).await,
+            };
+            override_activity_log(
+                &server,
+                ResponseTemplate::new(reqwest::StatusCode::FORBIDDEN)
+                    .set_body_string("Activity Log unavailable"),
+            )
+            .await;
+
+            let error = verifier_for(&server)
+                .verify_target(&config)
+                .await
+                .expect_err("a forbidden Activity Log read must fail verification");
+            let message = error.to_string();
+            let command = "\n  az role assignment create --assignee 'client' --role Reader \
+                           --scope '/subscriptions/sub/resourceGroups/rg'";
+
+            assert!(message.ends_with(command), "{message}");
+            assert!(!message.contains("secret"), "{message}");
+        }
+    }
+
+    async fn openai_arm() -> MockServer {
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_account(&server, "OpenAI").await;
+        mount_get(
+            &server,
+            &format!("{ACCOUNT_PATH}{DIAGNOSTICS}"),
+            ok_json(serde_json::json!({"value": []})),
+        )
+        .await;
+        server
     }
 }

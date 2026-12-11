@@ -125,15 +125,18 @@ impl TokenEntry {
 /// command (login, deploy, doctor, earnings) references. `name` is the
 /// btcli `--wallet.hotkey` name, present only when the hotkey was registered
 /// (or named) through the assisted btcli flow; a bring-your-own ss58 has no
-/// local wallet name. `verified` records whether registration on the subnet
-/// metagraph was confirmed locally — a bring-your-own ss58 entered without
-/// btcli present is recorded unverified and confirmed later by the
-/// registry/gateway on first deploy.
+/// local wallet name. `wallet_name` is the local btcli coldkey wallet name,
+/// when the assisted flow recorded it. `verified` records whether registration
+/// on the subnet metagraph was confirmed locally — a bring-your-own ss58
+/// entered without btcli present is recorded unverified and confirmed later
+/// by the registry/gateway on first deploy.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyRecord {
     pub ss58: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_name: Option<String>,
     #[serde(default)]
     pub verified: bool,
 }
@@ -871,6 +874,17 @@ impl Config {
         if let Some(url) = self.api_url_override.as_ref() {
             return url.clone();
         }
+        self.credential_registry_url()
+    }
+
+    /// The registry the active network's stored tokens were issued through:
+    /// the `api_url` that `gmcli login` stored alongside them, otherwise the
+    /// network's default registry. `login` writes the two together and nothing
+    /// else writes `api_url`, so this is the only registry the stored access
+    /// and refresh tokens may be sent to. A this-run-only override never
+    /// changes it.
+    #[must_use]
+    pub fn credential_registry_url(&self) -> String {
         self.networks
             .get(self.active_network())
             .and_then(|n| n.api_url.clone())
@@ -888,7 +902,14 @@ pub fn load() -> Result<Config> {
         return Ok(Config::default());
     }
     let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+    serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "parse {path} — this file holds your provider keys and each worker's node secret \
+             and CVM id, so fix the JSON error below (or restore a backup) rather than \
+             deleting it",
+            path = path.display()
+        )
+    })
 }
 
 /// Persist config to disk, creating the directory if needed.
@@ -1017,7 +1038,7 @@ fn notify_test_config_lock_attempt() {
     reason = "test assertions intentionally panic on unexpected values"
 )]
 mod tests {
-    use super::{Config, HotkeyRecord, NetworkEntry, ProviderKeys, TokenEntry, WorkerRecord};
+    use super::{Config, HotkeyRecord, NetworkEntry, ProviderKeys, WorkerRecord};
     use std::collections::{BTreeMap, HashMap};
 
     fn worker(worker_id: &str, app_name: &str, secret: &str) -> WorkerRecord {
@@ -1532,6 +1553,7 @@ mod tests {
         cfg.active_entry_mut().set_registered_hotkey(HotkeyRecord {
             ss58: "5Test".to_owned(),
             name: Some("miner".to_owned()),
+            wallet_name: Some("coldkey".to_owned()),
             verified: true,
         });
 
@@ -1731,44 +1753,5 @@ mod tests {
         let workers = &back.networks.get("testnet").expect("entry").workers;
         assert_eq!(workers.len(), 2);
         assert_eq!(workers[1].node_secret, "second-secret");
-    }
-
-    #[test]
-    fn refresh_token_only_merge_preserves_access_token() {
-        // The override-run refresh path persists only the rotated refresh token,
-        // leaving the stored access token and api_url untouched. Exercise the
-        // same load → field-merge → save primitive on disk.
-        let (_dir, _guard) = with_temp_config_dir();
-        let mut cfg = sample_config();
-        cfg.active_entry_mut().tokens = Some(TokenEntry {
-            access_token: Some("stored-access".to_owned()),
-            token_expires_at: Some("2099-01-01T00:00:00Z".to_owned()),
-            refresh_token: Some("old-refresh".to_owned()),
-        });
-        super::save(&cfg).expect("seed config");
-
-        super::with_config_lock(|| {
-            let mut on_disk = super::load()?;
-            on_disk
-                .networks
-                .entry("testnet".to_owned())
-                .or_default()
-                .tokens
-                .get_or_insert_with(Default::default)
-                .refresh_token = Some("rotated-refresh".to_owned());
-            super::save(&on_disk)
-        })
-        .expect("merge rotated refresh");
-
-        let tokens = super::load()
-            .expect("reload")
-            .networks
-            .get("testnet")
-            .expect("entry")
-            .tokens
-            .clone()
-            .expect("tokens present");
-        assert_eq!(tokens.access_token.as_deref(), Some("stored-access"));
-        assert_eq!(tokens.refresh_token.as_deref(), Some("rotated-refresh"));
     }
 }

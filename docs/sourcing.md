@@ -121,7 +121,7 @@ image route are the only eligible KubeTEE workers. Older miner images use a
 retrying catch-all route, which can replay a paid generation after a reset.
 After the updated image is deployed and older workers are excluded, activate
 the KubeTEE registry route and miners can declare it with
-`gmcli declare-product --provider kubetee --model black-forest-labs/flux.2-klein-4b`.
+`gmcli declare-product --provider kubetee --model black-forest-labs/flux.2-klein-4b --discount-pct <pct>`.
 
 ### Gemini image products
 
@@ -156,8 +156,8 @@ successful upstream probe is not evidence of admission:
 Name each Azure or Foundry deployment exactly the canonical gm model id. The
 image verifies through ARM that a deployment named X in the adapter's catalog
 serves model X, with exact ASCII names and format `OpenAI` for Azure OpenAI or
-`Anthropic` for Foundry. A catalog-named violation blocks boot and takes a running
-worker offline when observed by the 60-second poll. Non-catalog names are ignored
+`Anthropic` for Foundry. A mismatch fails the boot gate and is definitive during
+periodic verification. Non-catalog names are ignored
 by this binding check; missing deployments are handled by registry per-offer probes
 and the gateway. The gateway still checks each response's model echo.
 
@@ -465,8 +465,9 @@ and only one of them will be routed. In rough order of frequency:
   one of them to put the provider in the probe set; the causes below then decide
   whether the counts actually rise. This does **not** apply once the provider has
   an offer — from then on work through the causes below instead.
-- The key is not set, or was set after your last deploy — run `gmcli set-api-keys`
-  then `gmcli deploy`.
+- The key is not set, or was set after your last deploy — run `gmcli set-api-keys`,
+  then replace the worker's CVM as described in
+  [Updating a running worker](../README.md#updating-a-running-worker).
 - The worker has not been probed since it came up. Wait a cycle and re-check.
 - The worker is on an image version the registry no longer approves — `gmcli
   worker list` shows each worker's status, last attestation, and image version

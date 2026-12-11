@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
@@ -223,6 +223,7 @@ pub struct AzureVerifier {
     pub(crate) login_base: String,
     token_cache: Arc<Mutex<HashMap<String, CachedEntraToken>>>,
     arm_retry: Arc<ArmRetryCoordinator>,
+    pub(crate) change_history_window: Duration,
 }
 
 #[derive(Clone)]
@@ -245,7 +246,9 @@ impl fmt::Debug for CachedEntraToken {
 pub(crate) enum ArmRequestClass {
     Binding,
     Capture,
+    CaptureSettings,
     CaptureDeployment,
+    ChangeHistory,
     StreamingPolicy,
 }
 
@@ -477,7 +480,7 @@ fn parse_imf_fixdate(value: &str) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::from_secs(timestamp))
 }
 
-fn days_in_month(year: i64, month: u32) -> Option<u32> {
+pub(crate) fn days_in_month(year: i64, month: u32) -> Option<u32> {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
         4 | 6 | 9 | 11 => Some(30),
@@ -492,7 +495,7 @@ fn days_in_month(year: i64, month: u32) -> Option<u32> {
 }
 
 /// Convert a Gregorian calendar date to the number of days since 1970-01-01.
-fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     if !(1601..=9999).contains(&year) {
         return None;
     }
@@ -503,6 +506,26 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     let day_of_year = (153 * adjusted_month + 2) / 5 + i64::from(day) - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     Some(era * 146_097 + day_of_era - 719_468)
+}
+
+/// Convert days since 1970-01-01 to a Gregorian calendar date.
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    let year = year + i64::from(month <= 2);
+    (
+        year,
+        u32::try_from(month).unwrap_or_default(),
+        u32::try_from(day).unwrap_or_default(),
+    )
 }
 
 impl AzureVerifier {
@@ -540,7 +563,15 @@ impl AzureVerifier {
             login_base: login_base.into(),
             token_cache: Arc::default(),
             arm_retry: Arc::default(),
+            change_history_window: Duration::from_secs(60 * 60),
         }
+    }
+
+    /// Set the lookback used by boot and periodic account change-history checks.
+    #[must_use]
+    pub fn with_change_history_window(mut self, window: Duration) -> Self {
+        self.change_history_window = window;
+        self
     }
 
     /// The `/subscriptions/…/accounts/<name>` prefix every account-scoped read
@@ -723,6 +754,7 @@ impl AzureVerifier {
         config: &AzureVerifyConfig,
         endpoint: &AzureEndpoint,
         resource_id: &str,
+        request_class: ArmRequestClass,
     ) -> Result<DiagnosticSettingsList> {
         let resource_path = resource_id
             .strip_prefix('/')
@@ -736,7 +768,7 @@ impl AzureVerifier {
             endpoint,
             &url,
             "Azure diagnostic settings",
-            ArmRequestClass::Capture,
+            request_class,
         )
         .await
     }
@@ -885,7 +917,7 @@ impl AzureVerifier {
     /// Return pages already read alongside any later paging failure. Callers
     /// assess those pages before handling the incomplete-read result, and the
     /// audit records that the sweep did not finish.
-    async fn fetch_paged<P: ArmPage>(
+    pub(crate) async fn fetch_paged<P: ArmPage>(
         &self,
         config: &AzureVerifyConfig,
         endpoint: &AzureEndpoint,
@@ -1124,14 +1156,41 @@ impl<'a, P: ArmPage> ArmPageCursor<'a, P> {
         self.pages_read += 1;
         let (items, next_link) = page.into_parts();
         if let Some(next_link) = next_link {
-            if next_link.trim().is_empty() {
-                self.pending_failure =
-                    Some(anyhow!("{} response had an empty nextLink", self.label));
-            } else {
-                self.next_url = Some(next_link);
+            match self.checked_next_link(&next_link) {
+                Ok(()) => self.next_url = Some(next_link),
+                Err(failure) => self.pending_failure = Some(failure),
             }
         }
         Ok(Some(items))
+    }
+
+    /// Accepts a `nextLink` only when it stays on the management origin the
+    /// verifier was configured with: same scheme, host and port, no userinfo.
+    fn checked_next_link(&self, next_link: &str) -> Result<()> {
+        if next_link.trim().is_empty() {
+            bail!("{} response had an empty nextLink", self.label);
+        }
+        let label = self.label;
+        let next = Url::parse(next_link)
+            .map_err(|error| anyhow!("{label} response had an unparseable nextLink: {error}"))?;
+        let base = Url::parse(&self.verifier.management_base)
+            .with_context(|| format!("parse management base URL for {label}"))?;
+        if !next.username().is_empty() || next.password().is_some() {
+            bail!("{label} response had a nextLink with userinfo; refusing to follow it");
+        }
+        let same_origin = next.scheme() == base.scheme()
+            && next.host_str() == base.host_str()
+            && next.port_or_known_default() == base.port_or_known_default();
+        if !same_origin {
+            bail!(
+                "{label} response had a nextLink on {}://{}:{}, outside the management \
+                 origin; refusing to follow it",
+                next.scheme(),
+                next.host_str().unwrap_or_default(),
+                next.port_or_known_default().unwrap_or_default(),
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn is_complete(&self) -> bool {

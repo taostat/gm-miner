@@ -7,8 +7,10 @@
 use anyhow::Result;
 
 use gm_miner_cli::{
+    client::{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX},
     config::{Config, ProviderKeys},
     network::Network,
+    notifications::escape_controls,
     pricing::{format_discount_pct, parse_discount_pct},
     wizard::{ask_step, prompt_line, StepChoice},
 };
@@ -18,8 +20,14 @@ use crate::commands::deploy::{
 };
 use crate::commands::hotkey::cmd_register_hotkey;
 use crate::commands::keys::cmd_set_api_keys;
+use crate::commands::payout_address::{
+    cmd_payout_address_set, interactive_terminal, lookup_optional_status, PayoutAddressLookup,
+    SetOutcome,
+};
 use crate::commands::persist::{cmd_login, ensure_fresh_token, load_config};
 use crate::commands::products::{cmd_declare_products, DeclareOutcome};
+
+const PAYOUT_CONFIRM_COMMAND: &str = "gmcli payout-address confirm <signature>";
 
 /// What a wizard step actually left behind.
 ///
@@ -180,8 +188,8 @@ pub(crate) async fn cmd_init(
     Ok(())
 }
 
-/// Run the five steps in dependency order, collecting the commands that would
-/// finish whatever did not happen.
+/// Run the onboarding steps in dependency order, collecting the commands that
+/// would finish whatever did not happen.
 ///
 /// Returns that list plus whether the miner stopped partway. Config is
 /// reloaded between steps because each underlying command persists to disk.
@@ -220,9 +228,18 @@ async fn run_steps(
         return Ok((outstanding, true));
     }
 
-    let cfg = load_config(explicit_network, api_url)?;
+    let cfg = load_config(explicit_network, api_url.clone())?;
     let declare = wizard_declare_products(cfg, assume_yes).await?;
     if record(declare, &mut outstanding) == WizardFlow::Stop {
+        return Ok((outstanding, true));
+    }
+
+    let cfg = load_config(explicit_network, api_url)?;
+    if record(
+        wizard_payout_address(cfg, assume_yes).await?,
+        &mut outstanding,
+    ) == WizardFlow::Stop
+    {
         return Ok((outstanding, true));
     }
 
@@ -237,7 +254,7 @@ async fn run_steps(
 /// - Yes → prompt for their ss58; use the bring-your-own path.
 /// - No  → prompt for wallet/hotkey name; use the assisted path.
 async fn wizard_register_hotkey(cfg: &Config, assume_yes: bool) -> Result<StepOutcome> {
-    let title = "Step 1/5 · register hotkey";
+    let title = "Step 1/6 · register hotkey";
     if hotkey_step_done(cfg) {
         let detail = cfg.registered_hotkey().map_or_else(
             || "logged in (hotkey already registered)".to_owned(),
@@ -274,12 +291,12 @@ async fn wizard_register_hotkey(cfg: &Config, assume_yes: bool) -> Result<StepOu
         );
         return Ok(StepOutcome::Outstanding("gmcli register-hotkey".to_owned()));
     };
-    let command = describe_register_command(None, Some(&wallet), hotkey.as_deref());
+    let command = describe_register_command(None, Some(&wallet), Some(&hotkey));
     run_wizard_step!(
         title,
         &command,
         assume_yes,
-        cmd_register_hotkey(cfg, None, Some(wallet), hotkey, assume_yes).await
+        cmd_register_hotkey(cfg, None, Some(wallet), Some(hotkey), assume_yes).await
     )
 }
 
@@ -307,12 +324,23 @@ fn prompt_byo_ss58(assume_yes: bool) -> Result<Option<String>> {
 /// Prompt for a wallet name and optional hotkey name for the assisted flow.
 /// Returns `None` in non-interactive mode or when the wallet name is blank.
 /// The hotkey defaults to `"default"` when left blank.
-fn prompt_fresh_inputs(assume_yes: bool) -> Result<Option<(String, Option<String>)>> {
+fn prompt_fresh_inputs(assume_yes: bool) -> Result<Option<(String, String)>> {
     let Some(wallet) = prompt_line("btcli wallet (coldkey) name:", assume_yes)? else {
         return Ok(None);
     };
-    let hotkey = prompt_line("btcli hotkey name (blank for \"default\"):", assume_yes)?;
-    Ok(Some((wallet, hotkey)))
+    let hotkey = prompt_line(
+        &format!("btcli hotkey name (blank for \"{DEFAULT_HOTKEY_NAME}\"):"),
+        assume_yes,
+    )?;
+    Ok(Some((wallet, hotkey_or_default(hotkey))))
+}
+
+/// btcli's own name for a hotkey created without `--wallet.hotkey`.
+const DEFAULT_HOTKEY_NAME: &str = "default";
+
+/// A blank hotkey answer means btcli's default hotkey, as the prompt says.
+fn hotkey_or_default(answer: Option<String>) -> String {
+    answer.unwrap_or_else(|| DEFAULT_HOTKEY_NAME.to_owned())
 }
 
 /// Render the `register-hotkey` command the wizard will run, for display.
@@ -335,7 +363,7 @@ async fn wizard_login(
     api_url: Option<String>,
     assume_yes: bool,
 ) -> Result<StepOutcome> {
-    let title = "Step 2/5 · login";
+    let title = "Step 2/6 · login";
     let cfg = load_config(explicit_network, api_url.clone())?;
     if has_valid_login(&cfg) {
         gm_miner_cli::wizard::already_done(title, "a valid login token is stored");
@@ -362,7 +390,7 @@ async fn wizard_login(
 /// capacity); the wizard never re-runs `deploy` over a registered worker #1,
 /// which would replace its registry endpoint.
 async fn wizard_deploy(cfg: Config, assume_yes: bool) -> Result<StepOutcome> {
-    let title = "Step 4/5 · deploy worker";
+    let title = "Step 4/6 · deploy worker";
     if has_deployed_worker(&cfg) {
         gm_miner_cli::wizard::already_done(
             title,
@@ -397,7 +425,7 @@ fn wizard_provider_keys(
     cfg: &Config,
     assume_yes: bool,
 ) -> Result<StepOutcome> {
-    let title = "Step 3/5 · provider keys";
+    let title = "Step 3/6 · provider keys";
     if provider_keys_done(cfg) {
         gm_miner_cli::wizard::already_done(title, "provider keys already set");
         return Ok(StepOutcome::Done);
@@ -524,7 +552,7 @@ fn describe_keys_command(keys: &ProviderKeys) -> String {
 
 /// Wizard step 5: declare products across the catalog at one discount.
 async fn wizard_declare_products(cfg: Config, assume_yes: bool) -> Result<StepOutcome> {
-    let title = "Step 5/5 · declare products";
+    let title = "Step 5/6 · declare products";
     let Some(discount_bp) = prompt_discount(assume_yes)? else {
         println!("  No discount entered — skipping. Declare later with `gmcli declare-products --discount-pct <pct>`.");
         return Ok(StepOutcome::Outstanding(
@@ -545,6 +573,114 @@ async fn wizard_declare_products(cfg: Config, assume_yes: bool) -> Result<StepOu
         },
         StepChoice::Skip => Ok(StepOutcome::Outstanding(command)),
         StepChoice::Stop => Ok(StepOutcome::Stop),
+    }
+}
+
+/// Wizard step 6: optionally capture a coldkey-authorised payout address.
+/// Skipping (or reaching this step without an interactive address) remains
+/// outstanding so the closing summary never claims all setup is complete.
+async fn wizard_payout_address(cfg: Config, assume_yes: bool) -> Result<StepOutcome> {
+    let title = "Step 6/6 · optional payout address";
+    let command = "gmcli payout-address set <0x…>";
+    if !has_valid_login(&cfg) {
+        println!(
+            "  Payout-address status can't be checked until you log in — finish it later with `{command}`."
+        );
+        return Ok(StepOutcome::Outstanding(command.to_owned()));
+    }
+
+    let mut client = gm_miner_cli::client::RegistryClient::new(cfg.clone());
+    match lookup_optional_status(&mut client).await {
+        PayoutAddressLookup::Unsupported => {
+            println!(
+                "  This registry does not support payout addresses yet — finish it later with `{command}`."
+            );
+            return Ok(StepOutcome::Outstanding(command.to_owned()));
+        }
+        PayoutAddressLookup::Unavailable => {
+            println!("  Payout-address status is unavailable — finish it later with `{command}`.");
+            return Ok(StepOutcome::Outstanding(command.to_owned()));
+        }
+        PayoutAddressLookup::Supported(status) if status.current.is_some() => {
+            gm_miner_cli::wizard::already_done(title, "a payout address is already configured");
+            return Ok(StepOutcome::Done);
+        }
+        PayoutAddressLookup::Supported(_) => {}
+    }
+
+    let choice = ask_step(title, command, assume_yes)?;
+    let address = if choice == StepChoice::Run {
+        prompt_line("Base USDC payout address (0x…):", assume_yes)?
+    } else {
+        None
+    };
+    wizard_payout_address_choice(cfg, command, choice, address).await
+}
+
+async fn wizard_payout_address_choice(
+    cfg: Config,
+    command: &str,
+    choice: StepChoice,
+    address: Option<String>,
+) -> Result<StepOutcome> {
+    match choice {
+        StepChoice::Run => {
+            let Some(address) = address else {
+                println!("  No address entered — set it later with `{command}`.");
+                return Ok(StepOutcome::Outstanding(command.to_owned()));
+            };
+            wizard_set_payout_address(cfg, command, &address, interactive_terminal()).await
+        }
+        StepChoice::Skip => Ok(StepOutcome::Outstanding(command.to_owned())),
+        StepChoice::Stop => Ok(StepOutcome::Stop),
+    }
+}
+
+async fn wizard_set_payout_address(
+    cfg: Config,
+    command: &str,
+    address: &str,
+    terminal: bool,
+) -> Result<StepOutcome> {
+    let Ok(cfg) = ensure_fresh_token(cfg).await else {
+        println!("  Payout-address setup is unavailable — finish it later with `{command}`.");
+        return Ok(StepOutcome::Outstanding(command.to_owned()));
+    };
+    let mut client = gm_miner_cli::client::RegistryClient::new(cfg);
+    match cmd_payout_address_set(&mut client, address, terminal).await {
+        Ok(SetOutcome::Confirmed) => Ok(StepOutcome::Done),
+        Ok(SetOutcome::Pending) => Ok(StepOutcome::Outstanding(PAYOUT_CONFIRM_COMMAND.to_owned())),
+        Err(error) => {
+            let (message, outcome) = payout_setup_failure(&error, command);
+            for line in message.lines() {
+                println!("  {line}");
+            }
+            Ok(outcome)
+        }
+    }
+}
+
+fn payout_setup_failure(error: &anyhow::Error, set_command: &str) -> (String, StepOutcome) {
+    let detail = escape_controls(&format!("{error:#}"));
+    let bad_signature_marker =
+        format!("{PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE}");
+    let challenge_is_usable = error
+        .chain()
+        .any(|cause| cause.to_string().ends_with(&bad_signature_marker));
+    if challenge_is_usable {
+        let confirm_command = PAYOUT_CONFIRM_COMMAND;
+        (
+            format!(
+                "Payout-address setup failed: {detail}\n\
+                 The challenge remains usable; retry with `{confirm_command}` before it expires."
+            ),
+            StepOutcome::Outstanding(PAYOUT_CONFIRM_COMMAND.to_owned()),
+        )
+    } else {
+        (
+            format!("Payout-address setup failed: {detail}\nFinish it later with `{set_command}`."),
+            StepOutcome::Outstanding(set_command.to_owned()),
+        )
     }
 }
 
@@ -584,10 +720,27 @@ fn prompt_discount(assume_yes: bool) -> Result<Option<u32>> {
 )]
 mod tests {
     use super::{
-        closing_lines, record, run_steps, wizard_declare_products, wizard_deploy,
-        wizard_has_provider_key, wizard_login, wizard_provider_keys, wizard_register_hotkey,
-        Config, ProviderKeys, StepOutcome, WizardFlow,
+        closing_lines, describe_register_command, hotkey_or_default, payout_setup_failure, record,
+        run_steps, wizard_declare_products, wizard_deploy, wizard_has_provider_key, wizard_login,
+        wizard_payout_address, wizard_payout_address_choice, wizard_provider_keys,
+        wizard_register_hotkey, wizard_set_payout_address, Config, ProviderKeys, StepOutcome,
+        WizardFlow, PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX,
     };
+    use gm_miner_cli::config::{NetworkEntry, TokenEntry};
+    use serde_json::json;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn a_blank_hotkey_answer_registers_the_default_hotkey() {
+        let hotkey = hotkey_or_default(None);
+        assert_eq!(hotkey, "default");
+        assert_eq!(
+            describe_register_command(None, Some("miner"), Some(&hotkey)),
+            "gmcli register-hotkey --wallet miner --hotkey default"
+        );
+        assert_eq!(hotkey_or_default(Some("hk1".to_owned())), "hk1");
+    }
 
     /// The banner that must appear if and only if onboarding actually finished.
     const SUCCESS_BANNER: &str = "All set";
@@ -603,7 +756,7 @@ mod tests {
     #[test]
     fn a_run_where_every_step_ran_is_the_only_one_that_claims_success() {
         let rendered =
-            closing_lines(&outstanding_after(vec![StepOutcome::Done; 5]), false).join("\n");
+            closing_lines(&outstanding_after(vec![StepOutcome::Done; 6]), false).join("\n");
         assert!(rendered.contains(SUCCESS_BANNER), "{rendered}");
         assert!(rendered.contains("gmcli status"), "{rendered}");
     }
@@ -763,6 +916,176 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_skipped_payout_address_step_is_outstanding() {
+        let outcome = wizard_payout_address(fresh_config(), true)
+            .await
+            .expect("step runs");
+        assert_eq!(command_of(&outcome), "gmcli payout-address set <0x…>");
+        let rendered = closing_lines(&[command_of(&outcome).to_owned()], false).join("\n");
+        assert!(!rendered.contains(SUCCESS_BANNER), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn an_explicitly_skipped_payout_address_step_is_outstanding() {
+        let outcome = wizard_payout_address_choice(
+            fresh_config(),
+            "gmcli payout-address set <0x…>",
+            gm_miner_cli::wizard::StepChoice::Skip,
+            None,
+        )
+        .await
+        .expect("step runs");
+        assert_eq!(command_of(&outcome), "gmcli payout-address set <0x…>");
+        let rendered = closing_lines(&[command_of(&outcome).to_owned()], false).join("\n");
+        assert!(!rendered.contains(SUCCESS_BANNER), "{rendered}");
+    }
+
+    fn payout_config(api_url: &str) -> Config {
+        Config {
+            active_network: Some("testnet".to_owned()),
+            networks: std::collections::HashMap::from([(
+                "testnet".to_owned(),
+                NetworkEntry {
+                    api_url: Some(api_url.to_owned()),
+                    tokens: Some(TokenEntry {
+                        access_token: Some("test-jwt".to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_noninteractive_payout_setup_leaves_signature_confirmation_outstanding() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/capabilities"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "capabilities": ["payout-address"]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/miners/me/payout-address/challenge"))
+            .and(body_json(json!({
+                "chain": "base",
+                "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "message": "canonical message",
+                "coldkey": "5ColdkeyExample",
+                "address": "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa",
+                "expires_at": "2026-12-01T10:30:00Z"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = wizard_set_payout_address(
+            payout_config(&server.uri()),
+            "gmcli payout-address set <0x…>",
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            false,
+        )
+        .await
+        .expect("noninteractive setup returns a wizard outcome");
+
+        assert_eq!(
+            command_of(&outcome),
+            "gmcli payout-address confirm <signature>"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_payout_challenge_endpoint_failure_is_outstanding_not_an_init_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/capabilities"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "capabilities": ["payout-address"]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/miners/me/payout-address/challenge"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+                "detail": {"code": "chain_owner_unavailable"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = wizard_set_payout_address(
+            payout_config(&server.uri()),
+            "gmcli payout-address set <0x…>",
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            false,
+        )
+        .await
+        .expect("registry failure is recorded as outstanding");
+
+        assert_eq!(command_of(&outcome), "gmcli payout-address set <0x…>");
+    }
+
+    #[test]
+    fn payout_setup_retries_a_challenge_after_bad_signature() {
+        let error = anyhow::anyhow!(
+            "confirm payout address failed. Registry response: \
+             {PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE}"
+        );
+
+        let (message, outcome) = payout_setup_failure(&error, "gmcli payout-address set <0x…>");
+
+        assert!(
+            message.contains(&format!(
+                "{PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE}"
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "retry with `gmcli payout-address confirm <signature>` before it expires"
+            ),
+            "{message}"
+        );
+        assert_eq!(
+            command_of(&outcome),
+            "gmcli payout-address confirm <signature>"
+        );
+    }
+
+    #[test]
+    fn payout_setup_does_not_retry_for_a_code_with_a_bad_signature_prefix() {
+        let error = anyhow::anyhow!(
+            "confirm payout address failed. Registry response: \
+             {PAYOUT_ADDRESS_ERROR_CODE_PREFIX}{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE}_invalid"
+        );
+
+        let (_, outcome) = payout_setup_failure(&error, "gmcli payout-address set <0x…>");
+
+        assert_eq!(command_of(&outcome), "gmcli payout-address set <0x…>");
+    }
+
+    #[test]
+    fn expired_payout_challenge_keeps_set_as_the_outstanding_command() {
+        let error = anyhow::anyhow!(
+            "confirm payout address failed. Registry response: error=challenge_expired"
+        );
+
+        let (message, outcome) = payout_setup_failure(&error, "gmcli payout-address set <0x…>");
+
+        assert!(message.contains("error=challenge_expired"), "{message}");
+        assert!(
+            message.contains("gmcli payout-address set <0x…>"),
+            "{message}"
+        );
+        assert_eq!(command_of(&outcome), "gmcli payout-address set <0x…>");
+    }
+
+    #[tokio::test]
     async fn a_login_step_that_cannot_run_unattended_is_outstanding() {
         let _guard = ConfigDirGuard::new();
         let outcome = wizard_login(None, None, true).await.expect("step runs");
@@ -793,7 +1116,7 @@ mod tests {
     #[tokio::test]
     async fn a_run_that_finishes_nothing_reaches_the_closing_summary_without_the_banner() {
         // The composition, through the real steps and the real fold: a fresh
-        // miner who supplies no input finishes none of the five, and the
+        // miner who supplies no input finishes none of the six, and the
         // summary that follows must not claim success. This is what a
         // synthetic-outcome test cannot catch — reverting any step's early
         // return to `Done` drops it from this list and the count fails.
@@ -803,13 +1126,14 @@ mod tests {
             .expect("a fully non-interactive run completes");
 
         assert!(!stopped, "nothing answered `n`");
-        assert_eq!(outstanding.len(), 5, "{outstanding:?}");
+        assert_eq!(outstanding.len(), 6, "{outstanding:?}");
         for expected in [
             "gmcli register-hotkey",
             "gmcli login",
             "gmcli set-api-keys",
             "gmcli deploy",
             "gmcli declare-products",
+            "gmcli payout-address set",
         ] {
             assert!(
                 outstanding.iter().any(|c| c.starts_with(expected)),

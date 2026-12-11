@@ -14,10 +14,11 @@ use cloud_probe::cloud_identity_check;
 #[cfg(test)]
 use cloud_probe::{cloud_probe_body, cloud_probe_url};
 use gm_miner_cli::{
-    client::{build_http_client, RegistryClient},
+    client::{build_http_client, RegistryClient, PAYOUT_ADDRESS_CAPABILITY},
     config::{Config, ProviderKeys},
     network::Network,
-    types::MinerStatus,
+    notifications::escape_controls,
+    types::{MinerStatus, PayoutAddressStatus},
 };
 
 use crate::commands::persist::try_refresh_token;
@@ -33,6 +34,8 @@ enum Status {
     /// A normal pre-deploy state worth surfacing but not a failure (e.g. the
     /// hotkey isn't registered yet — the first `deploy` registers it).
     Info,
+    /// An optional setting is absent or not supported by this registry.
+    Warn,
     /// Needs the operator's attention before deploying.
     Fail,
 }
@@ -63,6 +66,14 @@ impl Check {
         }
     }
 
+    fn warn(label: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            status: Status::Warn,
+            label: label.into(),
+            note: detail.into(),
+        }
+    }
+
     fn fail(label: impl Into<String>, fix: impl Into<String>) -> Self {
         Self {
             status: Status::Fail,
@@ -83,6 +94,7 @@ impl Check {
         let (mark, note_prefix) = match self.status {
             Status::Pass => ("[ok]", "      "),
             Status::Info => ("[--]", "      "),
+            Status::Warn => ("[warn]", "      → "),
             Status::Fail => ("[!!]", "      → "),
         };
         let mut lines = vec![format!("  {mark} {}", self.label)];
@@ -135,7 +147,8 @@ pub(crate) async fn cmd_doctor(cfg: Config) -> Result<()> {
     checks.extend(azure_checks(cfg.provider_keys.as_ref()).await);
     checks.extend(bedrock_checks(cfg.provider_keys.as_ref()).await);
     checks.extend(unqualified_checks(cfg.provider_keys.as_ref()));
-    checks.push(hotkey_check(cfg).await);
+    checks.push(hotkey_check(cfg.clone()).await);
+    checks.push(payout_address_check(cfg).await);
 
     for check in &checks {
         check.render();
@@ -656,6 +669,7 @@ async fn azure_check(
     };
     let mut checks = vec![
         azure_audit_check(&audit),
+        azure_change_history_check(&audit),
         deployment_inventory(&audit.deployments, target.provider),
     ];
     if let Some(api_key) = api_key {
@@ -694,7 +708,7 @@ fn azure_audit_check(audit: &AzureAudit) -> Check {
         return Check::pass(
             label,
             format!(
-                "{} · account and {} project(s) clean; catalog-named deployment bindings verified",
+                "{} · account and {} project(s) clean; catalog-named deployment bindings verified; change history clean",
                 audit.host, audit.projects_swept,
             ),
         );
@@ -706,6 +720,45 @@ fn azure_audit_check(audit: &AzureAudit) -> Check {
         audit.host, audit.findings.join("\n"),
     ),
     )
+}
+
+fn azure_change_history_check(audit: &AzureAudit) -> Check {
+    let label = format!("Azure change history ({})", audit.provider.label());
+    if !audit.change_history_read {
+        return Check::info(label, "Activity Log read did not complete");
+    }
+    if audit.change_history.is_empty() {
+        return Check::pass(
+            label,
+            "no capture-setting changes recorded in the last 90 days",
+        );
+    }
+    let mut records = audit.change_history.iter().collect::<Vec<_>>();
+    records.sort_by(|left, right| {
+        right
+            .event_timestamp
+            .get(..19)
+            .cmp(&left.event_timestamp.get(..19))
+    });
+    let mut lines = records
+        .iter()
+        .take(10)
+        .map(|record| {
+            let resource_leaf = record
+                .resource_id
+                .rsplit('/')
+                .next()
+                .unwrap_or(&record.resource_id);
+            format!(
+                "{}  {}  {} ({})",
+                record.event_timestamp, record.operation, resource_leaf, record.status
+            )
+        })
+        .collect::<Vec<_>>();
+    if records.len() > 10 {
+        lines.push(format!("(+{} more)", records.len() - 10));
+    }
+    Check::info(label, lines.join("\n"))
 }
 
 fn phala_cli_check() -> Check {
@@ -723,7 +776,7 @@ fn phala_api_key_check(cfg: &Config) -> Check {
         Some(source) => Check::pass(format!("Phala Cloud credential ({source})"), String::new()),
         None => Check::fail(
             "Phala Cloud API key",
-            "no Phala credential — set PHALA_API_KEY, run `phala auth login`, \
+            "no Phala credential — set PHALA_API_KEY, run `phala login`, \
              or paste a key when `gmcli deploy` prompts (it is then saved)",
         ),
     }
@@ -799,6 +852,57 @@ async fn hotkey_check(cfg: Config) -> Check {
     Check::fail(label, format!("registry returned {status}"))
 }
 
+/// Report payout-address coverage without blocking deployment. An address
+/// confirmed absent is a warning with the command that completes the optional
+/// setup; unsupported registries and unavailable status are informational.
+async fn payout_address_check(cfg: Config) -> Check {
+    const LABEL: &str = "Payout address (Base USDC)";
+    if cfg
+        .active_tokens()
+        .and_then(|tokens| tokens.access_token.as_deref())
+        .is_none()
+    {
+        return Check::info(
+            LABEL,
+            "can't check until you're logged in — run `gmcli login`",
+        );
+    }
+
+    let mut client = RegistryClient::new(cfg);
+    if let Err(error) = client.require_capability(PAYOUT_ADDRESS_CAPABILITY).await {
+        if error
+            .to_string()
+            .contains("this registry does not support payout addresses yet")
+        {
+            return Check::warn(LABEL, error.to_string());
+        }
+        return Check::info(
+            LABEL,
+            format!("couldn't check payout-address support: {error}"),
+        );
+    }
+
+    let status: PayoutAddressStatus = match client.get_payout_address().await {
+        Ok(status) => status,
+        Err(error) => {
+            return Check::info(
+                LABEL,
+                format!("couldn't read payout-address status: {error}"),
+            )
+        }
+    };
+    match status.current {
+        Some(current) => Check::pass(
+            LABEL,
+            format!("{} (Base USDC)", escape_controls(&current.address)),
+        ),
+        None => Check::warn(
+            LABEL,
+            "not set — run `gmcli payout-address set <0x…>` to record a coldkey-authorised address",
+        ),
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -806,13 +910,15 @@ async fn hotkey_check(cfg: Config) -> Check {
 )]
 mod tests {
     use super::{
-        azure_check, azure_checks, cloud_deployment_checks, cloud_identity_check, cloud_probe_body,
-        cloud_probe_url, deployment_inventory, provider_keys_check, unqualified_checks, Status,
+        azure_change_history_check, azure_check, azure_checks, cloud_deployment_checks,
+        cloud_identity_check, cloud_probe_body, cloud_probe_url, deployment_inventory,
+        provider_keys_check, unqualified_checks, Check, Status,
     };
+    use gm_azure_verify::{AzureChangeKind, AzureChangeRecord};
     use gm_azure_verify::{AzureProvider, AzureVerifier, AzureVerifyConfig};
     use gm_miner_cli::config::{Config, ProviderKeys};
     use serde_json::json;
-    use wiremock::matchers::{body_json, header, method, path, query_param};
+    use wiremock::matchers::{body_json, header, method, path, path_regex, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -901,6 +1007,13 @@ mod tests {
             provider_keys: Some(keys),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn payout_address_warning_does_not_block_doctor() {
+        let check = Check::warn("Payout address", "not set");
+        assert_eq!(check.status, Status::Warn);
+        assert!(!check.is_failure());
     }
 
     #[test]
@@ -1303,11 +1416,41 @@ mod tests {
     }
 
     async fn mount_get(server: &MockServer, at: &str, body: serde_json::Value) {
+        if at == ACCOUNT_PATH {
+            mount_activity_log(server).await;
+        }
         Mock::given(method("GET"))
             .and(path(at.to_owned()))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .mount(server)
             .await;
+    }
+
+    async fn mount_activity_log(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/subscriptions/[^/]+/providers/Microsoft\.Insights/eventtypes/management/values$",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": []})))
+            .with_priority(10)
+            .mount(server)
+            .await;
+    }
+
+    async fn override_activity_log(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/subscriptions/[^/]+/providers/Microsoft\.Insights/eventtypes/management/values$",
+            ))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    fn timestamp_ago(seconds: i64) -> String {
+        (chrono::Utc::now() - chrono::Duration::seconds(seconds))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     }
 
     /// An `AIServices` account with one project `p1`, whose account-scoped and
@@ -1393,6 +1536,7 @@ mod tests {
     #[tokio::test]
     async fn doctor_reports_rejected_rai_policy_with_portal_and_arm_fixes() {
         let server = MockServer::start().await;
+        mount_activity_log(&server).await;
         Mock::given(method("POST"))
             .and(path("/tenant/oauth2/v2.0/token"))
             .respond_with(
@@ -1589,14 +1733,14 @@ mod tests {
     async fn a_clean_foundry_account_passes_the_owner_capture_preflight() {
         let empty = json!({"value": []});
         let server = foundry_arm(empty.clone(), empty).await;
-        let check = azure_check(
+        let checks = azure_check(
             &verifier_for(&server),
             &foundry_target(),
             &reqwest::Client::new(),
             None,
         )
-        .await
-        .remove(0);
+        .await;
+        let check = &checks[0];
 
         assert_eq!(check.status, Status::Pass, "{}", check.note);
         assert!(check.label.contains("Microsoft Foundry"), "{}", check.label);
@@ -1605,6 +1749,164 @@ mod tests {
             "{}",
             check.note
         );
+        assert!(
+            check.note.contains("change history clean"),
+            "{}",
+            check.note
+        );
+        assert_eq!(checks[1].status, Status::Pass, "{}", checks[1].note);
+        assert!(checks[1]
+            .note
+            .contains("no capture-setting changes recorded in the last 90 days"));
+    }
+
+    #[tokio::test]
+    async fn doctor_lists_recent_diagnostic_setting_changes() {
+        let empty = json!({"value": []});
+        let server = foundry_arm(empty.clone(), empty).await;
+        let timestamp = timestamp_ago(120);
+        let event = json!({
+            "authorization": {"action": "Microsoft.Insights/diagnosticSettings/write"},
+            "operationId": "diagnostic-change",
+            "resourceId": format!("{ACCOUNT_PATH}/providers/Microsoft.Insights/diagnosticSettings/telemetry"),
+            "status": {"value": "Succeeded"},
+            "eventTimestamp": timestamp
+        });
+        override_activity_log(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({"value": [event]})),
+        )
+        .await;
+
+        let checks = azure_check(
+            &verifier_for(&server),
+            &foundry_target(),
+            &reqwest::Client::new(),
+            None,
+        )
+        .await;
+
+        assert_eq!(checks[0].status, Status::Fail);
+        assert!(checks[0]
+            .note
+            .contains("Microsoft.Insights/diagnosticSettings/write"));
+        assert!(checks[0].note.contains("diagnosticSettings/telemetry"));
+        assert!(checks[0].note.contains(&timestamp));
+    }
+
+    #[tokio::test]
+    async fn doctor_lists_both_recent_connection_changes() {
+        let empty = json!({"value": []});
+        let server = foundry_arm(empty.clone(), empty).await;
+        let timestamp = timestamp_ago(120);
+        let events = [
+            (
+                "Microsoft.CognitiveServices/accounts/connections/write",
+                "write",
+            ),
+            (
+                "Microsoft.CognitiveServices/accounts/connections/delete",
+                "delete",
+            ),
+        ]
+        .into_iter()
+        .map(|(operation, id)| {
+            json!({
+                "authorization": {"action": operation},
+                "operationId": id,
+                "resourceId": format!("{ACCOUNT_PATH}/connections/telemetry"),
+                "status": {"value": "Succeeded"},
+                "eventTimestamp": timestamp
+            })
+        })
+        .collect::<Vec<_>>();
+        override_activity_log(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({"value": events})),
+        )
+        .await;
+
+        let checks = azure_check(
+            &verifier_for(&server),
+            &foundry_target(),
+            &reqwest::Client::new(),
+            None,
+        )
+        .await;
+
+        assert_eq!(checks[0].status, Status::Fail);
+        assert!(checks[0]
+            .note
+            .contains("Microsoft.CognitiveServices/accounts/connections/write"));
+        assert!(checks[0]
+            .note
+            .contains("Microsoft.CognitiveServices/accounts/connections/delete"));
+        assert!(checks[0].note.contains("connections/telemetry"));
+    }
+
+    #[tokio::test]
+    async fn doctor_lists_informational_and_older_capture_changes() {
+        let empty = json!({"value": []});
+        let server = foundry_arm(empty.clone(), empty).await;
+        let recent = timestamp_ago(120);
+        let older = timestamp_ago(2 * 60 * 60);
+        let events = json!({"value": [
+            {
+                "authorization": {"action": "Microsoft.CognitiveServices/accounts/deployments/write"},
+                "operationId": "deployment-change",
+                "resourceId": format!("{ACCOUNT_PATH}/deployments/model-a"),
+                "status": {"value": "Succeeded"},
+                "eventTimestamp": recent
+            },
+            {
+                "authorization": {"action": "Microsoft.CognitiveServices/accounts/connections/delete"},
+                "operationId": "older-connection-change",
+                "resourceId": format!("{ACCOUNT_PATH}/connections/telemetry"),
+                "status": {"value": "Succeeded"},
+                "eventTimestamp": older
+            }
+        ]});
+        override_activity_log(&server, ResponseTemplate::new(200).set_body_json(events)).await;
+        let verifier = verifier_for(&server);
+        verifier
+            .verify_target(&foundry_target())
+            .await
+            .expect("informational and older capture records do not fail the gate");
+
+        let checks = azure_check(&verifier, &foundry_target(), &reqwest::Client::new(), None).await;
+
+        assert_eq!(checks[0].status, Status::Pass, "{}", checks[0].note);
+        assert_eq!(checks[1].status, Status::Info);
+        assert!(checks[1].note.contains("deployments/write"));
+        assert!(checks[1].note.contains("model-a (Succeeded)"));
+        assert!(checks[1].note.contains("connections/delete"));
+        assert!(checks[1].note.contains("telemetry (Succeeded)"));
+    }
+
+    #[tokio::test]
+    async fn doctor_history_line_limits_and_sorts_records() {
+        let empty = json!({"value": []});
+        let server = foundry_arm(empty.clone(), empty).await;
+        let mut report = verifier_for(&server)
+            .audit_target(&foundry_target())
+            .await
+            .expect("clean account");
+        report.change_history = (0..12)
+            .map(|index| AzureChangeRecord {
+                operation: format!("operation-{index}"),
+                resource_id: format!("{ACCOUNT_PATH}/projects/project-{index}"),
+                event_timestamp: format!("2026-12-08T10:{index:02}:00Z"),
+                status: "Succeeded".to_owned(),
+                kind: AzureChangeKind::Project,
+            })
+            .collect();
+
+        let check = azure_change_history_check(&report);
+
+        assert_eq!(check.status, Status::Info);
+        assert!(check.note.contains("operation-11"));
+        assert!(check.note.contains("(+2 more)"));
+        assert!(!check.note.contains("operation-0"));
     }
 
     /// The default state of a portal-created Foundry resource: Azure attaches an

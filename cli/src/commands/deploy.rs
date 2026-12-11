@@ -790,6 +790,8 @@ async fn deploy_preflight<'a>(
              or configure --anthropic-upstream bedrock / --openai-upstream azure) first"
         )
     })?;
+    // Charset first: its errors name the variable and never echo the value.
+    gm_miner_cli::deploy::check_provider_env_values(keys)?;
     keys.validate_upstreams()?;
     Ok(keys)
 }
@@ -1432,6 +1434,9 @@ pub(crate) async fn cmd_worker_remove(cfg: Config, id: &str, cvm: CvmTeardown) -
 
     let mut client = RegistryClient::new(cfg);
     let hotkey = fetch_hotkey(&mut client).await?;
+    if let Some(app_id) = app_id.as_deref() {
+        ensure_registered_worker_runs_on(&mut client, &hotkey, &worker_id, app_id).await?;
+    }
     let path = format!("/miners/{hotkey}/workers/{worker_id}");
     let resp = client
         .delete(&path)
@@ -1477,6 +1482,53 @@ pub(crate) async fn cmd_worker_remove(cfg: Config, id: &str, cvm: CvmTeardown) -
     }
 }
 
+/// Refuse to remove `worker_id` when the registry now serves it from a CVM
+/// other than `app_id`, the one gmcli tracked for it.
+///
+/// The local `worker_id → app_id` pairing goes stale whenever the registry's
+/// row moves to another CVM without this config hearing about it (a redeploy
+/// from another machine, `register-image --app-id`, a failed record save).
+/// Acting on the stale pairing would deregister the worker that is serving
+/// now and delete the idle CVM, leaving the serving CVM running unregistered.
+/// A worker the registry no longer lists has nothing to compare and is left
+/// to the DELETE, as before.
+async fn ensure_registered_worker_runs_on(
+    client: &mut RegistryClient,
+    hotkey: &str,
+    worker_id: &str,
+    app_id: &str,
+) -> Result<()> {
+    let path = format!("/miners/{hotkey}/workers");
+    let resp = client
+        .get(&path)
+        .await
+        .with_context(|| format!("GET {path}"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    if !status.is_success() {
+        bail!(
+            "could not read your registered workers ({status}) to confirm worker {worker_id} \
+             still runs on CVM {app_id}; nothing was deregistered or deleted. Retry shortly."
+        );
+    }
+    let list: WorkerListResponse = resp.json().await.context("parse worker list response")?;
+    let Some(entry) = list.workers.iter().find(|w| w.worker_id == worker_id) else {
+        return Ok(());
+    };
+    if gm_miner_cli::workers::endpoint_serves_cvm(&entry.endpoint, app_id) {
+        return Ok(());
+    }
+    bail!(
+        "{}\n  Nothing was deregistered or deleted: removing it now would take down the \
+         worker serving that endpoint and delete a different CVM. Run `gmcli worker list` to \
+         compare. If CVM {app_id} is no longer in use, delete it directly with \
+         `phala cvms delete {app_id}`.",
+        gm_miner_cli::workers::endpoint_mismatch(worker_id, &entry.endpoint, app_id)
+    )
+}
+
 /// Fail before anything changes when the CVM delete could not run: no `phala`
 /// CLI, or a credential Phala does not accept (`phala whoami` with the
 /// resolved key, or the CLI login session when there is none).
@@ -1493,7 +1545,7 @@ fn preflight_cvm_delete(app_id: &str, phala_api_key: Option<&str>) -> Result<()>
     gm_miner_cli::phala::check_credential(phala_api_key).with_context(|| {
         format!(
             "cannot delete Phala CVM {app_id}: Phala Cloud did not accept {source}.\n  \
-             pass a valid --phala-api-key <key>, set PHALA_API_KEY, or run `phala auth login`.\n  \
+             pass a valid --phala-api-key <key>, set PHALA_API_KEY, or run `phala login`.\n  \
              {skip}"
         )
     })
@@ -2092,6 +2144,68 @@ mod tests {
                 "only the root B row with the Bedrock feature reaches Phala deployment"
             );
         }
+    }
+
+    /// A provider key outside its charset stops the deploy in preflight,
+    /// before image versions are fetched or anything is built.
+    #[tokio::test]
+    async fn an_out_of_rule_provider_key_stops_deploy_before_any_build() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/kms-roots"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "roots": [{
+                    "ca_pubkey": "ca-root-a",
+                    "kms_contract_id": "root-a",
+                    "is_default": true,
+                    "allowed_until": null
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let mut cfg = registry_cfg(&server);
+        cfg.provider_keys = Some(ProviderKeys {
+            anthropic: Some("sk-ant-valid".to_owned()),
+            openai: Some("sk-secret value".to_owned()),
+            openai_upstream: Some("sk-secret upstream".to_owned()),
+            ..Default::default()
+        });
+        let mut client = RegistryClient::new(cfg.clone());
+        let phala = RecordingPhala {
+            deploy_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let error = cmd_deploy(
+            &cfg,
+            &mut client,
+            &phala,
+            &deploy_args(),
+            &WorkerRegistration::Add {
+                hotkey: "5HK".to_owned(),
+            },
+        )
+        .await
+        .expect_err("an out-of-rule key stops the deploy");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("OPENAI_API_KEY") || message.contains("OPENAI_UPSTREAM"),
+            "{message}"
+        );
+        assert!(!message.contains("sk-secret"), "{message}");
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.path() != "/image-versions"),
+            "no image version is fetched: {requests:?}"
+        );
+        assert_eq!(
+            phala
+                .deploy_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 
     #[test]

@@ -13,12 +13,12 @@ mod attested_pool;
 pub mod bedrock_mantle;
 pub mod chutes_verify;
 pub mod eventlog;
-#[cfg(test)]
 mod gateway_contract;
 pub mod identity;
 pub mod info;
 pub mod keypair;
 pub mod kubetee_verify;
+mod mantle_rejection;
 pub mod near_verify;
 pub mod provider;
 pub mod ratls;
@@ -31,7 +31,8 @@ pub use identity::validate_miner_id;
 pub use info::{attestation_info, AppState, AttestationInfoQuery};
 pub use keypair::SigningKeypair;
 pub use provider::{
-    AttestationError, AttestationInfo, AttestationProvider, DstackAttestationProvider, TcbStatus,
+    AttestationError, AttestationInfo, AttestationProvider, ConcurrencyLimited,
+    DstackAttestationProvider, TcbStatus, MAX_CONCURRENT_QUOTES,
 };
 pub use ratls::{provision as provision_ratls, RatlsError, RatlsPaths};
 pub use report_data::compute_report_data;

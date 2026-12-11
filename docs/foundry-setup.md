@@ -24,7 +24,8 @@ comes back as native Anthropic SSE events.
 Before serving, `attestd` verifies from ARM that the Foundry account carries no
 owner-capture controls, and it repeats that check while the miner runs. If a
 startup check fails, the container does not serve. During operation, a definitive
-violation stops serving; transient errors have a bounded tolerance window.
+violation stops serving; transient errors are retried under the verifier's
+configured policy.
 What those checks are, and what they deliberately do not cover, is in
 [`AZURE_VERIFY_NOTES.md`](../AZURE_VERIFY_NOTES.md). This guide is the operator
 procedure for satisfying them.
@@ -144,10 +145,9 @@ az monitor diagnostic-settings list --resource "<ACCOUNT_ID>/projects/<PROJECT>"
 ```
 
 Capability hosts redirect Agent-Service storage to stores you own, which is why
-they must be absent. Diagnostic settings must be absent as a list, not merely
-disabled or scoped to harmless categories: a disabled setting can be enabled
-between two of `attestd`'s polls, so presence is the failure. Delete any you
-find:
+they must be absent. Diagnostic settings must be absent as a list, regardless of
+enabled state or category: each setting is an export path for request data.
+Delete any you find:
 
 ```sh
 az monitor diagnostic-settings delete --name '<NAME>' --resource "<ACCOUNT_ID>"
@@ -156,14 +156,29 @@ az monitor diagnostic-settings delete --name '<NAME>' --resource "<ACCOUNT_ID>"
 The boot-gate failure message names the offending setting and prints this command
 for you, but clearing the account first saves a wasted deploy.
 
+**Then wait before deploying.** Each deletion in steps 3 and 4 is itself recorded
+in the Azure Activity Log, and verification fails on a capture-setting change
+recorded in at least the last 60 minutes (see
+[change history](../AZURE_VERIFY_NOTES.md#change-history)). Carry on with steps
+5–7 meanwhile, and deploy (step 8) only once `gmcli doctor` no longer reports the
+change as a verification failure; it keeps listing older changes as history.
+
 ## 5. Create a read-only service principal for `attestd`
 
-`attestd` reads the account from ARM using Entra credentials you supply. It only
-ever reads, so give it `Reader` and scope it to the one account — not the
-resource group, not the subscription:
+`attestd` reads the account from ARM using Entra credentials you supply. Start
+with `Reader` scoped to the account:
 
 ```sh
 az ad sp create-for-rbac --name gm-miner-attestd --role Reader --scopes "<ACCOUNT_ID>"
+```
+
+The service principal also needs `Microsoft.Insights/eventtypes/values/read`
+for the account's resource group. If the Activity Log read returns 403, grant
+`Reader` (or `Monitoring Reader`) on the resource group:
+
+```sh
+az role assignment create --assignee "<APP_ID>" --role "Reader" \
+  --scope "/subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>"
 ```
 
 Keep the `appId`, `password` and `tenant` from the output: they become
@@ -247,6 +262,9 @@ prints the `az` command that clears it, here rather than after you have paid for
 a CVM that crashloops. It also lists every ARM deployment with name, format, model
 and version, flags each catalog-named mismatch, and sends one 1-token request per
 honestly named catalog deployment, printing the echoed `model` against its name.
+It also reads the Activity Log: the deletions from steps 3–4 fail the change-history
+check until they age out, and doctor names each one with the time it stops failing
+verification. Deploy once doctor passes.
 
 ## 8. Deploy and validate transport
 
@@ -276,7 +294,9 @@ If the account still has a connection, a capability host or a diagnostic setting
 on it, the CVM starts, the boot gate fails, the container exits non-zero, and the
 runtime restarts it into the same failure. The container logs name the offending
 resource. Fix it in Azure — no redeploy is needed for the next verification pass
-to see the change, but the container must restart to clear the gate.
+to see the change, but the container must restart to clear the gate. The fix is
+itself a recorded change, so the gate keeps failing on change history until it
+ages out of the window.
 
 ## Checking the upstream by hand
 
@@ -299,7 +319,8 @@ that a deployment with that canonical name exists on the account.
 | Symptom | Cause and fix |
 |---|---|
 | Miner boots, exits non-zero, restarts in a loop right after deploy | A connection, capability host or diagnostic setting on the account or a project. The container log names it; clear it (steps 3–4) and restart. `gmcli doctor` finds the same thing without a deploy |
+| Verification fails with a `change history` message | The Activity Log records a capture-setting change on the account or a project (step 3–4 resources, or an account write). The message names the operation, resource and time, and when it stops being reported; `gmcli doctor` lists the same entries |
 | Doctor or deploy rejects the endpoint | The endpoint must end in `.services.ai.azure.com`. The `cognitiveservices.azure.com` host ARM reports is not the Foundry passthrough (step 2) |
 | Verification fails on account kind | The resource is `kind=OpenAI` (classic Azure OpenAI), not `kind=AIServices`. Create a Foundry resource (step 1) |
-| ARM read fails at boot | The service principal cannot see the account. Confirm the `Reader` assignment is scoped to `<ACCOUNT_ID>` and the tenant/subscription/resource-group fields match it (step 5) |
+| ARM read fails at boot | The service principal cannot see the account or read its Activity Log. Confirm the account-scoped `Reader` assignment and the tenant/subscription/resource-group fields; if the Activity Log returns 403, grant `Reader` (or `Monitoring Reader`) on the resource group (step 5) |
 | Upstream 404s on a model gm lists | Create a deployment named exactly the canonical gm model id serving that same model, then run `gmcli doctor` (steps 6 and 8) |
