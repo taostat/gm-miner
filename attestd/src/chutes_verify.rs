@@ -32,7 +32,7 @@ pub struct ChutesTarget {
 
 /// Every Chutes `-TEE` model gm sources, with the chute Chutes serves it from
 /// (`llm.chutes.ai/v1/models`). `--verify-once` re-checks the pairs.
-pub const TARGETS: [ChutesTarget; 14] = [
+pub const TARGETS: [ChutesTarget; 15] = [
     target("Qwen/Qwen3-32B-TEE", "ac059e33-eb27-541c-b9a9-24b214036475"),
     target(
         "google/gemma-4-31B-turbo-TEE",
@@ -61,6 +61,10 @@ pub const TARGETS: [ChutesTarget; 14] = [
     target(
         "Qwen/Qwen3-235B-A22B-Thinking-2507-TEE",
         "21d129e5-8426-5c29-a6be-844e0f5f5e30",
+    ),
+    target(
+        "Qwen/Qwen3.8-27B-TEE",
+        "9ecb73cc-909b-5334-9cd8-74985945cff5",
     ),
     target(
         "unsloth/Mistral-Nemo-Instruct-2407-TEE",

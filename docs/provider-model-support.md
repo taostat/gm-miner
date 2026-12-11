@@ -166,6 +166,7 @@ their presence here does not establish registry admission.
 | `Qwen3.6 27B TEE` | Chutes: `chutes/Qwen/Qwen3.6-27B-TEE` (`--chutes`) |
 | `Qwen3.6 35B A3B` | Engy: `engy/qwen3.6-35b-a3b` (`--engy`); DeepInfra: `deepinfra/Qwen/Qwen3.6-35B-A3B` (`--deepinfra`) |
 | `Qwen3.8 27B` | Engy: `engy/qwen3.8-27b` (`--engy`); DeepInfra: `deepinfra/Qwen/Qwen3.8-27B` (`--deepinfra`) |
+| `Qwen3.8 27B TEE` | Chutes: `chutes/Qwen/Qwen3.8-27B-TEE` (`--chutes`); NEAR confidential inference: `near/Qwen/Qwen3.8-27B` (`--near`) |
 | `Veo 3.1 Fast` | DeepInfra (**disabled in catalog**): `deepinfra/google/veo-3.1-fast` (`--deepinfra`) |
 | `Wan 2.6 T2V` | DeepInfra (**disabled in catalog**): `deepinfra/Wan-AI/Wan2.6-T2V` (`--deepinfra`) |
 
