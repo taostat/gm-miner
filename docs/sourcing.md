@@ -416,17 +416,31 @@ network call, and is closed once its chip, release, guest policy or TCB is no
 longer admitted or the document is expired or stale.
 
 A newer signed document replaces the cached one only when its version is
-higher. A signed document with a higher version that fails validation (for
-example a status other than `active`, or an unknown schema) stops all
-admissions at once, until a valid document at that version or later arrives.
-A document whose signature does not verify changes nothing; the staleness
-bound applies to it.
+higher. What a signed document with a higher version does when it fails
+validation depends on why:
+
+- It names this verifier's schema, role, TEE and runtime class, has started,
+  and its content is refused (for example a status other than `active`, or a
+  malformed entry): all admissions stop at once, until a valid document at
+  that version or later arrives, and the version is recorded as the highest
+  seen.
+- It is this verifier's document and is past its `not_after`: admissions stop
+  in this process until a valid document at that version or later arrives.
+  Nothing is recorded on disk, because expiry is read against the host clock.
+- It names another schema, role, TEE or runtime class, its `not_before` is in
+  the future, or a local setting refuses it: nothing changes. The key may
+  sign documents for other verifiers, and an unknown schema cannot be told
+  from one of those.
+- Its signature does not verify: nothing changes.
+
+Where nothing changes the cached document stays in force, and the staleness
+bound applies if no valid document follows.
 
 Two optional settings harden this, both off by default:
 
 - `KUBETEE_TEE_MEASUREMENTS_STATE_DIR` is an absolute path to an existing,
   writable directory that survives a restart. The verifier keeps the highest
-  signed version it has accepted or refused there, in
+  signed version it has accepted, or refused for its content, there, in
   `tee-measurements-version` (written to a temporary file, synced, renamed).
   A signed document below that version is refused and admits nothing, also
   after a restart; the same version is accepted. A missing directory, a file

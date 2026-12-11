@@ -7,10 +7,14 @@
 //!   that. [`REQUIRE_NOT_AFTER_ENV`] refuses documents without one.
 //! - [`DEFAULT_MAX_STALENESS`] since the last authenticated refresh, on the
 //!   monotonic clock.
-//! - a newer signed document. One that validates replaces the cached one; one
-//!   that is signed, names a higher version and then fails validation stops
-//!   all admissions at once. A document whose signature does not verify
-//!   changes nothing, so only the staleness bound applies to it.
+//! - a newer signed document. One that validates replaces the cached one.
+//!   One that fails validation acts by its [`Effect`]: this verifier's
+//!   document with refused content stops all admissions at once and raises
+//!   the high-water mark; this verifier's expired document stops them in
+//!   this process only; a document for another schema, role, TEE or runtime
+//!   class, one that has not started, or one refused by a local setting
+//!   changes nothing. Neither does one whose signature does not verify. Where
+//!   nothing changes, only the staleness bound applies.
 //! - the version high-water mark. Within a process a lower version never
 //!   replaces a higher one. With [`STATE_DIR_ENV`] set the mark is also kept
 //!   on disk, so a restart cannot be served an older signed document. That
@@ -344,6 +348,50 @@ impl SignedDocument {
     }
 }
 
+/// What a signed document that failed validation does to the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Effect {
+    /// Nothing: it is not this verifier's document, it has not started, or a
+    /// local setting refuses it.
+    Ignored,
+    /// It is this verifier's document and is expired. When newer than the
+    /// cached one it stops admissions in this process; an expiry is read
+    /// against the wall clock, so it is not recorded on disk.
+    Superseded,
+    /// It is this verifier's document and its content is refused whatever
+    /// the time or settings. When newer than the cached one it stops
+    /// admissions and raises the version high-water mark.
+    Withdrawn,
+}
+
+struct Rejected {
+    effect: Effect,
+    error: anyhow::Error,
+}
+
+impl Rejected {
+    fn ignored(error: anyhow::Error) -> Self {
+        Self {
+            effect: Effect::Ignored,
+            error,
+        }
+    }
+
+    fn superseded(error: anyhow::Error) -> Self {
+        Self {
+            effect: Effect::Superseded,
+            error,
+        }
+    }
+
+    fn withdrawn(error: anyhow::Error) -> Self {
+        Self {
+            effect: Effect::Withdrawn,
+            error,
+        }
+    }
+}
+
 impl AuthenticatedDocument {
     pub(crate) fn parse_at(
         bytes: &[u8],
@@ -351,28 +399,59 @@ impl AuthenticatedDocument {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Self> {
         Self::validate(SignedDocument::authenticate(bytes, verifying_key)?, now)
+            .map_err(|rejected| rejected.error)
     }
 
-    /// Every check on a document whose signature already verified.
-    fn validate(signed: SignedDocument, now: chrono::DateTime<chrono::Utc>) -> Result<Self> {
+    /// Every check on a document whose signature already verified. A
+    /// rejection says what it means for the document already in force.
+    fn validate(
+        signed: SignedDocument,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Self, Rejected> {
         let SignedDocument {
             document,
             canonical,
             original,
             ..
         } = signed;
+        // The pinned key may sign documents for other verifiers. Only one
+        // that names this verifier's schema, role, TEE and runtime class
+        // says anything about the document in force.
         for (field, expected) in [
             ("schema", "kubetee.tee-measurements/2"),
-            ("status", "active"),
             ("role", "litellm"),
             ("tee", "snp"),
             ("runtime_class", "kata-qemu-snp-runtime-rs"),
         ] {
-            ensure!(
-                document.get(field).and_then(Value::as_str) == Some(expected),
-                "KubeTEE measurement document {field} is not {expected}"
-            );
+            if document.get(field).and_then(Value::as_str) != Some(expected) {
+                return Err(Rejected::ignored(anyhow::anyhow!(
+                    "KubeTEE measurement document {field} is not {expected}"
+                )));
+            }
         }
+        let not_before = document
+            .get("not_before")
+            .context("KubeTEE measurement document has no not_before")
+            .and_then(|not_before| parse_rfc3339(not_before, "KubeTEE document not_before"))
+            .map_err(Rejected::withdrawn)?;
+        // Published ahead of time: it says nothing until it starts.
+        if not_before > now {
+            return Err(Rejected::ignored(anyhow::anyhow!(
+                "KubeTEE measurement document is not yet valid"
+            )));
+        }
+        let validated =
+            Self::content(&document, canonical, original).map_err(Rejected::withdrawn)?;
+        ensure_unexpired(validated.not_after, now).map_err(Rejected::superseded)?;
+        Ok(validated)
+    }
+
+    /// The checks that do not depend on the clock or on local settings.
+    fn content(document: &Value, canonical: Vec<u8>, original: Vec<u8>) -> Result<Self> {
+        ensure!(
+            document.get("status").and_then(Value::as_str) == Some("active"),
+            "KubeTEE measurement document status is not active"
+        );
         let version = document
             .get("version")
             .and_then(Value::as_u64)
@@ -381,16 +460,6 @@ impl AuthenticatedDocument {
             version > 0,
             "KubeTEE measurement document version must be positive"
         );
-        let not_before = parse_rfc3339(
-            document
-                .get("not_before")
-                .context("KubeTEE measurement document has no not_before")?,
-            "KubeTEE document not_before",
-        )?;
-        ensure!(
-            not_before <= now,
-            "KubeTEE measurement document is not yet valid"
-        );
         // not_after is optional in the schema. A present deadline is kept and
         // enforced at equality on every admission; a document without one is
         // bounded only by the cache's maximum staleness.
@@ -398,9 +467,8 @@ impl AuthenticatedDocument {
             .get("not_after")
             .map(|not_after| parse_rfc3339(not_after, "KubeTEE document not_after"))
             .transpose()?;
-        ensure_unexpired(not_after, now)?;
-        let (policy, tcb) = document_policy(&document)?;
-        let machine_identities = document_machine_identities(&document)?;
+        let (policy, tcb) = document_policy(document)?;
+        let machine_identities = document_machine_identities(document)?;
 
         let entries = document
             .get("release_measurements")
@@ -1006,12 +1074,13 @@ impl ReferenceInner {
         admit(&cached.document)
     }
 
-    fn validate(&self, signed: SignedDocument) -> Result<AuthenticatedDocument> {
+    fn validate(&self, signed: SignedDocument) -> Result<AuthenticatedDocument, Rejected> {
         let document = AuthenticatedDocument::validate(signed, (self.clock)())?;
-        ensure!(
-            !self.require_not_after || document.not_after.is_some(),
-            "KubeTEE measurement document has no not_after and {REQUIRE_NOT_AFTER_ENV} is set"
-        );
+        if self.require_not_after && document.not_after.is_none() {
+            return Err(Rejected::ignored(anyhow::anyhow!(
+                "KubeTEE measurement document has no not_after and {REQUIRE_NOT_AFTER_ENV} is set"
+            )));
+        }
         Ok(document)
     }
 }
@@ -1217,8 +1286,8 @@ impl ReferenceCache {
     /// Decide what fetched `bytes` do to the cache. Bytes whose signature
     /// does not verify change nothing. A signed document below the version
     /// high-water mark, or not above a different cached one, is refused. A
-    /// signed document that is newer than the cache and fails validation
-    /// replaces it and admits nothing.
+    /// signed document that fails validation changes the cache only as its
+    /// [`Effect`] says, and only when it is newer than the cache.
     fn adopt(&self, bytes: &[u8], refreshed_at: Instant) -> Result<()> {
         let inner = &self.inner;
         let signed = SignedDocument::authenticate(bytes, &inner.verifying_key)?;
@@ -1227,8 +1296,10 @@ impl ReferenceCache {
         let canonical = signed.canonical.clone();
         let candidate = match inner.validate(signed) {
             Ok(candidate) => candidate,
-            Err(error) => {
-                let Some(version) = signed_version else {
+            Err(Rejected { effect, error }) => {
+                let (Some(version), Effect::Superseded | Effect::Withdrawn) =
+                    (signed_version, effect)
+                else {
                     return Err(error);
                 };
                 let mut head = inner
@@ -1245,7 +1316,9 @@ impl ReferenceCache {
                         reason: format!("{error:#}"),
                     };
                     drop(head);
-                    inner.high_water.raise(version)?;
+                    if effect == Effect::Withdrawn {
+                        inner.high_water.raise(version)?;
+                    }
                 }
                 return Err(error);
             }
@@ -1648,12 +1721,12 @@ mod tests {
         malformed_entry["measurement"] = Value::from("00");
         let mut retired = cache_document(2, listed());
         retired["status"] = Value::from("retired");
-        let mut unknown_schema = cache_document(2, listed());
-        unknown_schema["schema"] = Value::from("kubetee.tee-measurements/3");
+        let mut no_start = cache_document(2, listed());
+        no_start.as_object_mut().unwrap().remove("not_before");
         for (newer, expected) in [
             (cache_document(2, vec![malformed_entry]), "96 hexadecimal"),
             (retired, "status is not active"),
-            (unknown_schema, "schema is not"),
+            (no_start, "has no not_before"),
         ] {
             let fetcher = QueueFetch::new(vec![
                 Ok(signed_document(cache_document(1, listed()))),
@@ -1856,6 +1929,134 @@ mod tests {
         let restarted = started(&state.0, vec![Ok(state_document(9))]);
         restarted.refresh().await.unwrap_err();
         assert!(!admits(&restarted));
+    }
+
+    #[tokio::test]
+    async fn a_newer_document_for_another_verifier_time_or_setting_changes_nothing() {
+        type Change = fn(&mut Value);
+        let changes: [(Change, &str, bool); 8] = [
+            (
+                |d| d["schema"] = "kubetee.tee-measurements/3".into(),
+                "schema is not",
+                false,
+            ),
+            (|d| d["role"] = "firecrawl".into(), "role is not", false),
+            (|d| d["tee"] = "tdx".into(), "tee is not", false),
+            (
+                |d| d["runtime_class"] = "kata-qemu-tdx-runtime-rs".into(),
+                "runtime_class is not",
+                false,
+            ),
+            (
+                |d| {
+                    d["role"] = "firecrawl".into();
+                    d["status"] = "retired".into();
+                },
+                "role is not",
+                false,
+            ),
+            (
+                |d| d["not_before"] = "2099-01-01T00:00:00Z".into(),
+                "not yet valid",
+                false,
+            ),
+            (
+                |d| {
+                    d["not_before"] = "2099-01-01T00:00:00Z".into();
+                    d["status"] = "retired".into();
+                },
+                "not yet valid",
+                false,
+            ),
+            (
+                |d| {
+                    d.as_object_mut().unwrap().remove("not_after");
+                },
+                REQUIRE_NOT_AFTER_ENV,
+                true,
+            ),
+        ];
+        for (change, expected, require_not_after) in changes {
+            let state = StateDir::new();
+            let mut newer = cache_document(2, vec![release(STATE_MEASUREMENT, STATE_HOST_DATA)]);
+            change(&mut newer);
+            let cache = ReferenceCache::with_settings(
+                QueueFetch::new(vec![
+                    Ok(state_document(1)),
+                    Ok(signed_document(newer)),
+                    Ok(state_document(1)),
+                ]),
+                signing_key().verifying_key(),
+                Settings {
+                    require_not_after,
+                    state_dir: Some(state.0.clone()),
+                    ..Settings::default()
+                },
+                system_clock(),
+            );
+            cache.refresh().await.unwrap();
+
+            let error = cache.refresh().await.unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(admits(&cache), "{expected}");
+            assert_eq!(state.mark(), "1\n", "{expected}");
+
+            cache.refresh().await.unwrap();
+            assert!(admits(&cache), "{expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_expired_document_stops_admissions_without_raising_the_mark() {
+        let state = StateDir::new();
+        let mut expired = cache_document(2, vec![release(STATE_MEASUREMENT, STATE_HOST_DATA)]);
+        expired["not_after"] = "2026-12-02T00:00:00Z".into();
+        let expired = signed_document(expired);
+        let cache = started(
+            &state.0,
+            vec![
+                Ok(state_document(1)),
+                Ok(expired.clone()),
+                Ok(state_document(1)),
+                Ok(state_document(2)),
+            ],
+        );
+        cache.refresh().await.unwrap();
+
+        let error = cache.refresh().await.unwrap_err();
+        assert!(format!("{error:#}").contains("is expired"), "{error:#}");
+        assert!(!admits(&cache));
+        assert_eq!(state.mark(), "1\n");
+
+        cache.refresh().await.unwrap_err();
+        assert!(!admits(&cache));
+        cache.refresh().await.unwrap();
+        assert!(admits(&cache));
+        assert_eq!(state.mark(), "2\n");
+
+        let restarted = started(&state.0, vec![Ok(expired)]);
+        restarted.refresh().await.unwrap_err();
+        assert_eq!(state.mark(), "2\n");
+    }
+
+    #[tokio::test]
+    async fn an_expired_document_on_a_first_run_leaves_no_state() {
+        let state = StateDir::new();
+        let mut expired = cache_document(5, vec![]);
+        expired["not_after"] = "2026-12-02T00:00:00Z".into();
+        let cache = started(
+            &state.0,
+            vec![Ok(signed_document(expired)), Ok(state_document(4))],
+        );
+        cache.refresh().await.unwrap_err();
+        assert!(!state.file().exists());
+        cache.refresh().await.unwrap_err();
+        assert!(!admits(&cache));
+        assert!(!state.file().exists());
+
+        let restarted = started(&state.0, vec![Ok(state_document(4))]);
+        restarted.refresh().await.unwrap();
+        assert!(admits(&restarted));
     }
 
     #[tokio::test]
