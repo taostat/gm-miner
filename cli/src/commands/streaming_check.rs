@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
+    fmt,
     time::{Duration, Instant},
 };
 
@@ -52,6 +53,54 @@ is the default synchronous content filter. Fix: enable the 'Asynchronous Filter'
 streaming option in a content-filter (guardrails) configuration in the Azure portal \
 and apply it to your deployments (requires API version 2024-02-01 or later). \
 Trade-off: content moderation runs after tokens are streamed, so it is delayed.";
+
+#[derive(Debug)]
+struct CertificateRejected {
+    endpoint: String,
+    cause: reqwest::Error,
+}
+
+impl fmt::Display for CertificateRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "gmcli could not verify the TLS certificate the worker at {} presented: {}. \
+             It did not send the worker's node key. Workers serve a dstack-attested \
+             (RA-TLS) certificate, which gmcli does not verify yet, so this check cannot \
+             run against them. Skipping this check does not change the worker or its deployment.",
+            self.endpoint,
+            error_chain(&self.cause)
+        )
+    }
+}
+
+impl std::error::Error for CertificateRejected {}
+
+fn error_causes<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Vec<&'a (dyn std::error::Error + 'static)> {
+    let mut causes = Vec::new();
+    let mut next = Some(error);
+    while let Some(cause) = next {
+        causes.push(cause);
+        next = if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+            io_error
+                .get_ref()
+                .map(|inner| inner as &(dyn std::error::Error + 'static))
+        } else {
+            cause.source()
+        };
+    }
+    causes
+}
+
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    error_causes(error)
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamingVerdict {
@@ -258,7 +307,7 @@ async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget) -> Result<
         }
     }
     for provider in providers {
-        check_provider_streaming(cfg, target, provider, &model_catalog, &excluded).await;
+        check_provider_streaming(cfg, target, provider, &model_catalog, &excluded).await?;
     }
     Ok(())
 }
@@ -279,15 +328,11 @@ async fn verify_worker_tls(endpoint: &str) -> Result<()> {
         .context("build TLS pre-check client; no node key was sent")?;
     match client.get(url).send().await {
         Ok(_response) => Ok(()),
-        Err(err) if is_certificate_rejection(&err) => {
-            bail!(
-                "gmcli could not verify the TLS certificate the worker at {endpoint} presented, \
-                 so it did not send the worker's node key; workers serve a dstack-attested \
-                 (RA-TLS) certificate that gmcli does not verify yet, so the streaming self-test \
-                 cannot run against it. The worker itself is unaffected — the gm gateway verifies \
-                 that attested certificate before routing traffic to it."
-            );
+        Err(source) if is_certificate_rejection(&source) => Err(CertificateRejected {
+            endpoint: endpoint.to_owned(),
+            cause: source,
         }
+        .into()),
         Err(err) => {
             bail!(
                 "worker at {endpoint} could not be reached for the TLS pre-check; no node key \
@@ -299,23 +344,12 @@ async fn verify_worker_tls(endpoint: &str) -> Result<()> {
 
 /// Identify an invalid-certificate error anywhere in reqwest's error chain.
 fn is_certificate_rejection(err: &reqwest::Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(error) = source {
-        if matches!(
+    error_causes(err).iter().any(|error| {
+        matches!(
             error.downcast_ref::<rustls::Error>(),
             Some(rustls::Error::InvalidCertificate(_))
-        ) {
-            return true;
-        }
-        source = if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
-            io_error
-                .get_ref()
-                .map(|inner| inner as &(dyn std::error::Error + 'static))
-        } else {
-            std::error::Error::source(error)
-        };
-    }
-    false
+        )
+    })
 }
 
 /// Use the registry snapshot as the only Bedrock model selector. Intersect its
@@ -389,14 +423,14 @@ async fn check_provider_streaming(
     provider: Provider,
     model_catalog: &ProbeModels,
     excluded: &BTreeSet<(String, String)>,
-) {
+) -> Result<()> {
     let Some(models) = models_for_target(target, &provider, model_catalog.models_for(&provider))
     else {
         println!(
             "  [--] {provider}: selected worker's exact model coverage or declared upstream \
              deployment is unknown; supply probe is inconclusive"
         );
-        return;
+        return Ok(());
     };
     if models.is_empty() {
         if let Some(backend) = target.worker_backends.get(&provider) {
@@ -410,7 +444,7 @@ async fn check_provider_streaming(
                  coverage; supply probe is inconclusive"
             );
         }
-        return;
+        return Ok(());
     }
     if provider.as_str() == BEDROCK_PROVIDER
         && target.worker_backends.get(&provider).map(String::as_str) == Some("bedrock")
@@ -420,7 +454,7 @@ async fn check_provider_streaming(
             "  [--] {provider}: selected worker's measured image is not \
              approved for the current execution policy; no policy probe sent"
         );
-        return;
+        return Ok(());
     }
     for selected in models {
         if excluded.contains(&(
@@ -446,8 +480,12 @@ async fn check_provider_streaming(
         probe.execution_policy = route.execution_policy;
         probe.model_binding_revision = route.model_binding_revision;
         let result = run_provider_probe(target, &probe).await;
-        print_probe_result(&probe, result);
+        match result {
+            Err(err) if err.downcast_ref::<CertificateRejected>().is_some() => return Err(err),
+            result => print_probe_result(&probe, result),
+        }
     }
+    Ok(())
 }
 
 /// Authorize the versioned execution policy only when the current image and
@@ -1215,11 +1253,17 @@ async fn run_provider_probe(
     if let Some(revision) = probe.model_binding_revision {
         request = request.header(MODEL_BINDING_REVISION_HEADER, revision.to_string());
     }
-    let mut response = request
-        .json(&probe.body)
-        .send()
-        .await
-        .with_context(|| format!("POST {url}"))?;
+    let mut response = match request.json(&probe.body).send().await {
+        Ok(response) => response,
+        Err(source) if is_certificate_rejection(&source) => {
+            return Err(CertificateRejected {
+                endpoint: target.endpoint.clone(),
+                cause: source,
+            }
+            .into());
+        }
+        Err(err) => return Err(err).with_context(|| format!("POST {url}")),
+    };
 
     let status = response.status();
     if !status.is_success() {
@@ -1640,6 +1684,53 @@ mod tests {
         assert!(!request.contains(node_secret));
         assert!(!request.contains("x-gm-node-key"));
         assert!(format!("{err:#}").contains("certificate"), "{err:#}");
+        assert!(
+            err.downcast_ref::<CertificateRejected>().is_some(),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_provider_streaming_propagates_self_signed_tls_rejection() {
+        let (addr, received) = spawn_recording_self_signed_https_server().await;
+        let node_secret = "distinctive-worker-node-secret-for-test";
+        let target = tls_test_target(format!("https://127.0.0.1:{}", addr.port()), node_secret);
+        let catalog = ProbeModels {
+            models: HashMap::from([(
+                Provider::OpenAI,
+                vec![ProbeModel {
+                    canonical: "probe-model".to_owned(),
+                    upstream: None,
+                    fallback: false,
+                    binding_revision: None,
+                }],
+            )]),
+        };
+
+        let err = check_provider_streaming(
+            &Config::default(),
+            &target,
+            Provider::OpenAI,
+            &catalog,
+            &BTreeSet::new(),
+        )
+        .await
+        .expect_err("certificate rejection must propagate out of the provider check");
+        assert!(
+            err.downcast_ref::<CertificateRejected>().is_some(),
+            "{err:#}"
+        );
+        let recorded = received
+            .lock()
+            .expect("read recorded request bytes")
+            .clone();
+        let request = String::from_utf8_lossy(&recorded);
+        assert!(
+            request.is_empty(),
+            "server received request bytes: {request}"
+        );
+        assert!(!request.contains(node_secret));
+        assert!(!request.contains("x-gm-node-key"));
     }
 
     #[tokio::test]
@@ -1659,8 +1750,17 @@ mod tests {
             message.contains("did not send the worker's node key"),
             "{message}"
         );
+        assert!(message.contains("UnknownIssuer"), "{message}");
         assert!(
-            message.contains("streaming self-test cannot run"),
+            message.contains("dstack-attested (RA-TLS) certificate"),
+            "{message}"
+        );
+        assert!(
+            message.contains("this check cannot run against them"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Skipping this check does not change the worker or its deployment"),
             "{message}"
         );
         let recorded = received
@@ -1997,7 +2097,8 @@ mod tests {
             },
             &BTreeSet::new(),
         )
-        .await;
+        .await
+        .expect("stale policy image should skip the Bedrock probe");
     }
 
     #[test]
@@ -2063,7 +2164,8 @@ mod tests {
             &catalog,
             &BTreeSet::new(),
         )
-        .await;
+        .await
+        .expect("unverified Bedrock route should skip the probe");
         assert!(server
             .received_requests()
             .await
@@ -2094,7 +2196,8 @@ mod tests {
             &catalog,
             &BTreeSet::new(),
         )
-        .await;
+        .await
+        .expect("missing Bedrock key should skip the probe");
         assert!(server
             .received_requests()
             .await
@@ -2118,7 +2221,8 @@ mod tests {
             &catalog,
             &BTreeSet::new(),
         )
-        .await;
+        .await
+        .expect("non-Bedrock backend should skip the Bedrock probe");
         assert!(server
             .received_requests()
             .await
