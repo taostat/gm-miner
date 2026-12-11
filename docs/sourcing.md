@@ -403,6 +403,24 @@ before the response leaves the worker. The verifier logs the replica's pod name
 and measured registers (MRTD, MRCONFIGID, RTMR0-3) for each attested
 connection.
 
+The signed release document is cached and re-fetched every 60 seconds. It
+admits a connection only while it is inside its own `not_after`, if it has
+one, and within ten minutes of the last fetch that authenticated it
+(`KUBETEE_TEE_MEASUREMENTS_MAX_STALENESS_SECONDS` can shorten that bound to
+as little as 60 seconds, never lengthen it). Past either limit the verifier
+fetches again before admitting anything and refuses when that fails. A signed
+document with no active chip, or no release entry, is accepted and admits
+nothing. An AMD SEV-SNP connection is also re-checked against the cached
+document each time it is taken from or returned to the pool, without a
+network call, and is closed once its chip, release, guest policy or TCB is no
+longer admitted or the document is expired or stale.
+
+Each admitted AMD SEV-SNP connection has a receipt
+(`gm.kubetee.snp-appraisal-receipt/1`): the attestation response as served,
+the nonce sent, the connection's TLS leaf, AMD's CRL and the signed release
+document. `kubetee_verify::snp_receipt::verify` repeats the admission checks
+from a receipt alone, at the time the receipt records.
+
 The verifier serves only the chat model compiled into the image,
 `moonshotai/kimi-k3.1-pro-tee`. A route
 `kubetee/<id>` sends `<id>` to `llm.kubetee.ai` as the model, unchanged; the

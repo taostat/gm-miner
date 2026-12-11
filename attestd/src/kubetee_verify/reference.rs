@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -15,8 +15,12 @@ use rustls::{ClientConfig, RootCertStore};
 use serde_json::Value;
 use sev::parser::ByteParser;
 use sha2::Digest as _;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tracing::warn;
+
+use crate::attested_pool::Approval;
+use crate::kubetee_verify::evidence_snp::SnpMeasurements;
 
 /// The authenticated `KubeTEE` release-measurement document.
 pub const DOCUMENT_URL: &str = "https://kubetee.ai/.well-known/tee-measurements.json";
@@ -26,6 +30,22 @@ const PUBLIC_SIGNING_KEY: &str = "FekS2fBdTq91Xe6IIUoGWot_ig7uybpX9vhO5WN_1Wc";
 const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// The longest the cached document admits anything after the last refresh
+/// that fetched and authenticated the published document. It equals the
+/// lifetime of an attested connection, so a withdrawal the proxy cannot fetch
+/// takes effect no later than a re-attestation would, and it rides out nine
+/// consecutive failed refreshes.
+pub const DEFAULT_MAX_STALENESS: Duration = Duration::from_secs(10 * 60);
+/// Operator override of [`DEFAULT_MAX_STALENESS`], in whole seconds. It can
+/// only shorten the bound, and not below one refresh interval.
+pub const MAX_STALENESS_ENV: &str = "KUBETEE_TEE_MEASUREMENTS_MAX_STALENESS_SECONDS";
+
+/// The wall clock every validity deadline is read against.
+pub(crate) type Clock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
+
+pub(crate) fn system_clock() -> Clock {
+    Arc::new(chrono::Utc::now)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ReferenceMeasurement {
@@ -82,8 +102,9 @@ struct MachineIdentities {
 }
 
 #[derive(Debug)]
-struct AuthenticatedDocument {
+pub(crate) struct AuthenticatedDocument {
     version: u64,
+    not_after: Option<chrono::DateTime<chrono::Utc>>,
     canonical: Vec<u8>,
     original: Vec<u8>,
     measurements: std::collections::BTreeSet<ReferenceMeasurement>,
@@ -261,7 +282,7 @@ fn document_machine_identities(document: &Value) -> Result<MachineIdentities> {
             );
         }
     }
-    ensure!(!active.is_empty(), "machine_identity.active is empty");
+    // An empty active list is the signed withdrawal of every machine.
     ensure!(
         active.is_disjoint(&revoked),
         "a chip appears in both machine_identity.active and revoked"
@@ -270,11 +291,7 @@ fn document_machine_identities(document: &Value) -> Result<MachineIdentities> {
 }
 
 impl AuthenticatedDocument {
-    fn parse(bytes: &[u8], verifying_key: &VerifyingKey) -> Result<Self> {
-        Self::parse_at(bytes, verifying_key, chrono::Utc::now())
-    }
-
-    fn parse_at(
+    pub(crate) fn parse_at(
         bytes: &[u8],
         verifying_key: &VerifyingKey,
         now: chrono::DateTime<chrono::Utc>,
@@ -313,15 +330,14 @@ impl AuthenticatedDocument {
             not_before <= now,
             "KubeTEE measurement document is not yet valid"
         );
-        // v17 has optional not_after. A present deadline is enforced at equality,
-        // but absence is not claimed as freshness: bounded publication validity,
-        // transition chains and first-contact head freshness are successor work.
-        if let Some(not_after) = document.get("not_after") {
-            ensure!(
-                parse_rfc3339(not_after, "KubeTEE document not_after")? > now,
-                "KubeTEE measurement document is expired"
-            );
-        }
+        // not_after is optional in the schema. A present deadline is kept and
+        // enforced at equality on every admission; a document without one is
+        // bounded only by the cache's maximum staleness.
+        let not_after = document
+            .get("not_after")
+            .map(|not_after| parse_rfc3339(not_after, "KubeTEE document not_after"))
+            .transpose()?;
+        ensure_unexpired(not_after, now)?;
         let (policy, tcb) = document_policy(&document)?;
         let machine_identities = document_machine_identities(&document)?;
 
@@ -329,7 +345,7 @@ impl AuthenticatedDocument {
             .get("release_measurements")
             .and_then(Value::as_array)
             .context("KubeTEE release_measurements is not an array")?;
-        ensure!(!entries.is_empty(), "KubeTEE release_measurements is empty");
+        // An empty release list is the signed withdrawal of every release.
         let mut measurements = std::collections::BTreeSet::new();
         for entry in entries {
             let image_ref = entry
@@ -362,6 +378,7 @@ impl AuthenticatedDocument {
         }
         Ok(Self {
             version,
+            not_after,
             canonical,
             original: bytes.to_vec(),
             measurements,
@@ -371,19 +388,30 @@ impl AuthenticatedDocument {
         })
     }
 
+    /// A release pair counts only while some machine may still serve it.
     fn contains(&self, measurement: &[u8; 48], host_data: &[u8; 32]) -> bool {
-        let measurements = &self.measurements;
         let key = ReferenceMeasurement {
             measurement: *measurement,
             host_data: *host_data,
         };
-        measurements.contains(&key)
+        !self.machine_identities.active.is_empty() && self.measurements.contains(&key)
     }
 
-    fn appraise_snp(
-        &self,
-        candidate: &crate::kubetee_verify::evidence_snp::SnpMeasurements,
-    ) -> Result<ReferenceMatch> {
+    pub(crate) fn appraise_snp(&self, candidate: &SnpMeasurements) -> Result<ReferenceMatch> {
+        let measurement = self.admits(candidate)?.clone();
+        Ok(ReferenceMatch {
+            version: self.version,
+            document: self.original.clone(),
+            canonical_sha256: sha2::Sha256::digest(&self.canonical).into(),
+            canonical: self.canonical.clone(),
+            measurement,
+        })
+    }
+
+    /// Every admission condition this document sets for `candidate`: an
+    /// active, unrevoked chip, a listed release pair, the exact guest policy
+    /// and the TCB floor.
+    fn admits(&self, candidate: &SnpMeasurements) -> Result<&ReferenceMeasurement> {
         ensure!(
             !self.machine_identities.revoked.contains(&candidate.chip_id),
             "SNP chip is revoked in KubeTEE's signed machine-identity document"
@@ -396,7 +424,7 @@ impl AuthenticatedDocument {
             measurement: candidate.measurement,
             host_data: candidate.host_data,
         };
-        let measurement = self.measurements.get(&pair).cloned().context(
+        let measurement = self.measurements.get(&pair).context(
             "SNP measurement and host_data are not in KubeTEE's signed release allowlist",
         )?;
         let policy = &candidate.report.policy;
@@ -445,14 +473,19 @@ impl AuthenticatedDocument {
                 "SNP current_tcb.{field} {actual} is below signed minimum {minimum}"
             );
         }
-        Ok(ReferenceMatch {
-            version: self.version,
-            document: self.original.clone(),
-            canonical_sha256: sha2::Sha256::digest(&self.canonical).into(),
-            canonical: self.canonical.clone(),
-            measurement,
-        })
+        Ok(measurement)
     }
+}
+
+fn ensure_unexpired(
+    not_after: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    ensure!(
+        not_after.is_none_or(|deadline| now < deadline),
+        "KubeTEE measurement document is expired"
+    );
+    Ok(())
 }
 
 /// Validate original signed JSON number lexemes before deserialization can
@@ -711,7 +744,7 @@ impl DocumentFetch for HttpsDocumentFetch {
     }
 }
 
-fn pinned_verifying_key() -> Result<VerifyingKey> {
+pub(crate) fn pinned_verifying_key() -> Result<VerifyingKey> {
     let key = URL_SAFE_NO_PAD
         .decode(PUBLIC_SIGNING_KEY)
         .context("decode pinned KubeTEE measurement signing key")?;
@@ -721,12 +754,39 @@ fn pinned_verifying_key() -> Result<VerifyingKey> {
     VerifyingKey::from_bytes(&key).context("parse pinned KubeTEE measurement signing key")
 }
 
+/// The document in force and when a refresh last fetched and authenticated it.
+struct Cached {
+    document: AuthenticatedDocument,
+    refreshed_at: Instant,
+}
+
 struct ReferenceInner {
-    document: RwLock<Option<AuthenticatedDocument>>,
+    document: RwLock<Option<Cached>>,
     refresh: Mutex<()>,
     refresh_generation: AtomicU64,
     fetcher: Arc<dyn DocumentFetch>,
     verifying_key: VerifyingKey,
+    max_staleness: Duration,
+    clock: Clock,
+}
+
+impl ReferenceInner {
+    /// Run `admit` on the cached document, but only while that document is
+    /// fresh: inside its own `not_after` and within `max_staleness` of the
+    /// last authenticated refresh. Reads the cache only; no network.
+    fn with_fresh<T>(&self, admit: impl FnOnce(&AuthenticatedDocument) -> Result<T>) -> Result<T> {
+        let cached = self.document.read().unwrap_or_else(PoisonError::into_inner);
+        let cached = cached
+            .as_ref()
+            .context("KubeTEE has no authenticated SNP reference document")?;
+        ensure!(
+            cached.refreshed_at.elapsed() < self.max_staleness,
+            "KubeTEE measurement document was last refreshed more than {} seconds ago",
+            self.max_staleness.as_secs()
+        );
+        ensure_unexpired(cached.document.not_after, (self.clock)())?;
+        admit(&cached.document)
+    }
 }
 
 /// The last authenticated document, with all network refreshes flown through
@@ -736,6 +796,49 @@ pub struct ReferenceCache {
     inner: Arc<ReferenceInner>,
 }
 
+/// The standing admission of one attested SNP connection: it holds only
+/// while the cached document is fresh and still admits the connection's
+/// chip, release, guest policy and TCB.
+pub(crate) struct SnpApproval {
+    cache: ReferenceCache,
+    candidate: Box<SnpMeasurements>,
+}
+
+impl std::fmt::Debug for SnpApproval {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SnpApproval")
+            .field("chip_id", &hex::encode(self.candidate.chip_id))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Approval for SnpApproval {
+    fn holds(&self) -> bool {
+        self.cache
+            .inner
+            .with_fresh(|document| document.admits(&self.candidate).map(|_| ()))
+            .is_ok()
+    }
+}
+
+fn max_staleness_from(value: Option<&str>) -> Result<Duration> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_MAX_STALENESS);
+    };
+    let seconds: u64 = value
+        .parse()
+        .with_context(|| format!("{MAX_STALENESS_ENV} is not a whole number of seconds"))?;
+    let bound = Duration::from_secs(seconds);
+    ensure!(
+        (REFRESH_INTERVAL..=DEFAULT_MAX_STALENESS).contains(&bound),
+        "{MAX_STALENESS_ENV} must be between {} and {} seconds",
+        REFRESH_INTERVAL.as_secs(),
+        DEFAULT_MAX_STALENESS.as_secs()
+    );
+    Ok(bound)
+}
+
 impl ReferenceCache {
     /// Build the production cache from the pinned signer and HTTPS document.
     /// The first refresh starts immediately when called in a Tokio runtime;
@@ -743,8 +846,9 @@ impl ReferenceCache {
     /// trust or availability dependency.
     ///
     /// # Errors
-    /// Returns an error when the URL override is invalid or insecure, or when
-    /// the TLS 1.3 client or pinned signing key cannot be constructed.
+    /// Returns an error when the URL or staleness override is invalid or
+    /// insecure, or when the TLS 1.3 client or pinned signing key cannot be
+    /// constructed.
     pub fn production() -> Result<Self> {
         let url = match std::env::var(DOCUMENT_URL_ENV) {
             Ok(url) => url,
@@ -753,15 +857,39 @@ impl ReferenceCache {
                 bail!("{DOCUMENT_URL_ENV} is not valid Unicode")
             }
         };
-        let cache = Self::with_fetcher(
+        let max_staleness = match std::env::var(MAX_STALENESS_ENV) {
+            Ok(value) => max_staleness_from(Some(&value))?,
+            Err(std::env::VarError::NotPresent) => max_staleness_from(None)?,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("{MAX_STALENESS_ENV} is not valid Unicode")
+            }
+        };
+        let cache = Self::with_parts(
             Arc::new(HttpsDocumentFetch::new(&url)?),
             pinned_verifying_key()?,
+            max_staleness,
+            system_clock(),
         );
         cache.spawn_refresh();
         Ok(cache)
     }
 
+    #[cfg(test)]
     fn with_fetcher(fetcher: Arc<dyn DocumentFetch>, verifying_key: VerifyingKey) -> Self {
+        Self::with_parts(
+            fetcher,
+            verifying_key,
+            DEFAULT_MAX_STALENESS,
+            system_clock(),
+        )
+    }
+
+    fn with_parts(
+        fetcher: Arc<dyn DocumentFetch>,
+        verifying_key: VerifyingKey,
+        max_staleness: Duration,
+        clock: Clock,
+    ) -> Self {
         Self {
             inner: Arc::new(ReferenceInner {
                 document: RwLock::new(None),
@@ -769,6 +897,8 @@ impl ReferenceCache {
                 refresh_generation: AtomicU64::new(0),
                 fetcher,
                 verifying_key,
+                max_staleness,
+                clock,
             }),
         }
     }
@@ -786,11 +916,13 @@ impl ReferenceCache {
                 let Some(inner) = inner.upgrade() else {
                     break;
                 };
+                let max_staleness = inner.max_staleness.as_secs();
                 let cache = ReferenceCache { inner };
                 if let Err(error) = cache.refresh().await {
                     warn!(
                         error = %format!("{error:#}"),
-                        "KubeTEE measurement refresh failed; retaining last known good document"
+                        max_staleness,
+                        "KubeTEE measurement refresh failed; the cached document admits nothing once max_staleness seconds pass without a refresh"
                     );
                 }
             }
@@ -804,21 +936,36 @@ impl ReferenceCache {
 
     async fn refresh_locked(&self) -> Result<()> {
         let result = async {
+            // Staleness counts from before the fetch: the document is at
+            // least as old as the request that returned it.
+            let refreshed_at = Instant::now();
             let bytes = self.inner.fetcher.fetch().await?;
-            let candidate = AuthenticatedDocument::parse(&bytes, &self.inner.verifying_key)?;
-            let mut current = self.inner.document.write().await;
-            if let Some(current) = current.as_ref() {
-                if current.canonical == candidate.canonical {
+            let candidate = AuthenticatedDocument::parse_at(
+                &bytes,
+                &self.inner.verifying_key,
+                (self.inner.clock)(),
+            )?;
+            let mut current = self
+                .inner
+                .document
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(current) = current.as_mut() {
+                if current.document.canonical == candidate.canonical {
+                    current.refreshed_at = refreshed_at;
                     return Ok(());
                 }
                 ensure!(
-                    candidate.version > current.version,
+                    candidate.version > current.document.version,
                     "KubeTEE measurement document version {} does not advance cached version {}",
                     candidate.version,
-                    current.version
+                    current.document.version
                 );
             }
-            *current = Some(candidate);
+            *current = Some(Cached {
+                document: candidate,
+                refreshed_at,
+            });
             Ok(())
         }
         .await;
@@ -828,77 +975,73 @@ impl ReferenceCache {
         result
     }
 
-    async fn contains(&self, measurement: &[u8; 48], host_data: &[u8; 32]) -> bool {
+    fn contains(&self, measurement: &[u8; 48], host_data: &[u8; 32]) -> bool {
         self.inner
-            .document
-            .read()
-            .await
-            .as_ref()
-            .is_some_and(|document| document.contains(measurement, host_data))
+            .with_fresh(|document| Ok(document.contains(measurement, host_data)))
+            .unwrap_or(false)
     }
 
-    /// Admit only an exact pair present in the authenticated cache. A miss
-    /// performs an immediate refresh before deciding.
+    /// Admit only an exact pair present in the fresh authenticated cache. A
+    /// miss, a stale cache and an expired document each perform an immediate
+    /// refresh before deciding.
     ///
     /// # Errors
     /// Returns an error when no authenticated document can be loaded, when the
     /// synchronized refresh fails, or when the exact pair is absent afterward.
     pub async fn ensure_member(&self, measurement: &[u8; 48], host_data: &[u8; 32]) -> Result<()> {
-        if self.contains(measurement, host_data).await {
+        if self.contains(measurement, host_data) {
             return Ok(());
         }
         let generation = self.inner.refresh_generation.load(AtomicOrdering::Acquire);
         let _refresh = self.inner.refresh.lock().await;
-        if self.contains(measurement, host_data).await {
+        if self.contains(measurement, host_data) {
             return Ok(());
         }
         if self.inner.refresh_generation.load(AtomicOrdering::Acquire) == generation {
             self.refresh_locked().await?;
         }
         ensure!(
-            self.contains(measurement, host_data).await,
+            self.contains(measurement, host_data),
             "SNP measurement and host_data are not in KubeTEE's signed release allowlist"
         );
         Ok(())
     }
 
-    async fn appraise_current(
-        &self,
-        candidate: &crate::kubetee_verify::evidence_snp::SnpMeasurements,
-    ) -> Result<ReferenceMatch> {
+    fn appraise_current(&self, candidate: &SnpMeasurements) -> Result<ReferenceMatch> {
         self.inner
-            .document
-            .read()
-            .await
-            .as_ref()
-            .context("KubeTEE has no authenticated SNP reference document")?
-            .appraise_snp(candidate)
+            .with_fresh(|document| document.appraise_snp(candidate))
     }
 
-    /// Require release, active-chip and policy/TCB admission in one document.
-    /// Any miss shares one immediate refresh; cached hits retain their existing
-    /// lifecycle, whose no-stale/fresh-head rules are a separate successor task.
+    /// Require release, active-chip and policy/TCB admission in one fresh
+    /// document. A miss, a stale cache and an expired document share one
+    /// immediate refresh; a cached hit reads the cache only.
     ///
     /// # Errors
     /// Returns the appraisal failure after retrying one synchronized refresh.
-    /// Any missing document, machine identity, release pair, policy/TCB
-    /// requirement, or failed refresh is rejected.
-    pub async fn appraise_snp(
-        &self,
-        candidate: &crate::kubetee_verify::evidence_snp::SnpMeasurements,
-    ) -> Result<ReferenceMatch> {
-        if let Ok(matched) = self.appraise_current(candidate).await {
+    /// Any missing, stale or expired document, machine identity, release
+    /// pair, policy/TCB requirement, or failed refresh is rejected.
+    pub async fn appraise_snp(&self, candidate: &SnpMeasurements) -> Result<ReferenceMatch> {
+        if let Ok(matched) = self.appraise_current(candidate) {
             return Ok(matched);
         }
         let generation = self.inner.refresh_generation.load(AtomicOrdering::Acquire);
         let _refresh = self.inner.refresh.lock().await;
-        if let Ok(matched) = self.appraise_current(candidate).await {
+        if let Ok(matched) = self.appraise_current(candidate) {
             return Ok(matched);
         }
         if self.inner.refresh_generation.load(AtomicOrdering::Acquire) == generation {
             self.refresh_locked().await?;
         }
-        self.appraise_current(candidate).await
+        self.appraise_current(candidate)
+    }
+
+    /// The standing approval a pooled connection admitted for `candidate`
+    /// carries, so each later use re-reads the cache.
+    pub(crate) fn approval(&self, candidate: &SnpMeasurements) -> Arc<dyn Approval> {
+        Arc::new(SnpApproval {
+            cache: self.clone(),
+            candidate: Box::new(candidate.clone()),
+        })
     }
 }
 
@@ -934,17 +1077,39 @@ impl ReferenceCache {
     pub(crate) fn from_signed_snapshot_for_test(
         bytes: &[u8],
         verifying_key: &VerifyingKey,
+        clock: Clock,
     ) -> Result<Self> {
-        let document = AuthenticatedDocument::parse_at(bytes, verifying_key, chrono::Utc::now())?;
-        Ok(Self {
-            inner: Arc::new(ReferenceInner {
-                document: RwLock::new(Some(document)),
-                refresh: Mutex::new(()),
-                refresh_generation: AtomicU64::new(0),
-                fetcher: Arc::new(OfflineDocumentFetch),
-                verifying_key: *verifying_key,
-            }),
-        })
+        let document = AuthenticatedDocument::parse_at(bytes, verifying_key, clock())?;
+        let cache = Self::with_parts(
+            Arc::new(OfflineDocumentFetch),
+            *verifying_key,
+            DEFAULT_MAX_STALENESS,
+            clock,
+        );
+        cache.replace_for_test(document);
+        Ok(cache)
+    }
+
+    fn replace_for_test(&self, document: AuthenticatedDocument) {
+        *self
+            .inner
+            .document
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Cached {
+            document,
+            refreshed_at: Instant::now(),
+        });
+    }
+
+    /// Replace the cached document with a newer signed one, as a refresh does.
+    pub(crate) fn publish_for_test(&self, bytes: &[u8]) -> Result<()> {
+        let document = AuthenticatedDocument::parse_at(
+            bytes,
+            &self.inner.verifying_key,
+            (self.inner.clock)(),
+        )?;
+        self.replace_for_test(document);
+        Ok(())
     }
 }
 
@@ -1192,6 +1357,305 @@ mod tests {
         assert!(parsed.contains(&second_measurement, &host_data));
         assert!(!parsed.contains(&first_measurement, &[0x06; 32]));
         assert!(!parsed.contains(&second_measurement, &[0x06; 32]));
+    }
+
+    #[tokio::test]
+    async fn a_signed_document_with_no_active_chip_replaces_the_cache_and_admits_nothing() {
+        let measurement = [0x31; 48];
+        let host_data = [0x32; 32];
+        let first = signed_document(cache_document(5, vec![release(measurement, host_data)]));
+        let mut withdrawal = cache_document(6, vec![release(measurement, host_data)]);
+        withdrawal["attestation"]["machine_identity"]["active"] = Vec::<Value>::new().into();
+        withdrawal["attestation"]["machine_identity"]["revoked"] =
+            serde_json::json!([{"type": "amd-sev-snp-chip-id", "chip_id": SYNTHETIC_CHIP}]);
+        let fetcher = QueueFetch::new(vec![
+            Ok(first),
+            Ok(signed_document(withdrawal)),
+            Err(anyhow::anyhow!("offline")),
+        ]);
+        let cache = ReferenceCache::with_fetcher(fetcher.clone(), signing_key().verifying_key());
+
+        cache.ensure_member(&measurement, &host_data).await.unwrap();
+        cache.refresh().await.unwrap();
+        let error = cache
+            .ensure_member(&measurement, &host_data)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("offline"), "{error:#}");
+        assert_eq!(fetcher.calls(), 3, "the withdrawal is not a cached hit");
+    }
+
+    /// A wall clock the test moves, starting at `start`.
+    fn moving_clock(start: &str) -> (Clock, Arc<std::sync::atomic::AtomicI64>) {
+        let start: chrono::DateTime<chrono::Utc> = start.parse().unwrap();
+        let offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let seconds = offset.clone();
+        let clock: Clock =
+            Arc::new(move || start + chrono::Duration::seconds(seconds.load(Ordering::SeqCst)));
+        (clock, offset)
+    }
+
+    fn standing(cache: &ReferenceCache, candidate: &SnpMeasurements) -> SnpApproval {
+        SnpApproval {
+            cache: cache.clone(),
+            candidate: Box::new(candidate.clone()),
+        }
+    }
+
+    /// The genuine v17 document's content under the synthetic test key, at
+    /// `version`, with `change` applied.
+    fn republished(version: u64, change: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let mut value = public_value();
+        value["version"] = version.into();
+        change(&mut value);
+        signed_document(value)
+    }
+
+    fn genuine_cache(responses: Vec<Result<Vec<u8>>>) -> (ReferenceCache, Arc<QueueFetch>) {
+        let fetcher = QueueFetch::new(responses);
+        let (clock, _) = moving_clock("2026-12-02T00:00:00Z");
+        let cache = ReferenceCache::with_parts(
+            fetcher.clone(),
+            signing_key().verifying_key(),
+            DEFAULT_MAX_STALENESS,
+            clock,
+        );
+        (cache, fetcher)
+    }
+
+    #[tokio::test]
+    async fn a_document_that_expires_after_it_was_loaded_admits_nothing() {
+        let measurement = [0x41; 48];
+        let host_data = [0x42; 32];
+        let mut document = cache_document(3, vec![release(measurement, host_data)]);
+        document["not_after"] = "2026-12-02T01:00:00Z".into();
+        let fetcher = QueueFetch::new(vec![
+            Ok(signed_document(document)),
+            Err(anyhow::anyhow!("offline")),
+        ]);
+        let (clock, offset) = moving_clock("2026-12-02T00:00:00Z");
+        let cache = ReferenceCache::with_parts(
+            fetcher.clone(),
+            signing_key().verifying_key(),
+            DEFAULT_MAX_STALENESS,
+            clock,
+        );
+
+        cache.ensure_member(&measurement, &host_data).await.unwrap();
+        offset.store(3599, Ordering::SeqCst);
+        cache.ensure_member(&measurement, &host_data).await.unwrap();
+        assert_eq!(fetcher.calls(), 1, "a fresh hit fetches nothing");
+
+        offset.store(3600, Ordering::SeqCst);
+        assert!(!cache.contains(&measurement, &host_data));
+        let error = cache
+            .ensure_member(&measurement, &host_data)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("offline"), "{error:#}");
+        assert_eq!(fetcher.calls(), 2, "expiry forces a refresh");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_returns_the_expired_document_again_admits_nothing() {
+        let measurement = [0x43; 48];
+        let host_data = [0x44; 32];
+        let mut document = cache_document(3, vec![release(measurement, host_data)]);
+        document["not_after"] = "2026-12-02T01:00:00Z".into();
+        let document = signed_document(document);
+        let fetcher = QueueFetch::new(vec![Ok(document.clone()), Ok(document)]);
+        let (clock, offset) = moving_clock("2026-12-02T00:00:00Z");
+        let cache = ReferenceCache::with_parts(
+            fetcher,
+            signing_key().verifying_key(),
+            DEFAULT_MAX_STALENESS,
+            clock,
+        );
+
+        cache.ensure_member(&measurement, &host_data).await.unwrap();
+        offset.store(3600, Ordering::SeqCst);
+        let error = cache
+            .ensure_member(&measurement, &host_data)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("is expired"), "{error:#}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_refreshes_admit_nothing_past_the_staleness_bound() {
+        let measurement = [0x45; 48];
+        let host_data = [0x46; 32];
+        let mut document = cache_document(3, vec![release(measurement, host_data)]);
+        document.as_object_mut().unwrap().remove("not_after");
+        let document = signed_document(document);
+        let fetcher = QueueFetch::new(vec![
+            Ok(document.clone()),
+            Err(anyhow::anyhow!("offline")),
+            Err(anyhow::anyhow!("still offline")),
+            Ok(document),
+        ]);
+        let cache = ReferenceCache::with_fetcher(fetcher.clone(), signing_key().verifying_key());
+
+        cache.ensure_member(&measurement, &host_data).await.unwrap();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        let error = cache.refresh().await.unwrap_err();
+        assert!(format!("{error:#}").contains("offline"), "{error:#}");
+        tokio::time::advance(Duration::from_secs(299)).await;
+        cache.ensure_member(&measurement, &host_data).await.unwrap();
+        assert_eq!(fetcher.calls(), 2, "a hit inside the bound fetches nothing");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!cache.contains(&measurement, &host_data));
+        let error = cache
+            .ensure_member(&measurement, &host_data)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("still offline"), "{error:#}");
+
+        cache.ensure_member(&measurement, &host_data).await.unwrap();
+        assert_eq!(
+            fetcher.calls(),
+            4,
+            "an authenticated refresh restores admission"
+        );
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert!(cache.contains(&measurement, &host_data));
+    }
+
+    #[test]
+    fn the_staleness_bound_can_only_be_shortened() {
+        assert_eq!(DEFAULT_MAX_STALENESS, Duration::from_secs(600));
+        assert_eq!(max_staleness_from(None).unwrap(), DEFAULT_MAX_STALENESS);
+        assert_eq!(
+            max_staleness_from(Some("60")).unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            max_staleness_from(Some("600")).unwrap(),
+            DEFAULT_MAX_STALENESS
+        );
+        for refused in [
+            "59",
+            "601",
+            "0",
+            "-1",
+            "1.5",
+            "",
+            "10m",
+            "18446744073709551616",
+        ] {
+            assert!(
+                max_staleness_from(Some(refused)).is_err(),
+                "accepted {refused:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_release_list_with_no_entry_admits_nothing() {
+        let measurement = [0x47; 48];
+        let host_data = [0x48; 32];
+        let fetcher = QueueFetch::new(vec![
+            Ok(signed_document(cache_document(
+                5,
+                vec![release(measurement, host_data)],
+            ))),
+            Ok(signed_document(cache_document(6, Vec::new()))),
+            Err(anyhow::anyhow!("offline")),
+        ]);
+        let cache = ReferenceCache::with_fetcher(fetcher, signing_key().verifying_key());
+
+        cache.ensure_member(&measurement, &host_data).await.unwrap();
+        cache.refresh().await.unwrap();
+        assert!(!cache.contains(&measurement, &host_data));
+    }
+
+    type Change<'a> = dyn Fn(&mut Value) + 'a;
+
+    #[tokio::test]
+    async fn a_standing_approval_ends_with_the_chip_the_release_or_the_whole_fleet() {
+        let report = genuine_report();
+        let chip = hex::encode(report.chip_id);
+        let revoke_chip = |document: &mut Value| {
+            let identity = &mut document["attestation"]["machine_identity"];
+            identity["active"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|entry| entry["chip_id"].as_str() != Some(chip.as_str()));
+            identity["revoked"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"type": "amd-sev-snp-chip-id", "chip_id": chip}));
+        };
+        let drop_chip = |document: &mut Value| {
+            document["attestation"]["machine_identity"]["active"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|entry| entry["chip_id"].as_str() != Some(chip.as_str()));
+        };
+        let withdraw_fleet = |document: &mut Value| {
+            document["attestation"]["machine_identity"]["active"] = Vec::<Value>::new().into();
+        };
+        let withdraw_release = |document: &mut Value| {
+            let measurement = hex::encode(report.measurement);
+            document["release_measurements"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|entry| entry["measurement"].as_str() != Some(measurement.as_str()));
+        };
+        let raise_floor = |document: &mut Value| {
+            document["snp"]["tcb"]["snp"] = 255.into();
+        };
+        let changes: [(&str, &Change); 5] = [
+            ("revoked chip", &revoke_chip),
+            ("chip no longer active", &drop_chip),
+            ("no active chip", &withdraw_fleet),
+            ("withdrawn release", &withdraw_release),
+            ("raised TCB floor", &raise_floor),
+        ];
+        for (name, change) in changes {
+            let (cache, fetcher) = genuine_cache(vec![
+                Ok(republished(17, |_| {})),
+                Ok(republished(18, change)),
+            ]);
+            cache.appraise_snp(&report).await.unwrap();
+            let approval = standing(&cache, &report);
+            assert!(approval.holds(), "{name}: admitted before the update");
+            cache.refresh().await.unwrap();
+            assert!(!approval.holds(), "{name}: still approved after the update");
+            assert_eq!(fetcher.calls(), 2, "{name}: holds() fetched");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_standing_approval_ends_when_the_document_goes_stale_or_expires() {
+        let report = genuine_report();
+        let (cache, _) = genuine_cache(vec![Ok(republished(17, |document| {
+            document.as_object_mut().unwrap().remove("not_after");
+        }))]);
+        cache.appraise_snp(&report).await.unwrap();
+        let approval = standing(&cache, &report);
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert!(approval.holds());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!approval.holds());
+
+        let fetcher = QueueFetch::new(vec![Ok(republished(17, |document| {
+            document["not_after"] = "2026-12-02T00:05:00Z".into();
+        }))]);
+        let (clock, offset) = moving_clock("2026-12-02T00:00:00Z");
+        let cache = ReferenceCache::with_parts(
+            fetcher,
+            signing_key().verifying_key(),
+            DEFAULT_MAX_STALENESS,
+            clock,
+        );
+        cache.appraise_snp(&report).await.unwrap();
+        let approval = standing(&cache, &report);
+        offset.store(299, Ordering::SeqCst);
+        assert!(approval.holds());
+        offset.store(300, Ordering::SeqCst);
+        assert!(!approval.holds());
     }
 
     #[tokio::test]
@@ -1685,9 +2149,6 @@ mod tests {
         let mutations: Vec<ValueMutation> = vec![
             Box::new(|d| d["attestation"]["machine_identity"]["schema"] = Value::Null),
             Box::new(|d| d["attestation"]["machine_identity"]["policy"] = "optional".into()),
-            Box::new(|d| {
-                d["attestation"]["machine_identity"]["active"] = Vec::<Value>::new().into();
-            }),
             Box::new(|d| d["attestation"]["machine_identity"]["revoked"] = Value::Null),
             Box::new(|d| {
                 d["attestation"]["machine_identity"]["active"][0]["chip_id"] =

@@ -70,6 +70,12 @@ const SNP_PRE_CUSTODY_CAPTURE: &[u8] =
     include_bytes!("../../tests/fixtures/kubetee/snp/v2-snp-live.json");
 const SNP_PRE_CUSTODY_LEAF: &[u8] =
     include_bytes!("../../tests/fixtures/kubetee/snp/session-leaf.der");
+/// `https://kdsintf.amd.com/vcek/v1/Genoa/crl`, fetched 2026-12-11.
+const AMD_GENOA_CRL: &[u8] =
+    include_bytes!("../../tests/fixtures/kubetee/snp/collateral/amd-genoa-crl.der");
+/// The receipt this code writes for the capture above; see the fixture README.
+const SNP_RECEIPT: &[u8] =
+    include_bytes!("../../tests/fixtures/kubetee/snp/appraisal-receipt-v1.json");
 const FIRST_EVENT: &[u8] = b"data: {\"choices\":[]}\n\n";
 const SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n";
 
@@ -1386,6 +1392,28 @@ impl snp_collateral::IntermediateCrlFetch for OfflineCrl {
     }
 }
 
+/// An instant shortly after the SNP captures were recorded, inside the
+/// validity of their certificates, keysets, release document and CRL.
+fn snp_capture_clock() -> reference::Clock {
+    Arc::new(|| "2026-12-08T11:00:00Z".parse().unwrap())
+}
+
+/// The AMD KDS answer for the capture's processor generation, as recorded.
+struct RecordedCrl;
+
+#[async_trait]
+impl snp_collateral::IntermediateCrlFetch for RecordedCrl {
+    async fn fetch(
+        &self,
+        generation: snp_platform::Generation,
+    ) -> Result<snp_collateral::RetrievedCrl> {
+        Ok(snp_collateral::retrieved_for_test(
+            generation,
+            AMD_GENOA_CRL,
+        ))
+    }
+}
+
 fn nonce_of(capture: &[u8]) -> [u8; 32] {
     let packet: Value = serde_json::from_slice(capture).unwrap();
     hex::decode(packet["nonce"].as_str().unwrap())
@@ -1412,6 +1440,7 @@ async fn serve_snp(policy: SnpReference, evidence: Evidence) -> (KubeteeVerifier
         verifier.tls_binding_leaf = Some(SNP_CAPTURE_LEAF.to_vec());
     }
     verifier.crls = Some(Arc::new(OfflineCrl));
+    verifier.clock = snp_capture_clock();
     if !matches!(policy, SnpReference::Missing) {
         let mut document: Value = serde_json::from_slice(SNP_CAPTURE_REFERENCE).unwrap();
         document.as_object_mut().unwrap().remove("signature");
@@ -1443,7 +1472,12 @@ async fn serve_snp(policy: SnpReference, evidence: Evidence) -> (KubeteeVerifier
         // the genuine website fixture on disk is not altered.
         let (snapshot, key) = reference::synthetic_signed_snapshot_for_test(document).unwrap();
         verifier.references = Some(
-            reference::ReferenceCache::from_signed_snapshot_for_test(&snapshot, &key).unwrap(),
+            reference::ReferenceCache::from_signed_snapshot_for_test(
+                &snapshot,
+                &key,
+                snp_capture_clock(),
+            )
+            .unwrap(),
         );
     }
     (verifier, upstream)
@@ -1983,4 +2017,368 @@ async fn a_signed_reference_cannot_bypass_a_required_amd_intermediate_crl() {
     // entry paths still MUST refuse rather than skip CRL or use the synthetic
     // CA's collateral for AMD.
     assert_snp_inference_refused(SnpReference::Healthy, Evidence::Snp, "revocation").await;
+}
+
+/// A genuine SNP upstream that admission accepts: the capture, the signed
+/// release document that lists it under `KubeTEE`'s pinned key, and AMD's CRL.
+async fn serve_admitted_snp() -> (KubeteeVerifier, Arc<Upstream>) {
+    let (mut verifier, upstream) = serve_snp(SnpReference::Missing, Evidence::Snp).await;
+    verifier.crls = Some(Arc::new(RecordedCrl));
+    verifier.references = Some(
+        reference::ReferenceCache::from_signed_snapshot_for_test(
+            SNP_CAPTURE_REFERENCE,
+            &reference::pinned_verifying_key().unwrap(),
+            snp_capture_clock(),
+        )
+        .unwrap(),
+    );
+    (verifier, upstream)
+}
+
+/// The same upstream under a synthetic document key, so the test can publish
+/// later versions of the release document.
+async fn serve_admitted_snp_with_updates() -> (KubeteeVerifier, Arc<Upstream>) {
+    let (mut verifier, upstream) = serve_snp(SnpReference::Healthy, Evidence::Snp).await;
+    verifier.crls = Some(Arc::new(RecordedCrl));
+    (verifier, upstream)
+}
+
+/// Attest one SNP connection and pool it, as a served chat leaves it. The
+/// capture's keyset deadline is a wall-clock date, so the pooled connection
+/// keeps only its approval.
+async fn pool_one_admitted_connection(verifier: &KubeteeVerifier) {
+    let (connection, attestation, attested_at) = verifier.connect_and_attest().await.unwrap();
+    let mut connection = KubeteeVerifier::attested(connection, &attestation, attested_at);
+    assert!(connection.approval.is_some());
+    connection.expires_at = None;
+    assert!(verifier.pool.usable(&connection));
+    verifier.pool.give_back(connection);
+    assert_eq!(verifier.idle_connections(), 1);
+}
+
+/// The next version of the capture's release document, changed by `change`,
+/// which is given the capture's chip id and measurement in hex.
+fn next_capture_reference(change: impl FnOnce(&mut Value, &str, &str)) -> Vec<u8> {
+    let packet: Value = serde_json::from_slice(SNP_CAPTURE).unwrap();
+    let report = evidence_snp::verify_snp(
+        &evidence_snp::parse_snp(&packet["evidence"]["snp"]).unwrap(),
+        packet["evidence"]["quote_report_data"].as_str(),
+        snp_capture_clock()(),
+    )
+    .unwrap();
+    let mut document: Value = serde_json::from_slice(SNP_CAPTURE_REFERENCE).unwrap();
+    document.as_object_mut().unwrap().remove("signature");
+    document["version"] = (document["version"].as_u64().unwrap() + 1).into();
+    change(
+        &mut document,
+        &hex::encode(report.chip_id),
+        &hex::encode(report.measurement),
+    );
+    reference::synthetic_signed_snapshot_for_test(document)
+        .unwrap()
+        .0
+}
+
+async fn assert_pooled_connection_retired_by(change: impl FnOnce(&mut Value, &str, &str)) {
+    let (verifier, upstream) = serve_admitted_snp_with_updates().await;
+    pool_one_admitted_connection(&verifier).await;
+    verifier
+        .references
+        .as_ref()
+        .unwrap()
+        .publish_for_test(&next_capture_reference(change))
+        .unwrap();
+
+    let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+    assert!(format!("{error:#}").contains("reference"), "{error:#}");
+    assert_eq!(verifier.idle_connections(), 0);
+    assert_eq!(
+        upstream.chats.load(Ordering::SeqCst),
+        0,
+        "a chat was sent on a connection that lost its approval"
+    );
+    assert!(
+        upstream.attestations.load(Ordering::SeqCst) > 1,
+        "the pooled connection was not replaced by a fresh attestation"
+    );
+}
+
+#[tokio::test]
+async fn a_pooled_snp_connection_carries_a_chat_while_its_approval_holds() {
+    let (verifier, upstream) = serve_admitted_snp_with_updates().await;
+    pool_one_admitted_connection(&verifier).await;
+    assert_eq!(round_trip(&verifier, TARGETS[0]).await.1, SSE.as_bytes());
+    assert_eq!(counts(&upstream), (1, 1, 1));
+    assert_eq!(verifier.idle_connections(), 1);
+}
+
+#[tokio::test]
+async fn a_pooled_snp_connection_is_retired_when_its_chip_is_revoked() {
+    assert_pooled_connection_retired_by(|document, chip, _| {
+        let identity = &mut document["attestation"]["machine_identity"];
+        identity["active"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| entry["chip_id"].as_str() != Some(chip));
+        identity["revoked"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "amd-sev-snp-chip-id", "chip_id": chip}));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pooled_snp_connection_is_retired_when_its_release_is_withdrawn() {
+    assert_pooled_connection_retired_by(|document, _, measurement| {
+        document["release_measurements"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| entry["measurement"].as_str() != Some(measurement));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pooled_snp_connection_is_retired_when_the_whole_fleet_is_withdrawn() {
+    assert_pooled_connection_retired_by(|document, _, _| {
+        document["attestation"]["machine_identity"]["active"] = Vec::<Value>::new().into();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_leased_snp_connection_is_not_pooled_again_after_its_chip_is_revoked() {
+    let (verifier, upstream) = serve_admitted_snp_with_updates().await;
+    pool_one_admitted_connection(&verifier).await;
+    let response = verifier.forward(chat(TARGETS[0])).await.unwrap();
+    verifier
+        .references
+        .as_ref()
+        .unwrap()
+        .publish_for_test(&next_capture_reference(|document, _, _| {
+            document["attestation"]["machine_identity"]["active"] = Vec::<Value>::new().into();
+        }))
+        .unwrap();
+    response.into_body().collect().await.unwrap();
+    assert_eq!(verifier.idle_connections(), 0);
+    assert_eq!(counts(&upstream), (1, 1, 1));
+}
+
+#[tokio::test]
+async fn an_admitted_snp_connection_yields_the_recorded_receipt() {
+    let (verifier, _) = serve_admitted_snp().await;
+    let attestation = verifier.preflight().await.unwrap();
+    let receipt = attestation.replay.unwrap().to_json().unwrap();
+    if std::env::var_os("GM_WRITE_SNP_RECEIPT_FIXTURE").is_some() {
+        std::fs::write(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/kubetee/snp/appraisal-receipt-v1.json"
+            ),
+            &receipt,
+        )
+        .unwrap();
+    }
+    assert!(
+        receipt == SNP_RECEIPT,
+        "the receipt format changed: bump snp_receipt::SCHEMA and record a new fixture"
+    );
+}
+
+fn receipt_value() -> Value {
+    serde_json::from_slice(SNP_RECEIPT).unwrap()
+}
+
+fn replay(receipt: &Value) -> Result<snp_receipt::Replayed> {
+    snp_receipt::verify(&serde_json::to_vec(receipt).unwrap())
+}
+
+/// Rewrite the attestation response a receipt holds.
+fn with_response(receipt: &mut Value, change: impl FnOnce(&mut Value)) {
+    let mut response: Value = serde_json::from_slice(
+        &STANDARD
+            .decode(receipt["attestation_response"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    change(&mut response);
+    receipt["attestation_response"] = STANDARD
+        .encode(serde_json::to_vec(&response).unwrap())
+        .into();
+}
+
+#[test]
+fn the_recorded_receipt_alone_repeats_the_whole_admission() {
+    let replayed = snp_receipt::verify(SNP_RECEIPT).unwrap();
+    let capture: Value = serde_json::from_slice(SNP_CAPTURE).unwrap();
+    let report = evidence_snp::verify_snp(
+        &evidence_snp::parse_snp(&capture["evidence"]["snp"]).unwrap(),
+        capture["evidence"]["quote_report_data"].as_str(),
+        snp_capture_clock()(),
+    )
+    .unwrap();
+    assert_eq!(replayed.verified_at, snp_capture_clock()());
+    assert_eq!(replayed.pod, "litellm-b7b8c4497-f8p85");
+    assert_eq!(replayed.measurement, report.measurement);
+    assert_eq!(replayed.host_data, report.host_data);
+    assert_eq!(replayed.chip_id, report.chip_id);
+    assert_eq!(replayed.reference_version, 74);
+    assert_eq!(
+        replayed.keyset_not_after,
+        "2027-03-08T09:30:39Z".parse::<DateTime<Utc>>().unwrap()
+    );
+}
+
+type ReceiptChange = Box<dyn Fn(&mut Value)>;
+
+fn assert_no_replay(cases: Vec<(&str, ReceiptChange, &str)>) {
+    replay(&receipt_value()).unwrap();
+    for (name, change, expected) in cases {
+        let mut receipt = receipt_value();
+        change(&mut receipt);
+        let error = replay(&receipt).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{name}: {error:#}");
+    }
+}
+
+#[test]
+fn a_receipt_whose_attestation_response_lost_an_admission_input_does_not_replay() {
+    let response = |change: fn(&mut Value)| -> ReceiptChange {
+        Box::new(move |receipt| with_response(receipt, change))
+    };
+    assert_no_replay(vec![
+        (
+            "no key_possession",
+            response(|body| {
+                body.as_object_mut().unwrap().remove("key_possession");
+            }),
+            "no key_possession",
+        ),
+        (
+            "key_possession by another key",
+            response(|body| {
+                let other = PerBootKey::es256().possession(&[7; 64]);
+                body["key_possession"]["signature_b64"] = other.signature_b64.into();
+            }),
+            "key-possession signature does not verify",
+        ),
+        (
+            "reserved TCB byte in the signed report",
+            response(|body| {
+                let snp = &mut body["evidence"]["snp"];
+                let mut report = URL_SAFE_NO_PAD
+                    .decode(snp["raw_report"].as_str().unwrap().trim_end_matches('='))
+                    .or_else(|_| STANDARD.decode(snp["raw_report"].as_str().unwrap()))
+                    .unwrap();
+                report[0x3a] = 1;
+                snp["raw_report_sha256"] = hex::encode(Sha256::digest(&report)).into();
+                snp["raw_report"] = STANDARD.encode(report).into();
+            }),
+            "SNP report signature does NOT verify",
+        ),
+        (
+            "no InitData",
+            response(|body| {
+                body["evidence"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("vm_config");
+            }),
+            "vm_config",
+        ),
+    ]);
+}
+
+#[test]
+fn a_receipt_with_another_nonce_leaf_document_crl_time_or_shape_does_not_replay() {
+    assert_no_replay(vec![
+        (
+            "another nonce",
+            Box::new(|receipt| receipt["caller_nonce"] = hex::encode([9_u8; 32]).into()),
+            "nonce",
+        ),
+        (
+            "another TLS leaf",
+            Box::new(|receipt| {
+                receipt["tls_leaf_der"] = STANDARD.encode(SNP_PRE_CUSTODY_LEAF).into();
+            }),
+            "serving key",
+        ),
+        (
+            "an older release document",
+            Box::new(|receipt| {
+                receipt["reference"]["original_document"] = STANDARD
+                    .encode(include_bytes!(
+                        "../../tests/fixtures/kubetee/snp/tee-measurements-v17.json"
+                    ))
+                    .into();
+            }),
+            "reference",
+        ),
+        (
+            "a release document under another key",
+            Box::new(|receipt| {
+                let mut document: Value = serde_json::from_slice(SNP_CAPTURE_REFERENCE).unwrap();
+                document.as_object_mut().unwrap().remove("signature");
+                let (resigned, _) =
+                    reference::synthetic_signed_snapshot_for_test(document).unwrap();
+                receipt["reference"]["original_document"] = STANDARD.encode(resigned).into();
+            }),
+            "signature does not verify",
+        ),
+        (
+            "a misstated document version",
+            Box::new(|receipt| receipt["reference"]["version"] = 75.into()),
+            "misstates its release document",
+        ),
+        (
+            "a CRL from another issuer",
+            Box::new(|receipt| {
+                receipt["crl"]["der"] = STANDARD
+                    .encode(include_bytes!(
+                        "../../tests/fixtures/kubetee/snp/collateral/valid-crl.der"
+                    ))
+                    .into();
+            }),
+            "CRL",
+        ),
+        (
+            "a CRL from another source",
+            Box::new(|receipt| receipt["crl"]["source"] = "https://example.invalid/crl".into()),
+            "source",
+        ),
+        (
+            "a time before the release document",
+            Box::new(|receipt| receipt["verified_at"] = "2026-12-08T04:00:00Z".into()),
+            "not yet valid",
+        ),
+        (
+            "a time after the CRL",
+            Box::new(|receipt| receipt["verified_at"] = "2027-01-09T01:00:00Z".into()),
+            "expired at next_update",
+        ),
+        (
+            "a time after the keyset",
+            Box::new(|receipt| receipt["verified_at"] = "2027-03-08T09:30:39Z".into()),
+            "keyset is expired",
+        ),
+        (
+            "another schema",
+            Box::new(|receipt| receipt["schema"] = "gm.kubetee.snp-appraisal-receipt/2".into()),
+            "schema",
+        ),
+        (
+            "an unknown field",
+            Box::new(|receipt| receipt["approved"] = true.into()),
+            "unknown field",
+        ),
+        (
+            "a missing field",
+            Box::new(|receipt| {
+                receipt.as_object_mut().unwrap().remove("crl");
+            }),
+            "missing field",
+        ),
+    ]);
 }

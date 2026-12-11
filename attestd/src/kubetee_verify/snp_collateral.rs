@@ -314,6 +314,7 @@ pub(crate) async fn appraise_intermediate_crl(
     intermediate: &VerifiedIntermediate,
     fetcher: &dyn IntermediateCrlFetch,
     now: DateTime<Utc>,
+    clock: &super::reference::Clock,
 ) -> Result<VerifiedCrl> {
     let fetched = fetcher.fetch(intermediate.generation).await?;
     let valid = appraise_retrieved(
@@ -324,10 +325,38 @@ pub(crate) async fn appraise_intermediate_crl(
         now,
     )?;
     ensure!(
-        valid.next_update > Utc::now(),
+        valid.next_update > clock(),
         "intermediate CRL next_update is no longer current after appraisal"
     );
     Ok(valid)
+}
+
+/// Appraise a CRL a receipt recorded, with no fetch, at the receipt's time.
+pub(crate) fn appraise_recorded(
+    intermediate: &VerifiedIntermediate,
+    der: &[u8],
+    source: &str,
+    now: DateTime<Utc>,
+) -> Result<VerifiedCrl> {
+    appraise_retrieved(
+        &intermediate.ark_der,
+        &intermediate.ask_der,
+        intermediate.generation,
+        RetrievedCrl {
+            der: der.to_vec(),
+            source: source.to_owned(),
+        },
+        now,
+    )
+}
+
+/// The genuine AMD KDS answer for `generation`, replayed from `der`.
+#[cfg(test)]
+pub(crate) fn retrieved_for_test(generation: Generation, der: &[u8]) -> RetrievedCrl {
+    RetrievedCrl {
+        der: der.to_vec(),
+        source: intermediate_url(generation),
+    }
 }
 
 #[cfg(test)]
@@ -541,11 +570,14 @@ mod tests {
             now(),
         )
         .unwrap();
-        assert!(
-            appraise_intermediate_crl(&measurements.intermediate, &Offline, now())
-                .await
-                .is_err()
-        );
+        assert!(appraise_intermediate_crl(
+            &measurements.intermediate,
+            &Offline,
+            now(),
+            &crate::kubetee_verify::reference::system_clock(),
+        )
+        .await
+        .is_err());
         assert!(appraise(include_bytes!(
             "../../tests/fixtures/kubetee/snp/collateral/past-next-crl.der"
         ))

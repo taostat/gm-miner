@@ -36,5 +36,14 @@ openssl req -x509 -new -key custody_leaf_key.pk8 -keyform DER -subj "/CN=llm.kub
 - `tee-measurements-v74.json`: the signed release document at
   `https://kubetee.ai/.well-known/tee-measurements.json` (version 74) that lists
   that capture's `(measurement, host_data)` pair.
+- `collateral/amd-genoa-crl.der`: AMD's ARK-issued CRL for that capture's
+  processor generation, `https://kdsintf.amd.com/vcek/v1/Genoa/crl`, fetched
+  2026-12-11 (`lastUpdate` 2026-11-24, `nextUpdate` 2027-01-09). The other
+  files in `collateral/` are a synthetic issuer and its CRLs.
+- `appraisal-receipt-v1.json`: the receipt the verifier writes when it admits
+  that capture at 2026-12-08T11:00:00Z with the document and CRL above. A test
+  regenerates it and compares; to record a new one after a format change, run
+  `GM_WRITE_SNP_RECEIPT_FIXTURE=1 cargo test -p gm-miner-attestd an_admitted_snp_connection_yields`
+  twice.
 - `v2-snp-live.json` and `session-leaf.der`: an earlier capture served under a
   TLS key that is not its per-boot key. It fails TLS-key custody.

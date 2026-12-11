@@ -15,7 +15,9 @@
 //! `report_data` under the very key the quote commits. A response without the
 //! v2 binding fails closed. Chat requests are then sent on attested
 //! connections only, one at a time per connection, and never after the
-//! keyset's deadline.
+//! keyset's deadline. An SNP connection is also used only while the cached
+//! release document is fresh and still admits its chip and release; that is
+//! re-read from the cache at every checkout, with no network call.
 
 pub mod binding;
 pub mod evidence;
@@ -24,7 +26,7 @@ pub mod pool;
 pub mod reference;
 mod snp_collateral;
 mod snp_platform;
-mod snp_receipt;
+pub mod snp_receipt;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -46,6 +48,7 @@ use serde_json::Value;
 use tokio::time::{timeout, Instant};
 use tokio_rustls::TlsConnector;
 
+use crate::attested_pool::Approval;
 use crate::tee_evidence;
 use crate::upstream_proxy::{self, retry_attestation, strip_hop_by_hop, UpstreamConnection};
 use evidence::{AttestationPayload, TeeMeasurements};
@@ -129,6 +132,8 @@ pub struct Attestation {
     pub keyset_not_after: DateTime<Utc>,
     /// SNP-only public appraisal inputs. No private signing inputs are stored.
     pub replay: Option<snp_receipt::AppraisalReplay>,
+    /// SNP-only: holds while the release document still admits this machine.
+    approval: Option<Arc<dyn Approval>>,
 }
 
 #[derive(Clone)]
@@ -141,6 +146,7 @@ pub struct KubeteeVerifier {
     pool: Arc<Pool>,
     references: Option<reference::ReferenceCache>,
     crls: Option<Arc<dyn snp_collateral::IntermediateCrlFetch>>,
+    clock: reference::Clock,
     /// Test-only peer certificate for replaying a captured keyset. Local TLS
     /// possession still uses the actual local test connection's leaf.
     #[cfg(test)]
@@ -215,6 +221,7 @@ impl KubeteeVerifier {
             pool: Arc::new(Pool::new(limits.pool_limits())),
             references: None,
             crls: None,
+            clock: reference::system_clock(),
             #[cfg(test)]
             tls_binding_leaf: None,
         }
@@ -326,21 +333,31 @@ impl KubeteeVerifier {
             connection.retire();
         }
         let (connection, attestation, attested_at) = self.connect_and_attest().await?;
-        let connection = pool::Attested {
+        let connection = Self::attested(connection, &attestation, attested_at);
+        // Fresh connections need the same final check as pooled ones: the
+        // keyset may have expired, or the release document may have withdrawn
+        // the machine, while attestation was being completed.
+        if !self.pool.usable(&connection) {
+            connection.retire();
+            bail!("KubeTEE connection expired, lost approval or closed before its first request");
+        }
+        Ok(connection)
+    }
+
+    fn attested(
+        connection: UpstreamConnection,
+        attestation: &Attestation,
+        attested_at: Instant,
+    ) -> pool::Attested {
+        pool::Attested {
             sender: connection.sender,
             driver: connection.driver,
             attested_at,
             idle_since: None,
             expires_at: Some(attestation.keyset_not_after),
             requests: 0,
-        };
-        // Fresh connections need the same final check as pooled ones: the
-        // keyset may have expired while attestation was being completed.
-        if !self.pool.usable(&connection) {
-            connection.retire();
-            bail!("KubeTEE connection expired or closed before its first request");
+            approval: attestation.approval.clone(),
         }
-        Ok(connection)
     }
 
     async fn connect_and_attest(&self) -> Result<(UpstreamConnection, Attestation, Instant)> {
@@ -405,7 +422,7 @@ impl KubeteeVerifier {
             .unwrap_or(connection.leaf.as_ref());
         #[cfg(not(test))]
         let binding_leaf = connection.leaf.as_ref();
-        let binding = evidence::BindingGuard::run(&body, &nonce, binding_leaf, Utc::now())
+        let binding = evidence::BindingGuard::run(&body, &nonce, binding_leaf, (self.clock)())
             .context("kubetee.attestation.v2 binding")?;
         let payload: AttestationPayload =
             serde_json::from_slice(&body).context("decode KubeTEE attestation response")?;
@@ -414,15 +431,16 @@ impl KubeteeVerifier {
         let (measurements, initdata) = self
             .verify_measurements(&payload, &root, &nonce, &binding)
             .await?;
-        let replay = if let TeeMeasurements::Snp(snp) = &measurements {
-            Some(
-                self.appraise_snp_replay(snp, initdata, root, &nonce, connection.leaf.as_ref())
-                    .await?,
-            )
+        let (replay, approval) = if let TeeMeasurements::Snp(snp) = &measurements {
+            initdata.context("SNP attestation has no verified InitData receipt")?;
+            let (replay, approval) = self
+                .appraise_snp_replay(snp, &body, &nonce, binding_leaf)
+                .await?;
+            (Some(replay), Some(approval))
         } else {
-            None
+            (None, None)
         };
-        binding.ensure_current(Utc::now())?;
+        binding.ensure_current((self.clock)())?;
         evidence::log_attested(&payload.pod, &measurements);
         Ok((
             Attestation {
@@ -431,6 +449,7 @@ impl KubeteeVerifier {
                 measurements,
                 keyset_not_after: binding.not_after,
                 replay,
+                approval,
             },
             attested_at,
         ))
@@ -460,7 +479,7 @@ impl KubeteeVerifier {
                         &vm_config,
                         nonce,
                         binding,
-                        Utc::now(),
+                        (self.clock)(),
                     )
                     .context("kubetee.attestation.v2 SNP evidence")?;
                     let TeeMeasurements::Snp(snp) = &measurements else {
@@ -485,41 +504,41 @@ impl KubeteeVerifier {
         Ok((measurements, initdata))
     }
 
+    /// Admit `snp` under the signed release document and the ARK-issued CRL.
+    /// Returns the receipt of that admission and the standing approval the
+    /// connection keeps.
     async fn appraise_snp_replay(
         &self,
         snp: &evidence_snp::SnpMeasurements,
-        initdata: Option<evidence::VerifiedInitData>,
-        root: Value,
+        body: &[u8],
         nonce: &str,
         leaf: &[u8],
-    ) -> Result<snp_receipt::AppraisalReplay> {
-        let matched = self
+    ) -> Result<(snp_receipt::AppraisalReplay, Arc<dyn Approval>)> {
+        let references = self
             .references
             .as_ref()
-            .context("KubeTEE SNP reference membership is not configured")?
+            .context("KubeTEE SNP reference membership is not configured")?;
+        let matched = references
             .appraise_snp(snp)
             .await
             .context("KubeTEE SNP authenticated reference appraisal")?;
-        let verified_at = Utc::now();
+        let verified_at = (self.clock)();
         let crl = snp_collateral::appraise_intermediate_crl(
             &snp.intermediate,
             self.crls
                 .as_deref()
                 .context("KubeTEE SNP intermediate revocation is not configured")?,
             verified_at,
+            &self.clock,
         )
         .await
         .context("required ARK-issued ASK intermediate revocation appraisal")?;
-        let initdata = initdata.context("SNP attestation has no verified InitData receipt")?;
-        let measurement = *matched.measurement();
-        let host_data = *matched.host_data();
         let receipt = snp_receipt::AppraisalReplay {
+            schema: snp_receipt::SCHEMA.to_owned(),
             verified_at,
-            raw_report: snp.evidence.raw_report.clone(),
-            ark_der: snp.intermediate.ark_der.clone(),
-            ask_der: snp.intermediate.ask_der.clone(),
-            vcek_der: snp.intermediate.vcek_der.clone(),
-            chip_id: snp.chip_id,
+            caller_nonce: nonce.to_owned(),
+            attestation_response: body.to_vec(),
+            tls_leaf_der: leaf.to_vec(),
             crl: snp_receipt::CrlReplay {
                 generation: crl.generation,
                 source: crl.source,
@@ -530,26 +549,10 @@ impl KubeteeVerifier {
             reference: snp_receipt::ReferenceReplay {
                 version: matched.version,
                 original_document: matched.document,
-                canonical_document: matched.canonical,
-                canonical_sha256: matched.canonical_sha256,
-                measurement,
-                host_data,
+                canonical_sha256: hex::encode(matched.canonical_sha256),
             },
-            initdata_toml: initdata.toml,
-            initdata_sha384: initdata.digest,
-            caller_nonce: nonce.to_owned(),
-            keyset: root["keyset"].clone(),
-            keyset_digest: root["bindings"]["keyset_digest"]
-                .as_str()
-                .context("receipt lacks the served keyset digest")?
-                .to_owned(),
-            report_data_statement: root["bindings"]["report_data_statement"]
-                .as_str()
-                .context("receipt lacks the served report-data statement")?
-                .to_owned(),
-            tls_leaf_der: leaf.to_vec(),
         };
-        Ok(receipt)
+        Ok((receipt, references.approval(snp)))
     }
 }
 

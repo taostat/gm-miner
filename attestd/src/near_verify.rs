@@ -344,6 +344,7 @@ impl NearVerifier {
             idle_since: None,
             expires_at: None,
             requests: 0,
+            approval: None,
         };
         self.attest(&mut connection.sender, target, &live_spki)
             .await
@@ -1494,6 +1495,7 @@ mod tests {
                 idle_since: None,
                 expires_at: None,
                 requests: 0,
+                approval: None,
             },
             peer,
             started,
