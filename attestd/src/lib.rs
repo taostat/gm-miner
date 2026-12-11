@@ -26,6 +26,7 @@ pub mod report_data;
 mod strict_json;
 pub mod tee_evidence;
 pub mod upstream_proxy;
+mod usage;
 
 pub use identity::validate_miner_id;
 pub use info::{attestation_info, AppState, AttestationInfoQuery};

@@ -121,7 +121,7 @@ impl LiveChutes {
             reference.gpu_count
         );
         let gpu_nonce = hex::encode(binding);
-        let request = nras_request(&signed.gpu_evidence, &gpu_nonce, arch)?;
+        let request = nras::v4_request(&signed.gpu_evidence, &gpu_nonce, arch)?;
         let response = self.nras.attest_v4(&request).await?;
         let now = tee_evidence::unix_now()?;
         let gpus_expire = nras::appraise_v4(&response, jwks, &gpu_nonce, gpu_count, now)?;
@@ -141,26 +141,6 @@ impl LiveChutes {
         );
         Ok(expires)
     }
-}
-
-fn nras_request(gpu_evidence: &[Value], nonce_hex: &str, arch: &str) -> Result<Value> {
-    let evidence_list = gpu_evidence
-        .iter()
-        .map(|item| {
-            let field = |name| item.get(name).and_then(Value::as_str).context("GPU evidence item is incomplete");
-            ensure!(
-                field("arch")?.eq_ignore_ascii_case(arch),
-                "GPU evidence is not {arch} as the reference hardware requires"
-            );
-            Ok(serde_json::json!({"evidence": field("evidence")?, "certificate": field("certificate")?}))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(serde_json::json!({
-        "nonce": nonce_hex,
-        "evidence_list": evidence_list,
-        "arch": arch,
-        "claims_version": "3.0",
-    }))
 }
 
 const BELOW_EVIDENCE_MINIMUM: &str = "chute version below the evidence minimum";
@@ -482,18 +462,5 @@ mod tests {
             .unwrap();
         let detail = error_detail(reqwest::Response::from(response)).await;
         assert_eq!(detail, DETAIL_WITHHELD);
-    }
-
-    #[test]
-    fn nras_request_requires_the_reference_architecture() {
-        let item = serde_json::json!({"arch": "HOPPER", "evidence": "ZQ==", "certificate": "Yw=="});
-        let request = nras_request(std::slice::from_ref(&item), "ab", "HOPPER").unwrap();
-        assert_eq!(
-            request["evidence_list"][0],
-            serde_json::json!({"evidence": "ZQ==", "certificate": "Yw=="})
-        );
-        assert_eq!(request["nonce"], "ab");
-        assert!(nras_request(&[item], "ab", "BLACKWELL").is_err());
-        assert!(nras_request(&[serde_json::json!({"arch": "HOPPER"})], "ab", "HOPPER").is_err());
     }
 }

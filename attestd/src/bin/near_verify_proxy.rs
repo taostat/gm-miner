@@ -7,9 +7,9 @@ use axum::extract::State;
 use axum::http::{Request, Response, StatusCode};
 use axum::routing::{any, get};
 use axum::{Json, Router};
-use gm_miner_attestd::near_verify::{error_response, NearVerifier, TARGETS};
+use gm_miner_attestd::near_verify::{NearVerifier, GATEWAY_HOST, TARGETS};
 use gm_miner_attestd::upstream_proxy::option_value;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 const BIND_ADDR: &str = "127.0.0.1:8082";
@@ -40,34 +40,42 @@ async fn run() -> Result<()> {
             .map(str::parse)
             .transpose()
             .context("parse --connect-ip")?;
+        if selected_model.is_some_and(|model| !TARGETS.iter().any(|target| target.model == model)) {
+            anyhow::bail!("--model is not in the compiled NEAR target allowlist");
+        }
         for target in TARGETS
             .into_iter()
             .filter(|target| selected_model.is_none_or(|model| target.model == model))
         {
-            let result = match connect_ip {
-                Some(ip) => verifier.preflight_at(target, ip).await,
-                None => verifier.preflight(target).await,
-            };
-            result.with_context(|| {
-                format!(
-                    "verify NEAR endpoint {}{}",
-                    target.host,
-                    connect_ip.map_or_else(String::new, |ip| format!(" via {ip}"))
-                )
-            })?;
-            info!(
-                model = target.model,
-                host = target.host,
-                connect_ip = ?connect_ip,
-                "NEAR endpoint attestation verified"
-            );
-        }
-        if selected_model.is_some()
-            && !TARGETS
-                .iter()
-                .any(|target| Some(target.model) == selected_model)
-        {
-            anyhow::bail!("--model is not in the compiled NEAR target allowlist");
+            let tally = verifier
+                .preflight(target, connect_ip)
+                .await
+                .with_context(|| {
+                    format!(
+                        "verify NEAR gateway {GATEWAY_HOST} and {} replicas{}",
+                        target.model,
+                        connect_ip.map_or_else(String::new, |ip| format!(" via {ip}"))
+                    )
+                })?;
+            if tally.verified < tally.listed {
+                warn!(
+                    model = target.model,
+                    gateway = GATEWAY_HOST,
+                    connect_ip = ?connect_ip,
+                    verified = tally.verified,
+                    listed = tally.listed,
+                    "NEAR model key verified with partial approval: replicas presenting other keys failed"
+                );
+            } else {
+                info!(
+                    model = target.model,
+                    gateway = GATEWAY_HOST,
+                    connect_ip = ?connect_ip,
+                    verified = tally.verified,
+                    listed = tally.listed,
+                    "NEAR gateway and every model replica verified"
+                );
+            }
         }
         return Ok(());
     }
@@ -103,10 +111,7 @@ async fn models() -> Json<serde_json::Value> {
 }
 
 async fn proxy(State(verifier): State<NearVerifier>, request: Request<Body>) -> Response<Body> {
-    verifier
-        .forward(request)
-        .await
-        .unwrap_or_else(|error| error_response(&error))
+    verifier.forward(request).await
 }
 
 #[cfg(test)]

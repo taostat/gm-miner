@@ -80,9 +80,9 @@ explains the table and how to set each upstream up.
 | `deepseek/deepseek-v4-flash-0731-tee` | `near/deepseek-ai/DeepSeek-V4-Flash` | retired by NEAR (2026-09-24) | `--near` |
 | `qwen/qwen3.6-27b-tee` | `near/Qwen/Qwen3.6-27B-FP8` | retired by NEAR (2026-09-24) | `--near` |
 | `google/gemma-4-31b-turbo-tee` | `near/google/gemma-4-31B-it` | retired by NEAR (2026-09-24) | `--near` |
-| `qwen/qwen3.8-27b-tee` | `near/Qwen/Qwen3.8-27B` | `qwen3-8-27b.completions.near.ai` | `--near` |
-| `zai/glm-5.3-flash-tee` | `near/z-ai/glm-5.3-flash` | `glm-5-3-flash.completions.near.ai` | `--near` |
-| `bfl/flux.2-klein-4b` | `near/black-forest-labs/FLUX.2-klein-4B` | `flux2-klein.completions.near.ai` | `--near` |
+| `qwen/qwen3.8-27b-tee` | `near/Qwen/Qwen3.8-27B` | `cloud-api.near.ai` (E2EE v4) | `--near` |
+| `zai/glm-5.3-flash-tee` | `near/z-ai/glm-5.3-flash` | `cloud-api.near.ai` (E2EE v4) | `--near` |
+| `bfl/flux.2-klein-4b` | `near/black-forest-labs/FLUX.2-klein-4B` | `cloud-api.near.ai` (E2EE v4) | `--near` |
 | `bfl/flux.2-klein-4b` | `deepinfra/black-forest-labs/FLUX-2-klein-4b` | `api.deepinfra.com` | `--deepinfra` |
 
 Source pairs that differ from their buyer are absent from the public catalog:
@@ -287,39 +287,192 @@ gmcli declare-product --provider moonmath --model kimi-k3 --discount-pct 5
 ### NEAR attestation enforcement
 
 When a NEAR key is present, the image starts and supervises the co-located
-verifier. Each model's endpoint is verified on demand, allowing models and
-providers to start independently. For each compiled target host, the verifier
-keeps up to eight idle keep-alive connections. A new TLS connection receives
-nonce-bound evidence, and the verifier validates its Intel TDX quote, exact
-model id, live TLS public-key fingerprint, and compose measurement binding.
-A positive NVIDIA NRAS verdict is required before inference is forwarded on
-that same connection. An attested connection is reusable for ten minutes
-from the start of attestation and up to 100 inference requests. Each idle
-period is limited to 90 seconds, starting when the complete response body is
-consumed.
+verifier. It sends every NEAR request to the NEAR AI Cloud gateway
+(`cloud-api.near.ai`) as an E2EE v4 envelope. There is no plaintext NEAR path:
+when encryption cannot be done, the request fails closed.
 
-The attestation fetch has a single 120-second deadline covering response
-headers and body, with a 2 MiB body limit; inference response headers have a
-separate 1800-second deadline.
+NEAR routes run in attested NEAR enclaves. The miner (the account owner)
+cannot see or change traffic: every request is sealed with E2EE v4 to a model
+key that the verifier checked itself, and only answers authenticated under
+that key come back.
 
-A connection returns to the pool after its complete response body is consumed;
-errors, timeouts, cancellations, and early body drops close it. Diagnostic
-preflights always attest and close a fresh connection. When an inference
-request was never written to the upstream, the verifier allows one retry on a
-freshly attested connection. The same checks cover
-`POST /v1/chat/completions` for `near/Qwen/Qwen3.8-27B` and
-`near/z-ai/glm-5.3-flash`, plus `POST /v1/images/generations` for
-`near/black-forest-labs/FLUX.2-klein-4B`. The verifier streams request bodies to
-the selected endpoint and sends inference only on a connection that passed
-attestation.
+Each TLS connection to the gateway is attested before use. The gateway's
+certificate must chain to a WebPKI root and be valid for `cloud-api.near.ai`.
+The verifier then fetches `/v1/attestation/report` with a fresh nonce on that
+connection, and the gateway's Intel TDX quote must bind its signing key, the
+live TLS public key and the nonce. Its RTMR3 event log must replay to the
+quote from dstack runtime events only, each digest recomputed from its name and
+payload, with app-id, compose-hash, instance-id, os-image-hash and key-provider
+each recorded once in that order (replicas and compose-managers alike). The
+key provider must be NEAR's dstack KMS, named by its root public key, since that
+KMS derives each app's keys, the model key included. Its compose must match
+MRCONFIGID, and its app id is pinned. The connection retires when the gateway's
+Intel collateral expires.
 
-The registry's `GET /v1/models` capability check is answered locally from that
-same compiled allowlist. The registry's follow-up one-token balance check takes
-the fully attested inference path for the exact offered source model.
+The gateway's compose and boot measurements are not pinned, and NEAR's ingress
+instances share one TLS certificate and private key, so a fresh quote from one
+instance also vouches for a connection to another. Both are NEAR trust: abusing
+either takes NEAR's TLS private key or a NEAR-signed workload. Buyer content
+stays sealed to the verified model key either way; what such a gateway would
+see is the NEAR API key.
 
-The verifier's endpoint and model allowlist is compiled into the measured miner
-image. Adding a NEAR model therefore requires a new image build and the normal
-registry image-approval process.
+NEAR checks request nonces per proxy process, so a gateway could run one sealed
+request on two replicas holding the model key and choose which answer to return.
+Both answers are genuine outputs of the pinned model for the buyer's request;
+the gateway cannot alter either or substitute another model. Choosing between
+them is NEAR trust. The verifier receives one answer and one completion id, so
+it cannot see the other execution; it would show only as a second charge on the
+miner's NEAR account.
+
+When a model key must be verified, one connection per model fetches the report
+with the model replicas; the others ask for the gateway evidence alone and
+reuse that verdict. A replica's key is accepted only if all of these hold:
+
+- it is the model's pinned key. The quote binds a key but not its model;
+  NEAR's KMS derives each model's key from the pinned KMS root, the pinned
+  launcher app id and the model's name, so every replica of a model presents
+  one known key and another model's proxy on the same TD cannot present it;
+- its TDX quote binds that key, its TLS fingerprint and the nonce;
+- its RTMR3 log replays to a pinned model-launcher app id and a reviewed
+  launcher compose;
+- its MRTD, RTMR1 and RTMR2 match a reviewed OS image;
+- its compose-manager quote comes from the same TD, records the same RTMR3
+  instance id, and binds its actions and the nonce;
+- its compose-manager action log passes the reviewed deployment allow-list
+  (below);
+- NVIDIA NRAS returns a signed, nonce-bound verdict for every GPU listed in
+  its evidence.
+
+Model identity, the engine behind the proxy and the GPU binding rest on NEAR's
+signed deployment pipeline: a cosign-checked compose-manager deploys the model
+services after boot and records each action in a log that its quote binds. gm
+checks that log against a reviewed allow-list. The action log is not measured
+into RTMR3, and any container with access to `dstack.sock` can request a
+quote, so the check is a monitor for drift in NEAR's deployments. NEAR records
+a deploy before it runs and never records the outcome, so a failed rollout can
+leave the previous proxy serving. Output decrypted in the same read as an
+authenticated abort is not relayed.
+
+`attestd/references/near/compose-allowlist.json` is emitted offline by
+gm-provider-audit from the reviewed compose files and compiled into the image
+like the other pins. It classifies each reviewed compose version as serving or
+utility and names each model's key-holding proxies. A replica passes only if:
+
+- every action in its log is a known kind, and every deployed or staged
+  version is reviewed;
+- for each key-holding proxy the log touches, the newest touching action
+  brought up a version reviewed to serve the model through that proxy, and
+  the log touches at least one.
+
+Restarts, prunes of stopped containers and unused images, and evictions of a
+model's cached weights do not change which version runs the proxy, so they are
+accepted. The engines and routers behind the proxy are recorded in the
+reference; attestd checks the key-holding proxy only.
+
+The replica list comes from NEAR's attested gateway. The verifier checks every
+replica the gateway reports and uses the model's pinned key only if every
+reported replica presenting it passes. A replica presenting another key, or an
+incomplete entry, fails only itself; an entry presenting no readable key fails
+the report. The completeness of that list is NEAR trust, and NEAR's evidence
+carries no independent replica inventory to compare it with.
+
+NRAS confirms that each submitted GPU is genuine, runs in confidential-computing
+mode, meets NVIDIA's policy and answered this nonce. The binding of those GPUs
+to the replica's TD is NEAR trust: their nonce is the request nonce that every
+replica in the report shares, and the evidence carries no per-replica GPU
+inventory.
+
+A key is used only while it has not been revoked. Verified keys are cached per
+model for ten minutes, or until the earliest Intel collateral or NVIDIA verdict
+behind them expires if that is sooner, checked on both the monotonic and the
+wall clock. When NEAR answers 421 for the pinned key, the verified key is
+dropped and the request fails with 503 without being replayed; requests still
+being sealed to it are resealed after the key is verified again. A failed
+replica verification is shared with the requests waiting on it, and for five
+seconds new requests fail with it without connecting.
+
+Each request is sealed to the verified key with a fresh client key. The outer
+request carries only the model, the ciphertext and, for chat, the stream flag.
+Its headers are `X-Model-Pub-Key` and `x-no-aliasing: true`. The buyer's body
+must name the same model as the route, and the outer model, inner model and
+attested model are all that one name. A request whose sealed envelope would
+exceed the gateway's 25 MiB body limit gets 413 before any connection is used.
+
+Only authenticated frames are decrypted and returned. A stream is answered
+only once its first frame decrypts: a model abort before any output becomes an
+HTTP error with the abort's status (400, 413, 422, 429 and 5xx; others 502).
+A stream must end with the model's signed end frame, and usage is released
+only with it. The latest
+final usage, whether a usage-only chunk or the counts on a single-choice
+answer's last delta, stays held across chunks that generate no tokens, such as
+a web search result or an iteration-limit finish. With several choices only the
+aggregate usage chunk counts, and running usage may not fall within a choice. Plaintext
+events, an unencrypted body, a frame for another request, or a model mismatch
+fail the response. NEAR's unencrypted ids, usage and error bodies are never
+forwarded: an error status passes through with a gm-authored body; a 402 for a request
+whose hold exceeds what the account or API key has left becomes 503, since a
+smaller request could still pass, while every other 402 reads as an exhausted
+account; a refusal of a model the account may not use, or of one NEAR now
+treats as an alias, becomes 404, which the gm gateway reroutes as this route
+lacking the model; NEAR's refusal of a sealed request timestamp outside its
+five-minute window becomes 503, since it is clock skew on this host or NEAR's,
+and is logged as such;
+a refusal
+for exceeding the model's context window keeps the code
+`context_length_exceeded`, a 429 keeps a `Retry-After` of at most 300 seconds, and a 2xx or 3xx other than 200 becomes
+502.
+
+When a chat's authenticated end arrives, the verifier schedules a fetch of
+NEAR's signed receipt. The receipt names the model and hashes the request and
+response; it names no completion, so it counts as this completion's only when
+one of its well-formed hashes matches the bytes the verifier sent or received. If such a
+receipt verifies under the model key and names another model or other request
+bytes, that key is revoked for the process. Any other receipt is logged as
+unverified.
+
+Connections follow the shared pool rules:
+
+- up to eight idle connections per model, reusable for ten minutes from the
+  start of attestation and up to 100 requests;
+- each idle period is limited to 90 seconds;
+- errors, timeouts, cancellations and early body drops close the connection;
+- a connection returns to the pool only after its answer authenticates;
+- one 512 MiB budget covers request bodies with their sealing buffers until
+  the request is sent, and complete responses with half again for their
+  decrypted copy until delivered; a request that cannot reserve its share,
+  including a complete response's first MiB before dispatch, gets 503 without
+  reaching NEAR;
+- a request that was never written, or whose connection or key expired or
+  key was revoked while it was sealed, is resealed once on a freshly attested
+  connection;
+- the attestation fetch has a 120-second deadline and a 16 MiB limit;
+- inference has an 1800-second deadline.
+
+`gm-near-verify-proxy --verify-once [--model M] [--connect-ip IP]` attests
+the gateway and every replica without sending inference, and logs each
+replica's result. It succeeds when a key qualifies, and reports partial
+approval when replicas presenting other keys failed. It needs no API key.
+
+The verifier covers `POST /v1/chat/completions` for `near/Qwen/Qwen3.8-27B`
+and `near/z-ai/glm-5.3-flash`, and `POST /v1/images/generations` for
+`near/black-forest-labs/FLUX.2-klein-4B`. The registry's `GET /v1/models`
+capability check is answered locally from that compiled list. The registry's
+one-token balance check takes the full encrypted path.
+
+The model list, model keys, gateway identity and every pinned measurement are
+compiled into the measured miner image. When NEAR redeploys its launcher or OS
+image, requests fail closed until a new image with the reviewed values is built and
+approved through the registry image-approval process.
+
+A model key changes only when NEAR rotates its KMS root or the launcher app id,
+both pinned, so the same change already fails every request closed at the
+key-provider or app-id check. To re-derive the keys, review and pin the new KMS
+root or app id, then run `gm-near-verify-proxy --verify-once --model M` for each
+model. Each rejection names the key the replica presents ("replica key K is not
+NEAR's key for M"). Every replica of a model must present the same key. Pin
+that key in `MODEL_KEYS` (`attestd/src/near_verify/evidence.rs`), run
+`--verify-once` again until each model verifies, and build and approve the new
+image the same way.
 
 ### Chutes TEE verification
 

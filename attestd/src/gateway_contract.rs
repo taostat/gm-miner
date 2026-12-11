@@ -26,6 +26,45 @@ pub(crate) fn signals_drain(body: &str) -> bool {
     DRAIN_SIGNALS.iter().any(|signal| lower.contains(signal))
 }
 
+/// `DRAIN_IDENTIFIERS` of `is_provider_account_drain`: the exact `error.code`
+/// or `error.type` the gateway reads as an account drain of a JSON body, and
+/// only at these statuses.
+#[cfg(test)]
+const DRAIN_IDENTIFIERS: &[(&str, &[u16])] = &[
+    ("insufficient_quota", &[402, 429]),
+    ("billing_hard_limit_reached", &[429]),
+    ("credit_balance_exhausted", &[429]),
+    ("organization_spend_limit_exceeded", &[429]),
+    ("project_spend_limit_exceeded", &[429]),
+    ("organization_usage_limit_exceeded", &[429]),
+    ("invalid_api_key", &[401, 403]),
+    ("exceeded_current_quota_error", &[429]),
+];
+
+/// Whether the gm gateway's structured check reads this JSON error body,
+/// answered with `status`, as a provider-account drain.
+#[cfg(test)]
+pub(crate) fn gateway_reads_drain(status: axum::http::StatusCode, body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let error = value.get("error");
+    let tokens = [
+        error.and_then(|e| e.get("code")),
+        error.and_then(|e| e.get("type")),
+    ];
+    let drains = tokens
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .any(|token| {
+            DRAIN_IDENTIFIERS.iter().any(|(identifier, statuses)| {
+                *identifier == token && statuses.contains(&status.as_u16())
+            })
+        });
+    drains
+}
+
 /// Mirrors `is_context_window_exceeded` in the gm repo's
 /// `gateway/src/pipeline/retry.rs`, which reroutes a match to a wider window.
 pub(crate) const CONTEXT_WINDOW_SIGNALS: &[&str] = &[
@@ -42,4 +81,30 @@ pub(crate) fn signals_context_window(body: &str) -> bool {
     CONTEXT_WINDOW_SIGNALS
         .iter()
         .any(|signal| lower.contains(signal))
+}
+
+/// How `classify_upstream` in the gm repo's `gateway/src/pipeline/retry.rs`
+/// treats a status whose body is no drain: whether the request is rerouted, and
+/// whether the cooldown covers only this miner's route for the model.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GatewayStatusVerdict {
+    /// 400, 413 and 422: the buyer's request is wrong; returned as is.
+    BuyerError,
+    /// 404: this miner's provider lacks the model; rerouted.
+    RerouteModel,
+    /// 5xx: a short per-model cooldown; rerouted.
+    RerouteServerError,
+    /// Other statuses: the miner's provider is rejected; rerouted.
+    RerouteProvider,
+}
+
+#[cfg(test)]
+pub(crate) fn gateway_status_verdict(status: axum::http::StatusCode) -> GatewayStatusVerdict {
+    match status.as_u16() {
+        500..=599 => GatewayStatusVerdict::RerouteServerError,
+        400 | 413 | 422 => GatewayStatusVerdict::BuyerError,
+        404 => GatewayStatusVerdict::RerouteModel,
+        _ => GatewayStatusVerdict::RerouteProvider,
+    }
 }
