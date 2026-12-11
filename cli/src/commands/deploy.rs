@@ -717,7 +717,9 @@ async fn cmd_deploy_with_kms(
     deploy_streaming_advisory(
         cfg,
         &actual.endpoint,
+        &actual.app_id,
         &record.node_secret,
+        kms_root.key_provider_id()?,
         bedrock_policy_image_capable,
     )
     .await;
