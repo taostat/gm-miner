@@ -305,7 +305,10 @@ enum Command {
     ///
     /// Sends a tiny streaming inference request through the miner's own data
     /// plane for each configured provider and each offered `KubeTEE` sourcing
-    /// route, using the stored worker node secret.
+    /// route, using the stored worker node secret. The secret is sent only on
+    /// connections whose TLS certificate verifies; gmcli does not yet verify a
+    /// worker's RA-TLS certificate, so the check currently stops before
+    /// sending it.
     /// Buffered output usually means Azure `OpenAI`'s synchronous content filter
     /// is delaying token delivery.
     #[command(after_help = "Examples:\n  \
