@@ -31,6 +31,11 @@ use x509_parser::{
 pub const DEFAULT_PCCS_URL: &str = "https://pccs.phala.network";
 
 const QUOTE_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(20);
+// The request deadline must outlast a stalled collateral fetch.
+const _: () = assert!(
+    QUOTE_VERIFICATION_TIMEOUT.as_secs() < crate::client::DATA_PLANE_PROBE_TIMEOUT.as_secs(),
+    "quote verification timeout must be shorter than the data-plane probe timeout"
+);
 const OS_REFERENCES_JSON: &str = include_str!("os_references.json");
 
 static OS_REFERENCES: LazyLock<Result<OsReferenceTable, String>> =
@@ -497,9 +502,18 @@ fn verify_dstack_attestation(
         .name("gmcli-ra-tls-verify".to_owned())
         .spawn(move || verify_dstack_attestation_blocking(attestation, &spki_der, &pccs_url))
         .map_err(|error| format!("spawn RA-TLS verification thread: {error}"))?;
-    handle
-        .join()
-        .map_err(|_| "RA-TLS verification thread panicked".to_owned())?
+    let join = || {
+        handle
+            .join()
+            .map_err(|_| "RA-TLS verification thread panicked".to_owned())?
+    };
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(join)
+    } else {
+        join()
+    }
 }
 
 fn verify_dstack_attestation_blocking(
@@ -736,22 +750,23 @@ mod tests {
     #[test]
     #[ignore = "fetches Intel collateral from the live PCCS"]
     fn production_dstack_verifier_accepts_dstack_065_fixture_with_live_collateral() {
-        let (_, cert) = X509Certificate::from_der(DSTACK_065_CERT).expect("parse fixture cert");
-        let attestation = extract_attestation(&cert).expect("extract fixture attestation");
-        let claims = DstackQuoteVerifier::default()
-            .verify(attestation, cert.public_key().raw)
-            .expect("verify fixture quote against live Intel collateral");
-        let reference = dstack_065_fixture_reference();
-
-        assert_eq!(claims.app_id, APP_ID);
-        assert_eq!(claims.compose_hash, COMPOSE_HASH);
-        assert_eq!(claims.os_image_hash, DSTACK_065_OS_IMAGE_HASH);
-        assert!(!claims.debug);
-        assert_eq!(claims.mrtd, reference.mrtd);
-        assert_eq!(claims.rtmr0, reference.rtmr0);
-        assert_eq!(claims.rtmr1, reference.rtmr1);
-        assert_eq!(claims.rtmr2, reference.rtmr2);
-        assert_ne!(claims.tcb_status, "");
+        let verifier = WorkerCertVerifier::new(WorkerExpectation {
+            app_id: APP_ID.to_owned(),
+            approved: vec![ApprovedImage {
+                compose_hash: COMPOSE_HASH.to_owned(),
+                os_image_hash: DSTACK_065_OS_IMAGE_HASH.to_owned(),
+            }],
+        });
+        let cert = CertificateDer::from(DSTACK_065_CERT);
+        verifier
+            .verify_server_cert(
+                &cert,
+                &[],
+                &ServerName::try_from("worker.test").expect("valid server name"),
+                &[],
+                UnixTime::now(),
+            )
+            .expect("production verifier accepts fixture quote and approved worker claims");
     }
 
     #[derive(Debug)]

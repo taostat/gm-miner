@@ -44,16 +44,17 @@ ignore = [
     # hickory-proto 0.25.2 comes through reqwest 0.12's hickory resolver,
     # which dcap-qvl 0.3 enables; fixes exist only in >=0.26, which reqwest
     # 0.12 cannot take. The workspace's own clients keep the system resolver
-    # (no_hickory_dns), so hickory only resolves the PCCS host during quote
-    # collateral fetches. No path parses zone files or SVCB text, and hickory
+    # (no_hickory_dns), so hickory only resolves the hosts dcap-qvl's
+    # collateral client contacts: the PCCS and any CRL distribution point or
+    # redirect it follows. No path parses zone files or SVCB text, and hickory
     # is built without its DNSSEC features, so the validation flaws are not
     # compiled in.
     { id = "RUSTSEC-2026-0118", reason = "DNSSEC NSEC3 validation; hickory built without DNSSEC features" },
-    { id = "RUSTSEC-2026-0119", reason = "name compression cost when encoding messages; only PCCS lookups use hickory, no fix reachable from reqwest 0.12" },
+    { id = "RUSTSEC-2026-0119", reason = "name compression cost when encoding messages; only collateral-fetch lookups use hickory, no fix reachable from reqwest 0.12" },
     { id = "RUSTSEC-2026-0487", reason = "SVCB/HTTPS zone text parsing; no path parses zone text" },
     { id = "RUSTSEC-2026-0489", reason = "SVCB/HTTPS zone text parsing; no path parses zone text" },
     { id = "RUSTSEC-2026-0490", reason = "zone file lexer; no path parses zone files" },
-    { id = "RUSTSEC-2026-0491", reason = "memory over-reservation on a spoofed DNS header for the PCCS lookup; bounded per response, no fix reachable from reqwest 0.12" },
+    { id = "RUSTSEC-2026-0491", reason = "memory over-reservation on a spoofed DNS header during collateral-fetch lookups; bounded per response, no fix reachable from reqwest 0.12" },
     { id = "RUSTSEC-2026-0504", reason = "DNSSEC validation; hickory built without DNSSEC features" },
     { id = "RUSTSEC-2026-0505", reason = "DNSSEC validation; hickory built without DNSSEC features" },
     { id = "RUSTSEC-2026-0511", reason = "DNSSEC validation; hickory built without DNSSEC features" },
@@ -65,10 +66,10 @@ ignore = [
     { id = "RUSTSEC-2026-0549", reason = "DNSSEC validation; hickory built without DNSSEC features" },
     { id = "RUSTSEC-2026-0550", reason = "DNSSEC validation; hickory built without DNSSEC features" },
     { id = "RUSTSEC-2026-0551", reason = "DNSSEC validation; hickory built without DNSSEC features" },
-    # rsa (Marvin timing side channel) has no fixed release. It comes
-    # through dcap-qvl-webpki and only verifies Intel PCK certificate-chain
-    # signatures over public collateral; gmcli never decrypts or signs with
-    # an RSA private key.
+    # rsa (Marvin timing side channel) is fixed only in 0.10, which
+    # dcap-qvl-webpki's rsa 0.9 requirement cannot take. It only verifies
+    # Intel PCK certificate-chain signatures over public collateral; gmcli
+    # never decrypts or signs with an RSA private key.
     { id = "RUSTSEC-2023-0071", reason = "RSA public-key signature verification of Intel collateral only; no private-key operation" },
 ]
 

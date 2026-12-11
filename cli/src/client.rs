@@ -11,7 +11,7 @@ use reqwest::{Client, Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crate::{
     config::Config,
@@ -22,6 +22,7 @@ use crate::{
 pub const VIDEO_JOBS_HEADER: &str = "x-gm-video-jobs";
 pub const PAYOUT_ADDRESS_ERROR_CODE_PREFIX: &str = "error=";
 pub const PAYOUT_ADDRESS_BAD_SIGNATURE_CODE: &str = "bad_signature";
+pub const DATA_PLANE_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn advertise_capabilities(
     request: reqwest::RequestBuilder,
@@ -104,7 +105,7 @@ pub fn build_data_plane_probe_client(verifier: Arc<WorkerCertVerifier>) -> Resul
 
     Client::builder()
         .no_hickory_dns()
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(DATA_PLANE_PROBE_TIMEOUT)
         .user_agent(concat!("gmcli/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         // Streaming diagnostics can trigger billable upstream work. Do not
