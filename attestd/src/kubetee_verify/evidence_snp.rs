@@ -6,9 +6,7 @@
 //! appraises that evidence:
 //!
 //!   1. **Parse** `evidence.snp.raw_report` (the exact 1184-byte AMD-signed
-//!      report) with `sev`'s `AttestationReport::from_bytes` — the signed bytes
-//!      are verified directly (no JSON reconstruction, so the `to_bytes` layout
-//!      footgun is avoided).
+//!      report) with `sev`'s `AttestationReport::from_bytes`.
 //!   2. **AMD chain + root pin** — ARK→ASK→VCEK built from `cert_chain`, each
 //!      chain leg verified *and the ARK pinned to AMD's root for the report's
 //!      processor generation* (Milan/Genoa/Turin from
@@ -17,7 +15,10 @@
 //!      traceable to AMD. Every certificate must be inside its validity
 //!      period.
 //!   3. **Report signature** — the report's ECDSA P-384/SHA-384 signature over
-//!      `to_bytes()[..0x2a0]`, checked against the root-anchored VCEK.
+//!      the first `0x2a0` bytes of `raw_report` exactly as served, checked
+//!      against the root-anchored VCEK. `sev`'s own report check signs a
+//!      re-encoding of the parsed report, which writes zeroes for the reserved
+//!      bytes inside each TCB version, so it is not used.
 //!   4. **Policy + identity** — after authentication, debugging and
 //!      migration-agent association must be disallowed, VMPL must be 0, and the
 //!      report version must be 3..=5. The VCEK must be the key AMD issued for
@@ -36,6 +37,7 @@ use anyhow::{ensure, Context, Result};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use ring::signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED};
 use sev::certs::snp::{Certificate, Chain, Verifiable};
 use sev::firmware::guest::{AttestationReport, PlatformInfo};
 use sev::firmware::host::TcbVersion;
@@ -51,6 +53,16 @@ use crate::kubetee_verify::snp_platform::{self, Generation};
 /// `0x0050`, the launch digest `measurement` 48 bytes at `0x0090`, and
 /// `host_data` (the Kata init-data digest) 32 bytes at `0x00C0`.
 const REPORT_LEN: usize = 1184;
+/// The signed body: everything before the signature field.
+const SIGNED_LEN: usize = 0x2a0;
+/// `SIGNATURE_ALGO` (`0x34`): 1 is ECDSA P-384 with SHA-384.
+const SIGNATURE_ALGO: std::ops::Range<usize> = 0x0034..0x0038;
+/// The signature's `R` then `S`, each 72 bytes little-endian, zero-extended.
+const SIGNATURE_COMPONENT_LEN: usize = 72;
+const P384_SCALAR_LEN: usize = 48;
+/// `id-ecPublicKey` and the `secp384r1` curve it must name in a VCEK.
+const EC_PUBLIC_KEY_OID: &str = "1.2.840.10045.2.1";
+const SECP384R1_OID: &str = "1.3.132.0.34";
 #[cfg(test)]
 const POLICY: std::ops::Range<usize> = 0x0008..0x0010;
 #[cfg(test)]
@@ -218,7 +230,7 @@ fn verify_anchored_chain(
     cert_chain: &[CertEntry],
     generation: Generation,
     now: DateTime<Utc>,
-) -> Result<(Chain, VerifiedIntermediate)> {
+) -> Result<VerifiedIntermediate> {
     let find = |kind: &str| -> Result<(Certificate, &[u8])> {
         let mut matches = cert_chain
             .iter()
@@ -253,19 +265,62 @@ fn verify_anchored_chain(
         snp_platform::ensure_valid_at(name, der, now)?;
     }
 
-    let chain = Chain::from((&ask, &ark, &vcek));
-    chain
+    Chain::from((&ask, &ark, &vcek))
         .verify()
         .map_err(|_| anyhow::anyhow!("SNP certificate chain does NOT verify (ARK->ASK->VCEK)"))?;
-    Ok((
-        chain,
-        VerifiedIntermediate {
-            generation,
-            ark_der: ark_der.to_vec(),
-            ask_der: ask_der.to_vec(),
-            vcek_der: vcek_der.to_vec(),
-        },
-    ))
+    Ok(VerifiedIntermediate {
+        generation,
+        ark_der: ark_der.to_vec(),
+        ask_der: ask_der.to_vec(),
+        vcek_der: vcek_der.to_vec(),
+    })
+}
+
+/// Verify the report's ECDSA P-384/SHA-384 signature over the signed body of
+/// `raw_report` exactly as served, under the chain-verified VCEK.
+fn verify_report_signature(raw_report: &[u8], vcek_der: &[u8]) -> Result<()> {
+    let refused = || anyhow::anyhow!("SNP report signature does NOT verify against the VCEK");
+    ensure!(
+        raw_report.len() == REPORT_LEN,
+        "SNP raw_report is {} bytes, expected {REPORT_LEN}",
+        raw_report.len()
+    );
+    ensure!(
+        raw_report[SIGNATURE_ALGO] == 1_u32.to_le_bytes(),
+        "SNP report signature algorithm is not ECDSA P-384 with SHA-384"
+    );
+    let (_, vcek) = x509_parser::parse_x509_certificate(vcek_der)
+        .map_err(|error| anyhow::anyhow!("parse SNP VCEK certificate: {error}"))?;
+    let key = vcek.public_key();
+    let curve = key
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|parameters| parameters.as_oid().ok());
+    ensure!(
+        key.algorithm.algorithm.to_id_string() == EC_PUBLIC_KEY_OID
+            && curve.is_some_and(|curve| curve.to_id_string() == SECP384R1_OID),
+        "SNP VCEK key is not an ECDSA P-384 key"
+    );
+    // ring takes big-endian r||s; the report stores each little-endian in a
+    // 72-byte field whose upper 24 bytes are zero for P-384.
+    let mut signature = [0_u8; 2 * P384_SCALAR_LEN];
+    let components = raw_report[SIGNED_LEN..SIGNED_LEN + 2 * SIGNATURE_COMPONENT_LEN]
+        .chunks_exact(SIGNATURE_COMPONENT_LEN);
+    for (component, fixed) in components.zip(signature.chunks_exact_mut(P384_SCALAR_LEN)) {
+        let (scalar, padding) = component.split_at(P384_SCALAR_LEN);
+        if padding.iter().any(|byte| *byte != 0) {
+            return Err(refused());
+        }
+        fixed.copy_from_slice(scalar);
+        fixed.reverse();
+    }
+    UnparsedPublicKey::new(
+        &ECDSA_P384_SHA384_FIXED,
+        key.subject_public_key.data.as_ref(),
+    )
+    .verify(&raw_report[..SIGNED_LEN], &signature)
+    .map_err(|_| refused())
 }
 
 /// Everything checked on a report once it is authenticated: the guest policy,
@@ -446,7 +501,7 @@ fn check_report_mirror(node: &serde_json::Value, report: &AttestationReport) -> 
 /// `cert_chain` that does not anchor to AMD's root for the report's generation,
 /// holds a certificate outside its validity at `now`, or does not verify
 /// ARK→ASK→VCEK, a report signature that does not verify against the VCEK over
-/// `to_bytes()[..0x2a0]`, `DEBUG` or `MIGRATE_MA` allowed, nonzero VMPL, a report
+/// the served bytes, `DEBUG` or `MIGRATE_MA` allowed, nonzero VMPL, a report
 /// version outside 3..=5, a VCEK issued for another chip or firmware level than
 /// the report's, SEV firmware below the AMD-SB-3059 level or without its
 /// mitigation, a malformed policy field, or a `quote_report_data` that does
@@ -458,17 +513,13 @@ pub fn verify_snp(
     now: DateTime<Utc>,
 ) -> Result<SnpMeasurements> {
     let bytes = evidence.raw_report.as_slice();
-    // Parse + verify the signed bytes directly (the report the AMD VCEK signed).
     let report: AttestationReport =
         ByteParser::from_bytes(bytes).map_err(|e| anyhow::anyhow!("parse SNP raw_report: {e}"))?;
     // The generation only selects which AMD root the chain must end in; the
     // report it is read from is authenticated by the signature check below.
     let generation = Generation::of(&report)?;
-    let (chain, intermediate) = verify_anchored_chain(&evidence.cert_chain, generation, now)?;
-    // Report signature over to_bytes()[..0x2a0] via the root-anchored VCEK.
-    (&chain, &report)
-        .verify()
-        .map_err(|_| anyhow::anyhow!("SNP report signature does NOT verify against the VCEK"))?;
+    let intermediate = verify_anchored_chain(&evidence.cert_chain, generation, now)?;
+    verify_report_signature(bytes, &intermediate.vcek_der)?;
     enforce_post_auth(&report, &intermediate.vcek_der, generation)?;
     check_report_mirror(&evidence.report_mirror, &report)?;
 
@@ -841,7 +892,7 @@ mod tests {
 
     #[test]
     fn a_tampered_report_breaks_the_hardware_signature() {
-        // The VCEK signs `to_bytes()[..0x2a0]`; the `measurement` (0x90) is
+        // The VCEK signs the first 0x2a0 bytes; the `measurement` (0x90) is
         // inside that signed region, so a single flipped byte must break the
         // ECDSA verify. (Trailing bytes past 0x2a0 — the signature/reserved —
         // are not signed, which is exactly why the check is on the signed
@@ -865,6 +916,24 @@ mod tests {
             tail_m.measurement, clean_m.measurement,
             "the unsigned tail is inert: only the signed body is appraised"
         );
+    }
+
+    #[test]
+    fn a_changed_reserved_byte_in_the_signed_body_breaks_the_signature() {
+        // The four reserved bytes of each TCB version are signed but have no
+        // typed field, so a signature check on a re-encoding of the parsed
+        // report cannot see them: current, reported, committed, launch.
+        for offset in [0x3a, 0x182, 0x1e2, 0x1f2] {
+            let mut snp = live_snp();
+            assert_eq!(snp.raw_report[offset], 0, "offset {offset:#x} is reserved");
+            snp.raw_report[offset] = 0x01;
+            let error = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "SNP report signature does NOT verify against the VCEK",
+                "offset {offset:#x}"
+            );
+        }
     }
 
     #[test]
