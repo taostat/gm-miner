@@ -20,6 +20,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use dstack_sdk::dstack_client::DstackClient;
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 use crate::keypair::SigningKeypair;
 use crate::report_data::compute_report_data;
@@ -85,6 +86,8 @@ pub enum AttestationError {
     DstackKey(String),
     #[error("dstack info failed: {0}")]
     DstackInfo(String),
+    #[error("attestation busy: {MAX_CONCURRENT_QUOTES} quotes already in flight")]
+    Busy,
 }
 
 /// The attestation provider trait. Implementations are `Send + Sync`
@@ -107,6 +110,40 @@ pub trait AttestationProvider: Send + Sync {
     /// cannot produce a quote (unreachable, error response, or a quote
     /// that does not decode as hex).
     async fn build_info(&self, nonce: &[u8]) -> Result<AttestationInfo, AttestationError>;
+}
+
+/// Most quotes attestd requests from the dstack guest agent at once. The
+/// endpoint is public and every request needs a fresh quote bound to its own
+/// nonce, so nothing can be cached; past this bound a request is refused
+/// at once rather than queued behind the guest agent. The registry probes a
+/// worker at most every few seconds, so four leaves ample room.
+pub const MAX_CONCURRENT_QUOTES: usize = 4;
+
+/// Wraps a provider so at most `max` [`AttestationProvider::build_info`]
+/// calls run at once; the rest fail fast with [`AttestationError::Busy`].
+pub struct ConcurrencyLimited<P> {
+    inner: P,
+    permits: Semaphore,
+}
+
+impl<P> ConcurrencyLimited<P> {
+    /// Allow `max` concurrent `build_info` calls on `inner`.
+    pub fn new(inner: P, max: usize) -> Self {
+        Self {
+            inner,
+            permits: Semaphore::new(max),
+        }
+    }
+}
+
+#[async_trait]
+impl<P: AttestationProvider> AttestationProvider for ConcurrencyLimited<P> {
+    async fn build_info(&self, nonce: &[u8]) -> Result<AttestationInfo, AttestationError> {
+        let Ok(_permit) = self.permits.try_acquire() else {
+            return Err(AttestationError::Busy);
+        };
+        self.inner.build_info(nonce).await
+    }
 }
 
 /// Production provider: calls the dstack guest agent for each quote.
@@ -293,6 +330,7 @@ mod tests {
     use super::testing::DeterministicProvider;
     use super::*;
     use crate::report_data::compute_report_data;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn build_info_emits_contract_shape() {
@@ -373,5 +411,71 @@ mod tests {
         // Static fields stay constant across requests.
         assert_eq!(a.compose_hash, b.compose_hash);
         assert_eq!(a.app_id, b.app_id);
+    }
+
+    /// Holds every `build_info` call open until `release` is notified.
+    struct GatedProvider {
+        inner: DeterministicProvider,
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl AttestationProvider for GatedProvider {
+        async fn build_info(&self, nonce: &[u8]) -> Result<AttestationInfo, AttestationError> {
+            self.entered.send(()).unwrap();
+            self.release.notified().await;
+            self.inner.build_info(nonce).await
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrency_limit_refuses_past_the_bound_and_recovers() {
+        let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = Arc::new(ConcurrencyLimited::new(
+            GatedProvider {
+                inner: DeterministicProvider::new("miner-1"),
+                entered,
+                release: tokio::sync::Notify::new(),
+            },
+            2,
+        ));
+        let nonce = [7u8; 32];
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let provider = Arc::clone(&provider);
+            held.push(tokio::spawn(
+                async move { provider.build_info(&nonce).await },
+            ));
+            entered_rx.recv().await.unwrap();
+        }
+
+        // Bounded so an unlimited provider fails here instead of hanging on the gate.
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.build_info(&nonce),
+        )
+        .await
+        .expect("a refusal must be immediate, not queued");
+        assert!(
+            matches!(refused, Err(AttestationError::Busy)),
+            "a third concurrent quote must be refused, got {refused:?}"
+        );
+
+        provider.inner.release.notify_waiters();
+        for call in held {
+            call.await
+                .unwrap()
+                .expect("held quotes complete once released");
+        }
+        let next = tokio::spawn({
+            let provider = Arc::clone(&provider);
+            async move { provider.build_info(&nonce).await }
+        });
+        entered_rx.recv().await.unwrap();
+        provider.inner.release.notify_one();
+        next.await
+            .unwrap()
+            .expect("a freed permit admits the next quote");
     }
 }

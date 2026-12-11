@@ -1,16 +1,13 @@
 #![cfg(unix)]
 #![expect(clippy::expect_used, reason = "runtime fixtures fail on unexpected IO")]
 
+mod common;
+
+use common::{executable, write_test_env};
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn executable(path: &Path, body: &str) {
-    fs::write(path, body).expect("write executable");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
-}
 
 fn cloud_start(fail_before_ready: bool) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -47,8 +44,14 @@ trap 'touch "${MARKERS}/${0##*/}-stopped"; exit 0' TERM
 while true; do sleep 0.1; done
 "#,
     );
+    write_test_env(
+        &bin,
+        &[
+            ("MARKERS", temp.path().display().to_string()),
+            ("FAIL_READY", u8::from(fail_before_ready).to_string()),
+        ],
+    );
     let output = entrypoint_command(root, temp.path())
-        .env("FAIL_READY", if fail_before_ready { "1" } else { "0" })
         .output()
         .expect("run entrypoint with stub services");
     assert!(
@@ -82,7 +85,6 @@ fn entrypoint_command(root: &Path, markers: &Path) -> Command {
             "PATH",
             format!("{}:/bin:/usr/bin", markers.join("bin").display()),
         )
-        .env("MARKERS", markers)
         .env("GM_NETWORK", "testnet")
         .env("GM_ENVOY_TEMPLATE_DIR", root.join("image/envoy"))
         .env("GM_RENDERED_CONFIG", markers.join("envoy.yaml"))
@@ -138,6 +140,7 @@ touch "${MARKERS}/early"
 exit 0
 "#,
     );
+    write_test_env(&bin, &[("MARKERS", temp.path().display().to_string())]);
     let mut child = entrypoint_command(root, temp.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

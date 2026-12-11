@@ -3038,7 +3038,7 @@ checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
 
 [[package]]
 name = "gm-azure-verify"
-version = "0.6.8-dev"
+version = "0.6.11-dev"
 dependencies = [
  "anyhow",
  "hyper",
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "gm-bedrock-verify"
-version = "0.6.8-dev"
+version = "0.6.11-dev"
 dependencies = [
  "anyhow",
  "aws-credential-types",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "gm-miner-attestd"
-version = "0.6.8-dev"
+version = "0.6.11-dev"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3111,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "gmcli"
-version = "0.6.8-dev"
+version = "0.6.11-dev"
 dependencies = [
  "anyhow",
  "axoupdater",

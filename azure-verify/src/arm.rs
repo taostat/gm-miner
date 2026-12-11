@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
@@ -1156,14 +1156,41 @@ impl<'a, P: ArmPage> ArmPageCursor<'a, P> {
         self.pages_read += 1;
         let (items, next_link) = page.into_parts();
         if let Some(next_link) = next_link {
-            if next_link.trim().is_empty() {
-                self.pending_failure =
-                    Some(anyhow!("{} response had an empty nextLink", self.label));
-            } else {
-                self.next_url = Some(next_link);
+            match self.checked_next_link(&next_link) {
+                Ok(()) => self.next_url = Some(next_link),
+                Err(failure) => self.pending_failure = Some(failure),
             }
         }
         Ok(Some(items))
+    }
+
+    /// Accepts a `nextLink` only when it stays on the management origin the
+    /// verifier was configured with: same scheme, host and port, no userinfo.
+    fn checked_next_link(&self, next_link: &str) -> Result<()> {
+        if next_link.trim().is_empty() {
+            bail!("{} response had an empty nextLink", self.label);
+        }
+        let label = self.label;
+        let next = Url::parse(next_link)
+            .map_err(|error| anyhow!("{label} response had an unparseable nextLink: {error}"))?;
+        let base = Url::parse(&self.verifier.management_base)
+            .with_context(|| format!("parse management base URL for {label}"))?;
+        if !next.username().is_empty() || next.password().is_some() {
+            bail!("{label} response had a nextLink with userinfo; refusing to follow it");
+        }
+        let same_origin = next.scheme() == base.scheme()
+            && next.host_str() == base.host_str()
+            && next.port_or_known_default() == base.port_or_known_default();
+        if !same_origin {
+            bail!(
+                "{label} response had a nextLink on {}://{}:{}, outside the management \
+                 origin; refusing to follow it",
+                next.scheme(),
+                next.host_str().unwrap_or_default(),
+                next.port_or_known_default().unwrap_or_default(),
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn is_complete(&self) -> bool {

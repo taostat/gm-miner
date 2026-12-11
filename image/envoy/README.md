@@ -32,14 +32,28 @@ Docker after changing anything here.
    `x-gm-provider` value.
 3. **Header strip.** Every upstream route gets the gm-internal headers
    (`x-gm-request-id`, `x-gm-gateway-sig`, `x-gm-product`, `x-gm-node-key`,
-   `x-gm-provider`, `x-gm-upstream-slot`, `x-gm-session-id`) appended to its
-   `request_headers_to_remove`. The exact KubeTEE chat route keeps
+   `x-gm-provider`, `x-gm-upstream-slot`, `x-gm-session-id`) and
+   `x-forwarded-proto` appended to its `request_headers_to_remove`. The exact KubeTEE chat route keeps
    `x-gm-session-id` for the loopback verifier; every other route removes it.
    Lua also strips `x-gm-session-id` for every provider except KubeTEE. The
    verifier maps one chat value of exactly 64 lowercase hexadecimal characters
    (`[0-9a-f]{64}`) to `x-litellm-session-id` after stripping all caller-supplied
    `x-litellm-*` headers. Upstream files list only the extra headers a route
    removes.
+
+   Before routing, the Lua filter drops every caller header except
+   `content-type`, `content-length`, `transfer-encoding`, `accept`,
+   `accept-encoding`, `user-agent`, `anthropic-version`, `anthropic-beta`,
+   `traceparent`, `x-forwarded-proto` and the `x-gm-*` set above. Route
+   matching needs `x-forwarded-proto`, so the route removes it. The router
+   sets `suppress_envoy_headers`, so no `x-envoy-*` header goes upstream. A
+   header a provider newly needs from the gateway must be added to
+   `forwarded_headers` in `base.yaml`; `scripts/check-envoy-upstream-headers.sh`
+   records what an upstream receives through the pinned Envoy.
+
+   The Lua filter refuses, with 400, a path that does not start with `/` or
+   that holds a `.` or `..` segment, an empty segment, a backslash, or an
+   encoded `.`, `/` or `\`.
 4. **Slot config.** The Lua filter's `slot_config` table is generated from
    each upstream's `slots` block plus the `GM_<PROVIDER>_SLOT_IDS` variable
    that `gmcli slot-env` exported.
@@ -101,8 +115,12 @@ These apply to every provider route unless its file says otherwise.
   and `/v1/videos/` routes),
   on the loopback NEAR, Chutes-verifier, KubeTEE-verifier
   and attestation routes (a retry would mask a local failure), or on
-  benchmark (it would distort the measurement). The Lua filter also strips caller-supplied `x-envoy-retry-*`
-  headers on native inference, image generation, and video POSTs. Engy video
+  benchmark (it would distort the measurement). Caller-supplied `x-envoy-retry-*`
+  headers never reach the router (see the header list above).
+- **Gemini POSTs retry only on `connect-failure,refused-stream`.** Generation,
+  including image generation, can be billed once it reaches Google, so a POST
+  is retried only when the request was never processed. Gemini GETs keep the
+  default policy. Engy video
   admission requires the `engy-video-v2` approved image feature.
 - **HTTP/2 upstream clusters cap each connection at 32 streams and send a
   keepalive PING about every 30s** (10s timeout). A dropped connection then
@@ -133,10 +151,23 @@ These apply to every provider route unless its file says otherwise.
   is the legacy open data plane.
 - **Load shedding.** A process-wide token bucket (500 requests per second)
   returns a JSON 429, the saturation signal the gateway and registry act on.
-  `/attestation/info` is exempt. The overload manager's 8192-connection cap
+  `/attestation/info` has its own bucket instead (5 per second, burst 20),
+  so data-plane load never fails a probe and probes never take buyer
+  capacity. Every attestation request needs a fresh quote bound to its own
+  nonce, so attestd also caps concurrent quotes at four and answers 503
+  `attestation_busy` past that. The overload manager's 8192-connection cap
   guards against file-descriptor exhaustion and is sized to fire only in a
   flood. Past it, connections are refused at accept time with no status
-  code.
+  code. The metrics listener has its own 64-connection limit. There is no
+  per-client limit, because all buyer traffic arrives from a few gm gateway
+  addresses.
+- **Connection timeouts.** On the `:8080` listener, a TLS handshake must
+  finish within 10s. A request's headers must arrive within 10s of its first
+  byte. A connection with no request in flight is closed after 600s, which
+  is longer than the gm gateway's 300s pool idle timeout, so the gateway
+  closes its idle connections first. Request bodies and responses have no
+  overall limit, so long streams and large uploads are not cut; only the
+  1800s idle and route timeouts apply.
 - **Error bodies.** Local replies are JSON: 401 for the node key, 421 for an
   unavailable key slot, 429 when rate limited, 501 for an unknown provider,
   and 502 for an upstream that failed before responding. Provider error

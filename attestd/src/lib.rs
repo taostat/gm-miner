@@ -32,7 +32,8 @@ pub use identity::validate_miner_id;
 pub use info::{attestation_info, AppState, AttestationInfoQuery};
 pub use keypair::SigningKeypair;
 pub use provider::{
-    AttestationError, AttestationInfo, AttestationProvider, DstackAttestationProvider, TcbStatus,
+    AttestationError, AttestationInfo, AttestationProvider, ConcurrencyLimited,
+    DstackAttestationProvider, TcbStatus, MAX_CONCURRENT_QUOTES,
 };
 pub use ratls::{provision as provision_ratls, RatlsError, RatlsPaths};
 pub use report_data::compute_report_data;

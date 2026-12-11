@@ -13,7 +13,11 @@ admin:
 ## Connection cap: a file-descriptor backstop, not the saturation signal (that is
 ## the rate limit below). Refuses at accept time with no status code, and is
 ## sized to fire only in a flood. 8192 is under half the container's 65536 fd
-## soft limit (dstack/docker-compose.yaml), per Envoy's sizing guidance.
+## soft limit (dstack/docker-compose.yaml), per Envoy's sizing guidance. The cap
+## is process-wide; the metrics listener has its own smaller limit so it cannot
+## use up the data plane's share. There is no per-client limit: every buyer
+## request reaches this listener from a handful of gm gateway addresses, so a
+## per-address cap would throttle real traffic first.
 overload_manager:
   resource_monitors:
     - name: "envoy.resource_monitors.global_downstream_max_connections"
@@ -30,7 +34,9 @@ static_resources:
           address: 0.0.0.0
           port_value: 8080
       filter_chains:
-        - ## RA-TLS: gm-miner-ratls writes these files before Envoy starts (start.sh).
+        - ## A connection must finish its TLS handshake within 10s or be closed.
+          transport_socket_connect_timeout: 10s
+          ## RA-TLS: gm-miner-ratls writes these files before Envoy starts (start.sh).
           ## No client certificate: callers prove identity with x-gm-node-key; this
           ## context proves the miner's attestation to them.
           transport_socket:
@@ -96,6 +102,14 @@ static_resources:
                 use_remote_address: true
                 ## 1800s, matching the route timeout: see "Route conventions" in README.md.
                 stream_idle_timeout: 1800s
+                ## A request's headers must arrive within 10s of its first byte. Bodies and
+                ## responses are not covered, so long uploads and streams are unaffected.
+                request_headers_timeout: 10s
+                common_http_protocol_options:
+                  ## Close a connection after 600s with no request in flight. Longer than
+                  ## the gm gateway's 300s pool idle timeout, so the gateway closes its own
+                  ## idle connections first and never races this one.
+                  idle_timeout: 600s
                 ## A malformed request fails its own stream, not the whole connection.
                 stream_error_on_invalid_http_message: true
                 http2_protocol_options:
@@ -171,22 +185,26 @@ static_resources:
                             timeout: 10s
                           request_headers_to_remove:
                             - x-gm-upstream-slot
-                          ## Exempt from the rate limit so a saturated miner does not read as down.
+                          ## Its own bucket, separate from the data plane's: a saturated miner
+                          ## does not read as down, and probes cannot use up buyer capacity.
+                          ## Every request mints a fresh quote. The registry probes a worker
+                          ## about twice a minute at most; 5/s with a burst of 20 leaves wide
+                          ## room for it and for auditors.
                           typed_per_filter_config:
                             envoy.filters.http.local_ratelimit:
                               "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
                               stat_prefix: ingress_http_rate_limit_attestation
                               token_bucket:
-                                max_tokens: 1
-                                tokens_per_fill: 1
+                                max_tokens: 20
+                                tokens_per_fill: 5
                                 fill_interval: 1s
                               filter_enabled:
                                 default_value:
-                                  numerator: 0
+                                  numerator: 100
                                   denominator: HUNDRED
                               filter_enforced:
                                 default_value:
-                                  numerator: 0
+                                  numerator: 100
                                   denominator: HUNDRED
 
                         - gm:upstream-routes
@@ -241,18 +259,38 @@ static_resources:
                                 json_escape(slot_id) .. "\"}}")
                           end
 
-                          local function strip_inbound_auth(headers)
-                            headers:remove("authorization")
-                            headers:remove("x-api-key")
-                            headers:remove("x-goog-api-key")
-                            headers:remove("api-key")
-                          end
+                          -- The only caller headers an upstream receives, besides pseudo-headers
+                          -- and the x-gm-* set strip_internal_headers handles. Everything else,
+                          -- including caller credentials, cookies and the HCM's forwarding
+                          -- headers, is dropped. traceparent carries the gateway's unsampled
+                          -- trace context for Anthropic; user-agent stays because CDN-fronted
+                          -- providers may refuse requests without one. Route matching needs
+                          -- x-forwarded-proto, so each upstream route removes it instead.
+                          local forwarded_headers = {
+                            ["content-type"] = true,
+                            ["content-length"] = true,
+                            ["transfer-encoding"] = true,
+                            ["accept"] = true,
+                            ["accept-encoding"] = true,
+                            ["user-agent"] = true,
+                            ["anthropic-version"] = true,
+                            ["anthropic-beta"] = true,
+                            ["traceparent"] = true,
+                            ["x-forwarded-proto"] = true,
+                          }
 
-                          local function strip_retry_headers(headers)
-                            headers:remove("x-envoy-retry-on")
-                            headers:remove("x-envoy-retry-grpc-on")
-                            headers:remove("x-envoy-max-retries")
-                            headers:remove("x-envoy-hedge-on-per-try-timeout")
+                          local function keep_forwarded_headers(headers)
+                            -- Envoy forbids header mutation during iteration.
+                            local names = {}
+                            for name in pairs(headers) do
+                              if name:sub(1, 1) ~= ":" and name:sub(1, 5) ~= "x-gm-"
+                                and not forwarded_headers[name] then
+                                names[#names + 1] = name
+                              end
+                            end
+                            for _, name in ipairs(names) do
+                              headers:remove(name)
+                            end
                           end
 
                           local function strip_internal_headers(headers, provider, bare)
@@ -298,7 +336,7 @@ static_resources:
                             return os.getenv(name)
                           end
 
-                          -- Callers must strip_inbound_auth(headers)
+                          -- Callers must keep_forwarded_headers(headers)
                           -- first; this add relies on the auth headers
                           -- already being gone.
                           local function set_direct_auth(headers, cfg, key)
@@ -431,28 +469,6 @@ static_resources:
                             metadata:set("gm.access_log", "authenticated", true)
                           end
 
-                          local function non_replayable_request(headers, provider, bare)
-                            if provider == "anthropic" then
-                              local cfg = slot_config[provider]
-                              return cfg ~= nil and cfg.no_retry
-                                and headers:get(":method") == "POST"
-                                and bare == "/v1/messages"
-                            end
-                            if provider ~= "deepinfra" and provider ~= "kubetee" and provider ~= "engy" then
-                              return false
-                            end
-                            if bare == "/v1/videos" or bare:sub(1, 11) == "/v1/videos/" then
-                              return headers:get(":method") == "POST"
-                            end
-                            if provider == "engy" and bare == "/v2/video_generation" then
-                              return headers:get(":method") == "POST"
-                            end
-                            if provider == "deepinfra" then
-                              return bare:sub(1, 14) == "/v1/inference/"
-                            end
-                            return bare == "/v1/images/generations"
-                          end
-
                           -- These selectors must agree with each verifier's closed model list.
                           local verified_models = {
                             near = {
@@ -497,6 +513,23 @@ static_resources:
                             return true
                           end
 
+                          -- Gateway paths never hold dot segments, empty segments, backslashes or
+                          -- encoded dots and slashes. Refusing them keeps a prefix match and its
+                          -- rewrite from reaching a different upstream path.
+                          local function path_accepted(handle, bare)
+                            local lower = bare:lower()
+                            local plain = bare:sub(1, 1) == "/"
+                              and not bare:find("\\", 1, true)
+                              and not bare:find("//", 1, true)
+                              and not (bare .. "/"):find("/%.%.?/")
+                              and not lower:find("%%2[ef]")
+                              and not lower:find("%%5c")
+                            if not plain then
+                              reject(handle, "400", "unsupported request path")
+                            end
+                            return plain
+                          end
+
                           function envoy_on_request(handle)
                             local headers = handle:headers()
                             local path = headers:get(":path") or ""
@@ -509,11 +542,11 @@ static_resources:
                               return
                             end
                             record_access_metadata(handle, headers)
-                            strip_inbound_auth(headers)
-                            local provider = headers:get("x-gm-provider")
-                            if non_replayable_request(headers, provider, bare) then
-                              strip_retry_headers(headers)
+                            if not path_accepted(handle, bare) then
+                              return
                             end
+                            keep_forwarded_headers(headers)
+                            local provider = headers:get("x-gm-provider")
                             if not upstream_selector_accepted(handle, headers, provider, bare) then
                               return
                             end
@@ -524,7 +557,8 @@ static_resources:
                           end
                   ## The saturation signal: 429 when the process-wide bucket of 500
                   ## requests/s is empty (JSON body via local_reply_config above). Tunable
-                  ## until per-CVM benchmarking refines it; /attestation/info is exempt.
+                  ## until per-CVM benchmarking refines it; /attestation/info has its own
+                  ## bucket on its route.
                   - name: envoy.filters.http.local_ratelimit
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
@@ -541,10 +575,12 @@ static_resources:
                         default_value:
                           numerator: 100
                           denominator: HUNDRED
-                  ## The router filter terminates the chain.
+                  ## The router filter terminates the chain. No x-envoy-* request
+                  ## headers (attempt count, expected timeout) go upstream.
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                      suppress_envoy_headers: true
 
     ## Metrics: only /stats/prometheus, proxied to the loopback admin port and
     ## gated on x-gm-node-key (skipped when the secret is unset). Every other
@@ -556,10 +592,20 @@ static_resources:
           port_value: 9902
       filter_chains:
         - filters:
+            ## A scraper needs one or two connections; 64 keeps this listener from
+            ## taking connections out of the process-wide cap the data plane needs.
+            - name: envoy.filters.network.connection_limit
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.connection_limit.v3.ConnectionLimit
+                stat_prefix: metrics_connection_limit
+                max_connections: 64
             - name: envoy.filters.network.http_connection_manager
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: metrics_http
+                request_headers_timeout: 10s
+                common_http_protocol_options:
+                  idle_timeout: 600s
                 route_config:
                   name: metrics_routes
                   virtual_hosts:

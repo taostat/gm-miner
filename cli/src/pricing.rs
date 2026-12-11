@@ -389,8 +389,9 @@ pub fn render_pricing(network: Network, products: &[ProductCompetitiveness]) -> 
 
     let mut lines = vec![
         format!("Pricing competitiveness ({network})"),
-        "Buyers route to the cheapest eligible offer. Cost is one reference request:".to_owned(),
-        "1M input tokens + 1M output tokens at your effective price.".to_owned(),
+        "Cost is one reference request: 1M input tokens + 1M output tokens at your".to_owned(),
+        "effective price. Price is one input to routing: depending on the routing".to_owned(),
+        "strategy, a dearer eligible offer is reached later or less often, not never.".to_owned(),
         String::new(),
     ];
 
@@ -495,11 +496,11 @@ fn unsold_lines(unsold: &[&ProductCompetitiveness]) -> Vec<String> {
     lines
 }
 
-/// Name the offers the router passes over on price, and what to do about them.
+/// Name the offers that are dearer than the field's best, and the trade-off of
+/// pricing them lower.
 ///
-/// Only an offer *strictly* dearer than the field's best loses a route on
-/// price; rank 1 is shared by every miner that ties the best cost, so a rank-1
-/// offer is never called out here.
+/// Only an offer *strictly* dearer than the field's best is called out; rank 1
+/// is shared by every miner that ties the best cost.
 fn advice_lines(yours: &[&ProductCompetitiveness]) -> Vec<String> {
     let outranked: Vec<_> = yours
         .iter()
@@ -515,10 +516,12 @@ fn advice_lines(yours: &[&ProductCompetitiveness]) -> Vec<String> {
     let mut lines = vec![
         String::new(),
         format!(
-            "{} offer(s) are dearer than the cheapest in their field — the router reaches",
+            "{} offer(s) are dearer than the cheapest in their field. A larger discount can",
             outranked.len()
         ),
-        "for those competitors first. Raise your discount to close the gap:".to_owned(),
+        "win more traffic but lowers what you receive per request; check it still covers"
+            .to_owned(),
+        "your upstream cost before changing it:".to_owned(),
     ];
     for p in outranked {
         lines.push(format!(
@@ -825,6 +828,11 @@ mod tests {
         assert!(rendered.contains("$18.000"));
         assert!(rendered.contains("$16.200"));
         assert!(rendered.contains("1 offer(s) are dearer"));
+        // Routing is strategy-dependent: the view must not promise that only
+        // the cheapest offer is served, and must name the payout trade-off.
+        assert!(!rendered.contains("route to the cheapest"));
+        assert!(rendered.contains("lowers what you receive"));
+        assert!(rendered.contains("upstream cost"));
         assert!(rendered
             .contains("gmcli declare-product --provider anthropic --model claude-sonnet-4-6"));
         assert!(rendered.contains("<above 5>"));

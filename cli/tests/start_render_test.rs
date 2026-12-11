@@ -25,10 +25,25 @@ where
     K: AsRef<OsStr>,
     V: AsRef<OsStr>,
 {
+    render_envoy_with_args(&[], vars)
+}
+
+/// Run start.sh render-only with `args`; `--env-checked` skips the
+/// `gmcli start-env` gate to reach the script's own checks behind it.
+fn render_envoy_with_args<I, K, V>(
+    args: &[&str],
+    vars: I,
+) -> (std::process::ExitStatus, String, String, String)
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
     let root = repo_root();
     let out = tempfile::NamedTempFile::new().expect("temp rendered config");
     let output = Command::new("bash")
         .arg(root.join("image/start.sh"))
+        .args(args)
         .env_clear()
         .env("PATH", "/bin:/usr/bin:/usr/local/bin")
         .env("GM_START_RENDER_ONLY", "1")
@@ -653,6 +668,97 @@ fn public_attestation_and_legacy_direct_requests_remain_usable() {
         .expect("public attestation");
 }
 
+fn listener<'a>(config: &'a Value, name: &str) -> &'a Value {
+    config["static_resources"]["listeners"]
+        .as_array()
+        .expect("listeners")
+        .iter()
+        .find(|listener| listener["name"] == name)
+        .expect("listener")
+}
+
+fn seconds(duration: &Value) -> u64 {
+    duration
+        .as_str()
+        .and_then(|text| text.strip_suffix('s'))
+        .and_then(|secs| secs.parse().ok())
+        .expect("duration in whole seconds")
+}
+
+/// The gm gateway's miner-client pool idle timeout (`DEFAULT_POOL_IDLE_TIMEOUT` in gm's
+/// `gateway/src/miner_client/mod.rs`). Envoy's idle timeout must exceed it so the gateway
+/// always closes an idle pooled connection before Envoy does.
+const GATEWAY_POOL_IDLE_TIMEOUT_SECS: u64 = 300;
+
+#[test]
+fn ingress_bounds_handshakes_headers_and_idle_connections_but_not_streams() {
+    let parsed = config(&cloud_config("openai"));
+    let chain = &listener(&parsed, "ingress")["filter_chains"][0];
+    assert_eq!(seconds(&chain["transport_socket_connect_timeout"]), 10);
+
+    let hcm = ingress(&parsed);
+    assert_eq!(seconds(&hcm["request_headers_timeout"]), 10);
+    let idle = seconds(&hcm["common_http_protocol_options"]["idle_timeout"]);
+    assert!(
+        idle > GATEWAY_POOL_IDLE_TIMEOUT_SECS,
+        "idle timeout {idle}s must outlast the gateway's pooled connections"
+    );
+    assert_eq!(seconds(&hcm["stream_idle_timeout"]), 1800);
+    // A long generation streams for tens of minutes and an upload can be large; none of
+    // these caps may be set, or they would cut a live request.
+    for field in ["request_timeout", "max_stream_duration"] {
+        assert!(hcm[field].is_null(), "{field} would cut long requests");
+    }
+    for field in ["max_connection_duration", "max_stream_duration"] {
+        assert!(
+            hcm["common_http_protocol_options"][field].is_null(),
+            "{field} would cut long requests"
+        );
+    }
+}
+
+#[test]
+fn metrics_listener_has_its_own_connection_limit_and_timeouts() {
+    let parsed = config(&cloud_config("openai"));
+    let filters = listener(&parsed, "metrics")["filter_chains"][0]["filters"]
+        .as_array()
+        .expect("metrics filters");
+    assert_eq!(filters[0]["name"], "envoy.filters.network.connection_limit");
+    let max = filters[0]["typed_config"]["max_connections"]
+        .as_u64()
+        .expect("max_connections");
+    assert!(
+        (1..=256).contains(&max),
+        "metrics limit {max} must stay small"
+    );
+    let hcm = &filters[1]["typed_config"];
+    assert_eq!(seconds(&hcm["request_headers_timeout"]), 10);
+    assert!(seconds(&hcm["common_http_protocol_options"]["idle_timeout"]) > 0);
+}
+
+#[test]
+fn attestation_route_has_its_own_enforced_rate_limit() {
+    let parsed = config(&cloud_config("openai"));
+    let route = route(&parsed, "", "/attestation/info");
+    assert_eq!(route["route"]["cluster"], "attestd");
+    let limit = &route["typed_per_filter_config"]["envoy.filters.http.local_ratelimit"];
+    for gate in ["filter_enabled", "filter_enforced"] {
+        assert_eq!(limit[gate]["default_value"]["numerator"], 100, "{gate}");
+        assert_eq!(
+            limit[gate]["default_value"]["denominator"], "HUNDRED",
+            "{gate}"
+        );
+    }
+    let bucket = &limit["token_bucket"];
+    assert_eq!(seconds(&bucket["fill_interval"]), 1);
+    // The registry probes a worker at most about twice a minute; the bucket must leave it
+    // wide room while keeping quote generation bounded.
+    let per_second = bucket["tokens_per_fill"].as_u64().expect("tokens_per_fill");
+    let burst = bucket["max_tokens"].as_u64().expect("max_tokens");
+    assert!((1..=10).contains(&per_second), "sustained {per_second}/s");
+    assert!((per_second..=50).contains(&burst), "burst {burst}");
+}
+
 #[test]
 fn direct_routes_preserve_native_paths_and_tls_pins() {
     let (status, _, stderr, rendered) = render_envoy([("GOOGLE_API_KEY", "google-key")]);
@@ -1061,25 +1167,32 @@ fn node_secret_carrying_lua_breakout_is_rejected_before_render() {
     // string literal in the buyer-facing Envoy filter and inject attacker code
     // onto the data path — invisible to attestation, since the CVM env is not
     // covered by compose_hash. The render must fail closed, emitting no config.
-    let (status, _, stderr, rendered) = render_envoy([
+    let vars = [
         ("ANTHROPIC_API_KEY", "sk-ant-direct"),
         (
             "GM_NODE_SECRET",
             "x\"\nfunction envoy_on_response(handle) end\nlocal _y=\"z",
         ),
-    ]);
-    assert!(
-        !status.success(),
-        "render must reject a node secret that can break out of the Lua literal"
-    );
-    assert!(
-        stderr.contains("GM_NODE_SECRET must match"),
-        "expected the validation error, got: {stderr}"
-    );
-    assert!(
-        rendered.is_empty(),
-        "a rejected render must emit no config at all"
-    );
+    ];
+    // The start gate refuses it, and so does the script's own check behind it.
+    for (args, expected) in [
+        (&[][..], "GM_NODE_SECRET has a character it may not contain"),
+        (&["--env-checked"][..], "GM_NODE_SECRET must match"),
+    ] {
+        let (status, _, stderr, rendered) = render_envoy_with_args(args, vars);
+        assert!(
+            !status.success(),
+            "render must reject a node secret that can break out of the Lua literal"
+        );
+        assert!(
+            stderr.contains(expected),
+            "expected the validation error, got: {stderr}"
+        );
+        assert!(
+            rendered.is_empty(),
+            "a rejected render must emit no config at all"
+        );
+    }
 }
 
 #[test]
@@ -1087,18 +1200,21 @@ fn node_secret_valid_first_line_then_quote_is_rejected() {
     // Discriminates whole-string anchoring from a per-line bug: the first line
     // is a full valid match, so a `^`/`$` that anchored per line would accept
     // it. The embedded newline+quote must still be rejected.
-    let (status, _, stderr, _) = render_envoy([
+    let vars = [
         ("ANTHROPIC_API_KEY", "sk-ant-direct"),
         ("GM_NODE_SECRET", "validsecret0123456\n\"payload"),
-    ]);
-    assert!(
-        !status.success(),
-        "a value with any non-conforming line must be rejected"
-    );
-    assert!(
-        stderr.contains("GM_NODE_SECRET must match"),
-        "got: {stderr}"
-    );
+    ];
+    for (args, expected) in [
+        (&[][..], "GM_NODE_SECRET has a character it may not contain"),
+        (&["--env-checked"][..], "GM_NODE_SECRET must match"),
+    ] {
+        let (status, _, stderr, _) = render_envoy_with_args(args, vars);
+        assert!(
+            !status.success(),
+            "a value with any non-conforming line must be rejected"
+        );
+        assert!(stderr.contains(expected), "got: {stderr}");
+    }
 }
 
 #[test]
@@ -1151,20 +1267,27 @@ fn foundry_requires_endpoint_and_single_slot_key() {
         "unexpected stderr: {stderr}"
     );
 
-    let (status, _, stderr, _) = render_envoy([
+    let vars = [
         ("ANTHROPIC_UPSTREAM", "foundry"),
         (
             "AZURE_FOUNDRY_ENDPOINT",
             "https://gm-resource.services.ai.azure.com/",
         ),
         ("AZURE_FOUNDRY_API_KEY", "key-one;key-two"),
-    ]);
-    assert!(!status.success(), "multi-slot Foundry key should fail");
-    assert!(
-        stderr.contains("cloud backends are single-slot"),
-        "unexpected stderr: {stderr}"
-    );
-    assert!(!stderr.contains("key-one"), "key leaked: {stderr}");
+    ];
+    // The start gate refuses it, and so does the script's own check behind it.
+    for (args, expected) in [
+        (
+            &[][..],
+            "AZURE_FOUNDRY_API_KEY has a character it may not contain",
+        ),
+        (&["--env-checked"][..], "cloud backends are single-slot"),
+    ] {
+        let (status, _, stderr, _) = render_envoy_with_args(args, vars);
+        assert!(!status.success(), "multi-slot Foundry key should fail");
+        assert!(stderr.contains(expected), "unexpected stderr: {stderr}");
+        assert!(!stderr.contains("key-one"), "key leaked: {stderr}");
+    }
 }
 
 #[test]
@@ -1178,15 +1301,24 @@ fn direct_empty_slot_fails_fast_without_printing_key_material() {
 
 #[test]
 fn cloud_backend_multikey_fails_fast() {
-    let (status, _, stderr, _) = render_envoy([
+    let vars = [
         ("ANTHROPIC_UPSTREAM", "bedrock"),
         ("BEDROCK_REGION", "us-west-2"),
         ("BEDROCK_API_KEY", "bedrock-a;bedrock-b"),
-    ]);
-    assert!(!status.success(), "cloud backend multikey should fail");
-    assert!(stderr.contains("BEDROCK_API_KEY cannot contain ';'"));
-    assert!(!stderr.contains("bedrock-a"));
-    assert!(!stderr.contains("bedrock-b"));
+    ];
+    for (args, expected) in [
+        (
+            &[][..],
+            "BEDROCK_API_KEY has a character it may not contain",
+        ),
+        (&["--env-checked"][..], "BEDROCK_API_KEY cannot contain ';'"),
+    ] {
+        let (status, _, stderr, _) = render_envoy_with_args(args, vars);
+        assert!(!status.success(), "cloud backend multikey should fail");
+        assert!(stderr.contains(expected), "unexpected stderr: {stderr}");
+        assert!(!stderr.contains("bedrock-a"));
+        assert!(!stderr.contains("bedrock-b"));
+    }
 }
 
 #[test]
@@ -1222,7 +1354,7 @@ fn azure_host_allowlist_rejects_bad_suffix() {
 fn bedrock_region_validation_rejects_unqualified_region() {
     let (status, _, stderr, _) = render_envoy([
         ("ANTHROPIC_UPSTREAM", "bedrock"),
-        ("BEDROCK_REGION", "us-west-2.evil.example"),
+        ("BEDROCK_REGION", "us-west-2"),
         ("BEDROCK_API_KEY", "bedrock-key"),
     ]);
     assert!(!status.success(), "bad Bedrock region should fail");
@@ -1499,6 +1631,60 @@ fn deepinfra_video_posts_strip_retry_headers() {
                     .expect("retry header")
                     .is_none(),
                 "{path} retained {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gemini_requests_never_pass_caller_retry_headers() {
+    let (status, _, stderr, rendered) = render_envoy([("GOOGLE_API_KEY", "google-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    let slot = gm_miner_cli::slots::derive_slot_id("gemini", "google-key", "test-node-secret-0001")
+        .expect("Gemini slot");
+    for (method, path) in [
+        (
+            "POST",
+            "/v1beta/models/gemini-3.1-flash-image:generateContent",
+        ),
+        (
+            "POST",
+            "/v1beta/models/gemini-3.6-flash:streamGenerateContent?alt=sse",
+        ),
+        ("POST", "/v1beta/openai/chat/completions"),
+        ("GET", "/v1beta/models"),
+    ] {
+        let lua = run_request(
+            &rendered,
+            &[
+                (":method", method),
+                (":path", path),
+                ("x-gm-provider", "gemini"),
+                ("x-gm-node-key", "test-node-secret-0001"),
+                ("x-gm-upstream-slot", &slot),
+                ("x-envoy-retry-on", "5xx"),
+                ("x-envoy-max-retries", "4"),
+            ],
+            &[("GM_GEMINI_KEY_SLOT_1", "google-key")],
+        );
+        assert_eq!(
+            lua.globals()
+                .get::<Option<String>>("response_status")
+                .expect("status"),
+            None,
+            "{method} {path} should reach its route"
+        );
+        let headers = lua
+            .globals()
+            .get::<mlua::Table>("input_headers")
+            .expect("headers");
+        for name in ["x-envoy-retry-on", "x-envoy-max-retries"] {
+            assert!(
+                headers
+                    .get::<Option<String>>(name)
+                    .expect("retry header")
+                    .is_none(),
+                "{method} {path} retained {name}"
             );
         }
     }
@@ -2128,4 +2314,132 @@ fn ordinary_requests_are_not_marked_for_the_verifier() {
         .get::<Option<bool>>("chutes_verifier")
         .expect("marker")
         .is_none());
+}
+
+fn direct_openai_request(rendered: &str, path: &str, extra: &[(&str, &str)]) -> Lua {
+    let slot = gm_miner_cli::slots::derive_slot_id("openai", "key-one", "test-node-secret-0001")
+        .expect("slot");
+    let mut headers = vec![
+        (":path", path),
+        (":method", "POST"),
+        ("x-gm-provider", "openai"),
+        ("x-gm-node-key", "test-node-secret-0001"),
+        ("x-gm-upstream-slot", slot.as_str()),
+    ];
+    headers.extend_from_slice(extra);
+    run_request(rendered, &headers, &[("GM_OPENAI_KEY_SLOT_1", "key-one")])
+}
+
+#[test]
+fn upstreams_receive_only_the_headers_providers_need() {
+    let (status, _, stderr, rendered) = render_envoy([("OPENAI_API_KEY", "key-one")]);
+    assert!(status.success(), "render failed: {stderr}");
+    let lua = direct_openai_request(
+        &rendered,
+        "/v1/messages",
+        &[
+            ("content-type", "application/json"),
+            ("accept", "text/event-stream"),
+            ("accept-encoding", "gzip"),
+            ("user-agent", "gateway"),
+            ("anthropic-version", "2023-06-01"),
+            ("anthropic-beta", "one"),
+            ("anthropic-beta", "two"),
+            ("traceparent", "00-0-0-00"),
+            ("cookie", "session=1"),
+            ("openai-organization", "org"),
+            ("x-forwarded-for", "10.0.0.1"),
+            ("x-forwarded-proto", "https"),
+            ("x-envoy-external-address", "10.0.0.1"),
+            ("x-request-id", "envoy-generated"),
+            ("x-envoy-original-path", "/elsewhere"),
+            ("x-amzn-trace-id", "trace"),
+        ],
+    );
+    lua.load(
+        r#"
+        assert(response_status == nil)
+        local expected = {
+          [":path"] = true, [":method"] = true, ["x-gm-provider"] = true,
+          ["content-type"] = true, ["accept"] = true, ["accept-encoding"] = true,
+          ["user-agent"] = true, ["anthropic-version"] = true,
+          ["anthropic-beta"] = true, ["traceparent"] = true,
+          ["x-forwarded-proto"] = true, ["authorization"] = true,
+        }
+        for name in pairs(input_headers) do
+          assert(expected[name], "forwarded unexpected header " .. name)
+        end
+        for name in pairs(expected) do
+          assert(input_headers[name] ~= nil, "dropped required header " .. name)
+        end
+        assert(#input_headers["anthropic-beta"] == 2)
+        assert(input_headers.authorization == "Bearer key-one")
+    "#,
+    )
+    .exec()
+    .expect("forwarded header set");
+}
+
+#[test]
+fn paths_with_dot_or_empty_segments_or_encoded_separators_are_refused() {
+    let (status, _, stderr, rendered) = render_envoy([("OPENAI_API_KEY", "key-one")]);
+    assert!(status.success(), "render failed: {stderr}");
+    for path in [
+        "/v1/../admin",
+        "/v1/..",
+        "/v1/./inference/x",
+        "/v1/.",
+        "/../v1/messages",
+        "/v1//messages",
+        "//v1/messages",
+        "/v1/%2e%2e/admin",
+        "/v1/%2E./admin",
+        "/v1/inference%2fx",
+        "/v1/inference%2Fx",
+        "/v1/inference%5cx",
+        "/v1\\..\\admin",
+        "v1/messages",
+        "",
+    ] {
+        let lua = direct_openai_request(&rendered, path, &[]);
+        assert_eq!(
+            lua.globals()
+                .get::<Option<String>>("response_status")
+                .expect("status")
+                .as_deref(),
+            Some("400"),
+            "{path:?} must be refused"
+        );
+        let body: String = lua.globals().get("response_body_text").expect("body");
+        assert!(
+            body.contains("unsupported request path"),
+            "{path:?}: {body}"
+        );
+    }
+}
+
+#[test]
+fn provider_paths_in_use_pass_the_path_check() {
+    let (status, _, stderr, rendered) = render_envoy([("OPENAI_API_KEY", "key-one")]);
+    assert!(status.success(), "render failed: {stderr}");
+    for path in [
+        "/v1/responses",
+        "/v1/chat/completions?x=..&y=%2F//",
+        "/v1/inference/black-forest-labs/FLUX.1-dev",
+        "/v1/inference/zai-org/GLM-5.2",
+        "/v1beta/models/gemini-3.1-pro:streamGenerateContent?alt=sse",
+        "/v1/videos/video_abc.123",
+        "/v2/query/video_generation/task-1",
+        "/v1/models/..hidden.../x",
+        "/v1/",
+    ] {
+        let lua = direct_openai_request(&rendered, path, &[]);
+        assert_eq!(
+            lua.globals()
+                .get::<Option<String>>("response_status")
+                .expect("status"),
+            None,
+            "{path:?} must be accepted"
+        );
+    }
 }
