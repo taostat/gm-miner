@@ -65,7 +65,7 @@ impl fmt::Display for CertificateRejected {
         write!(
             f,
             "gmcli could not verify the TLS certificate the worker at {} presented: {}. \
-             It did not send the worker's node key. Workers serve a dstack-attested \
+             No node key was sent on this connection. Workers serve a dstack-attested \
              (RA-TLS) certificate, which gmcli does not verify yet, so this check cannot \
              run against them. Skipping this check does not change the worker or its deployment.",
             self.endpoint,
@@ -245,7 +245,7 @@ pub(crate) async fn deploy_streaming_advisory(
         bedrock_policy_image_capable,
     };
     if let Err(err) = run_streaming_checks(cfg, &target).await {
-        println!("  [--] streaming self-test skipped: {err:#}");
+        println!("  [--] streaming self-test stopped: {err:#}");
     }
 }
 
@@ -342,12 +342,12 @@ async fn verify_worker_tls(endpoint: &str) -> Result<()> {
     }
 }
 
-/// Identify an invalid-certificate error anywhere in reqwest's error chain.
-fn is_certificate_rejection(err: &reqwest::Error) -> bool {
+/// Identify a certificate rejection anywhere in an error chain.
+fn is_certificate_rejection(err: &(dyn std::error::Error + 'static)) -> bool {
     error_causes(err).iter().any(|error| {
         matches!(
             error.downcast_ref::<rustls::Error>(),
-            Some(rustls::Error::InvalidCertificate(_))
+            Some(rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented)
         )
     })
 }
@@ -1550,6 +1550,41 @@ mod tests {
     const TEST_APPROVED_BEDROCK_MODEL: &str = "future-approved-bedrock-model";
     const TEST_BEDROCK_BINDING_REVISION: u64 = 7;
 
+    #[test]
+    #[expect(
+        clippy::io_other_error,
+        reason = "preserve the observed nested io::Error shape from reqwest"
+    )]
+    fn recognizes_nested_tls_certificate_rejections() {
+        let no_certificates = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::NoCertificatesPresented,
+            ),
+        );
+        assert!(is_certificate_rejection(&no_certificates));
+
+        let unknown_issuer = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            ),
+        );
+        assert!(is_certificate_rejection(&unknown_issuer));
+
+        let decrypt_error = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, rustls::Error::DecryptError),
+        );
+        assert!(!is_certificate_rejection(&decrypt_error));
+
+        let connection_refused =
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused");
+        assert!(!is_certificate_rejection(&connection_refused));
+    }
+
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
     }
@@ -1747,7 +1782,7 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains("did not send the worker's node key"),
+            message.contains("No node key was sent on this connection."),
             "{message}"
         );
         assert!(message.contains("UnknownIssuer"), "{message}");
