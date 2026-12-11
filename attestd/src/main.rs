@@ -174,6 +174,7 @@ fn init_logging() {
 
 async fn check_readiness(addr: &str) -> Result<()> {
     let response = reqwest::Client::builder()
+        .no_hickory_dns()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(1))

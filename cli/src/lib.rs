@@ -20,6 +20,7 @@ pub mod node_secret;
 pub mod notifications;
 pub mod phala;
 pub mod pricing;
+pub mod ratls;
 pub mod register_hotkey;
 pub mod slots;
 pub mod start_env;

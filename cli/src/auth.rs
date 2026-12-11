@@ -91,6 +91,7 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
 /// automatically.
 fn no_pool_client() -> Result<Client> {
     Client::builder()
+        .no_hickory_dns()
         .timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(0)
         .build()

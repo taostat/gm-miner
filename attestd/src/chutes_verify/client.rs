@@ -49,6 +49,7 @@ impl LiveChutes {
     pub fn new() -> Result<Self> {
         let client = |timeout| {
             reqwest::Client::builder()
+                .no_hickory_dns()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(timeout)
@@ -362,6 +363,7 @@ impl ChutesApi for LiveChutes {
 /// Returns an error when the list cannot be fetched or a pair differs.
 pub async fn check_target_ids(targets: &[crate::chutes_verify::ChutesTarget]) -> Result<()> {
     let listed: Value = reqwest::Client::builder()
+        .no_hickory_dns()
         .https_only(true)
         .timeout(API_TIMEOUT)
         .build()?

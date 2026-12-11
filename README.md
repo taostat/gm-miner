@@ -523,7 +523,7 @@ shows it `active`. gmcli reuses the worker's `worker_id` and node secret.
 | `gmcli payout-address confirm <signature>` | Submit the coldkey signature returned by `btcli wallet sign` |
 | `gmcli payout-address show` | Show the current payout address, any pending challenge and history |
 | `gmcli doctor` | Preflight checklist (network, login, keys, Phala CLI + key, hotkey) |
-| `gmcli check-streaming` | Probe verified provider/model coverage through one selected worker, including offered sourcing routes and upstream key slots; sends the node key only on TLS-verified connections and stops on certificate rejection; gmcli does not yet verify a worker's RA-TLS certificate, so the run currently stops before sending the key |
+| `gmcli check-streaming` | Verify the worker's dstack quote (TCB `UpToDate`, debug off, and bound to the TLS key), tracked app id, and `compose_hash` + `os_image_hash` pair from one approved registry image version before sending the node key; then probe provider/model coverage, sourcing routes and upstream key slots |
 | `gmcli update` | Upgrade gmcli in place to the latest release (no login required) |
 | `gmcli worker add` | Attach a new Phala CVM as an additional worker |
 | `gmcli worker list` | List workers with per-worker status, last attestation, and image version (supported, deprecated with its grace epoch, or revoked) |

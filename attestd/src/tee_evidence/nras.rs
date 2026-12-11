@@ -314,6 +314,7 @@ impl NrasClient {
     /// Returns an error when the HTTP client cannot be built.
     pub fn new() -> Result<Self> {
         let http = reqwest::Client::builder()
+            .no_hickory_dns()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(NRAS_TIMEOUT)

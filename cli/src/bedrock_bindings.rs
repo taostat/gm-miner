@@ -96,6 +96,7 @@ fn trusted_registry_client() -> Result<Client> {
             .with_root_certificates(roots)
             .with_no_client_auth();
     Client::builder()
+        .no_hickory_dns()
         .no_proxy()
         .https_only(true)
         .http1_only()

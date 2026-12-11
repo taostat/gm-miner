@@ -718,6 +718,9 @@ async fn cmd_deploy_with_kms(
         cfg,
         &actual.endpoint,
         &record.node_secret,
+        &actual.app_id,
+        &root_approved.compose_hash,
+        &root_approved.os_image_hash,
         bedrock_policy_image_capable,
     )
     .await;

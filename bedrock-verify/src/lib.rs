@@ -148,6 +148,7 @@ impl BedrockVerifier {
     /// Returns an error if the HTTP client cannot be initialized.
     pub fn new() -> Result<Self> {
         let client = Client::builder()
+            .no_hickory_dns()
             .https_only(true)
             .timeout(Duration::from_secs(10))
             .build()

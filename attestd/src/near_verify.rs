@@ -184,6 +184,7 @@ impl NearVerifier {
             .with_custom_certificate_verifier(Arc::new(AttestationOnlyServerVerifier::new()))
             .with_no_client_auth();
         let nras = reqwest::Client::builder()
+            .no_hickory_dns()
             .timeout(NRAS_TIMEOUT)
             .https_only(true)
             .build()

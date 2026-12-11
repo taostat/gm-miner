@@ -85,6 +85,8 @@ serde-saphyr = { version = "=1.3.0", default-features = false, features = ["dese
 textwrap     = { version = "=0.16.1", default-features = false, features = ["unicode-width"] }
 # textwrap 0.16.1's optional terminal_size 0.2 would duplicate rustix.
 terminal_size = "0.4"
+dstack-attest = { git = "https://github.com/Dstack-TEE/dstack.git", rev = "f67b4f67ebabef0a27795705121698280a1038dc" }
+x509-parser  = { workspace = true }
 
 [dev-dependencies]
 gm-miner-attestd = { path = "../attestd" }

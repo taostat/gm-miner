@@ -11,9 +11,11 @@ use reqwest::{Client, Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::{
     config::Config,
+    ratls::WorkerCertVerifier,
     types::{PayoutAddressChallenge, PayoutAddressStatus},
 };
 
@@ -65,6 +67,8 @@ pub struct AuthConfig {
 /// Returns an error if the TLS stack cannot be initialised.
 pub fn build_http_client() -> Result<Client> {
     Client::builder()
+        // dstack enables Hickory through feature unification; gmcli keeps the system resolver.
+        .no_hickory_dns()
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("gmcli/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
@@ -76,12 +80,11 @@ pub fn build_http_client() -> Result<Client> {
 /// the `-8080s` RA-TLS passthrough route `gmcli check-streaming` (and
 /// deploy's post-deploy streaming self-test) sends provider probes to.
 ///
-/// That endpoint terminates TLS with a certificate dstack mints inside the
-/// enclave via its `GetTlsKey` RPC (see `attestd::ratls`'s module doc):
-/// self-signed and bound to a TDX quote, not CA-issued. This client verifies
-/// the server certificate against the normal `WebPKI` roots, so a worker
-/// presenting its dstack RA-TLS certificate fails the TLS handshake before
-/// any HTTP request bytes — and therefore before the node key — are sent.
+/// That endpoint terminates TLS with a self-signed dstack RA-TLS certificate.
+/// The supplied verifier checks the TDX quote, its binding to that certificate's
+/// TLS key, and the tracked worker and approved image claims before accepting
+/// the certificate. Rustls also verifies the TLS 1.2/1.3 handshake signature,
+/// proving that the peer holds the corresponding private key.
 ///
 /// The client keeps the same timeout, user-agent, and no-redirect policy as
 /// [`build_http_client`], plus HTTP/1-only requests, no idle connection pool,
@@ -89,8 +92,18 @@ pub fn build_http_client() -> Result<Client> {
 ///
 /// # Errors
 /// Returns an error if the TLS stack cannot be initialised.
-pub fn build_data_plane_probe_client() -> Result<Client> {
+pub fn build_data_plane_probe_client(verifier: Arc<WorkerCertVerifier>) -> Result<Client> {
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("configure data-plane probe TLS versions")?
+    .dangerous()
+    .with_custom_certificate_verifier(verifier)
+    .with_no_client_auth();
+
     Client::builder()
+        .no_hickory_dns()
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("gmcli/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
@@ -100,6 +113,7 @@ pub fn build_data_plane_probe_client() -> Result<Client> {
         .http1_only()
         .pool_max_idle_per_host(0)
         .retry(reqwest::retry::never())
+        .use_preconfigured_tls(tls)
         .build()
         .context("build data-plane probe http client")
 }
@@ -591,6 +605,7 @@ mod tests {
         UPSTREAM_MODEL_ECHO_CAPABILITY,
     };
     use crate::config::{Config, NetworkEntry, TokenEntry};
+    use crate::ratls::{WorkerCertVerifier, WorkerExpectation};
     use wiremock::matchers::method;
 
     #[test]
@@ -985,14 +1000,17 @@ mod tests {
         addr
     }
 
-    /// The probe client rejects the worker's untrusted, self-signed
-    /// certificate during the TLS connection.
+    /// The probe client rejects a self-signed certificate without RA-TLS data.
     #[tokio::test]
     async fn data_plane_probe_client_rejects_the_cvms_self_signed_cert() {
         let addr = spawn_self_signed_https_server().await;
         let url = format!("https://127.0.0.1:{}/", addr.port());
 
-        let err = build_data_plane_probe_client()
+        let verifier = Arc::new(WorkerCertVerifier::new(WorkerExpectation {
+            app_id: "tracked-worker".to_owned(),
+            approved: Vec::new(),
+        }));
+        let err = build_data_plane_probe_client(verifier)
             .expect("build probe client")
             .get(&url)
             .send()

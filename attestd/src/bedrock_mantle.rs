@@ -754,6 +754,7 @@ fn production_http_client() -> Result<Client, &'static str> {
     // connection, disable reqwest's protocol retry policy, and avoid
     // pooled-connection cancellation retries.
     Client::builder()
+        .no_hickory_dns()
         .no_proxy()
         .https_only(true)
         .http1_only()

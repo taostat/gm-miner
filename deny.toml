@@ -23,12 +23,53 @@ ignore = [
     # that dependency, and review by 2026-11-22. The pinned cargo-deny
     # version has no enforced per-advisory expiry/parent restrictions.
     # This does not assess crypto inside the separately deployed guest agent.
-    { id = "RUSTSEC-2026-0387", reason = "The locked crypto-bigint 0.5.5 -> elliptic-curve 0.13.8 chain is only used by dstack-sdk's unused Ethereum helper; reassess before using it or changing this dependency graph" },
+    # gmcli's RA-TLS verifier (dstack-attest -> dcap-qvl 0.3 -> p256/p384)
+    # reaches the same crypto-bigint 0.5.5 only to verify ECDSA signatures
+    # over public quote and certificate data; no secret enters it.
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is reached only through dstack-sdk's unused Ethereum helper and through dcap-qvl's ECDSA verification of public quote data; reassess before using it or changing this dependency graph" },
     # chrono is unmaintained but carries no known vulnerability. gmcli and
     # attestd use it directly, and dcap-qvl depends on it. Remove when both
     # crates move to jiff or time and a dcap-qvl without chrono is adopted;
     # the gm repo carries the same ignore.
     "RUSTSEC-2026-0543",  # chrono unmaintained (direct, and via dcap-qvl)
+    # The advisories below arrive with gmcli's RA-TLS verifier: dstack-attest
+    # at the pinned rev depends on dcap-qvl 0.3.12, the version the gm gateway
+    # runs. Remove each when the pinned dstack rev moves to a dcap-qvl that
+    # drops the affected crate. The gm repo carries the same ignores.
+    #
+    # curve25519-dalek 4.1.3 comes through ed25519-dalek 2.2 under
+    # dcap-qvl-webpki, which cannot take the fixed 5.1. The bug is in the
+    # AVX-512 backend, which gmcli never selects.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; ed25519-dalek 2.2 under dcap-qvl 0.3 pins curve25519-dalek 4.x" },
+    # hickory-proto 0.25.2 comes through reqwest 0.12's hickory resolver,
+    # which dcap-qvl 0.3 enables; fixes exist only in >=0.26, which reqwest
+    # 0.12 cannot take. The workspace's own clients keep the system resolver
+    # (no_hickory_dns), so hickory only resolves the PCCS host during quote
+    # collateral fetches. No path parses zone files or SVCB text, and hickory
+    # is built without its DNSSEC features, so the validation flaws are not
+    # compiled in.
+    { id = "RUSTSEC-2026-0118", reason = "DNSSEC NSEC3 validation; hickory built without DNSSEC features" },
+    { id = "RUSTSEC-2026-0119", reason = "name compression cost when encoding messages; only PCCS lookups use hickory, no fix reachable from reqwest 0.12" },
+    { id = "RUSTSEC-2026-0487", reason = "SVCB/HTTPS zone text parsing; no path parses zone text" },
+    { id = "RUSTSEC-2026-0489", reason = "SVCB/HTTPS zone text parsing; no path parses zone text" },
+    { id = "RUSTSEC-2026-0490", reason = "zone file lexer; no path parses zone files" },
+    { id = "RUSTSEC-2026-0491", reason = "memory over-reservation on a spoofed DNS header for the PCCS lookup; bounded per response, no fix reachable from reqwest 0.12" },
+    { id = "RUSTSEC-2026-0504", reason = "DNSSEC validation; hickory built without DNSSEC features" },
+    { id = "RUSTSEC-2026-0505", reason = "DNSSEC validation; hickory built without DNSSEC features" },
+    { id = "RUSTSEC-2026-0511", reason = "DNSSEC validation; hickory built without DNSSEC features" },
+    { id = "RUSTSEC-2026-0512", reason = "DNSSEC validation; hickory built without DNSSEC features" },
+    { id = "RUSTSEC-2026-0514", reason = "DNSSEC validation; hickory built without DNSSEC features" },
+    { id = "RUSTSEC-2026-0530", reason = "DNSSEC validation; hickory built without DNSSEC features" },
+    { id = "RUSTSEC-2026-0531", reason = "DNSSEC validation; hickory built without DNSSEC features" },
+    { id = "RUSTSEC-2026-0532", reason = "DNSSEC validation; hickory built without DNSSEC features" },
+    { id = "RUSTSEC-2026-0549", reason = "DNSSEC validation; hickory built without DNSSEC features" },
+    { id = "RUSTSEC-2026-0550", reason = "DNSSEC validation; hickory built without DNSSEC features" },
+    { id = "RUSTSEC-2026-0551", reason = "DNSSEC validation; hickory built without DNSSEC features" },
+    # rsa (Marvin timing side channel) has no fixed release. It comes
+    # through dcap-qvl-webpki and only verifies Intel PCK certificate-chain
+    # signatures over public collateral; gmcli never decrypts or signs with
+    # an RSA private key.
+    { id = "RUSTSEC-2023-0071", reason = "RSA public-key signature verification of Intel collateral only; no private-key operation" },
 ]
 
 [licenses]
@@ -62,3 +103,7 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git      = "deny"
 allow-registry   = ["https://github.com/rust-lang/crates.io-index"]
+# gmcli verifies a worker's RA-TLS certificate with dstack's own
+# dstack-attest crate, which is not on crates.io; cli/Cargo.toml pins it to
+# the dstack commit the gm gateway uses. Only this repository is allowed.
+allow-git        = ["https://github.com/Dstack-TEE/dstack.git"]

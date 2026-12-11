@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     fmt,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -16,7 +17,8 @@ use gm_miner_cli::{
         RegistryClient, ME_PATH, VIDEO_JOBS_HEADER,
     },
     config::{Config, ProviderKeys, WorkerRecord},
-    deploy::{fetch_supported_versions, normalize_hash, ImageVersion},
+    deploy::{fetch_all_versions, normalize_hash, ImageVersion},
+    ratls::{ApprovedImage, WorkerCertVerifier, WorkerExpectation},
     slots::parse_key_slots,
     types::{
         MinerStatus, Product, ProductCatalogResponse, Provider, SourceProduct, WorkerEntry,
@@ -64,10 +66,8 @@ impl fmt::Display for CertificateRejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "gmcli could not verify the TLS certificate the worker at {} presented: {}. \
-             No node key was sent on this connection. Workers serve a dstack-attested \
-             (RA-TLS) certificate, which gmcli does not verify yet, so this check cannot \
-             run against them. Skipping this check does not change the worker or its deployment.",
+            "gmcli could not verify the attested TLS certificate the worker at {} presented: {}. \
+             No node key was sent on this connection.",
             self.endpoint,
             error_chain(&self.cause)
         )
@@ -113,6 +113,7 @@ enum StreamingVerdict {
 struct StreamingTarget {
     endpoint: String,
     node_secret: String,
+    verifier: Arc<WorkerCertVerifier>,
     /// Exact provider/model coverage reported for the selected worker.
     /// `None` is reserved for the immediate post-deploy advisory, where the
     /// just-used configuration is authoritative. `Some(empty)` means registry
@@ -230,12 +231,23 @@ pub(crate) async fn deploy_streaming_advisory(
     cfg: &Config,
     endpoint: &str,
     node_secret: &str,
+    app_id: &str,
+    compose_hash: &str,
+    os_image_hash: &str,
     bedrock_policy_image_capable: bool,
 ) {
     println!("\nStreaming self-test (advisory) ...");
+    let verifier = Arc::new(WorkerCertVerifier::new(WorkerExpectation {
+        app_id: app_id.to_owned(),
+        approved: vec![ApprovedImage {
+            compose_hash: normalize_hash(compose_hash),
+            os_image_hash: normalize_hash(os_image_hash),
+        }],
+    }));
     let target = StreamingTarget {
         endpoint: endpoint.to_owned(),
         node_secret: node_secret.to_owned(),
+        verifier,
         provider_models: None,
         worker_backends: cfg
             .provider_keys
@@ -250,7 +262,7 @@ pub(crate) async fn deploy_streaming_advisory(
 }
 
 async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget) -> Result<()> {
-    verify_worker_tls(&target.endpoint).await?;
+    verify_worker_tls(&target.endpoint, Arc::clone(&target.verifier)).await?;
     let configured = if target.provider_models.is_none() {
         match configured_providers(cfg.provider_keys.as_ref()) {
             Ok(providers) => providers,
@@ -317,14 +329,14 @@ async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget) -> Result<
 /// # Errors
 /// Returns an error when the endpoint is insecure, TLS certificate
 /// verification fails, or the worker cannot be reached.
-async fn verify_worker_tls(endpoint: &str) -> Result<()> {
+async fn verify_worker_tls(endpoint: &str, verifier: Arc<WorkerCertVerifier>) -> Result<()> {
     let mut url = require_secure_credential_url(endpoint)
         .context("worker endpoint pre-check was refused; no node key was sent")?;
     url.set_path("/");
     url.set_query(None);
     url.set_fragment(None);
 
-    let client = build_data_plane_probe_client()
+    let client = build_data_plane_probe_client(verifier)
         .context("build TLS pre-check client; no node key was sent")?;
     match client.get(url).send().await {
         Ok(_response) => Ok(()),
@@ -576,7 +588,18 @@ async fn resolve_primary_worker(cfg: &Config) -> Result<StreamingTarget> {
     }
     let workers: WorkerListResponse = resp.json().await.context("parse worker list response")?;
 
-    let mut target = pick_target_worker(local, &workers.workers)?;
+    let versions = fetch_all_versions(&cfg.api_url()).await.map_err(|_| {
+        anyhow::anyhow!(
+            "could not fetch registry-approved image versions, so the worker certificate cannot be checked; no node key was sent"
+        )
+    })?;
+    let approved_images = approved_worker_images(&versions);
+    let supported_versions: Vec<ImageVersion> = versions
+        .iter()
+        .filter(|version| version.status == "supported")
+        .cloned()
+        .collect();
+    let mut target = pick_target_worker(local, &workers.workers, &approved_images)?;
     if target
         .worker_backends
         .get(&Provider::Anthropic)
@@ -593,17 +616,8 @@ async fn resolve_primary_worker(cfg: &Config) -> Result<StreamingTarget> {
             .and_then(|worker| worker.image_compose_hash.as_deref())
             .map(str::to_owned);
         if let Some(compose_hash) = current_compose_hash {
-            match fetch_supported_versions(&cfg.api_url()).await {
-                Ok(versions) => {
-                    target.bedrock_policy_image_capable =
-                        image_has_bedrock_policy_feature(Some(&compose_hash), &versions);
-                }
-                // `fetch_supported_versions` includes response bodies in some
-                // errors. Keep registry error details out of CLI diagnostics.
-                Err(_) => {
-                    tracing::warn!("could not verify the selected Bedrock worker image feature");
-                }
-            }
+            target.bedrock_policy_image_capable =
+                image_has_bedrock_policy_feature(Some(&compose_hash), &supported_versions);
         }
     }
     Ok(target)
@@ -627,7 +641,11 @@ async fn resolve_primary_worker(cfg: &Config) -> Result<StreamingTarget> {
 /// locally, so there is nothing to probe with), when that record is
 /// otherwise invalid ([`validate_local_worker`]), or when the registry's
 /// endpoint for the worker is not the record's CVM ([`endpoint_serves_cvm`]).
-fn pick_target_worker(local: &[WorkerRecord], live: &[WorkerEntry]) -> Result<StreamingTarget> {
+fn pick_target_worker(
+    local: &[WorkerRecord],
+    live: &[WorkerEntry],
+    approved_images: &[ApprovedImage],
+) -> Result<StreamingTarget> {
     let worker_id = first_live_worker_id(live).ok_or_else(|| {
         anyhow::anyhow!("registry lists no live worker; run `gmcli deploy` first")
     })?;
@@ -659,6 +677,10 @@ fn pick_target_worker(local: &[WorkerRecord], live: &[WorkerEntry]) -> Result<St
     Ok(StreamingTarget {
         endpoint: worker.endpoint.clone(),
         node_secret: record.node_secret.clone(),
+        verifier: Arc::new(WorkerCertVerifier::new(WorkerExpectation {
+            app_id: record.app_id.clone(),
+            approved: approved_images.to_vec(),
+        })),
         provider_models: Some(worker_provider_models(worker)),
         worker_backends: record
             .backends
@@ -667,6 +689,17 @@ fn pick_target_worker(local: &[WorkerRecord], live: &[WorkerEntry]) -> Result<St
             .unwrap_or_default(),
         bedrock_policy_image_capable: false,
     })
+}
+
+fn approved_worker_images(versions: &[ImageVersion]) -> Vec<ApprovedImage> {
+    versions
+        .iter()
+        .filter(|version| matches!(version.status.as_str(), "supported" | "deprecated"))
+        .map(|version| ApprovedImage {
+            compose_hash: normalize_hash(&version.compose_hash),
+            os_image_hash: normalize_hash(&version.os_image_hash),
+        })
+        .collect()
 }
 
 fn image_has_bedrock_policy_feature(
@@ -1232,7 +1265,7 @@ async fn run_provider_probe(
     probe: &ProviderProbe,
 ) -> Result<Vec<Duration>> {
     let url = endpoint_url(&target.endpoint, probe.path)?;
-    let client = build_data_plane_probe_client()?;
+    let client = build_data_plane_probe_client(Arc::clone(&target.verifier))?;
     let started = Instant::now();
     let mut request = client
         .post(url.clone())
@@ -1536,19 +1569,33 @@ fn fmt_duration(duration: Duration) -> String {
     reason = "test assertions intentionally panic on unexpected values"
 )]
 mod tests {
-    use std::{net::SocketAddr, sync::Arc, sync::Mutex};
+    use std::{
+        net::SocketAddr,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+    };
 
-    use rcgen::{generate_simple_self_signed, CertifiedKey};
+    use rcgen::{CertificateParams, CustomExtension, KeyPair};
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     use rustls::ServerConfig;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
+    use x509_parser::{certificate::X509Certificate, oid_registry::Oid, prelude::FromDer as _};
 
     use super::*;
+    use gm_miner_cli::ratls::{AttestedWorker, QuoteVerifier};
 
     const TEST_APPROVED_BEDROCK_MODEL: &str = "future-approved-bedrock-model";
     const TEST_BEDROCK_BINDING_REVISION: u64 = 7;
+    const TEST_APP_ID: &str = "tracked-worker-app";
+    const TEST_COMPOSE_HASH: &str = "approved-compose-hash";
+    const TEST_OS_IMAGE_HASH: &str = "approved-os-image-hash";
+    const DSTACK_065_CERT: &[u8] =
+        include_bytes!("../../tests/fixtures/ratls_dstack_0_6_5_cert.der");
+    type ClaimMismatch = (&'static str, fn(&mut AttestedWorker));
 
     #[test]
     #[expect(
@@ -1591,10 +1638,23 @@ mod tests {
 
     /// Starts a self-signed HTTPS server that records every decrypted request
     /// byte and answers complete HTTP requests on every accepted connection.
-    async fn spawn_recording_self_signed_https_server() -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
-        let CertifiedKey { cert, signing_key } =
-            generate_simple_self_signed(["127.0.0.1".to_owned()])
-                .expect("generate self-signed cert");
+    async fn spawn_recording_https_server(
+        attestation_extension: Option<Vec<u8>>,
+    ) -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+        let mut params =
+            CertificateParams::new(vec!["127.0.0.1".to_owned()]).expect("build certificate params");
+        if let Some(value) = attestation_extension {
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &[1, 3, 6, 1, 4, 1, 62397, 1, 8],
+                    value,
+                ));
+        }
+        let signing_key = KeyPair::generate().expect("generate server key");
+        let cert = params
+            .self_signed(&signing_key)
+            .expect("self-sign certificate");
         let cert_der = CertificateDer::from(cert.der().to_vec());
         let key_der = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -1657,6 +1717,71 @@ mod tests {
         (addr, received)
     }
 
+    fn fixture_attestation_extension_value() -> Vec<u8> {
+        let (_, cert) = X509Certificate::from_der(DSTACK_065_CERT)
+            .expect("parse dstack-0.6.5 fixture certificate");
+        let oid = Oid::from(&[1, 3, 6, 1, 4, 1, 62397, 1, 8])
+            .expect("parse combined attestation extension OID");
+        cert.extensions()
+            .iter()
+            .find(|extension| extension.oid == oid)
+            .expect("fixture has combined attestation extension")
+            .value
+            .to_vec()
+    }
+
+    #[derive(Debug)]
+    struct StubQuoteVerifier {
+        claims: AttestedWorker,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl QuoteVerifier for StubQuoteVerifier {
+        fn verify(
+            &self,
+            _attestation: dstack_attest::attestation::VersionedAttestation,
+            _spki_der: &[u8],
+        ) -> Result<AttestedWorker, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.claims.clone())
+        }
+    }
+
+    fn test_verifier_with_claims(
+        claims: AttestedWorker,
+    ) -> (Arc<WorkerCertVerifier>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let quote_verifier = Arc::new(StubQuoteVerifier {
+            claims,
+            calls: Arc::clone(&calls),
+        });
+        let verifier = Arc::new(WorkerCertVerifier::with_quote_verifier(
+            WorkerExpectation {
+                app_id: TEST_APP_ID.to_owned(),
+                approved: vec![ApprovedImage {
+                    compose_hash: TEST_COMPOSE_HASH.to_owned(),
+                    os_image_hash: TEST_OS_IMAGE_HASH.to_owned(),
+                }],
+            },
+            quote_verifier,
+        ));
+        (verifier, calls)
+    }
+
+    fn matching_test_claims() -> AttestedWorker {
+        AttestedWorker {
+            app_id: TEST_APP_ID.to_owned(),
+            compose_hash: TEST_COMPOSE_HASH.to_owned(),
+            os_image_hash: TEST_OS_IMAGE_HASH.to_owned(),
+            tcb_status: "UpToDate".to_owned(),
+            debug: false,
+        }
+    }
+
+    fn test_worker_verifier() -> Arc<WorkerCertVerifier> {
+        test_verifier_with_claims(matching_test_claims()).0
+    }
+
     fn http_request_is_complete(request: &[u8]) -> bool {
         let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
             return false;
@@ -1681,6 +1806,7 @@ mod tests {
             node_secret: node_secret.to_owned(),
             provider_models: None,
             worker_backends: HashMap::new(),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         }
     }
@@ -1700,7 +1826,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_provider_probe_rejects_self_signed_tls_before_sending_node_key() {
-        let (addr, received) = spawn_recording_self_signed_https_server().await;
+        let (addr, received) = spawn_recording_https_server(None).await;
         let node_secret = "distinctive-worker-node-secret-for-test";
         let target = tls_test_target(format!("https://127.0.0.1:{}", addr.port()), node_secret);
 
@@ -1726,8 +1852,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_provider_probe_sends_node_key_after_attested_tls_verification() {
+        let (addr, received) =
+            spawn_recording_https_server(Some(fixture_attestation_extension_value())).await;
+        let node_secret = "distinctive-worker-node-secret-for-test";
+        let (verifier, calls) = test_verifier_with_claims(matching_test_claims());
+        let mut target = tls_test_target(format!("https://127.0.0.1:{}", addr.port()), node_secret);
+        target.verifier = verifier;
+
+        run_provider_probe(&target, &tls_test_probe())
+            .await
+            .expect("attested worker accepts the provider probe");
+
+        let recorded = received
+            .lock()
+            .expect("read recorded request bytes")
+            .clone();
+        let request = String::from_utf8_lossy(&recorded);
+        assert!(request.contains("x-gm-node-key:"), "{request}");
+        assert!(request.contains(node_secret), "{request}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn run_provider_probe_sends_no_key_when_attested_worker_claims_do_not_match() {
+        let mismatches: [ClaimMismatch; 5] = [
+            ("compose_hash", |claims| {
+                claims.compose_hash = "wrong-compose-hash".to_owned();
+            }),
+            ("os_image_hash", |claims| {
+                claims.os_image_hash = "wrong-os-image-hash".to_owned();
+            }),
+            ("app_id", |claims| {
+                claims.app_id = "wrong-app-id".to_owned();
+            }),
+            ("debug", |claims| {
+                claims.debug = true;
+            }),
+            ("tcb_status", |claims| {
+                claims.tcb_status = "OutOfDate".to_owned();
+            }),
+        ];
+        let node_secret = "distinctive-worker-node-secret-for-test";
+        let extension = fixture_attestation_extension_value();
+
+        for (field, change) in mismatches {
+            let (addr, received) = spawn_recording_https_server(Some(extension.clone())).await;
+            let mut claims = matching_test_claims();
+            change(&mut claims);
+            let (verifier, _) = test_verifier_with_claims(claims);
+            let mut target =
+                tls_test_target(format!("https://127.0.0.1:{}", addr.port()), node_secret);
+            target.verifier = verifier;
+
+            let error = run_provider_probe(&target, &tls_test_probe())
+                .await
+                .expect_err("mismatched attested claims must stop the probe");
+            assert!(
+                error.downcast_ref::<CertificateRejected>().is_some(),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains(field), "{error:#}");
+            let recorded = received
+                .lock()
+                .expect("read recorded request bytes")
+                .clone();
+            let request = String::from_utf8_lossy(&recorded);
+            assert!(request.is_empty(), "{field}: server received {request}");
+            assert!(!request.contains(node_secret), "{field}: {request}");
+        }
+    }
+
+    #[tokio::test]
     async fn check_provider_streaming_propagates_self_signed_tls_rejection() {
-        let (addr, received) = spawn_recording_self_signed_https_server().await;
+        let (addr, received) = spawn_recording_https_server(None).await;
         let node_secret = "distinctive-worker-node-secret-for-test";
         let target = tls_test_target(format!("https://127.0.0.1:{}", addr.port()), node_secret);
         let catalog = ProbeModels {
@@ -1770,34 +1968,22 @@ mod tests {
 
     #[tokio::test]
     async fn verify_worker_tls_reports_self_signed_certificate_without_sending_key() {
-        let (addr, received) = spawn_recording_self_signed_https_server().await;
+        let (addr, received) = spawn_recording_https_server(None).await;
         let endpoint = format!("https://127.0.0.1:{}", addr.port());
 
-        let err = verify_worker_tls(&endpoint)
+        let err = verify_worker_tls(&endpoint, test_worker_verifier())
             .await
             .expect_err("self-signed worker certificate must fail preflight");
         let message = format!("{err:#}");
         assert!(
-            message.contains("could not verify the TLS certificate"),
+            message.contains("could not verify the attested TLS certificate"),
             "{message}"
         );
         assert!(
             message.contains("No node key was sent on this connection."),
             "{message}"
         );
-        assert!(message.contains("UnknownIssuer"), "{message}");
-        assert!(
-            message.contains("dstack-attested (RA-TLS) certificate"),
-            "{message}"
-        );
-        assert!(
-            message.contains("this check cannot run against them"),
-            "{message}"
-        );
-        assert!(
-            message.contains("Skipping this check does not change the worker or its deployment"),
-            "{message}"
-        );
+        assert!(message.contains("attestation extension"), "{message}");
         let recorded = received
             .lock()
             .expect("read recorded request bytes")
@@ -1820,7 +2006,7 @@ mod tests {
         drop(listener);
         let endpoint = format!("https://127.0.0.1:{port}");
 
-        let err = verify_worker_tls(&endpoint)
+        let err = verify_worker_tls(&endpoint, test_worker_verifier())
             .await
             .expect_err("an unbound port must fail the TLS preflight");
         let message = format!("{err:#}");
@@ -1829,14 +2015,14 @@ mod tests {
             "{message}"
         );
         assert!(
-            !message.contains("could not verify the TLS certificate"),
+            !message.contains("could not verify the attested TLS certificate"),
             "{message}"
         );
     }
 
     #[tokio::test]
     async fn run_streaming_checks_preflights_tls_before_registry_calls() {
-        let (addr, received) = spawn_recording_self_signed_https_server().await;
+        let (addr, received) = spawn_recording_https_server(None).await;
         let node_secret = "distinctive-streaming-check-node-secret";
         let target = tls_test_target(format!("https://127.0.0.1:{}", addr.port()), node_secret);
 
@@ -1844,7 +2030,7 @@ mod tests {
             .await
             .expect_err("TLS preflight must fail before registry calls");
         assert!(
-            format!("{err:#}").contains("could not verify the TLS certificate"),
+            format!("{err:#}").contains("could not verify the attested TLS certificate"),
             "{err:#}"
         );
         let recorded = received
@@ -1861,7 +2047,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_worker_tls_requires_secure_remote_url_and_accepts_loopback_http() {
-        let err = verify_worker_tls("http://example.invalid")
+        let err = verify_worker_tls("http://example.invalid", test_worker_verifier())
             .await
             .expect_err("plain HTTP must be rejected for non-loopback hosts");
         assert!(format!("{err:#}").contains("must use https"), "{err:#}");
@@ -1877,7 +2063,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        verify_worker_tls(&server.uri())
+        verify_worker_tls(&server.uri(), test_worker_verifier())
             .await
             .expect("any HTTP status from loopback proves the preflight connected");
         server.verify().await;
@@ -1906,6 +2092,7 @@ mod tests {
             node_secret: "secret".to_owned(),
             provider_models: None,
             worker_backends: HashMap::new(),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         let probe = ProviderProbe {
@@ -2089,6 +2276,7 @@ mod tests {
                 },
             )])),
             worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: true,
         };
         let selected = models_for_target(&target, &Provider::Anthropic, vec![bedrock_model()])
@@ -2144,6 +2332,7 @@ mod tests {
             node_secret: "just-deployed-node-secret".to_owned(),
             provider_models: None,
             worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: true,
         };
         let selected = models_for_target(&target, &Provider::Anthropic, vec![bedrock_model()])
@@ -2180,6 +2369,7 @@ mod tests {
                 unscoped_coverage(&[TEST_APPROVED_BEDROCK_MODEL]),
             )])),
             worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: true,
         };
         let selected = models_for_target(&target, &Provider::Anthropic, vec![bedrock_model()])
@@ -2247,6 +2437,7 @@ mod tests {
                 unscoped_coverage(&[TEST_APPROVED_BEDROCK_MODEL]),
             )])),
             worker_backends: HashMap::from([(Provider::Anthropic, "foundry".to_owned())]),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         check_provider_streaming(
@@ -2296,6 +2487,7 @@ mod tests {
                 unscoped_coverage(&[TEST_APPROVED_BEDROCK_MODEL]),
             )])),
             worker_backends: HashMap::from([(Provider::Anthropic, "direct".to_owned())]),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         let selected = models_for_target(&target, &Provider::Anthropic, vec![bedrock_model()])
@@ -2737,6 +2929,7 @@ mod tests {
                 unscoped_coverage(&["z-ai/glm-5.3-flash"]),
             )])),
             worker_backends: HashMap::new(),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         let selected = models_for_target(&target, &Provider::Near, models).expect("known coverage");
@@ -3015,7 +3208,7 @@ mod tests {
         ];
         let live = vec![live_worker("01J0Z", "2026-07-03T00:00:00Z")];
 
-        let target = pick_target_worker(&local, &live).expect("resolves the live worker");
+        let target = pick_target_worker(&local, &live, &[]).expect("resolves the live worker");
         assert_eq!(target.endpoint, data_plane_endpoint("01J0Z"));
         assert_eq!(target.node_secret, "secret-01J0Z");
     }
@@ -3030,7 +3223,8 @@ mod tests {
             live_worker("01J0A", "2026-07-01T00:00:00Z"),
         ];
 
-        let target = pick_target_worker(&local, &live).expect("resolves the oldest live worker");
+        let target =
+            pick_target_worker(&local, &live, &[]).expect("resolves the oldest live worker");
         assert_eq!(target.node_secret, "secret-01J0A");
     }
 
@@ -3044,6 +3238,7 @@ mod tests {
                 unscoped_coverage(&["qwen3.8-27b"]),
             )])),
             worker_backends: HashMap::new(),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         let providers = providers_for_target(
@@ -3066,7 +3261,7 @@ mod tests {
         }))
         .expect("provider slots");
 
-        let target = pick_target_worker(&local, &[worker]).expect("target");
+        let target = pick_target_worker(&local, &[worker], &[]).expect("target");
         assert_eq!(
             target.provider_models,
             Some(HashMap::from([
@@ -3098,6 +3293,7 @@ mod tests {
                 unscoped_coverage(&["qwen3.8-27b"]),
             )])),
             worker_backends: HashMap::new(),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         let models = vec![
@@ -3146,6 +3342,7 @@ mod tests {
                 },
             )])),
             worker_backends: HashMap::new(),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         let models = vec![
@@ -3205,6 +3402,7 @@ mod tests {
                 },
             )])),
             worker_backends: HashMap::new(),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         let models = vec![ProbeModel {
@@ -3237,6 +3435,7 @@ mod tests {
                 unscoped_coverage(&["claude-sonnet-4-6"]),
             )])),
             worker_backends: HashMap::from([(Provider::Anthropic, "direct".to_owned())]),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
 
@@ -3257,6 +3456,7 @@ mod tests {
             node_secret: "secret".to_owned(),
             provider_models: None,
             worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         let selected = models_for_target(
@@ -3323,6 +3523,7 @@ mod tests {
             node_secret: "secret".to_owned(),
             provider_models: None,
             worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         let rejected = [
@@ -3375,6 +3576,7 @@ mod tests {
                     unscoped_coverage(&[model]),
                 )])),
                 worker_backends: HashMap::from([(provider.clone(), backend.to_owned())]),
+                verifier: test_worker_verifier(),
                 bedrock_policy_image_capable: false,
             };
             let models = vec![ProbeModel {
@@ -3400,6 +3602,7 @@ mod tests {
                 unscoped_coverage(&["qwen3.8-27b"]),
             )])),
             worker_backends: HashMap::new(),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         let fallback = vec![ProbeModel {
@@ -3421,6 +3624,7 @@ mod tests {
             node_secret: "secret".to_owned(),
             provider_models: Some(HashMap::new()),
             worker_backends: HashMap::new(),
+            verifier: test_worker_verifier(),
             bedrock_policy_image_capable: false,
         };
         assert_eq!(
@@ -3446,7 +3650,7 @@ mod tests {
     #[test]
     fn pick_target_worker_errors_when_registry_has_no_live_worker() {
         let local = vec![local_record("01J0A")];
-        let err = pick_target_worker(&local, &[]).expect_err("no live worker to pick");
+        let err = pick_target_worker(&local, &[], &[]).expect_err("no live worker to pick");
         assert!(err.to_string().contains("no live worker"));
     }
 
@@ -3454,7 +3658,7 @@ mod tests {
     fn pick_target_worker_errors_when_live_worker_has_no_local_record() {
         let local = vec![local_record("01J0A")];
         let live = vec![live_worker("01J0Z", "2026-07-03T00:00:00Z")];
-        let err = pick_target_worker(&local, &live).expect_err("no matching local record");
+        let err = pick_target_worker(&local, &live, &[]).expect_err("no matching local record");
         assert!(err.to_string().contains("no matching local record"));
     }
 
@@ -3471,7 +3675,7 @@ mod tests {
             let local = vec![local_record("01J0A")];
             let mut worker = live_worker("01J0A", "2026-07-01T00:00:00Z");
             worker.endpoint.clone_from(&endpoint);
-            let err = pick_target_worker(&local, &[worker]).expect_err(&endpoint);
+            let err = pick_target_worker(&local, &[worker], &[]).expect_err(&endpoint);
             let message = err.to_string();
             assert!(
                 message.contains(&format!("registered: {endpoint}")),
@@ -3490,7 +3694,8 @@ mod tests {
         let mut record = local_record("01J0A");
         record.app_id = String::new();
         let live = vec![live_worker("01J0A", "2026-07-01T00:00:00Z")];
-        let err = pick_target_worker(&[record], &live).expect_err("nothing to compare against");
+        let err =
+            pick_target_worker(&[record], &live, &[]).expect_err("nothing to compare against");
         assert!(
             err.to_string().contains("tracked:    no CVM app_id"),
             "{err}"

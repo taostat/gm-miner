@@ -539,6 +539,7 @@ impl AzureVerifier {
     /// Returns an error if the HTTP client cannot be built.
     pub fn new() -> Result<Self> {
         let client = Client::builder()
+            .no_hickory_dns()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .context("build Azure verification HTTP client")?;
