@@ -32,8 +32,8 @@ pub fn first_live_worker_id(live: &[WorkerEntry]) -> Option<&str> {
 /// `https://<app_id>-8080s.<node>.phala.network`, and the registry refuses any
 /// other shape, so the host's first label names the CVM behind the worker.
 /// Comparing it with the `app_id` gmcli tracked for the worker tells whether
-/// the registry's worker still runs on that CVM before anything is sent to,
-/// or done to, the worker on the strength of the local record.
+/// the registry's worker still runs on that CVM before a destructive action
+/// relies on the local record.
 #[must_use]
 pub fn endpoint_serves_cvm(endpoint: &str, app_id: &str) -> bool {
     let app_id = app_id.trim().to_ascii_lowercase();
@@ -55,8 +55,8 @@ pub fn endpoint_serves_cvm(endpoint: &str, app_id: &str) -> bool {
         && first_label == format!("{app_id}-8080s")
 }
 
-/// The refusal both `check-streaming` and `worker remove` print when the
-/// registry's endpoint for a worker is not the CVM tracked for it locally.
+/// The refusal `worker remove` prints when the registry's endpoint for a
+/// worker is not the CVM tracked for it locally.
 #[must_use]
 pub fn endpoint_mismatch(worker_id: &str, endpoint: &str, tracked_app_id: &str) -> String {
     let tracked = if tracked_app_id.trim().is_empty() {

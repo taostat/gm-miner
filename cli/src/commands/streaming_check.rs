@@ -1,790 +1,371 @@
-//! `gmcli check-streaming` — detect buffered upstream streaming.
+//! Registry-backed worker health and traffic view for `gmcli check-streaming`.
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, time::Duration};
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result};
+use chrono::{DateTime, Utc};
 use gm_miner_cli::{
-    bedrock_bindings::{
-        fetch_bedrock_model_bindings, BedrockModelBinding, MODEL_BINDING_REVISION_HEADER,
-    },
-    client::{
-        build_data_plane_probe_client, build_http_client, RegistryClient, ME_PATH,
-        VIDEO_JOBS_HEADER,
-    },
-    config::{Config, ProviderKeys, WorkerRecord},
-    deploy::{fetch_supported_versions, normalize_hash, ImageVersion},
-    slots::parse_key_slots,
-    types::{
-        MinerStatus, Product, ProductCatalogResponse, Provider, SourceProduct, WorkerEntry,
-        WorkerListResponse,
-    },
-    workers::{endpoint_mismatch, endpoint_serves_cvm, first_live_worker_id},
+    client::{RegistryClient, ME_PATH},
+    config::{Config, ProviderKeys},
+    deploy::{fetch_all_versions, ImageVersion},
+    table,
+    types::{MinerStatus, ProductOfferStatus, Provider, WorkerEntry, WorkerListResponse},
+    workers::{relative_suffix, worker_detail_lines},
 };
-use reqwest::Url;
-use serde_json::Value;
+use reqwest::{Response, StatusCode};
 
-use crate::commands::deploy::fetch_hotkey;
+use crate::commands::status_error;
 
-const MIN_CONTENT_CHUNKS: usize = 4;
-const DISTINCT_BUCKET: Duration = Duration::from_millis(150);
-const MIN_STREAMING_SPAN: Duration = Duration::from_millis(750);
-const MIN_STREAMING_RATIO: f64 = 0.35;
-const BUFFERED_BURST_SPAN: Duration = Duration::from_millis(250);
-const BUFFERED_FIRST_WAIT: Duration = Duration::from_secs(1);
-const BUFFERED_RATIO: f64 = 0.20;
-const MAX_TOKENS: u32 = 32;
-const EXECUTION_POLICY_HEADER: &str = "x-gm-execution-policy";
-const EXACT_CANONICAL_NO_REPLAY_POLICY: &str = "exact-canonical-no-replay-v1";
-const BEDROCK_PROVIDER: &str = "anthropic";
+pub(crate) const ADMISSION_POLL_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const ADMISSION_POLL_TIMEOUT: Duration = Duration::from_secs(180);
 
-const BUFFERED_GUIDANCE: &str = "Your {provider} upstream returned a buffered response: \
-the whole completion arrived in one burst instead of token-by-token. Buyers see slow \
-first-token and this worker is less likely to be routed to. Check the upstream account \
-and any proxy in front of it for response buffering.";
+const OFFER_HEADERS: [&str; 7] = [
+    "PROVIDER",
+    "MODEL",
+    "ON WORKER",
+    "ELIGIBLE",
+    "TTFT (ms)",
+    "TPS",
+    "REQUESTS",
+];
 
-// Azure-only addendum: Azure OpenAI's default content filter buffers streamed
-// completions; the fix is its opt-in Asynchronous Filter (delayed moderation).
-const AZURE_GUIDANCE: &str = "If this deployment runs on Azure OpenAI, the usual cause \
-is the default synchronous content filter. Fix: enable the 'Asynchronous Filter' \
-streaming option in a content-filter (guardrails) configuration in the Azure portal \
-and apply it to your deployments (requires API version 2024-02-01 or later). \
-Trade-off: content moderation runs after tokens are streamed, so it is delayed.";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamingVerdict {
-    Streaming,
-    Buffered,
-    Inconclusive,
-}
-
-#[derive(Debug, Clone)]
-struct StreamingTarget {
-    endpoint: String,
-    node_secret: String,
-    /// Exact provider/model coverage reported for the selected worker.
-    /// `None` is reserved for the immediate post-deploy advisory, where the
-    /// just-used configuration is authoritative. `Some(empty)` means registry
-    /// ownership is unknown and must be reported as inconclusive, not guessed.
-    provider_models: Option<HashMap<Provider, ProviderModelCoverage>>,
-    /// Provider -> transport backend for this selected worker. A direct
-    /// worker must probe the canonical gm model even when another worker's
-    /// miner-scoped offer carries a cloud upstream id. Cloud bindings are
-    /// resolved against this map, never against the offer alone.
-    worker_backends: HashMap<Provider, String>,
-    /// True only when the selected worker's measured compose hash maps to a
-    /// currently supported image carrying the execution-policy runtime stamp.
-    /// The immediate post-deploy advisory receives the already hash-verified
-    /// approval directly.
-    bedrock_policy_image_capable: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct ProviderModelCoverage {
-    unscoped: BTreeSet<String>,
-    by_slot: HashMap<String, BTreeSet<String>>,
-}
-
-struct ProviderProbe {
-    provider: Provider,
-    /// Canonical gm model id, shown in output. The request body carries the
-    /// upstream deployment id when the offer declared one (see [`ProbeModel`]).
-    model: String,
-    slot: Option<String>,
-    fallback: bool,
-    /// Versioned runtime policy. Set only after the selected worker's image,
-    /// exact model, backend, and authorized key slot are proven.
-    execution_policy: Option<&'static str>,
-    model_binding_revision: Option<u64>,
-    path: &'static str,
-    body: Value,
-}
-
-impl ProviderProbe {
-    fn model_label(&self) -> String {
-        let model = if self.fallback {
-            format!("{} [fallback]", self.model)
-        } else {
-            self.model.clone()
-        };
-        if let Some(slot) = &self.slot {
-            format!("{model} [slot {slot}]")
-        } else {
-            model
-        }
-    }
-}
-
-#[derive(Clone)]
-struct SelectedProbeModel {
-    model: ProbeModel,
-    slot: Option<String>,
-}
-
-/// The two model ids a probe needs: the canonical gm id for display and the
-/// upstream deployment/model id to actually send.
-///
-/// A selected worker's backend determines whether `upstream` is used. The
-/// miner's offer is scoped to the hotkey, not to the worker, so an offer's
-/// upstream id is only a candidate binding until it is matched to the selected
-/// worker backend.
-#[derive(Clone)]
-struct ProbeModel {
-    canonical: String,
-    upstream: Option<String>,
-    fallback: bool,
-    /// Captured from the fixed registry binding snapshot, never from offers.
-    binding_revision: Option<u64>,
-}
-
-impl ProbeModel {
-    /// The id to place in the request body. `models_for_target` clears or
-    /// normalizes `upstream` according to the selected worker backend before a
-    /// probe is built.
-    fn wire_model(&self) -> &str {
-        self.upstream.as_deref().unwrap_or(&self.canonical)
-    }
-}
-
-struct ProbeTiming {
-    first: Duration,
-    last: Duration,
-    span: Duration,
-    chunks: usize,
-}
-
-struct ProbeRouteAuthorization {
-    slot: Option<String>,
-    execution_policy: Option<&'static str>,
-    model_binding_revision: Option<u64>,
-}
-
-/// Runs the standalone streaming self-test against the miner's primary worker.
-///
-/// Discovers the worker endpoint from the registry and the matching node secret
-/// from local gmcli config, then sends one streaming probe per configured
-/// provider and per offered sourcing route. Per-route failures are reported
-/// inline and do not panic.
+/// Show the registry's most recent checks and gateway measurements.
 pub(crate) async fn cmd_check_streaming(cfg: Config) -> Result<()> {
-    let target = resolve_primary_worker(&cfg).await?;
-    run_streaming_checks(&cfg, &target).await;
+    let mut client = RegistryClient::new(cfg);
+    for line in check_streaming_lines(&mut client).await? {
+        println!("{line}");
+    }
     Ok(())
 }
 
-/// Runs the post-deploy streaming self-test as a best-effort advisory.
-///
-/// Deploy already has the fresh endpoint and node secret in hand, so this path
-/// avoids an extra registry lookup. Any error is printed as guidance and never
-/// fails the deploy that just succeeded.
-pub(crate) async fn deploy_streaming_advisory(
-    cfg: &Config,
-    endpoint: &str,
-    node_secret: &str,
-    bedrock_policy_image_capable: bool,
-) {
-    println!("\nStreaming self-test (advisory) ...");
-    let target = StreamingTarget {
-        endpoint: endpoint.to_owned(),
-        node_secret: node_secret.to_owned(),
-        provider_models: None,
-        worker_backends: cfg
-            .provider_keys
-            .as_ref()
-            .map(|keys| backends_from_config(&keys.worker_backends()))
-            .unwrap_or_default(),
-        bedrock_policy_image_capable,
-    };
-    run_streaming_checks(cfg, &target).await;
+/// Snapshot all current worker attestation timestamps before registration.
+/// `None` means the list could not be read, so its baseline is unknown.
+pub(crate) async fn worker_attestation_snapshot(
+    client: &mut RegistryClient,
+    hotkey: &str,
+) -> Option<HashMap<String, Option<String>>> {
+    let workers = fetch_worker_list(client, hotkey).await.ok()?.workers;
+    Some(
+        workers
+            .into_iter()
+            .map(|worker| (worker.worker_id, worker.last_attestation_at))
+            .collect(),
+    )
 }
 
-async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget) {
-    let configured = if target.provider_models.is_none() {
-        match configured_providers(cfg.provider_keys.as_ref()) {
-            Ok(providers) => providers,
-            Err(err) => {
-                println!("  [!!] provider config invalid: {err}");
-                return;
-            }
+/// Resolve the pre-registration baseline using the ID returned by registration.
+/// A successfully-read snapshot with no matching worker is a known empty
+/// baseline; a failed snapshot needs a timestamp-based freshness check.
+pub(crate) fn admission_baseline_for_registered_worker(
+    snapshot: Option<&HashMap<String, Option<String>>>,
+    registered_worker_id: &str,
+    registered_after: DateTime<Utc>,
+) -> AdmissionBaseline {
+    match snapshot {
+        Some(snapshot) => {
+            AdmissionBaseline::Known(snapshot.get(registered_worker_id).cloned().flatten())
         }
-    } else {
-        Vec::new()
-    };
-    let providers = providers_for_target(&configured, target);
+        None => AdmissionBaseline::Unknown { registered_after },
+    }
+}
 
-    let declared = fetch_declared_offers(cfg).await;
-    warn_missing_provider_keys(target, &configured, declared.as_ref());
-    if providers.is_empty() {
-        report_empty_provider_coverage(target, &configured);
+/// Wait for the registry's admission check after a successful deployment.
+/// Results are printed for the operator and never propagated to deployment.
+pub(crate) async fn deploy_registry_advisory(
+    client: &mut RegistryClient,
+    cfg: &Config,
+    hotkey: Option<&str>,
+    worker_id: &str,
+    baseline: AdmissionBaseline,
+) {
+    println!("\nWaiting for the registry to check the new worker ...");
+    let Some(hotkey) = hotkey else {
+        println!("  Could not resolve the miner hotkey; run `gmcli check-streaming` later.");
         return;
-    }
-    if declared.is_none() {
-        warn_unreadable_declarations(&providers);
-    }
+    };
 
-    let empty_declared = std::collections::HashMap::new();
-    let catalog = fetch_catalog(cfg).await;
-    let canonical = canonical_models(&catalog, &providers);
-    let routes = fetch_routes(cfg).await;
-    let excluded = non_chat_probe_exclusions(&catalog, &routes);
-    let mut model_catalog = resolve_probe_models(
-        &providers,
-        &canonical,
-        declared.as_ref().unwrap_or(&empty_declared),
+    let outcome = poll_worker_admission(
+        client,
+        hotkey,
+        worker_id,
+        &baseline,
+        ADMISSION_POLL_INTERVAL,
+        ADMISSION_POLL_TIMEOUT,
+    )
+    .await;
+    println!(
+        "  {}",
+        admission_outcome_line(worker_id, &outcome, ADMISSION_POLL_TIMEOUT)
     );
-    if target
-        .worker_backends
-        .get(&Provider::Anthropic)
-        .map(String::as_str)
-        == Some("bedrock")
-    {
-        if let Ok(bindings) = fetch_bedrock_model_bindings(cfg.resolved_network()).await {
-            let eligible = canonical
-                .get(&Provider::Anthropic)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            model_catalog.models.insert(
-                Provider::Anthropic,
-                bedrock_probe_models(&bindings, eligible),
-            );
-        } else {
-            println!(
-                "  [--] anthropic: fixed registry model bindings are unavailable; no Bedrock probe sent"
-            );
-            model_catalog.models.insert(Provider::Anthropic, Vec::new());
-        }
-    }
-    for provider in providers {
-        check_provider_streaming(cfg, target, provider, &model_catalog, &excluded).await;
-    }
-}
 
-/// Use the registry snapshot as the only Bedrock model selector. Intersect its
-/// bindings with active buyer products so diagnostics don't probe withdrawn or
-/// unpublished models, and carry the registry row revision into the request.
-fn bedrock_probe_models(
-    bindings: &[BedrockModelBinding],
-    active_products: &[String],
-) -> Vec<ProbeModel> {
-    let active = active_products
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    bindings
-        .iter()
-        .filter(|binding| active.contains(binding.model.as_str()))
-        .map(|binding| ProbeModel {
-            canonical: binding.model.clone(),
-            upstream: None,
-            fallback: false,
-            binding_revision: Some(binding.revision),
-        })
-        .collect()
-}
-
-fn warn_missing_provider_keys(
-    target: &StreamingTarget,
-    configured: &[Provider],
-    declared: Option<&HashMap<(Provider, String), DeclaredOffer>>,
-) {
-    if target.provider_models.is_some() {
-        return;
-    }
-    if let Some(declared) = declared {
-        for provider in offered_providers_missing_local(declared, configured) {
-            println!(
-                "  [--] {provider}: registry has offered routes but no local key is configured; \
-                 supply was not probed"
-            );
-        }
-    }
-}
-
-fn report_empty_provider_coverage(target: &StreamingTarget, configured: &[Provider]) {
-    if target.provider_models.is_some() {
-        println!(
-            "  [--] selected worker has no verified provider/model coverage; \
-             supply probe is inconclusive"
-        );
-    } else if configured.is_empty() {
-        println!("  [--] no configured providers to check; run `gmcli set-api-keys` first");
-    } else {
-        println!("  [--] selected worker advertises no locally configured provider slots");
-    }
-}
-
-fn warn_unreadable_declarations(providers: &[Provider]) {
-    for provider in sourcing_providers() {
-        if providers.contains(&provider) {
-            println!(
-                "  [--] {provider}: could not read declared offers; \
-                 probing fallback only (offered-route coverage unknown)"
-            );
-        }
-    }
-}
-
-async fn check_provider_streaming(
-    cfg: &Config,
-    target: &StreamingTarget,
-    provider: Provider,
-    model_catalog: &ProbeModels,
-    excluded: &BTreeSet<(String, String)>,
-) {
-    let Some(models) = models_for_target(target, &provider, model_catalog.models_for(&provider))
-    else {
-        println!(
-            "  [--] {provider}: selected worker's exact model coverage or declared upstream \
-             deployment is unknown; supply probe is inconclusive"
-        );
+    let AdmissionPollOutcome::Checked(worker, consecutive_ok_required) = outcome else {
         return;
     };
-    if models.is_empty() {
-        if let Some(backend) = target.worker_backends.get(&provider) {
-            println!(
-                "  [--] {provider}: selected worker's {backend} model binding is \
-                 unavailable/unverified; no streaming probe sent"
-            );
-        } else {
-            println!(
-                "  [--] {provider}: no probe model overlaps the selected worker's verified \
-                 coverage; supply probe is inconclusive"
-            );
+    let miner = match fetch_miner_status(client).await {
+        Ok(miner) => miner,
+        Err(error) => {
+            println!("  Could not read current offers: {error:#}");
+            return;
         }
-        return;
-    }
-    if provider.as_str() == BEDROCK_PROVIDER
-        && target.worker_backends.get(&provider).map(String::as_str) == Some("bedrock")
-        && !target.bedrock_policy_image_capable
-    {
-        println!(
-            "  [--] {provider}: selected worker's measured image is not \
-             approved for the current execution policy; no policy probe sent"
-        );
-        return;
-    }
-    for selected in models {
-        if excluded.contains(&(
-            provider.as_str().to_owned(),
-            selected.model.canonical.clone(),
-        )) {
-            println!(
-                "  [--] {provider}/{}: product has no chat surface (image, video, or audio-only); \
-                 streaming self-test skipped",
-                selected.model.canonical
-            );
-            continue;
-        }
-        let Some(route) = probe_route_authorization(cfg, target, &provider, &selected) else {
-            println!(
-                "  [--] {provider}/{}: exact Bedrock route slot is not verified or derivable; \
-                 no streaming probe sent",
-                selected.model.canonical
-            );
-            continue;
-        };
-        let mut probe = build_probe(provider.clone(), &selected.model, route.slot);
-        probe.execution_policy = route.execution_policy;
-        probe.model_binding_revision = route.model_binding_revision;
-        let result = run_provider_probe(target, &probe).await;
-        print_probe_result(&probe, result);
-    }
-}
-
-/// Authorize the versioned execution policy only when the current image and
-/// this probe have an exact Bedrock backend/model/slot binding. Standalone
-/// checks use the selected worker's registry-verified slot ownership; the
-/// immediate post-deploy advisory derives the slot from the key and node
-/// secret used for that deployment because registry slot status may not have
-/// arrived yet.
-fn probe_route_authorization(
-    cfg: &Config,
-    target: &StreamingTarget,
-    provider: &Provider,
-    selected: &SelectedProbeModel,
-) -> Option<ProbeRouteAuthorization> {
-    let is_bedrock = provider.as_str() == BEDROCK_PROVIDER
-        && target.worker_backends.get(provider).map(String::as_str) == Some("bedrock");
-    if !is_bedrock {
-        return Some(ProbeRouteAuthorization {
-            slot: selected.slot.clone(),
-            execution_policy: None,
-            model_binding_revision: None,
-        });
-    }
-
-    if !target.bedrock_policy_image_capable
-        || selected.model.fallback
-        || selected.model.binding_revision.is_none()
-        || selected.model.wire_model() != selected.model.canonical
-    {
-        return None;
-    }
-
-    let slot = if let Some(worker_models) = target.provider_models.as_ref() {
-        let slot = selected.slot.as_deref()?;
-        let verified_models = worker_models.get(provider)?.by_slot.get(slot)?;
-        if !verified_models.contains(&selected.model.canonical) {
-            return None;
-        }
-        slot.to_owned()
-    } else {
-        let keys = cfg.provider_keys.as_ref()?;
-        if keys.anthropic_upstream.as_deref() != Some("bedrock")
-            || keys.bedrock_region.as_deref() != Some("us-east-1")
-        {
-            return None;
-        }
-        let key = keys.bedrock_api_key.as_deref()?;
-        if key.trim().is_empty() {
-            return None;
-        }
-        let mut slots = parse_key_slots("anthropic", key, &target.node_secret).ok()?;
-        if slots.len() != 1 {
-            return None;
-        }
-        slots.remove(0).id
     };
-
-    Some(ProbeRouteAuthorization {
-        slot: Some(slot),
-        execution_policy: Some(EXACT_CANONICAL_NO_REPLAY_POLICY),
-        model_binding_revision: selected.model.binding_revision,
-    })
+    for line in missing_provider_key_lines(&miner.products, cfg.provider_keys.as_ref()) {
+        println!("{line}");
+    }
+    let versions = fetch_all_versions(&client.config.api_url()).await.ok();
+    for line in worker_view_lines(
+        &worker,
+        &miner.products,
+        versions.as_deref(),
+        consecutive_ok_required,
+        Utc::now(),
+    ) {
+        println!("{line}");
+    }
 }
 
-async fn resolve_primary_worker(cfg: &Config) -> Result<StreamingTarget> {
-    let local = cfg
-        .active_network_entry()
-        .map(|entry| entry.workers.as_slice())
-        .unwrap_or_default();
-    if local.is_empty() {
-        bail!(
-            "no deployed worker is tracked for {}; run `gmcli deploy` first",
-            cfg.resolved_network()
-        );
+async fn check_streaming_lines(client: &mut RegistryClient) -> Result<Vec<String>> {
+    let miner = fetch_miner_status(client).await?;
+    let hotkey = miner.hotkey.clone();
+    let mut workers = fetch_worker_list(client, &hotkey).await?;
+    workers.workers.sort_by(|left, right| {
+        (
+            left.created_at.as_deref().unwrap_or(""),
+            left.worker_id.as_str(),
+        )
+            .cmp(&(
+                right.created_at.as_deref().unwrap_or(""),
+                right.worker_id.as_str(),
+            ))
+    });
+    if workers.workers.is_empty() {
+        return Ok(vec![format!(
+            "The registry lists no live worker for {} on {}; run `gmcli deploy`. Nothing was checked.",
+            hotkey,
+            client.config.resolved_network()
+        )]);
     }
 
-    let mut client = RegistryClient::new(cfg.clone());
-    let hotkey = fetch_hotkey(&mut client).await?;
+    let mut lines =
+        missing_provider_key_lines(&miner.products, client.config.provider_keys.as_ref());
+    let versions = fetch_all_versions(&client.config.api_url()).await.ok();
+    let now = Utc::now();
+    for worker in &workers.workers {
+        lines.extend(worker_view_lines(
+            worker,
+            &miner.products,
+            versions.as_deref(),
+            workers.consecutive_ok_required,
+            now,
+        ));
+    }
+    lines.push(
+        "These are the registry's latest checks (refreshed about every 10 minutes and after deploy, worker add, or product declaration).".to_owned(),
+    );
+    Ok(lines)
+}
+
+async fn fetch_miner_status(client: &mut RegistryClient) -> Result<MinerStatus> {
+    crate::commands::get_me_json(client, ME_PATH).await
+}
+
+async fn fetch_worker_list(
+    client: &mut RegistryClient,
+    hotkey: &str,
+) -> Result<WorkerListResponse> {
     let path = format!("/miners/{hotkey}/workers");
-    let resp = client
+    let response = client
         .get(&path)
         .await
         .with_context(|| format!("GET {path}"))?;
-    let status = resp.status();
+    let status = response.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("could not fetch worker endpoint from registry ({status}): {body}");
+        return Err(response_error(&path, status, response).await);
     }
-    let workers: WorkerListResponse = resp.json().await.context("parse worker list response")?;
-
-    let mut target = pick_target_worker(local, &workers.workers)?;
-    if target
-        .worker_backends
-        .get(&Provider::Anthropic)
-        .map(String::as_str)
-        == Some("bedrock")
-    {
-        let current_compose_hash = first_live_worker_id(&workers.workers)
-            .and_then(|worker_id| {
-                workers
-                    .workers
-                    .iter()
-                    .find(|worker| worker.worker_id == worker_id)
-            })
-            .and_then(|worker| worker.image_compose_hash.as_deref())
-            .map(str::to_owned);
-        if let Some(compose_hash) = current_compose_hash {
-            match fetch_supported_versions(&cfg.api_url()).await {
-                Ok(versions) => {
-                    target.bedrock_policy_image_capable =
-                        image_has_bedrock_policy_feature(Some(&compose_hash), &versions);
-                }
-                // `fetch_supported_versions` includes response bodies in some
-                // errors. Keep registry error details out of CLI diagnostics.
-                Err(_) => {
-                    tracing::warn!("could not verify the selected Bedrock worker image feature");
-                }
-            }
-        }
-    }
-    Ok(target)
+    response
+        .json::<WorkerListResponse>()
+        .await
+        .context("parse worker list response")
 }
 
-/// Pick which worker `check-streaming` probes: the oldest worker the
-/// registry still lists as live ([`first_live_worker_id`]), matched to the
-/// local record that carries its `node_secret`.
-///
-/// Local `WorkerRecord`s are never pruned when the registry deregisters a
-/// worker (see `workers::is_secondary_live`'s doc comment), so picking
-/// whatever sits at local position 0 can target a long-dead CVM while a live
-/// one sits further down the list. Resolving the target `worker_id` from the
-/// live registry list first — the same pattern `deploy`/`register-image` use
-/// via `first_live_worker_id` — avoids that; the local list is consulted only
-/// afterward, to find the matching record's `node_secret`.
-///
-/// # Errors
-/// Returns an error when the registry lists no live worker, when the live
-/// worker has no matching local record (the node secret is only ever known
-/// locally, so there is nothing to probe with), when that record is
-/// otherwise invalid ([`validate_local_worker`]), or when the registry's
-/// endpoint for the worker is not the record's CVM ([`endpoint_serves_cvm`]).
-fn pick_target_worker(local: &[WorkerRecord], live: &[WorkerEntry]) -> Result<StreamingTarget> {
-    let worker_id = first_live_worker_id(live).ok_or_else(|| {
-        anyhow::anyhow!("registry lists no live worker; run `gmcli deploy` first")
-    })?;
-    let worker = live
-        .iter()
-        .find(|worker| worker.worker_id == worker_id)
-        .ok_or_else(|| anyhow::anyhow!("internal error: live worker {worker_id} vanished"))?;
-    let record = local
-        .iter()
-        .find(|worker| worker.worker_id == worker_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "registry's live worker {worker_id} has no matching local record; run \
-                 `gmcli worker list` and redeploy if the local record is stale"
-            )
-        })?;
-    validate_local_worker(record)?;
-    // The probe carries this worker's node secret. Send it only to the CVM
-    // the secret was minted for, never to whatever endpoint the registry names.
-    if !endpoint_serves_cvm(&worker.endpoint, &record.app_id) {
-        bail!(
-            "{}\n  The node secret was not sent. Run `gmcli worker list` to compare; if \
-             the local record is stale, redeploy with `gmcli deploy --app-name {}`.",
-            endpoint_mismatch(worker_id, &worker.endpoint, &record.app_id),
-            record.app_name
-        );
-    }
-
-    Ok(StreamingTarget {
-        endpoint: worker.endpoint.clone(),
-        node_secret: record.node_secret.clone(),
-        provider_models: Some(worker_provider_models(worker)),
-        worker_backends: record
-            .backends
-            .as_ref()
-            .map(backends_from_config)
-            .unwrap_or_default(),
-        bedrock_policy_image_capable: false,
-    })
+async fn response_error(operation: &str, status: StatusCode, response: Response) -> anyhow::Error {
+    let body = response.text().await.unwrap_or_default();
+    status_error(operation, status, &body)
 }
 
-fn image_has_bedrock_policy_feature(
-    image_compose_hash: Option<&str>,
-    versions: &[ImageVersion],
-) -> bool {
-    let Some(image_compose_hash) = image_compose_hash else {
-        return false;
-    };
-    let image_compose_hash = normalize_hash(image_compose_hash);
-    if !is_sha256_hex(&image_compose_hash) {
-        return false;
-    }
-    let matching = versions
+fn worker_view_lines(
+    worker: &WorkerEntry,
+    offers: &[ProductOfferStatus],
+    versions: Option<&[ImageVersion]>,
+    consecutive_ok_required: u32,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let mut lines = worker_detail_lines(worker, versions, consecutive_ok_required, now);
+    let checked_at = worker.last_attestation_at.as_deref().unwrap_or("never");
+    let relative = worker
+        .last_attestation_at
+        .as_deref()
+        .map_or_else(String::new, |at| relative_suffix(at, now));
+    lines.push(format!("  last checked: {checked_at}{relative}"));
+    lines.push("  Offers:".to_owned());
+    lines.extend(render_offer_table(worker, offers));
+    lines.extend(offer_detail_lines(worker, offers));
+    lines
+}
+
+fn render_offer_table(worker: &WorkerEntry, offers: &[ProductOfferStatus]) -> Vec<String> {
+    let rows = offers
         .iter()
-        .filter(|version| normalize_hash(&version.compose_hash) == image_compose_hash)
-        .collect::<Vec<_>>();
-    !matching.is_empty()
-        && matching.iter().all(|version| {
-            let version_hash = normalize_hash(&version.compose_hash);
-            version.status == "supported"
-                && is_sha256_hex(&version_hash)
-                && version.bedrock_mantle_model_bindings_capable()
+        .filter(|offer| offer.is_offered)
+        .map(|offer| {
+            let metrics = metrics_for_offer(worker, offer);
+            vec![
+                offer.provider.clone(),
+                offer.model.clone(),
+                yes_no(worker_serves_offer(worker, offer)),
+                yes_no(offer.is_eligible),
+                format_ttft(metrics.and_then(|row| row.ttft_ewma_ms)),
+                format_tps(metrics.and_then(|row| row.tps_ewma)),
+                metrics
+                    .and_then(|row| row.requests_total)
+                    .map_or_else(|| "-".to_owned(), |count| count.to_string()),
+            ]
         })
+        .collect::<Vec<_>>();
+    table::render(&OFFER_HEADERS, &rows)
 }
 
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn backends_from_config(
-    backends: &std::collections::BTreeMap<String, String>,
-) -> HashMap<Provider, String> {
-    backends
+fn offer_detail_lines(worker: &WorkerEntry, offers: &[ProductOfferStatus]) -> Vec<String> {
+    offers
         .iter()
-        .filter_map(|(provider, backend)| {
-            provider
-                .parse()
-                .ok()
-                .map(|provider| (provider, backend.clone()))
+        .filter(|offer| offer.is_offered)
+        .filter_map(|offer| {
+            if !offer.is_eligible {
+                let reason = offer.ineligible_reason.as_deref().unwrap_or("not eligible");
+                return Some(match offer.ineligible_hint.as_deref() {
+                    Some(hint) => {
+                        format!("  {}/{}: {reason} — {hint}", offer.provider, offer.model)
+                    }
+                    None => format!("  {}/{}: {reason}", offer.provider, offer.model),
+                });
+            }
+            (!worker_serves_offer(worker, offer)).then(|| {
+                format!(
+                    "  {}/{}: not served by this worker",
+                    offer.provider, offer.model
+                )
+            })
         })
         .collect()
 }
 
-fn providers_for_target(configured: &[Provider], target: &StreamingTarget) -> Vec<Provider> {
-    let Some(worker_providers) = target.provider_models.as_ref() else {
-        return configured.to_vec();
-    };
-    let mut providers: Vec<_> = worker_providers.keys().cloned().collect();
-    providers.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    providers
+fn worker_serves_offer(worker: &WorkerEntry, offer: &ProductOfferStatus) -> bool {
+    let model_ids = offer_model_ids(offer);
+    worker
+        .supported_models
+        .get(&offer.provider)
+        .is_some_and(|models| {
+            model_ids
+                .iter()
+                .any(|model| models.iter().any(|known| known == model))
+        })
+        || worker
+            .provider_slot_status
+            .get(&offer.provider)
+            .is_some_and(|slots| {
+                slots.values().any(|slot| {
+                    slot.status.as_deref() == Some("verified")
+                        && model_ids
+                            .iter()
+                            .any(|model| slot.models.iter().any(|known| known == model))
+                })
+            })
 }
 
-fn worker_provider_models(worker: &WorkerEntry) -> HashMap<Provider, ProviderModelCoverage> {
-    let mut coverage = HashMap::<Provider, ProviderModelCoverage>::new();
-    for (provider, models) in &worker.supported_models {
-        let Ok(provider) = provider.parse() else {
-            continue;
-        };
-        coverage
-            .entry(provider)
-            .or_default()
-            .unscoped
-            .extend(models.clone());
-    }
-    for (provider, slots) in &worker.provider_slot_status {
-        let Ok(provider) = provider.parse() else {
-            continue;
-        };
-        let provider_coverage = coverage.entry(provider).or_default();
-        for (slot_id, slot) in slots {
-            if slot.status.as_deref() != Some("verified") {
-                continue;
+fn offer_model_ids(offer: &ProductOfferStatus) -> Vec<&str> {
+    let mut ids = vec![offer.model.as_str()];
+    let sourcing_route = offer.provider.parse::<Provider>().is_ok_and(|provider| {
+        matches!(
+            provider,
+            Provider::DeepInfra
+                | Provider::Engy
+                | Provider::Kubetee
+                | Provider::Moonmath
+                | Provider::Near
+        )
+    });
+    if sourcing_route {
+        if let Some(upstream_model) = offer.upstream_model.as_deref() {
+            if !upstream_model.is_empty() && upstream_model != offer.model {
+                ids.push(upstream_model);
             }
-            provider_coverage
-                .by_slot
-                .entry(slot_id.clone())
-                .or_default()
-                .extend(slot.models.iter().cloned());
         }
     }
-    coverage
+    ids
 }
 
-fn models_for_target(
-    target: &StreamingTarget,
-    provider: &Provider,
-    mut models: Vec<ProbeModel>,
-) -> Option<Vec<SelectedProbeModel>> {
-    models = bind_models_to_worker(target, provider, models);
-    if models.is_empty() && target.worker_backends.contains_key(provider) {
-        return Some(Vec::new());
-    }
-    let Some(worker_coverage) = target
-        .provider_models
-        .as_ref()
-        .and_then(|providers| providers.get(provider))
-    else {
-        let models = if target.provider_models.is_none() && !sourcing_providers().contains(provider)
-        {
-            models.into_iter().take(1).collect()
-        } else {
-            models
-        };
-        return Some(
-            models
-                .into_iter()
-                .map(|model| SelectedProbeModel { model, slot: None })
-                .collect(),
-        );
-    };
-    if !worker_coverage.by_slot.is_empty()
-        && worker_coverage.by_slot.values().all(BTreeSet::is_empty)
-    {
-        // Legacy registries reported only the provider-wide union in
-        // `supported_models`. Once verified slots exist that union cannot say
-        // which credential serves which model, and probing it through Envoy's
-        // default slot can produce a false failure.
-        return None;
-    }
-    if worker_coverage.unscoped.is_empty() && worker_coverage.by_slot.is_empty() {
-        return None;
-    }
-    let mut selected = Vec::new();
-    for model in models {
-        let matches = |known: &BTreeSet<String>| {
-            known.contains(&model.canonical) || known.contains(model.wire_model())
-        };
-        let mut slots: Vec<_> = worker_coverage
-            .by_slot
-            .iter()
-            .filter(|(_, known)| matches(known))
-            .map(|(slot, _)| slot.clone())
-            .collect();
-        slots.sort();
-        if slots.is_empty() && worker_coverage.by_slot.is_empty() {
-            if matches(&worker_coverage.unscoped) {
-                selected.push(SelectedProbeModel { model, slot: None });
+fn metrics_for_offer<'a>(
+    worker: &'a WorkerEntry,
+    offer: &ProductOfferStatus,
+) -> Option<&'a gm_miner_cli::types::WorkerMetrics> {
+    worker.metrics.iter().find(|metric| {
+        metric.provider.as_deref() == Some(offer.provider.as_str())
+            && metric.model.as_deref() == Some(offer.model.as_str())
+    })
+}
+
+fn yes_no(value: bool) -> String {
+    if value { "yes" } else { "no" }.to_owned()
+}
+
+fn format_ttft(value: Option<f64>) -> String {
+    value.map_or_else(
+        || "-".to_owned(),
+        |milliseconds| {
+            if milliseconds.is_finite() && milliseconds > 0.0 && milliseconds.round() == 0.0 {
+                "<1".to_owned()
+            } else {
+                format!("{milliseconds:.0}")
             }
-        } else {
-            selected.extend(slots.into_iter().map(|slot| SelectedProbeModel {
-                model: model.clone(),
-                slot: Some(slot),
-            }));
-        }
-    }
-    Some(selected)
+        },
+    )
 }
 
-/// Bind catalog/offer models to the backend of the selected worker.
-///
-/// Offers are miner-scoped, so their `upstream_model` cannot be used blindly:
-/// a direct worker must send the canonical id even when a sibling Bedrock
-/// worker's offer carries a deployment id. Bedrock accepts only models present
-/// in the fixed registry snapshot; the adapter owns the AWS selector rewrite.
-/// Azure, Foundry, and unknown cloud backends stay unverified until an
-/// authoritative binding exists.
-fn bind_models_to_worker(
-    target: &StreamingTarget,
-    provider: &Provider,
-    models: Vec<ProbeModel>,
-) -> Vec<ProbeModel> {
-    match target.worker_backends.get(provider).map(String::as_str) {
-        None | Some("direct") => models
+fn format_tps(value: Option<f64>) -> String {
+    value.map_or_else(
+        || "-".to_owned(),
+        |tps| {
+            if tps.is_finite() && tps > 0.0 && (tps * 10.0).round() == 0.0 {
+                "<0.1".to_owned()
+            } else {
+                format!("{tps:.1}")
+            }
+        },
+    )
+}
+
+fn missing_provider_key_lines(
+    offers: &[ProductOfferStatus],
+    keys: Option<&ProviderKeys>,
+) -> Vec<String> {
+    let configured = match configured_providers(keys) {
+        Ok(providers) => providers
             .into_iter()
-            .map(|mut model| {
-                model.upstream = None;
-                model.binding_revision = None;
-                model
-            })
-            .collect(),
-        Some("bedrock") => models
-            .into_iter()
-            .filter_map(|mut model| {
-                if provider.as_str() != BEDROCK_PROVIDER
-                    || model.binding_revision.is_none()
-                    || model.fallback
-                {
-                    return None;
-                }
-                // The binding row revision proves model admission; the adapter
-                // owns the selector rewrite and ignores any offer mapping.
-                model.upstream = None;
-                Some(model)
-            })
-            .collect(),
-        Some(_) => Vec::new(),
-    }
-}
-
-fn sourcing_providers() -> [Provider; 5] {
-    [
-        Provider::DeepInfra,
-        Provider::Engy,
-        Provider::Kubetee,
-        Provider::Moonmath,
-        Provider::Near,
-    ]
-}
-
-fn validate_local_worker(worker: &WorkerRecord) -> Result<()> {
-    if worker.worker_id.trim().is_empty() {
-        bail!(
-            "the tracked worker '{}' is not registered yet; rerun `gmcli deploy`",
-            worker.app_name
-        );
-    }
-    if worker.node_secret.trim().is_empty() {
-        bail!(
-            "the tracked worker '{}' has no node secret; redeploy it with `gmcli deploy`",
-            worker.app_name
-        );
-    }
-    Ok(())
+            .map(|provider| provider.as_str().to_owned())
+            .collect::<Vec<_>>(),
+        Err(error) => return vec![format!("Local provider configuration is invalid: {error}")],
+    };
+    let mut offered = offers
+        .iter()
+        .filter(|offer| offer.is_offered)
+        .map(|offer| offer.provider.clone())
+        .collect::<Vec<_>>();
+    offered.sort();
+    offered.dedup();
+    offered
+        .into_iter()
+        .filter(|provider| !configured.iter().any(|name| name == provider))
+        .map(|provider| format!("  {provider}: no local provider key is configured"))
+        .collect()
 }
 
 fn configured_providers(keys: Option<&ProviderKeys>) -> Result<Vec<Provider>> {
@@ -841,590 +422,223 @@ fn non_empty(value: Option<&str>) -> bool {
     value.is_some_and(|value| !value.trim().is_empty())
 }
 
-struct ProbeModels {
-    /// One or more models to probe per provider. Sourcing providers may
-    /// declare several routes (e.g. `z-ai/glm-5.2` and
-    /// `deepseek/deepseek-v4-flash-0731`); each gets its own check.
-    models: std::collections::HashMap<Provider, Vec<ProbeModel>>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AdmissionBaseline {
+    Known(Option<String>),
+    Unknown { registered_after: DateTime<Utc> },
 }
 
-impl ProbeModels {
-    fn models_for(&self, provider: &Provider) -> Vec<ProbeModel> {
-        match self.models.get(provider) {
-            Some(models) if !models.is_empty() => models.clone(),
-            _ => vec![ProbeModel {
-                canonical: fallback_model(provider).to_owned(),
-                upstream: None,
-                fallback: true,
-                binding_revision: None,
-            }],
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdmissionStopCondition {
+    Absent {
+        worker_id: String,
+    },
+    Inactive {
+        status: String,
+        attestation_error: Option<String>,
+    },
+    FailedAttestation {
+        attestation_error: Option<String>,
+    },
+    Unreachable,
+    FreshAttestation,
+    HeldUntil {
+        timestamp: String,
+    },
+    KeepPolling,
 }
 
-/// Resolve the probe model(s) per provider: a canonical gm model id from the
-/// public catalog, joined with the miner's own declared `upstream_model` (from
-/// `/miners/me`) so cloud-backed offers probe their real upstream deployment.
-///
-/// Sourcing providers report supply health for every **offered** model from
-/// `/miners/me` (e.g. GLM-5.2 and
-/// deepseek-v4-flash-0731), independent of buyer-catalog availability. If
-/// nothing is declared, [`fallback_model`] is used at print time. The check
-/// must never fail the deploy it advises on.
-fn resolve_probe_models(
-    providers: &[Provider],
-    canonical: &std::collections::HashMap<Provider, Vec<String>>,
-    declared: &std::collections::HashMap<(Provider, String), DeclaredOffer>,
-) -> ProbeModels {
-    let mut models = std::collections::HashMap::new();
-    for provider in providers {
-        // Offered sourcing routes are the supply being checked. Use
-        // `/miners/me` as their authority even when `/products` is unavailable
-        // or later gains an unrelated buyer-catalog row.
-        if sourcing_providers().contains(provider) {
-            let declared_models = declared_models_for_provider(declared, provider);
-            if !declared_models.is_empty() {
-                models.insert(provider.clone(), declared_models);
-            }
-            continue;
-        }
-
-        if let Some(canonical_models) = canonical.get(provider) {
-            let provider_models = canonical_models
-                .iter()
-                .map(|canonical| ProbeModel {
-                    canonical: canonical.clone(),
-                    upstream: declared
-                        .get(&(provider.clone(), canonical.clone()))
-                        .filter(|offer| offer.is_offered)
-                        .and_then(|offer| offer.upstream_model.clone()),
-                    fallback: false,
-                    binding_revision: None,
-                })
-                .collect();
-            models.insert(provider.clone(), provider_models);
-        }
-    }
-    ProbeModels { models }
-}
-
-/// Public `GET /products`; empty when unreachable so the check never fails the
-/// deploy it advises on.
-async fn fetch_catalog(cfg: &Config) -> Vec<Product> {
-    let url = format!("{}/products", cfg.api_url());
-    let Ok(client) = build_http_client() else {
-        return Vec::new();
-    };
-    match client
-        .get(&url)
-        .header(VIDEO_JOBS_HEADER, "1")
-        .query(&[("include_audio_output_only", "true")])
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => resp
-            .json::<ProductCatalogResponse>()
-            .await
-            .map(|catalog| catalog.products)
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
-}
-
-/// The active canonical model ids per provider.
-fn canonical_models(
-    catalog: &[Product],
-    providers: &[Provider],
-) -> std::collections::HashMap<Provider, Vec<String>> {
-    let mut models = std::collections::HashMap::new();
-    for provider in providers {
-        let provider_models: Vec<_> = catalog
-            .iter()
-            .filter(|product| product.provider == provider.as_str() && product.status == "active")
-            .map(|product| product.model.clone())
-            .collect();
-        if !provider_models.is_empty() {
-            models.insert(provider.clone(), provider_models);
-        }
-    }
-    models
-}
-
-/// Authenticated sourcing routes; empty when unreachable, like the catalog.
-async fn fetch_routes(cfg: &Config) -> Vec<SourceProduct> {
-    let mut client = RegistryClient::new(cfg.clone());
-    match crate::commands::sources::fetch_sources(&mut client).await {
-        Ok(lookup) => lookup.routes().to_vec(),
-        Err(_) => Vec::new(),
-    }
-}
-
-/// Declared `(provider, model)` pairs the text-only probe must skip: every
-/// buyer product whose catalog capabilities publish image or video generation, and
-/// every source route that serves one. Source pairs are absent from
-/// `GET /products`, so the route is the only link to the capability block.
-fn non_chat_probe_exclusions(
-    catalog: &[Product],
-    routes: &[SourceProduct],
-) -> BTreeSet<(String, String)> {
-    let mut excluded: BTreeSet<_> = catalog
-        .iter()
-        .filter(|product| product.has_no_chat_surface())
-        .map(|product| (product.provider.clone(), product.model.clone()))
-        .collect();
-    for route in routes {
-        if excluded.contains(&(route.buyer_provider.clone(), route.buyer_model.clone())) {
-            excluded.insert((route.provider.clone(), route.model.clone()));
-        }
-    }
-    excluded
-}
-
-#[derive(Debug, Clone)]
-struct DeclaredOffer {
-    upstream_model: Option<String>,
-    is_offered: bool,
-}
-
-/// Authenticated `GET /miners/me` → declared offers keyed by `(provider, model)`.
-async fn fetch_declared_offers(
-    cfg: &Config,
-) -> Option<std::collections::HashMap<(Provider, String), DeclaredOffer>> {
-    let mut client = RegistryClient::new(cfg.clone());
-    let resp = client.get(ME_PATH).await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let status = resp.json::<MinerStatus>().await.ok()?;
-
-    let mut offers = std::collections::HashMap::new();
-    for offer in status.products {
-        let Ok(provider) = offer.provider.parse::<Provider>() else {
-            continue;
+/// Decide whether a registry snapshot ends the admission wait. This function
+/// is pure so the ordering of the stop conditions stays directly testable.
+fn admission_stop_condition(
+    worker: Option<&WorkerEntry>,
+    worker_id: &str,
+    baseline: &AdmissionBaseline,
+    now: DateTime<Utc>,
+) -> AdmissionStopCondition {
+    let Some(worker) = worker else {
+        return AdmissionStopCondition::Absent {
+            worker_id: worker_id.to_owned(),
         };
-        offers.insert(
-            (provider, offer.model),
-            DeclaredOffer {
-                upstream_model: offer.upstream_model,
-                is_offered: offer.is_offered,
-            },
-        );
-    }
-    Some(offers)
-}
-
-fn offered_providers_missing_local(
-    declared: &std::collections::HashMap<(Provider, String), DeclaredOffer>,
-    configured: &[Provider],
-) -> Vec<Provider> {
-    let mut providers: Vec<_> = declared
-        .iter()
-        .filter(|(_, offer)| offer.is_offered)
-        .map(|((provider, _), _)| provider.clone())
-        .filter(|provider| !configured.contains(provider))
-        .collect();
-    providers.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    providers.dedup();
-    providers
-}
-
-/// Every currently offered model for `provider`, sorted by model id for stable
-/// output. Withdrawn rows remain in `/miners/me` for audit, so they must not be
-/// probed merely because no live offer remains.
-fn declared_models_for_provider(
-    declared: &std::collections::HashMap<(Provider, String), DeclaredOffer>,
-    provider: &Provider,
-) -> Vec<ProbeModel> {
-    let mut rows: Vec<_> = declared
-        .iter()
-        .filter(|((p, _), offer)| p == provider && offer.is_offered)
-        .map(|((_, model), offer)| (model.clone(), offer.clone()))
-        .collect();
-    rows.sort_by(|(a, _), (b, _)| a.cmp(b));
-    rows.into_iter()
-        .map(|(canonical, offer)| ProbeModel {
-            canonical,
-            upstream: offer.upstream_model,
-            fallback: false,
-            binding_revision: None,
-        })
-        .collect()
-}
-
-fn fallback_model(provider: &Provider) -> &'static str {
-    match provider {
-        Provider::Anthropic => "claude-sonnet-4-6",
-        Provider::OpenAI => "gpt-5.5",
-        Provider::Gemini => "gemini-2.5-pro",
-        Provider::Chutes => "deepseek-ai/DeepSeek-V3-0324",
-        // Engy and Moonmath serve the same open GLM weights under this model id.
-        Provider::Zai | Provider::Engy | Provider::Moonmath => "glm-5.2",
-        Provider::Moonshot => "kimi-k3",
-        Provider::DeepInfra => "zai-org/GLM-5.2",
-        // Last resort only when `/miners/me` has no kubetee offer. Prefer GLM
-        // over kimi; flash is probed once declared (see #185 / sources).
-        Provider::Kubetee => "z-ai/glm-5.2",
-        Provider::Near => "Qwen/Qwen3.8-27B",
-        Provider::Benchmark => "benchmark",
-    }
-}
-
-fn build_probe(provider: Provider, model: &ProbeModel, slot: Option<String>) -> ProviderProbe {
-    match provider {
-        Provider::Anthropic => ProviderProbe {
-            provider,
-            model: model.canonical.clone(),
-            slot,
-            fallback: model.fallback,
-            execution_policy: None,
-            model_binding_revision: model.binding_revision,
-            path: "/v1/messages",
-            body: serde_json::json!({
-                "model": model.wire_model(),
-                "max_tokens": MAX_TOKENS,
-                "stream": true,
-                "messages": [{"role": "user", "content": probe_prompt()}],
-            }),
-        },
-        Provider::Gemini => {
-            openai_compatible_probe(provider, model, slot, "/v1beta/openai/chat/completions")
-        }
-        Provider::OpenAI
-        | Provider::Chutes
-        | Provider::Zai
-        | Provider::Moonshot
-        | Provider::DeepInfra
-        | Provider::Kubetee
-        | Provider::Engy
-        | Provider::Moonmath
-        | Provider::Near
-        | Provider::Benchmark => {
-            openai_compatible_probe(provider, model, slot, "/v1/chat/completions")
-        }
-    }
-}
-
-fn openai_compatible_probe(
-    provider: Provider,
-    model: &ProbeModel,
-    slot: Option<String>,
-    path: &'static str,
-) -> ProviderProbe {
-    ProviderProbe {
-        provider,
-        model: model.canonical.clone(),
-        slot,
-        fallback: model.fallback,
-        execution_policy: None,
-        model_binding_revision: None,
-        path,
-        body: serde_json::json!({
-            "model": model.wire_model(),
-            "max_tokens": MAX_TOKENS,
-            "stream": true,
-            "messages": [{"role": "user", "content": probe_prompt()}],
-        }),
-    }
-}
-
-fn probe_prompt() -> &'static str {
-    "Count from one to eight, one number per line."
-}
-
-async fn run_provider_probe(
-    target: &StreamingTarget,
-    probe: &ProviderProbe,
-) -> Result<Vec<Duration>> {
-    let url = endpoint_url(&target.endpoint, probe.path)?;
-    let client = build_data_plane_probe_client()?;
-    let started = Instant::now();
-    let mut request = client
-        .post(url.clone())
-        .header("accept", "text/event-stream")
-        .header("content-type", "application/json")
-        .header("x-gm-node-key", &target.node_secret)
-        .header("x-gm-provider", probe.provider.as_str());
-    if matches!(probe.provider, Provider::Near | Provider::Kubetee) {
-        let selector = probe.body["model"]
-            .as_str()
-            .with_context(|| format!("{} probe has no upstream source model", probe.provider))?;
-        request = request.header("x-gm-upstream-model", selector);
-    }
-    request = apply_upstream_slot(request, probe.slot.as_deref());
-    if let Some(execution_policy) = probe.execution_policy {
-        request = request.header(EXECUTION_POLICY_HEADER, execution_policy);
-    }
-    if let Some(revision) = probe.model_binding_revision {
-        request = request.header(MODEL_BINDING_REVISION_HEADER, revision.to_string());
-    }
-    let mut response = request
-        .json(&probe.body)
-        .send()
-        .await
-        .with_context(|| format!("POST {url}"))?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        bail!("upstream returned {status}: {}", trim_body(&body));
-    }
-    if let Some(expected_revision) = probe.model_binding_revision {
-        if !response_confirms_binding_revision(response.headers(), expected_revision) {
-            bail!("Bedrock adapter response did not confirm the selected model-binding revision");
-        }
-    }
-
-    let mut parser = SseParser::default();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .with_context(|| format!("read SSE stream from {url}"))?
-    {
-        let offset = started.elapsed();
-        parser.push_chunk(&chunk, offset);
-    }
-    Ok(parser.finish())
-}
-
-fn response_confirms_binding_revision(headers: &reqwest::header::HeaderMap, expected: u64) -> bool {
-    let mut revisions = headers.get_all(MODEL_BINDING_REVISION_HEADER).iter();
-    let Some(revision) = revisions.next() else {
-        return false;
     };
-    let expected = expected.to_string();
-    revision.to_str().ok() == Some(expected.as_str()) && revisions.next().is_none()
-}
-
-fn apply_upstream_slot(
-    request: reqwest::RequestBuilder,
-    slot: Option<&str>,
-) -> reqwest::RequestBuilder {
-    match slot {
-        Some(slot) => request.header("x-gm-upstream-slot", slot),
-        None => request,
+    if matches!(worker.status.as_str(), "deregistered" | "suspended") {
+        return AdmissionStopCondition::Inactive {
+            status: worker.status.clone(),
+            attestation_error: worker.attestation_error.clone(),
+        };
     }
-}
-
-fn endpoint_url(endpoint: &str, path: &str) -> Result<Url> {
-    let base = if endpoint.ends_with('/') {
-        endpoint.to_owned()
-    } else {
-        format!("{endpoint}/")
-    };
-    let path = path.trim_start_matches('/');
-    Url::parse(&base)
-        .with_context(|| format!("invalid worker endpoint {endpoint:?}"))?
-        .join(path)
-        .with_context(|| format!("join worker endpoint {endpoint:?} with /{path}"))
-}
-
-fn trim_body(body: &str) -> String {
-    let trimmed = body.trim();
-    if trimmed.len() > 500 {
-        let cutoff = trimmed
-            .char_indices()
-            .map(|(idx, _)| idx)
-            .take_while(|idx| *idx <= 500)
-            .last()
-            .unwrap_or(0);
-        format!("{}...", &trimmed[..cutoff])
-    } else if trimmed.is_empty() {
-        "<empty body>".to_owned()
-    } else {
-        trimmed.to_owned()
+    if worker.status == "failed_attestation" {
+        return AdmissionStopCondition::FailedAttestation {
+            attestation_error: worker.attestation_error.clone(),
+        };
     }
-}
-
-#[derive(Default)]
-struct SseParser {
-    pending: String,
-    data: String,
-    content_offsets: Vec<Duration>,
-    last_offset: Duration,
-}
-
-impl SseParser {
-    fn push_chunk(&mut self, chunk: &[u8], offset: Duration) {
-        self.last_offset = offset;
-        self.pending.push_str(&String::from_utf8_lossy(chunk));
-        while let Some(newline) = self.pending.find('\n') {
-            let line = self.pending[..newline].trim_end_matches('\r').to_owned();
-            self.pending.drain(..=newline);
-            self.push_line(&line, offset);
+    if worker.status == "unreachable" {
+        return AdmissionStopCondition::Unreachable;
+    }
+    let fresh_attestation =
+        worker
+            .last_attestation_at
+            .as_deref()
+            .is_some_and(|last| match baseline {
+                AdmissionBaseline::Known(previous) => previous.as_deref() != Some(last),
+                AdmissionBaseline::Unknown { registered_after } => {
+                    let cutoff = *registered_after - chrono::Duration::seconds(120);
+                    DateTime::parse_from_rfc3339(last)
+                        .is_ok_and(|timestamp| timestamp.with_timezone(&Utc) > cutoff)
+                }
+            });
+    if worker.status == "active" && fresh_attestation {
+        return AdmissionStopCondition::FreshAttestation;
+    }
+    if let Some(timestamp) = worker.next_probe_at.as_deref() {
+        let held_until = DateTime::parse_from_rfc3339(timestamp)
+            .ok()
+            .map(|time| time.with_timezone(&Utc));
+        if held_until.is_some_and(|time| time > now + chrono::Duration::seconds(60)) {
+            return AdmissionStopCondition::HeldUntil {
+                timestamp: timestamp.to_owned(),
+            };
         }
     }
+    AdmissionStopCondition::KeepPolling
+}
 
-    fn push_line(&mut self, line: &str, offset: Duration) {
-        if line.is_empty() {
-            self.finish_event(offset);
-            return;
+enum AdmissionPollOutcome {
+    Checked(Box<WorkerEntry>, u32),
+    Stopped(AdmissionStopCondition),
+    TimedOut,
+    RegistryError(String),
+}
+
+async fn poll_worker_admission(
+    client: &mut RegistryClient,
+    hotkey: &str,
+    worker_id: &str,
+    baseline: &AdmissionBaseline,
+    interval: Duration,
+    timeout: Duration,
+) -> AdmissionPollOutcome {
+    let path = format!("/miners/{hotkey}/workers");
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return AdmissionPollOutcome::TimedOut;
         }
-        if let Some(data) = line.strip_prefix("data:") {
-            if !self.data.is_empty() {
-                self.data.push('\n');
+        let response = client.get_with_status(&path).await;
+        if tokio::time::Instant::now() >= deadline {
+            return AdmissionPollOutcome::TimedOut;
+        }
+        match response {
+            Err(error) if is_transient_registry_error(&error) => {}
+            Err(error) => return AdmissionPollOutcome::RegistryError(format!("{error:#}")),
+            Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
+                return AdmissionPollOutcome::RegistryError(
+                    "authentication expired — run `gmcli login` again".to_owned(),
+                );
             }
-            self.data.push_str(data.trim_start());
-        }
-    }
-
-    fn finish_event(&mut self, offset: Duration) {
-        let data = self.data.trim();
-        if !data.is_empty() && data != "[DONE]" && sse_event_has_content(data) {
-            self.content_offsets.push(offset);
-        }
-        self.data.clear();
-    }
-
-    fn finish(mut self) -> Vec<Duration> {
-        if !self.pending.is_empty() {
-            let pending = std::mem::take(&mut self.pending);
-            self.push_line(pending.trim_end_matches('\r'), self.last_offset);
-        }
-        self.finish_event(self.last_offset);
-        self.content_offsets
-    }
-}
-
-fn sse_event_has_content(data: &str) -> bool {
-    serde_json::from_str::<Value>(data).is_ok_and(|value| json_has_generated_text(&value))
-}
-
-fn json_has_generated_text(value: &Value) -> bool {
-    match value {
-        Value::Array(values) => values.iter().any(json_has_generated_text),
-        Value::Object(map) => map.iter().any(|(key, value)| {
-            if matches!(key.as_str(), "content" | "text") {
-                return value_contains_generated_text(value);
+            Ok(response) if response.status().is_server_error() => {}
+            Ok(response) => {
+                let status = response.status();
+                if !status.is_success() {
+                    return AdmissionPollOutcome::RegistryError(
+                        response_error(&path, status, response).await.to_string(),
+                    );
+                }
+                let list = match response.json::<WorkerListResponse>().await {
+                    Ok(list) => list,
+                    Err(error) => {
+                        return AdmissionPollOutcome::RegistryError(format!(
+                            "parse worker list response: {error}"
+                        ));
+                    }
+                };
+                if tokio::time::Instant::now() >= deadline {
+                    return AdmissionPollOutcome::TimedOut;
+                }
+                let worker = list
+                    .workers
+                    .iter()
+                    .find(|worker| worker.worker_id == worker_id);
+                let condition = admission_stop_condition(worker, worker_id, baseline, Utc::now());
+                match condition {
+                    AdmissionStopCondition::KeepPolling => {}
+                    AdmissionStopCondition::FreshAttestation => {
+                        if let Some(worker) = worker {
+                            return AdmissionPollOutcome::Checked(
+                                Box::new(worker.clone()),
+                                list.consecutive_ok_required,
+                            );
+                        }
+                    }
+                    stop => return AdmissionPollOutcome::Stopped(stop),
+                }
             }
-            matches!(
-                key.as_str(),
-                "choices" | "delta" | "message" | "content_block" | "candidates" | "parts"
-            ) && json_has_generated_text(value)
-        }),
-        _ => false,
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return AdmissionPollOutcome::TimedOut;
+        }
+        tokio::time::sleep(interval.min(remaining)).await;
     }
 }
 
-fn value_contains_generated_text(value: &Value) -> bool {
-    match value {
-        Value::String(text) => !text.trim().is_empty(),
-        Value::Array(values) => values.iter().any(json_has_generated_text),
-        Value::Object(_) => json_has_generated_text(value),
-        _ => false,
-    }
-}
-
-/// Classifies content-bearing SSE chunk offsets as streaming or buffered.
-///
-/// The classifier requires several content chunks before making a positive
-/// call. Buffered responses are a tight content burst after a long first wait;
-/// streaming responses have content chunks distributed across multiple arrival
-/// buckets over a meaningful share of the total response time.
-fn classify_streaming(offsets: &[Duration]) -> StreamingVerdict {
-    let Some(timing) = probe_timing(offsets) else {
-        return StreamingVerdict::Inconclusive;
-    };
-    let total = timing.last.as_secs_f64().max(0.001);
-    let span_ratio = timing.span.as_secs_f64() / total;
-    if timing.chunks >= MIN_CONTENT_CHUNKS
-        && timing.first >= BUFFERED_FIRST_WAIT
-        && timing.span <= BUFFERED_BURST_SPAN
-        && span_ratio <= BUFFERED_RATIO
-    {
-        return StreamingVerdict::Buffered;
-    }
-    if timing.chunks >= MIN_CONTENT_CHUNKS
-        && distinct_arrival_buckets(offsets) >= 3
-        && (timing.span >= MIN_STREAMING_SPAN || span_ratio >= MIN_STREAMING_RATIO)
-    {
-        return StreamingVerdict::Streaming;
-    }
-    StreamingVerdict::Inconclusive
-}
-
-fn probe_timing(offsets: &[Duration]) -> Option<ProbeTiming> {
-    if offsets.len() < 2 {
-        return None;
-    }
-    let first = *offsets.first()?;
-    let last = *offsets.last()?;
-    Some(ProbeTiming {
-        first,
-        last,
-        span: last.saturating_sub(first),
-        chunks: offsets.len(),
+fn is_transient_registry_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|request| {
+                request.is_connect() || request.is_timeout() || request.is_request()
+            })
     })
 }
 
-fn distinct_arrival_buckets(offsets: &[Duration]) -> usize {
-    let mut buckets = 0_usize;
-    let mut last_bucket = None;
-    for offset in offsets {
-        if last_bucket.is_none_or(|last| offset.saturating_sub(last) >= DISTINCT_BUCKET) {
-            buckets += 1;
-            last_bucket = Some(*offset);
+fn admission_outcome_line(
+    worker_id: &str,
+    outcome: &AdmissionPollOutcome,
+    timeout: Duration,
+) -> String {
+    match outcome {
+        AdmissionPollOutcome::Checked(_, _) => {
+            format!("The registry checked worker {worker_id}.")
         }
-    }
-    buckets
-}
-
-fn print_probe_result(probe: &ProviderProbe, result: Result<Vec<Duration>>) {
-    let provider = probe.provider.as_str();
-    let model = probe.model_label();
-    match result {
-        Ok(offsets) => match classify_streaming(&offsets) {
-            StreamingVerdict::Streaming => {
-                println!(
-                    "  [ok] {provider}/{model}: streaming ({})",
-                    timing_summary(&offsets)
-                );
+        AdmissionPollOutcome::Stopped(condition) => match condition {
+            AdmissionStopCondition::Absent { worker_id } => {
+                format!("the registry no longer lists worker {worker_id}")
             }
-            StreamingVerdict::Buffered => {
-                println!(
-                    "  [!!] {provider}/{model}: WARNING buffered ({})",
-                    timing_summary(&offsets)
-                );
-                println!(
-                    "       {}",
-                    BUFFERED_GUIDANCE.replace("{provider}", provider)
-                );
-                if probe.provider == Provider::OpenAI {
-                    println!("       {AZURE_GUIDANCE}");
-                }
+            AdmissionStopCondition::Inactive {
+                status,
+                attestation_error,
+            } => attestation_error.as_ref().map_or_else(
+                || format!("worker {worker_id} has status {status}"),
+                |error| format!("worker {worker_id} has status {status}: {error}"),
+            ),
+            AdmissionStopCondition::FailedAttestation { attestation_error } => {
+                attestation_error.as_ref().map_or_else(
+                    || format!("worker {worker_id} failed attestation"),
+                    |error| format!("worker {worker_id} failed attestation: {error}"),
+                )
             }
-            StreamingVerdict::Inconclusive => {
-                println!(
-                    "  [--] {provider}/{model}: could not classify streaming behavior ({})",
-                    timing_summary(&offsets)
-                );
+            AdmissionStopCondition::Unreachable => {
+                format!("worker {worker_id} is unreachable")
+            }
+            AdmissionStopCondition::FreshAttestation => {
+                format!("The registry checked worker {worker_id}.")
+            }
+            AdmissionStopCondition::HeldUntil { timestamp } => format!(
+                "probing is held until {timestamp}; run `gmcli check-streaming` after that"
+            ),
+            AdmissionStopCondition::KeepPolling => {
+                format!("the registry is still checking worker {worker_id}")
             }
         },
-        Err(err) => {
-            println!(
-                "  [!!] {provider}/{model}: check failed: {err}\n       Confirm the worker is reachable, this provider is configured on the deployed CVM, and the probe model/deployment exists."
-            );
-        }
-    }
-}
-
-fn timing_summary(offsets: &[Duration]) -> String {
-    match probe_timing(offsets) {
-        Some(timing) => format!(
-            "{} content chunks, first at {}, span {}",
-            timing.chunks,
-            fmt_duration(timing.first),
-            fmt_duration(timing.span)
+        AdmissionPollOutcome::TimedOut => format!(
+            "the registry has not finished checking worker {worker_id} after {} s; run `gmcli check-streaming`",
+            timeout.as_secs()
         ),
-        None if offsets.is_empty() => "no content chunks observed".to_owned(),
-        None => format!("1 content chunk, first at {}", fmt_duration(offsets[0])),
-    }
-}
-
-fn fmt_duration(duration: Duration) -> String {
-    if duration.as_millis() < 1_000 {
-        format!("{}ms", duration.as_millis())
-    } else {
-        format!("{:.2}s", duration.as_secs_f64())
+        AdmissionPollOutcome::RegistryError(error) => {
+            format!("registry check stopped: {error}")
+        }
     }
 }
 
@@ -1434,1622 +648,939 @@ fn fmt_duration(duration: Duration) -> String {
     reason = "test assertions intentionally panic on unexpected values"
 )]
 mod tests {
-    use super::*;
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
 
-    const TEST_APPROVED_BEDROCK_MODEL: &str = "future-approved-bedrock-model";
-    const TEST_BEDROCK_BINDING_REVISION: u64 = 7;
+    use chrono::{DateTime, Utc};
+    use gm_miner_cli::{
+        client::RegistryClient,
+        config::{Config, NetworkEntry, TokenEntry},
+        network::Network,
+        types::{ProductOfferStatus, WorkerEntry},
+    };
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, Request, ResponseTemplate,
+    };
 
-    fn ms(value: u64) -> Duration {
-        Duration::from_millis(value)
+    use super::{
+        admission_baseline_for_registered_worker, admission_outcome_line, admission_stop_condition,
+        check_streaming_lines, format_tps, format_ttft, offer_detail_lines, poll_worker_admission,
+        render_offer_table, worker_serves_offer, worker_view_lines, AdmissionBaseline,
+        AdmissionPollOutcome, AdmissionStopCondition, ADMISSION_POLL_TIMEOUT,
+    };
+
+    const NOW: &str = "2026-12-11T12:00:00Z";
+    const BASELINE: &str = "2026-12-11T11:00:00Z";
+
+    fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(NOW)
+            .expect("valid test time")
+            .with_timezone(&Utc)
     }
 
-    #[tokio::test]
-    async fn a_kubetee_probe_names_its_upstream_model_to_the_selector_gate() {
-        use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .and(header("x-gm-provider", "kubetee"))
-            .and(header("x-gm-upstream-model", "z-ai/glm-5.3"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string("data: {}\n\ndata: [DONE]\n\n"),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let target = StreamingTarget {
-            endpoint: server.uri(),
-            node_secret: "secret".to_owned(),
-            provider_models: None,
-            worker_backends: HashMap::new(),
-            bedrock_policy_image_capable: false,
-        };
-        let probe = ProviderProbe {
-            provider: Provider::Kubetee,
-            model: "zai/glm-5.3-tee".to_owned(),
-            slot: None,
-            fallback: false,
-            execution_policy: None,
-            model_binding_revision: None,
-            path: "/v1/chat/completions",
-            body: serde_json::json!({"model": "z-ai/glm-5.3", "stream": true}),
-        };
-        run_provider_probe(&target, &probe)
-            .await
-            .expect("a KubeTEE probe carries its selector");
+    fn known_baseline(timestamp: Option<&str>) -> AdmissionBaseline {
+        AdmissionBaseline::Known(timestamp.map(str::to_owned))
     }
 
-    #[test]
-    fn classify_clearly_buffered_timing_as_buffered() {
-        let offsets = [ms(2_400), ms(2_430), ms(2_455), ms(2_480), ms(2_500)];
-        assert_eq!(classify_streaming(&offsets), StreamingVerdict::Buffered);
+    fn worker(status: &str) -> WorkerEntry {
+        serde_json::from_value(serde_json::json!({
+            "worker_id": "worker-1",
+            "endpoint": "https://worker-1-8080s.node.phala.network",
+            "status": status,
+            "last_attestation_at": null,
+            "next_probe_at": null,
+            "supported_models": {},
+            "provider_slot_status": {},
+            "metrics": []
+        }))
+        .expect("decode worker fixture")
     }
 
-    #[test]
-    fn classify_clearly_streaming_timing_as_streaming() {
-        let offsets = [ms(250), ms(620), ms(980), ms(1_360), ms(1_720)];
-        assert_eq!(classify_streaming(&offsets), StreamingVerdict::Streaming);
+    fn offer(value: serde_json::Value) -> ProductOfferStatus {
+        serde_json::from_value(value).expect("decode offer fixture")
     }
 
-    fn bedrock_config(key: &str) -> Config {
+    fn config_for(server: &MockServer) -> Config {
+        let mut networks = HashMap::new();
+        networks.insert(
+            Network::Testnet.as_str().to_owned(),
+            NetworkEntry {
+                api_url: Some(server.uri()),
+                tokens: Some(TokenEntry {
+                    access_token: Some("test-token".to_owned()),
+                    refresh_token: None,
+                    token_expires_at: None,
+                }),
+                ..NetworkEntry::default()
+            },
+        );
         Config {
-            provider_keys: Some(ProviderKeys {
-                anthropic_upstream: Some("bedrock".to_owned()),
-                bedrock_region: Some("us-east-1".to_owned()),
-                bedrock_api_key: Some(key.to_owned()),
-                ..ProviderKeys::default()
-            }),
+            active_network: Some(Network::Testnet.as_str().to_owned()),
+            networks,
             ..Config::default()
         }
     }
 
-    fn bedrock_model() -> ProbeModel {
-        ProbeModel {
-            canonical: TEST_APPROVED_BEDROCK_MODEL.to_owned(),
-            upstream: Some("anthropic.operator-mapping-must-be-ignored".to_owned()),
-            fallback: false,
-            binding_revision: Some(TEST_BEDROCK_BINDING_REVISION),
-        }
+    fn list_body(workers: &[serde_json::Value]) -> serde_json::Value {
+        serde_json::json!({"workers": workers, "consecutive_ok_required": 2})
     }
 
-    fn image_version(compose_hash: &str, features: &[&str]) -> ImageVersion {
-        ImageVersion {
-            git_tag: None,
-            compose_hash: compose_hash.to_owned(),
-            os_image_hash: "os-hash".to_owned(),
-            status: "supported".to_owned(),
-            deprecation_end_epoch: None,
-            notes: None,
-            created_at: "2026-10-21T00:00:00Z".to_owned(),
-            image_ref: None,
-            features: features
-                .iter()
-                .map(|feature| (*feature).to_owned())
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn bedrock_policy_feature_must_match_the_selected_current_image() {
-        let old_hash = "a".repeat(64);
-        let current_hash = "b".repeat(64);
-        let no_feature_hash = "c".repeat(64);
-        let blocked_hash = "d".repeat(64);
-        let old = image_version(&old_hash, &["bedrock-mantle-model-bindings-v0"]);
-        let current = image_version(&current_hash, &["bedrock-mantle-model-bindings-v1"]);
-        assert!(!image_has_bedrock_policy_feature(
-            Some(&old_hash),
-            &[old.clone(), current.clone()]
-        ));
-        assert!(image_has_bedrock_policy_feature(
-            Some(&current_hash),
-            &[old.clone(), current.clone()]
-        ));
-
-        let no_feature = image_version(&no_feature_hash, &[]);
-        assert!(!image_has_bedrock_policy_feature(
-            Some(&no_feature_hash),
-            &[no_feature]
-        ));
-
-        let mut blocked = image_version(&blocked_hash, &["bedrock-mantle-model-bindings-v1"]);
-        blocked.status = "blocked".to_owned();
-        assert!(!image_has_bedrock_policy_feature(
-            Some(&blocked_hash),
-            &[blocked]
-        ));
-
-        // A duplicate compose hash is ambiguous if any matching row still
-        // carries the old measurement stamp.
-        assert!(!image_has_bedrock_policy_feature(
-            Some(&current_hash),
-            &[
-                current.clone(),
-                image_version(&current_hash, &["bedrock-mantle-model-bindings-v0"]),
-            ]
-        ));
-
-        assert!(!image_has_bedrock_policy_feature(
-            None,
-            std::slice::from_ref(&current)
-        ));
-        assert!(!image_has_bedrock_policy_feature(
-            Some(""),
-            &[image_version("", &["bedrock-mantle-model-bindings-v1",])]
-        ));
-        assert!(!image_has_bedrock_policy_feature(
-            Some("not-a-sha256"),
-            &[image_version(
-                "not-a-sha256",
-                &["bedrock-mantle-model-bindings-v1"]
-            )],
-        ));
-        assert!(!image_has_bedrock_policy_feature(
-            Some(&"e".repeat(64)),
-            &[image_version(
-                &current_hash,
-                &["bedrock-mantle-model-bindings-v1"]
-            )],
-        ));
-    }
-
-    #[tokio::test]
-    async fn qualified_bedrock_probe_sends_execution_policy_and_registry_verified_slot() {
-        use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let node_secret = "selected-worker-node-secret";
-        let slot = gm_miner_cli::slots::derive_slot_id(
-            BEDROCK_PROVIDER,
-            "configured-bedrock-key",
-            node_secret,
-        )
-        .expect("HMAC slot");
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .and(header("x-gm-provider", BEDROCK_PROVIDER))
-            .and(header("x-gm-upstream-slot", slot.as_str()))
-            .and(header(
-                MODEL_BINDING_REVISION_HEADER,
-                TEST_BEDROCK_BINDING_REVISION.to_string(),
-            ))
-            .and(header(
-                EXECUTION_POLICY_HEADER,
-                EXACT_CANONICAL_NO_REPLAY_POLICY,
-            ))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .insert_header(
-                        MODEL_BINDING_REVISION_HEADER,
-                        TEST_BEDROCK_BINDING_REVISION.to_string(),
-                    )
-                    .set_body_string("data: {}\n\ndata: [DONE]\n\n"),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let target = StreamingTarget {
-            endpoint: server.uri(),
-            node_secret: node_secret.to_owned(),
-            provider_models: Some(HashMap::from([(
-                Provider::Anthropic,
-                ProviderModelCoverage {
-                    unscoped: BTreeSet::new(),
-                    by_slot: HashMap::from([(
-                        slot.clone(),
-                        BTreeSet::from([TEST_APPROVED_BEDROCK_MODEL.to_owned()]),
-                    )]),
-                },
-            )])),
-            worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
-            bedrock_policy_image_capable: true,
-        };
-        let selected = models_for_target(&target, &Provider::Anthropic, vec![bedrock_model()])
-            .expect("worker model ownership")
-            .remove(0);
-        let mut stale_image = target.clone();
-        stale_image.bedrock_policy_image_capable = false;
-        assert!(probe_route_authorization(
-            &Config::default(),
-            &stale_image,
-            &Provider::Anthropic,
-            &selected
-        )
-        .is_none());
-        let route =
-            probe_route_authorization(&Config::default(), &target, &Provider::Anthropic, &selected)
-                .expect("current image and verified Bedrock slot authorize policy");
-        assert_eq!(route.slot.as_deref(), Some(slot.as_str()));
-        assert_eq!(
-            route.execution_policy,
-            Some(EXACT_CANONICAL_NO_REPLAY_POLICY)
-        );
-        assert_eq!(
-            route.model_binding_revision,
-            Some(TEST_BEDROCK_BINDING_REVISION)
-        );
-
-        let mut probe = build_probe(Provider::Anthropic, &selected.model, route.slot);
-        probe.execution_policy = route.execution_policy;
-        probe.model_binding_revision = route.model_binding_revision;
-        assert_eq!(probe.body["model"], TEST_APPROVED_BEDROCK_MODEL);
-        run_provider_probe(&target, &probe)
-            .await
-            .expect("mock requires execution policy and verified slot");
-        check_provider_streaming(
-            &Config::default(),
-            &stale_image,
-            Provider::Anthropic,
-            &ProbeModels {
-                models: HashMap::from([(Provider::Anthropic, vec![bedrock_model()])]),
-            },
-            &BTreeSet::new(),
-        )
-        .await;
-    }
-
-    #[test]
-    fn post_deploy_bedrock_probe_derives_only_the_configured_single_slot() {
-        let cfg = bedrock_config("just-deployed-bedrock-key");
-        let target = StreamingTarget {
-            endpoint: "https://worker.example.org".to_owned(),
-            node_secret: "just-deployed-node-secret".to_owned(),
-            provider_models: None,
-            worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
-            bedrock_policy_image_capable: true,
-        };
-        let selected = models_for_target(&target, &Provider::Anthropic, vec![bedrock_model()])
-            .expect("post-deploy configuration is authoritative")
-            .remove(0);
-        assert_eq!(selected.slot, None);
-
-        let route = probe_route_authorization(&cfg, &target, &Provider::Anthropic, &selected)
-            .expect("derive the just-deployed slot");
-        let expected = gm_miner_cli::slots::derive_slot_id(
-            BEDROCK_PROVIDER,
-            "just-deployed-bedrock-key",
-            "just-deployed-node-secret",
-        )
-        .expect("HMAC slot");
-        assert_eq!(route.slot.as_deref(), Some(expected.as_str()));
-        assert_eq!(
-            route.execution_policy,
-            Some(EXACT_CANONICAL_NO_REPLAY_POLICY)
-        );
-    }
-
-    #[tokio::test]
-    async fn bedrock_probe_is_inconclusive_without_verified_or_derivable_slot() {
-        use wiremock::MockServer;
-
-        let server = MockServer::start().await;
-        let cfg = bedrock_config("configured-key");
-        let target = StreamingTarget {
-            endpoint: server.uri(),
-            node_secret: "secret".to_owned(),
-            provider_models: Some(HashMap::from([(
-                Provider::Anthropic,
-                unscoped_coverage(&[TEST_APPROVED_BEDROCK_MODEL]),
-            )])),
-            worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
-            bedrock_policy_image_capable: true,
-        };
-        let selected = models_for_target(&target, &Provider::Anthropic, vec![bedrock_model()])
-            .expect("provider-wide models are known")
-            .remove(0);
-        assert_eq!(selected.slot, None);
-        assert!(
-            probe_route_authorization(&cfg, &target, &Provider::Anthropic, &selected).is_none()
-        );
-        let catalog = ProbeModels {
-            models: HashMap::from([(Provider::Anthropic, vec![bedrock_model()])]),
-        };
-        check_provider_streaming(
-            &cfg,
-            &target,
-            Provider::Anthropic,
-            &catalog,
-            &BTreeSet::new(),
-        )
-        .await;
-        assert!(server
-            .received_requests()
-            .await
-            .expect("request count")
-            .is_empty());
-
-        let mut missing_key = bedrock_config("");
-        let target = StreamingTarget {
-            provider_models: None,
-            ..target
-        };
-        let selected = models_for_target(&target, &Provider::Anthropic, vec![bedrock_model()])
-            .expect("model is canonical")
-            .remove(0);
-        missing_key
-            .provider_keys
-            .as_mut()
-            .expect("keys")
-            .bedrock_api_key = None;
-        assert!(
-            probe_route_authorization(&missing_key, &target, &Provider::Anthropic, &selected)
-                .is_none()
-        );
-        check_provider_streaming(
-            &missing_key,
-            &target,
-            Provider::Anthropic,
-            &catalog,
-            &BTreeSet::new(),
-        )
-        .await;
-        assert!(server
-            .received_requests()
-            .await
-            .expect("request count")
-            .is_empty());
-
-        let foundry = StreamingTarget {
-            endpoint: server.uri(),
-            node_secret: "secret".to_owned(),
-            provider_models: Some(HashMap::from([(
-                Provider::Anthropic,
-                unscoped_coverage(&[TEST_APPROVED_BEDROCK_MODEL]),
-            )])),
-            worker_backends: HashMap::from([(Provider::Anthropic, "foundry".to_owned())]),
-            bedrock_policy_image_capable: false,
-        };
-        check_provider_streaming(
-            &cfg,
-            &foundry,
-            Provider::Anthropic,
-            &catalog,
-            &BTreeSet::new(),
-        )
-        .await;
-        assert!(server
-            .received_requests()
-            .await
-            .expect("request count")
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn direct_anthropic_probe_never_sends_execution_policy() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .and(|request: &wiremock::Request| {
-                !request.headers.contains_key(EXECUTION_POLICY_HEADER)
-            })
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string("data: {}\n\ndata: [DONE]\n\n"),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // The global configuration may select Bedrock for a sibling worker;
-        // this selected worker's direct backend remains authoritative.
-        let cfg = bedrock_config("sibling-bedrock-key");
-        let target = StreamingTarget {
-            endpoint: server.uri(),
-            node_secret: "secret".to_owned(),
-            provider_models: Some(HashMap::from([(
-                Provider::Anthropic,
-                unscoped_coverage(&[TEST_APPROVED_BEDROCK_MODEL]),
-            )])),
-            worker_backends: HashMap::from([(Provider::Anthropic, "direct".to_owned())]),
-            bedrock_policy_image_capable: false,
-        };
-        let selected = models_for_target(&target, &Provider::Anthropic, vec![bedrock_model()])
-            .expect("direct worker can probe its canonical model")
-            .remove(0);
-        let route = probe_route_authorization(&cfg, &target, &Provider::Anthropic, &selected)
-            .expect("ordinary direct route");
-        assert_eq!(route.execution_policy, None);
-        let mut probe = build_probe(Provider::Anthropic, &selected.model, route.slot);
-        probe.execution_policy = route.execution_policy;
-        run_provider_probe(&target, &probe)
-            .await
-            .expect("direct request has no execution policy");
-    }
-
-    #[test]
-    fn probe_sends_declared_upstream_model_when_present() {
-        let model = ProbeModel {
-            canonical: "claude-sonnet-4-6".to_owned(),
-            upstream: Some("anthropic.claude-sonnet-4-6-v1".to_owned()),
-            fallback: false,
-            binding_revision: None,
-        };
-        let probe = build_probe(Provider::Anthropic, &model, None);
-        assert_eq!(
-            probe.body["model"],
-            Value::String("anthropic.claude-sonnet-4-6-v1".to_owned())
-        );
-        assert_eq!(probe.model, "claude-sonnet-4-6");
-    }
-
-    #[test]
-    fn probe_sends_canonical_model_without_upstream_mapping() {
-        let model = ProbeModel {
-            canonical: "gpt-5.5".to_owned(),
-            upstream: None,
-            fallback: false,
-            binding_revision: None,
-        };
-        let probe = build_probe(Provider::OpenAI, &model, None);
-        assert_eq!(probe.body["model"], Value::String("gpt-5.5".to_owned()));
-        assert_eq!(probe.model, "gpt-5.5");
-    }
-
-    #[test]
-    fn zai_probe_uses_openai_compatible_route_and_model() {
-        let model = ProbeModel {
-            canonical: fallback_model(&Provider::Zai).to_owned(),
-            upstream: None,
-            fallback: true,
-            binding_revision: None,
-        };
-        let probe = build_probe(Provider::Zai, &model, None);
-        assert_eq!(probe.path, "/v1/chat/completions");
-        assert_eq!(probe.body["model"], Value::String("glm-5.2".to_owned()));
-        assert_eq!(probe.model, "glm-5.2");
-    }
-
-    #[test]
-    fn kubetee_probe_uses_openai_compatible_route_and_model() {
-        let model = ProbeModel {
-            canonical: fallback_model(&Provider::Kubetee).to_owned(),
-            upstream: None,
-            fallback: true,
-            binding_revision: None,
-        };
-        let probe = build_probe(Provider::Kubetee, &model, None);
-        assert_eq!(probe.path, "/v1/chat/completions");
-        assert_eq!(
-            probe.body["model"],
-            Value::String("z-ai/glm-5.2".to_owned())
-        );
-        assert_eq!(probe.model, "z-ai/glm-5.2");
-    }
-
-    fn catalog_row(provider: &str, model: &str, capabilities: Value) -> Product {
-        let mut row = serde_json::json!({
-            "provider": provider,
-            "model": model,
-            "status": "active",
-            "retail_price": {"dimensions": {"input_per_mtok_ndollars": 1, "output_per_mtok_ndollars": 2}},
-        });
-        row["capabilities"] = capabilities;
-        serde_json::from_value(row).expect("catalog row")
-    }
-
-    fn route(
-        provider: &str,
-        model: &str,
-        buyer_provider: &str,
-        buyer_model: &str,
-    ) -> SourceProduct {
-        serde_json::from_value(serde_json::json!({
-            "provider": provider,
-            "model": model,
-            "buyer_provider": buyer_provider,
-            "buyer_model": buyer_model,
-            "retail_price": {"dimensions": {"input_per_mtok_ndollars": 1, "output_per_mtok_ndollars": 2}},
-            "capable_worker_count": 1,
-            "already_offered": true,
-        }))
-        .expect("route")
-    }
-
-    #[test]
-    fn image_products_are_excluded_from_streaming_probes_by_catalog_capability() {
-        let catalog = [
-            catalog_row(
-                "bfl",
-                "flux.2-klein-4b",
-                serde_json::json!({"image_generation": true, "image_output": true, "api": "openai_images"}),
-            ),
-            catalog_row(
-                "gemini",
-                "gemini-3.1-flash-image",
-                serde_json::json!({"api": "gemini_generate_content", "image_generation": true, "image_output": true}),
-            ),
-            catalog_row(
-                "gemini",
-                "gemini-3.1-flash",
-                serde_json::json!({"api": "gemini_generate_content", "image_generation": false, "image_input": true}),
-            ),
-            catalog_row("qwen", "qwen3.8-27b-tee", Value::Null),
-        ];
-        let routes = [
-            route(
-                "near",
-                "black-forest-labs/FLUX.2-klein-4B",
-                "bfl",
-                "flux.2-klein-4b",
-            ),
-            route(
-                "deepinfra",
-                "black-forest-labs/FLUX-2-klein-4b",
-                "bfl",
-                "flux.2-klein-4b",
-            ),
-            route("near", "Qwen/Qwen3.8-27B", "qwen", "qwen3.8-27b-tee"),
-            route(
-                "gemini",
-                "gemini-3.1-flash-image",
-                "gemini",
-                "gemini-3.1-flash-image",
-            ),
-        ];
-        let excluded = non_chat_probe_exclusions(&catalog, &routes);
-        for (provider, model) in [
-            ("near", "black-forest-labs/FLUX.2-klein-4B"),
-            ("deepinfra", "black-forest-labs/FLUX-2-klein-4b"),
-            ("bfl", "flux.2-klein-4b"),
-            ("gemini", "gemini-3.1-flash-image"),
-        ] {
-            assert!(
-                excluded.contains(&(provider.to_owned(), model.to_owned())),
-                "{provider}/{model} publishes image generation and must be skipped"
-            );
-        }
-        for (provider, model) in [
-            ("near", "Qwen/Qwen3.8-27B"),
-            ("qwen", "qwen3.8-27b-tee"),
-            ("gemini", "gemini-3.1-flash"),
-            ("near", "black-forest-labs/FLUX-2-klein-4b"),
-        ] {
-            assert!(
-                !excluded.contains(&(provider.to_owned(), model.to_owned())),
-                "{provider}/{model} is a text product and must still be probed"
-            );
-        }
-    }
-
-    #[test]
-    fn video_products_and_their_sources_are_excluded_from_streaming_probes() {
-        let catalog = [
-            catalog_row(
-                "minimax",
-                "h3",
-                serde_json::json!({"video_generation": true}),
-            ),
-            catalog_row(
-                "google",
-                "veo-3.1-fast",
-                serde_json::json!({"api": "openai_videos"}),
-            ),
-            catalog_row(
-                "wan-ai",
-                "wan-2.6-t2v",
-                serde_json::json!({"video_generation": true, "api": "openai_videos"}),
-            ),
-            catalog_row("zai", "glm-5.3", Value::Null),
-        ];
-        let routes = [
-            route("engy", "MiniMax-H3", "minimax", "h3"),
-            route("deepinfra", "google/veo-3.1-fast", "google", "veo-3.1-fast"),
-            route("deepinfra", "Wan-AI/Wan2.6-T2V", "wan-ai", "wan-2.6-t2v"),
-            route("kubetee", "z-ai/glm-5.3", "zai", "glm-5.3"),
-        ];
-        let excluded = non_chat_probe_exclusions(&catalog, &routes);
-        let expected = [
-            ("minimax", "h3"),
-            ("google", "veo-3.1-fast"),
-            ("wan-ai", "wan-2.6-t2v"),
-            ("engy", "MiniMax-H3"),
-            ("deepinfra", "google/veo-3.1-fast"),
-            ("deepinfra", "Wan-AI/Wan2.6-T2V"),
-        ]
-        .map(|(provider, model)| (provider.to_owned(), model.to_owned()))
-        .into_iter()
-        .collect();
-        assert_eq!(excluded, expected);
-    }
-
-    #[tokio::test]
-    async fn audio_only_catalog_discovery_excludes_tts_from_streaming_probes() {
-        use gm_miner_cli::config::NetworkEntry;
-        use wiremock::matchers::{header, method, path, query_param};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/products"))
-            .and(query_param("include_audio_output_only", "true"))
-            .and(header("x-gm-video-jobs", "1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "products": [{
-                    "provider": "gemini",
-                    "model": "gemini-3.8-flash-tts",
-                    "status": "active",
-                    "capabilities": {
-                        "api": "gemini_generate_content",
-                        "audio_output_only": true
-                    },
-                    "retail_price": {"dimensions": {
-                        "input_per_mtok_ndollars": 1_000_000_000_u64,
-                        "output_per_mtok_ndollars": 0,
-                        "audio_output_per_mtok_ndollars": 4_000_000_000_u64
-                    }}
-                }],
-                "generated_at": "2026-12-09T10:00:00Z"
-            })))
-            .mount(&server)
-            .await;
-        let cfg = Config {
-            active_network: Some("testnet".to_owned()),
-            networks: HashMap::from([(
-                "testnet".to_owned(),
-                NetworkEntry {
-                    api_url: Some(server.uri()),
-                    ..Default::default()
-                },
-            )]),
-            ..Default::default()
-        };
-
-        let catalog = fetch_catalog(&cfg).await;
-        assert_eq!(catalog.len(), 1, "the registry returned the TTS product");
-        assert!(catalog[0].has_no_chat_surface());
-        let excluded = non_chat_probe_exclusions(&catalog, &[]);
-        assert!(excluded.contains(&("gemini".to_owned(), "gemini-3.8-flash-tts".to_owned())));
-    }
-
-    #[tokio::test]
-    async fn video_catalog_discovery_excludes_generation_sources_from_probes() {
-        use gm_miner_cli::config::NetworkEntry;
-        use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/products"))
-            .and(header("x-gm-video-jobs", "1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "products": [{
-                    "provider": "minimax", "model": "h3", "status": "active",
-                    "capabilities": {"api": "openai_videos", "video_generation": true},
-                    "retail_price": {"dimensions": {
-                        "input_per_mtok_ndollars": 0, "output_per_mtok_ndollars": 0,
-                        "output_per_video_second_ndollars": 80_000_000
-                    }}
-                }],
-                "generated_at": "2026-10-09T10:00:00Z"
-            })))
-            .mount(&server)
-            .await;
-        let cfg = Config {
-            active_network: Some("testnet".to_owned()),
-            networks: HashMap::from([(
-                "testnet".to_owned(),
-                NetworkEntry {
-                    api_url: Some(server.uri()),
-                    ..Default::default()
-                },
-            )]),
-            ..Default::default()
-        };
-        let catalog = fetch_catalog(&cfg).await;
-        let routes = [route("engy", "MiniMax-H3", "minimax", "h3")];
-        let excluded = non_chat_probe_exclusions(&catalog, &routes);
-        assert!(excluded.contains(&("engy".to_owned(), "MiniMax-H3".to_owned())));
-    }
-
-    #[test]
-    fn a_catalog_row_without_capabilities_still_decodes_as_a_text_product() {
-        let product: Product = serde_json::from_value(serde_json::json!({
-            "provider": "qwen",
-            "model": "qwen3.8-27b-tee",
-            "status": "active",
-            "retail_price": {"dimensions": {"input_per_mtok_ndollars": 1, "output_per_mtok_ndollars": 2}},
-        }))
-        .expect("older registry row");
-        assert!(!product.has_no_chat_surface());
-    }
-
-    #[test]
-    fn declared_models_include_every_offered_kubetee_route() {
-        let mut declared = std::collections::HashMap::new();
-        declared.insert(
-            (Provider::Kubetee, "moonshotai/kimi-k3".to_owned()),
-            DeclaredOffer {
-                upstream_model: None,
-                is_offered: false,
-            },
-        );
-        declared.insert(
-            (Provider::Kubetee, "z-ai/glm-5.2".to_owned()),
-            DeclaredOffer {
-                upstream_model: None,
-                is_offered: true,
-            },
-        );
-        declared.insert(
-            (
-                Provider::Kubetee,
-                "deepseek/deepseek-v4-flash-0731".to_owned(),
-            ),
-            DeclaredOffer {
-                upstream_model: None,
-                is_offered: true,
-            },
-        );
-        let models = declared_models_for_provider(&declared, &Provider::Kubetee);
-        let ids: Vec<_> = models.iter().map(|m| m.canonical.as_str()).collect();
-        assert_eq!(ids, vec!["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"]);
-    }
-
-    #[test]
-    fn withdrawn_kubetee_routes_degrade_to_the_fallback() {
-        let mut declared = std::collections::HashMap::new();
-        declared.insert(
-            (Provider::Kubetee, "moonshotai/kimi-k3".to_owned()),
-            DeclaredOffer {
-                upstream_model: None,
-                is_offered: false,
-            },
-        );
-
-        let declared_models = declared_models_for_provider(&declared, &Provider::Kubetee);
-        assert!(declared_models.is_empty());
-
-        let catalog = ProbeModels {
-            models: std::collections::HashMap::new(),
-        };
-        let models = catalog.models_for(&Provider::Kubetee);
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].canonical, "z-ai/glm-5.2");
-        assert!(models[0].fallback);
-        let probe = build_probe(Provider::Kubetee, &models[0], None);
-        assert_eq!(probe.model_label(), "z-ai/glm-5.2 [fallback]");
-    }
-
-    #[test]
-    fn catalog_outage_still_checks_every_declared_kubetee_route() {
-        let mut declared = std::collections::HashMap::new();
-        for model in ["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"] {
-            declared.insert(
-                (Provider::Kubetee, model.to_owned()),
-                DeclaredOffer {
-                    upstream_model: None,
-                    is_offered: true,
-                },
-            );
-        }
-
-        let canonical = std::collections::HashMap::new();
-        let catalog = resolve_probe_models(&[Provider::Kubetee], &canonical, &declared);
-        let models = catalog.models_for(&Provider::Kubetee);
-        let ids: Vec<_> = models
-            .iter()
-            .map(|model| model.canonical.as_str())
-            .collect();
-        assert_eq!(ids, vec!["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"]);
-    }
-
-    #[test]
-    fn every_offered_near_route_uses_its_hidden_source_model() {
-        let declared = std::collections::HashMap::from([
-            (
-                (Provider::Near, "z-ai/glm-5.3-flash".to_owned()),
-                DeclaredOffer {
-                    upstream_model: None,
-                    is_offered: true,
-                },
-            ),
-            (
-                (Provider::Near, "glm-5.1".to_owned()),
-                DeclaredOffer {
-                    upstream_model: Some("zai-org/GLM-5.1-FP8".to_owned()),
-                    is_offered: true,
-                },
-            ),
-            (
-                (Provider::Near, "qwen3.6-27b".to_owned()),
-                DeclaredOffer {
-                    upstream_model: Some("Qwen/Qwen3.6-27B-FP8".to_owned()),
-                    is_offered: true,
-                },
-            ),
-        ]);
-        let catalog = resolve_probe_models(
-            &[Provider::Near],
-            &std::collections::HashMap::new(),
-            &declared,
-        );
-        let models = catalog.models_for(&Provider::Near);
-        assert_eq!(models.len(), 3);
-        assert_eq!(models[0].canonical, "glm-5.1");
-        assert_eq!(models[0].wire_model(), "zai-org/GLM-5.1-FP8");
-        assert_eq!(models[1].canonical, "qwen3.6-27b");
-        assert_eq!(models[1].wire_model(), "Qwen/Qwen3.6-27B-FP8");
-        assert_eq!(models[2].canonical, "z-ai/glm-5.3-flash");
-        assert_eq!(models[2].wire_model(), "z-ai/glm-5.3-flash");
-
-        // Source declarations store the NEAR model, not the buyer's TEE id.
-        // Exercise worker coverage selection before constructing the probe.
-        let target = StreamingTarget {
-            endpoint: "https://worker.example.org".to_owned(),
-            node_secret: "secret".to_owned(),
-            provider_models: Some(HashMap::from([(
-                Provider::Near,
-                unscoped_coverage(&["z-ai/glm-5.3-flash"]),
-            )])),
-            worker_backends: HashMap::new(),
-            bedrock_policy_image_capable: false,
-        };
-        let selected = models_for_target(&target, &Provider::Near, models).expect("known coverage");
-        assert_eq!(selected.len(), 1);
-        let probe = build_probe(Provider::Near, &selected[0].model, None);
-        assert!(!probe.fallback);
-        assert_eq!(probe.path, "/v1/chat/completions");
-        assert_eq!(probe.body["model"], "z-ai/glm-5.3-flash");
-    }
-
-    #[test]
-    fn near_without_offered_routes_preserves_the_qwen_streaming_fallback() {
-        // A new CLI may probe an older worker that only admits Qwen chat.
-        // New target support must not silently change its advisory probe.
-        for declared in [
-            std::collections::HashMap::new(),
-            std::collections::HashMap::from([(
-                (Provider::Near, "z-ai/glm-5.3-flash".to_owned()),
-                DeclaredOffer {
-                    upstream_model: None,
-                    is_offered: false,
-                },
-            )]),
-        ] {
-            let catalog = resolve_probe_models(
-                &[Provider::Near],
-                &std::collections::HashMap::new(),
-                &declared,
-            );
-            let models = catalog.models_for(&Provider::Near);
-            assert_eq!(models.len(), 1);
-            let probe = build_probe(Provider::Near, &models[0], None);
-            assert_eq!(probe.model_label(), "Qwen/Qwen3.8-27B [fallback]");
-            assert_eq!(probe.path, "/v1/chat/completions");
-            assert_eq!(probe.body["model"], "Qwen/Qwen3.8-27B");
-        }
-    }
-
-    #[test]
-    fn catalog_outage_does_not_fan_out_a_direct_only_provider() {
-        let mut declared = std::collections::HashMap::new();
-        for model in ["o5", "o5-mini"] {
-            declared.insert(
-                (Provider::OpenAI, model.to_owned()),
-                DeclaredOffer {
-                    upstream_model: None,
-                    is_offered: true,
-                },
-            );
-        }
-        let canonical = std::collections::HashMap::new();
-        let catalog = resolve_probe_models(&[Provider::OpenAI], &canonical, &declared);
-        let models = catalog.models_for(&Provider::OpenAI);
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].canonical, "gpt-5.5");
-        assert!(models[0].fallback);
-    }
-
-    #[test]
-    fn every_offered_engy_and_deepinfra_route_is_probed() {
-        let declared = std::collections::HashMap::from([
-            (
-                (Provider::Engy, "deepseek-v4-flash-0731".to_owned()),
-                DeclaredOffer {
-                    upstream_model: None,
-                    is_offered: true,
-                },
-            ),
-            (
-                (Provider::Engy, "qwen3.8-27b".to_owned()),
-                DeclaredOffer {
-                    upstream_model: None,
-                    is_offered: true,
-                },
-            ),
-            (
-                (Provider::DeepInfra, "Qwen/Qwen3.6-35B-A3B".to_owned()),
-                DeclaredOffer {
-                    upstream_model: None,
-                    is_offered: true,
-                },
-            ),
-            (
-                (Provider::DeepInfra, "Qwen/Qwen3.8-27B".to_owned()),
-                DeclaredOffer {
-                    upstream_model: None,
-                    is_offered: true,
-                },
-            ),
-        ]);
-        let catalog = resolve_probe_models(
-            &[Provider::Engy, Provider::DeepInfra],
-            &std::collections::HashMap::new(),
-            &declared,
-        );
-
-        let engy: Vec<_> = catalog
-            .models_for(&Provider::Engy)
-            .into_iter()
-            .map(|model| model.canonical)
-            .collect();
-        assert_eq!(engy, ["deepseek-v4-flash-0731", "qwen3.8-27b"]);
-
-        let deepinfra: Vec<_> = catalog
-            .models_for(&Provider::DeepInfra)
-            .into_iter()
-            .map(|model| model.canonical)
-            .collect();
-        assert_eq!(deepinfra, ["Qwen/Qwen3.6-35B-A3B", "Qwen/Qwen3.8-27B"]);
-    }
-
-    #[test]
-    fn offered_provider_without_a_local_key_is_reported_once() {
-        let mut declared = std::collections::HashMap::new();
-        for model in ["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"] {
-            declared.insert(
-                (Provider::Kubetee, model.to_owned()),
-                DeclaredOffer {
-                    upstream_model: None,
-                    is_offered: true,
-                },
-            );
-        }
-        declared.insert(
-            (Provider::OpenAI, "gpt-5.5".to_owned()),
-            DeclaredOffer {
-                upstream_model: None,
-                is_offered: true,
-            },
-        );
-        declared.insert(
-            (Provider::Moonshot, "moonshotai/kimi-k3".to_owned()),
-            DeclaredOffer {
-                upstream_model: None,
-                is_offered: false,
-            },
-        );
-
-        let missing = offered_providers_missing_local(&declared, &[Provider::OpenAI]);
-        assert_eq!(missing, vec![Provider::Kubetee]);
-    }
-
-    #[test]
-    fn foundry_anthropic_is_a_configured_provider() {
-        let keys = ProviderKeys {
-            anthropic_upstream: Some("foundry".to_owned()),
-            azure_foundry_endpoint: Some("https://example.services.ai.azure.com".to_owned()),
-            azure_foundry_api_key: Some("foundry-key".to_owned()),
-            azure_foundry_tenant_id: Some("tenant".to_owned()),
-            azure_foundry_subscription_id: Some("subscription".to_owned()),
-            azure_foundry_resource_group: Some("resource-group".to_owned()),
-            azure_foundry_client_id: Some("client".to_owned()),
-            azure_foundry_client_secret: Some("client-secret".to_owned()),
-            ..ProviderKeys::default()
-        };
-
-        assert_eq!(
-            configured_providers(Some(&keys)).expect("valid Foundry configuration"),
-            [Provider::Anthropic]
-        );
-    }
-
-    #[test]
-    fn kubetee_supply_routes_win_over_a_catalog_row() {
-        let mut declared = std::collections::HashMap::new();
-        for model in ["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"] {
-            declared.insert(
-                (Provider::Kubetee, model.to_owned()),
-                DeclaredOffer {
-                    upstream_model: None,
-                    is_offered: true,
-                },
-            );
-        }
-        let canonical =
-            std::collections::HashMap::from([(Provider::Kubetee, vec!["z-ai/glm-5.2".to_owned()])]);
-
-        let catalog = resolve_probe_models(&[Provider::Kubetee], &canonical, &declared);
-        let models = catalog.models_for(&Provider::Kubetee);
-        let ids: Vec<_> = models
-            .iter()
-            .map(|model| model.canonical.as_str())
-            .collect();
-        assert_eq!(ids, vec!["deepseek/deepseek-v4-flash-0731", "z-ai/glm-5.2"]);
-    }
-
-    #[test]
-    fn deepinfra_probe_uses_openai_compatible_route_and_model() {
-        let model = ProbeModel {
-            canonical: fallback_model(&Provider::DeepInfra).to_owned(),
-            upstream: None,
-            fallback: true,
-            binding_revision: None,
-        };
-        let probe = build_probe(Provider::DeepInfra, &model, None);
-        assert_eq!(probe.path, "/v1/chat/completions");
-        assert_eq!(
-            probe.body["model"],
-            Value::String("zai-org/GLM-5.2".to_owned())
-        );
-        assert_eq!(probe.model, "zai-org/GLM-5.2");
-    }
-
-    #[test]
-    fn moonmath_probe_uses_openai_compatible_route_and_model() {
-        let model = ProbeModel {
-            canonical: fallback_model(&Provider::Moonmath).to_owned(),
-            upstream: None,
-            fallback: true,
-            binding_revision: None,
-        };
-        let probe = build_probe(Provider::Moonmath, &model, None);
-        assert_eq!(probe.path, "/v1/chat/completions");
-        assert_eq!(probe.body["model"], Value::String("glm-5.2".to_owned()));
-        assert_eq!(probe.model, "glm-5.2");
-    }
-
-    #[test]
-    fn classify_empty_timing_as_inconclusive() {
-        assert_eq!(classify_streaming(&[]), StreamingVerdict::Inconclusive);
-    }
-
-    #[test]
-    fn classify_single_chunk_timing_as_inconclusive() {
-        assert_eq!(
-            classify_streaming(&[ms(1_500)]),
-            StreamingVerdict::Inconclusive
-        );
-    }
-
-    fn live_worker(worker_id: &str, created_at: &str) -> WorkerEntry {
-        serde_json::from_value(serde_json::json!({
+    fn worker_json(
+        worker_id: &str,
+        status: &str,
+        last_attestation_at: Option<&str>,
+        next_probe_at: Option<&str>,
+        attestation_error: Option<&str>,
+    ) -> serde_json::Value {
+        serde_json::json!({
             "worker_id": worker_id,
-            "endpoint": data_plane_endpoint(worker_id),
-            "status": "active",
-            "last_attestation_at": null,
-            "created_at": created_at,
-        }))
-        .expect("decode live worker entry")
+            "endpoint": "https://worker-1-8080s.node.phala.network",
+            "status": status,
+            "last_attestation_at": last_attestation_at,
+            "next_probe_at": next_probe_at,
+            "attestation_error": attestation_error,
+            "supported_models": {},
+            "provider_slot_status": {},
+            "metrics": []
+        })
     }
 
-    fn data_plane_endpoint(worker_id: &str) -> String {
-        format!(
-            "https://{}-8080s.dstack-prod5.phala.network",
-            worker_id.to_ascii_lowercase()
-        )
-    }
-
-    fn local_record(worker_id: &str) -> WorkerRecord {
-        WorkerRecord {
-            worker_id: worker_id.to_owned(),
-            app_id: worker_id.to_ascii_lowercase(),
-            app_name: format!("gm-miner-{worker_id}"),
-            node_secret: format!("secret-{worker_id}"),
-            ..Default::default()
-        }
-    }
-
-    fn unscoped_coverage(models: &[&str]) -> ProviderModelCoverage {
-        ProviderModelCoverage {
-            unscoped: models.iter().map(|model| (*model).to_owned()).collect(),
-            by_slot: HashMap::new(),
-        }
-    }
-
-    /// Regression: local position 0 was a worker deregistered from the
-    /// registry weeks ago, while the actual live worker sat at local
-    /// position 2. `check-streaming` must probe the live one, not whatever
-    /// sits first in the never-pruned local list.
-    #[test]
-    fn pick_target_worker_skips_a_dead_local_position_zero() {
-        let local = vec![
-            local_record("01J0A"), // deregistered, stale local position 0
-            local_record("01J0B"), // deregistered
-            local_record("01J0Z"), // the live worker, local position 2
-        ];
-        let live = vec![live_worker("01J0Z", "2026-07-03T00:00:00Z")];
-
-        let target = pick_target_worker(&local, &live).expect("resolves the live worker");
-        assert_eq!(target.endpoint, data_plane_endpoint("01J0Z"));
-        assert_eq!(target.node_secret, "secret-01J0Z");
-    }
-
-    /// Ties broken the same way `first_live_worker_id` breaks them: the
-    /// oldest `created_at`, regardless of local record order.
-    #[test]
-    fn pick_target_worker_picks_the_oldest_live_worker() {
-        let local = vec![local_record("01J0B"), local_record("01J0A")];
-        let live = vec![
-            live_worker("01J0B", "2026-07-02T00:00:00Z"),
-            live_worker("01J0A", "2026-07-01T00:00:00Z"),
-        ];
-
-        let target = pick_target_worker(&local, &live).expect("resolves the oldest live worker");
-        assert_eq!(target.node_secret, "secret-01J0A");
-    }
-
-    #[test]
-    fn selected_worker_limits_probes_to_its_provider_slots() {
-        let target = StreamingTarget {
-            endpoint: "https://worker.example.org".to_owned(),
-            node_secret: "secret".to_owned(),
-            provider_models: Some(HashMap::from([(
-                Provider::Engy,
-                unscoped_coverage(&["qwen3.8-27b"]),
-            )])),
-            worker_backends: HashMap::new(),
-            bedrock_policy_image_capable: false,
-        };
-        let providers = providers_for_target(
-            &[Provider::DeepInfra, Provider::Engy, Provider::OpenAI],
-            &target,
-        );
-        assert_eq!(providers, [Provider::Engy]);
-    }
-
-    #[test]
-    fn target_worker_carries_registry_provider_slot_ownership() {
-        let local = vec![local_record("01J0A")];
-        let mut worker = live_worker("01J0A", "2026-07-01T00:00:00Z");
-        worker.supported_models = serde_json::from_value(serde_json::json!({
-            "deepinfra": ["Qwen/Qwen3.8-27B"]
-        }))
-        .expect("supported models");
-        worker.provider_slot_status = serde_json::from_value(serde_json::json!({
-            "engy": {"default": {"status": "verified", "models": ["qwen3.8-27b"]}}
-        }))
-        .expect("provider slots");
-
-        let target = pick_target_worker(&local, &[worker]).expect("target");
-        assert_eq!(
-            target.provider_models,
-            Some(HashMap::from([
-                (
-                    Provider::DeepInfra,
-                    unscoped_coverage(&["Qwen/Qwen3.8-27B"])
-                ),
-                (
-                    Provider::Engy,
-                    ProviderModelCoverage {
-                        unscoped: BTreeSet::new(),
-                        by_slot: HashMap::from([(
-                            "default".to_owned(),
-                            BTreeSet::from(["qwen3.8-27b".to_owned()]),
-                        )]),
-                    }
-                ),
-            ]))
-        );
-    }
-
-    #[test]
-    fn selected_worker_probes_only_its_exact_models() {
-        let target = StreamingTarget {
-            endpoint: "https://worker.example.org".to_owned(),
-            node_secret: "secret".to_owned(),
-            provider_models: Some(HashMap::from([(
-                Provider::Engy,
-                unscoped_coverage(&["qwen3.8-27b"]),
-            )])),
-            worker_backends: HashMap::new(),
-            bedrock_policy_image_capable: false,
-        };
-        let models = vec![
-            ProbeModel {
-                canonical: "qwen3.6-35b-a3b".to_owned(),
-                upstream: None,
-                fallback: false,
-                binding_revision: None,
-            },
-            ProbeModel {
-                canonical: "qwen3.8-27b".to_owned(),
-                upstream: None,
-                fallback: false,
-                binding_revision: None,
-            },
-        ];
-
-        let selected = models_for_target(&target, &Provider::Engy, models).expect("known models");
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].model.canonical, "qwen3.8-27b");
-        assert_eq!(selected[0].slot, None);
-    }
-
-    #[test]
-    fn selected_worker_keeps_each_model_bound_to_its_verified_slot() {
-        let target = StreamingTarget {
-            endpoint: "https://worker.example.org".to_owned(),
-            node_secret: "secret".to_owned(),
-            provider_models: Some(HashMap::from([(
-                Provider::Engy,
-                ProviderModelCoverage {
-                    unscoped: BTreeSet::from([
-                        "qwen3.6-35b-a3b".to_owned(),
-                        "qwen3.8-27b".to_owned(),
-                    ]),
-                    by_slot: HashMap::from([
-                        (
-                            "slot-a".to_owned(),
-                            BTreeSet::from(["qwen3.6-35b-a3b".to_owned()]),
-                        ),
-                        (
-                            "slot-b".to_owned(),
-                            BTreeSet::from(["qwen3.8-27b".to_owned()]),
-                        ),
-                    ]),
-                },
-            )])),
-            worker_backends: HashMap::new(),
-            bedrock_policy_image_capable: false,
-        };
-        let models = vec![
-            ProbeModel {
-                canonical: "qwen3.6-35b-a3b".to_owned(),
-                upstream: None,
-                fallback: false,
-                binding_revision: None,
-            },
-            ProbeModel {
-                canonical: "qwen3.8-27b".to_owned(),
-                upstream: None,
-                fallback: false,
-                binding_revision: None,
-            },
-        ];
-
-        let selected = models_for_target(&target, &Provider::Engy, models).expect("coverage");
-        let bindings: Vec<_> = selected
-            .iter()
-            .map(|selected| (selected.model.canonical.as_str(), selected.slot.as_deref()))
-            .collect();
-        assert_eq!(
-            bindings,
-            [
-                ("qwen3.6-35b-a3b", Some("slot-a")),
-                ("qwen3.8-27b", Some("slot-b")),
-            ]
-        );
-
-        let probe = build_probe(Provider::Engy, &selected[1].model, selected[1].slot.clone());
-        let request = apply_upstream_slot(
-            reqwest::Client::new().post("https://worker.example.org/v1/chat/completions"),
-            probe.slot.as_deref(),
-        )
-        .build()
-        .expect("request");
-        assert_eq!(request.headers()["x-gm-upstream-slot"], "slot-b");
-    }
-
-    #[test]
-    fn legacy_aggregate_models_with_unmapped_slots_are_inconclusive() {
-        let target = StreamingTarget {
-            endpoint: "https://worker.example.org".to_owned(),
-            node_secret: "secret".to_owned(),
-            provider_models: Some(HashMap::from([(
-                Provider::Engy,
-                ProviderModelCoverage {
-                    unscoped: BTreeSet::from([
-                        "qwen3.6-35b-a3b".to_owned(),
-                        "qwen3.8-27b".to_owned(),
-                    ]),
-                    by_slot: HashMap::from([
-                        ("slot-a".to_owned(), BTreeSet::new()),
-                        ("slot-b".to_owned(), BTreeSet::new()),
-                    ]),
-                },
-            )])),
-            worker_backends: HashMap::new(),
-            bedrock_policy_image_capable: false,
-        };
-        let models = vec![ProbeModel {
-            canonical: "qwen3.8-27b".to_owned(),
-            upstream: None,
-            fallback: false,
-            binding_revision: None,
-        }];
-
-        assert!(models_for_target(&target, &Provider::Engy, models).is_none());
-    }
-
-    #[test]
-    fn direct_worker_ignores_a_sibling_bedrock_offer() {
-        let canonical =
-            HashMap::from([(Provider::Anthropic, vec!["claude-sonnet-4-6".to_owned()])]);
-        let declared = HashMap::from([(
-            (Provider::Anthropic, "claude-sonnet-4-6".to_owned()),
-            DeclaredOffer {
-                upstream_model: Some("anthropic.claude-sonnet-4-6-v1".to_owned()),
-                is_offered: true,
-            },
-        )]);
-        let catalog = resolve_probe_models(&[Provider::Anthropic], &canonical, &declared);
-        let target = StreamingTarget {
-            endpoint: "https://worker.example.org".to_owned(),
-            node_secret: "secret".to_owned(),
-            provider_models: Some(HashMap::from([(
-                Provider::Anthropic,
-                unscoped_coverage(&["claude-sonnet-4-6"]),
-            )])),
-            worker_backends: HashMap::from([(Provider::Anthropic, "direct".to_owned())]),
-            bedrock_policy_image_capable: false,
-        };
-
-        let selected = models_for_target(
-            &target,
-            &Provider::Anthropic,
-            catalog.models_for(&Provider::Anthropic),
-        )
-        .expect("direct worker coverage");
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].model.wire_model(), "claude-sonnet-4-6");
-    }
-
-    #[test]
-    fn bedrock_worker_probes_a_registry_approved_future_model() {
-        let target = StreamingTarget {
-            endpoint: "https://worker.example.org".to_owned(),
-            node_secret: "secret".to_owned(),
-            provider_models: None,
-            worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
-            bedrock_policy_image_capable: false,
-        };
-        let selected = models_for_target(
-            &target,
-            &Provider::Anthropic,
-            vec![ProbeModel {
-                canonical: TEST_APPROVED_BEDROCK_MODEL.to_owned(),
-                upstream: Some("anthropic.operator-mapping-must-be-ignored".to_owned()),
-                fallback: false,
-                binding_revision: Some(23),
-            }],
-        )
-        .expect("registry-approved Bedrock binding");
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].model.wire_model(), TEST_APPROVED_BEDROCK_MODEL);
-        let probe = build_probe(Provider::Anthropic, &selected[0].model, None);
-        assert_eq!(probe.body["model"], TEST_APPROVED_BEDROCK_MODEL);
-        assert_eq!(probe.model_binding_revision, Some(23));
-    }
-
-    #[test]
-    fn bedrock_response_must_echo_one_exact_selected_binding_revision() {
-        use reqwest::header::{HeaderMap, HeaderValue};
-
-        let mut headers = HeaderMap::new();
-        assert!(!response_confirms_binding_revision(&headers, 23));
-        headers.insert(
-            MODEL_BINDING_REVISION_HEADER,
-            HeaderValue::from_static("24"),
-        );
-        assert!(!response_confirms_binding_revision(&headers, 23));
-        headers.insert(
-            MODEL_BINDING_REVISION_HEADER,
-            HeaderValue::from_static("23"),
-        );
-        assert!(response_confirms_binding_revision(&headers, 23));
-        headers.append(
-            MODEL_BINDING_REVISION_HEADER,
-            HeaderValue::from_static("23"),
-        );
-        assert!(!response_confirms_binding_revision(&headers, 23));
-    }
-
-    #[test]
-    fn cli_discovers_future_bedrock_models_and_keeps_the_registry_row_revision() {
-        let binding = BedrockModelBinding {
-            model: TEST_APPROVED_BEDROCK_MODEL.to_owned(),
-            upstream_model: "anthropic.future-system-id-v1".to_owned(),
-            response_model: "future-provider-echo".to_owned(),
-            revision: 29,
-        };
-        let discovered =
-            bedrock_probe_models(&[binding], &[TEST_APPROVED_BEDROCK_MODEL.to_owned()]);
-        assert_eq!(discovered.len(), 1);
-        assert_eq!(discovered[0].canonical, TEST_APPROVED_BEDROCK_MODEL);
-        assert_eq!(discovered[0].binding_revision, Some(29));
-        assert_eq!(discovered[0].upstream, None);
-    }
-
-    #[test]
-    fn bedrock_worker_rejects_models_without_registry_binding_revisions() {
-        let target = StreamingTarget {
-            endpoint: "https://worker.example.org".to_owned(),
-            node_secret: "secret".to_owned(),
-            provider_models: None,
-            worker_backends: HashMap::from([(Provider::Anthropic, "bedrock".to_owned())]),
-            bedrock_policy_image_capable: false,
-        };
-        let rejected = [
-            ProbeModel {
-                canonical: "future-approved-model".to_owned(),
-                upstream: Some("anthropic.operator-selector".to_owned()),
-                fallback: false,
-                binding_revision: None,
-            },
-            ProbeModel {
-                canonical: "unreviewed-model".to_owned(),
-                upstream: Some("unreviewed-model".to_owned()),
-                fallback: false,
-                binding_revision: None,
-            },
-            ProbeModel {
-                canonical: "another-unreviewed-model".to_owned(),
-                upstream: Some("anthropic.other-selector".to_owned()),
-                fallback: false,
-                binding_revision: None,
-            },
-        ];
-        let selected = models_for_target(&target, &Provider::Anthropic, rejected.into())
-            .expect("unverified Bedrock bindings are reported without probing");
-        assert!(selected.is_empty());
-    }
-
-    #[test]
-    fn unsupported_cloud_bindings_are_unverified_without_a_probe() {
-        for (provider, backend, model, upstream) in [
-            (Provider::OpenAI, "azure", "gpt-5.6", "deployment-gpt-56"),
-            (
-                Provider::Anthropic,
-                "foundry",
-                "claude-sonnet-4-6",
-                "foundry-deployment",
-            ),
-            (
-                Provider::Anthropic,
-                "bedrock",
-                "unreviewed-bedrock-model",
-                "anthropic.operator-selector",
-            ),
-        ] {
-            let target = StreamingTarget {
-                endpoint: "https://worker.example.org".to_owned(),
-                node_secret: "secret".to_owned(),
-                provider_models: Some(HashMap::from([(
-                    provider.clone(),
-                    unscoped_coverage(&[model]),
-                )])),
-                worker_backends: HashMap::from([(provider.clone(), backend.to_owned())]),
-                bedrock_policy_image_capable: false,
-            };
-            let models = vec![ProbeModel {
-                canonical: model.to_owned(),
-                upstream: Some(upstream.to_owned()),
-                fallback: false,
-                binding_revision: None,
-            }];
-
-            let selected = models_for_target(&target, &provider, models)
-                .expect("unverified cloud binding is reported as an empty selection");
-            assert!(selected.is_empty(), "{provider}/{backend}");
-        }
-    }
-
-    #[test]
-    fn known_non_overlapping_worker_models_produce_an_empty_probe_set() {
-        let target = StreamingTarget {
-            endpoint: "https://worker.example.org".to_owned(),
-            node_secret: "secret".to_owned(),
-            provider_models: Some(HashMap::from([(
-                Provider::Engy,
-                unscoped_coverage(&["qwen3.8-27b"]),
-            )])),
-            worker_backends: HashMap::new(),
-            bedrock_policy_image_capable: false,
-        };
-        let fallback = vec![ProbeModel {
-            canonical: "glm-5.2".to_owned(),
-            upstream: None,
-            fallback: true,
-            binding_revision: None,
-        }];
-
-        let selected =
-            models_for_target(&target, &Provider::Engy, fallback).expect("known coverage");
-        assert!(selected.is_empty());
-    }
-
-    #[test]
-    fn unknown_worker_ownership_never_falls_back_to_current_config() {
-        let target = StreamingTarget {
-            endpoint: "https://worker.example.org".to_owned(),
-            node_secret: "secret".to_owned(),
-            provider_models: Some(HashMap::new()),
-            worker_backends: HashMap::new(),
-            bedrock_policy_image_capable: false,
-        };
-        assert_eq!(
-            providers_for_target(&[Provider::Engy], &target),
-            [] as [gm_miner_cli::types::Provider; 0]
-        );
-    }
-
-    #[test]
-    fn declaration_outage_warning_covers_every_sourcing_provider() {
-        assert_eq!(
-            sourcing_providers(),
-            [
-                Provider::DeepInfra,
-                Provider::Engy,
-                Provider::Kubetee,
-                Provider::Moonmath,
-                Provider::Near,
-            ]
-        );
-    }
-
-    #[test]
-    fn pick_target_worker_errors_when_registry_has_no_live_worker() {
-        let local = vec![local_record("01J0A")];
-        let err = pick_target_worker(&local, &[]).expect_err("no live worker to pick");
-        assert!(err.to_string().contains("no live worker"));
-    }
-
-    #[test]
-    fn pick_target_worker_errors_when_live_worker_has_no_local_record() {
-        let local = vec![local_record("01J0A")];
-        let live = vec![live_worker("01J0Z", "2026-07-03T00:00:00Z")];
-        let err = pick_target_worker(&local, &live).expect_err("no matching local record");
-        assert!(err.to_string().contains("no matching local record"));
-    }
-
-    /// The registry's worker row names an endpoint that is not the CVM the
-    /// local record (and its node secret) belongs to: no target is built, so
-    /// the secret is never sent, and both sides are printed.
-    #[test]
-    fn pick_target_worker_refuses_an_endpoint_on_another_cvm() {
-        for endpoint in [
-            data_plane_endpoint("01J0B"),
-            "https://attacker.example.org".to_owned(),
-            "http://01j0a-8080s.dstack-prod5.phala.network".to_owned(),
-        ] {
-            let local = vec![local_record("01J0A")];
-            let mut worker = live_worker("01J0A", "2026-07-01T00:00:00Z");
-            worker.endpoint.clone_from(&endpoint);
-            let err = pick_target_worker(&local, &[worker]).expect_err(&endpoint);
-            let message = err.to_string();
-            assert!(
-                message.contains(&format!("registered: {endpoint}")),
-                "{message}"
+    fn assert_uniform(lines: &[String]) {
+        let width = lines[0].chars().count();
+        for line in lines {
+            assert_eq!(
+                line.chars().count(),
+                width,
+                "line is not the table's width:\n{}",
+                lines.join("\n")
             );
-            assert!(
-                message.contains("tracked:    CVM app_id 01j0a"),
-                "{message}"
-            );
-            assert!(message.contains("node secret was not sent"), "{message}");
         }
     }
 
     #[test]
-    fn pick_target_worker_refuses_a_record_without_an_app_id() {
-        let mut record = local_record("01J0A");
-        record.app_id = String::new();
-        let live = vec![live_worker("01J0A", "2026-07-01T00:00:00Z")];
-        let err = pick_target_worker(&[record], &live).expect_err("nothing to compare against");
+    fn admission_condition_a_stops_when_worker_is_absent() {
+        assert_eq!(
+            admission_stop_condition(None, "worker-1", &known_baseline(None), now()),
+            AdmissionStopCondition::Absent {
+                worker_id: "worker-1".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn admission_condition_b_stops_for_deregistered_or_suspended_workers() {
+        for status in ["deregistered", "suspended"] {
+            assert_eq!(
+                admission_stop_condition(
+                    Some(&worker(status)),
+                    "worker-1",
+                    &known_baseline(None),
+                    now(),
+                ),
+                AdmissionStopCondition::Inactive {
+                    status: status.to_owned(),
+                    attestation_error: None
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn admission_condition_c_stops_and_reports_failed_attestation() {
+        let failed = worker_json(
+            "worker-1",
+            "failed_attestation",
+            None,
+            None,
+            Some("image hash mismatch"),
+        );
+        let worker: WorkerEntry = serde_json::from_value(failed).expect("decode worker");
+        let condition =
+            admission_stop_condition(Some(&worker), "worker-1", &known_baseline(None), now());
+        assert_eq!(
+            condition,
+            AdmissionStopCondition::FailedAttestation {
+                attestation_error: Some("image hash mismatch".to_owned())
+            }
+        );
+        let outcome = AdmissionPollOutcome::Stopped(condition);
         assert!(
-            err.to_string().contains("tracked:    no CVM app_id"),
-            "{err}"
+            admission_outcome_line("worker-1", &outcome, ADMISSION_POLL_TIMEOUT)
+                .contains("image hash mismatch")
+        );
+    }
+
+    #[test]
+    fn admission_condition_d_stops_for_unreachable_worker() {
+        assert_eq!(
+            admission_stop_condition(
+                Some(&worker("unreachable")),
+                "worker-1",
+                &known_baseline(None),
+                now(),
+            ),
+            AdmissionStopCondition::Unreachable
+        );
+    }
+
+    #[test]
+    fn admission_condition_e_accepts_active_worker_with_fresh_attestation() {
+        let active = worker_json(
+            "worker-1",
+            "active",
+            Some("2026-12-11T11:30:00Z"),
+            None,
+            None,
+        );
+        let worker: WorkerEntry = serde_json::from_value(active).expect("decode worker");
+        assert_eq!(
+            admission_stop_condition(
+                Some(&worker),
+                "worker-1",
+                &known_baseline(Some(BASELINE)),
+                now(),
+            ),
+            AdmissionStopCondition::FreshAttestation
+        );
+    }
+
+    #[test]
+    fn admission_condition_f_stops_for_first_probe_hold_over_60_seconds() {
+        let held = worker_json(
+            "worker-1",
+            "pending",
+            None,
+            Some("2026-12-11T12:01:01Z"),
+            None,
+        );
+        let worker: WorkerEntry = serde_json::from_value(held).expect("decode worker");
+        assert_eq!(
+            admission_stop_condition(Some(&worker), "worker-1", &known_baseline(None), now()),
+            AdmissionStopCondition::HeldUntil {
+                timestamp: "2026-12-11T12:01:01Z".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn admission_condition_g_keeps_polling_for_pending_worker() {
+        assert_eq!(
+            admission_stop_condition(
+                Some(&worker("pending")),
+                "worker-1",
+                &known_baseline(None),
+                now(),
+            ),
+            AdmissionStopCondition::KeepPolling
+        );
+    }
+
+    #[test]
+    fn pending_worker_with_fresh_attestation_keeps_polling() {
+        let pending = worker_json(
+            "worker-1",
+            "pending",
+            Some("2026-12-11T11:30:00Z"),
+            None,
+            None,
+        );
+        let worker: WorkerEntry = serde_json::from_value(pending).expect("decode worker");
+        assert_eq!(
+            admission_stop_condition(
+                Some(&worker),
+                "worker-1",
+                &known_baseline(Some(BASELINE)),
+                now(),
+            ),
+            AdmissionStopCondition::KeepPolling
+        );
+    }
+
+    #[test]
+    fn active_worker_with_unchanged_baseline_keeps_polling() {
+        let active = worker_json("worker-1", "active", Some(BASELINE), None, None);
+        let worker: WorkerEntry = serde_json::from_value(active).expect("decode worker");
+        assert_eq!(
+            admission_stop_condition(
+                Some(&worker),
+                "worker-1",
+                &known_baseline(Some(BASELINE)),
+                now(),
+            ),
+            AdmissionStopCondition::KeepPolling
+        );
+    }
+
+    #[test]
+    fn registration_baseline_lookup_uses_returned_worker_id() {
+        let pre_registration_record_id = "";
+        let registered_worker_id = "worker-1";
+        assert_ne!(pre_registration_record_id, registered_worker_id);
+
+        let snapshot = HashMap::from([
+            ("worker-1".to_owned(), Some(BASELINE.to_owned())),
+            (
+                "different-worker".to_owned(),
+                Some("2026-12-11T10:00:00Z".to_owned()),
+            ),
+        ]);
+        let baseline =
+            admission_baseline_for_registered_worker(Some(&snapshot), registered_worker_id, now());
+        let baseline_if_local_id_were_used = admission_baseline_for_registered_worker(
+            Some(&snapshot),
+            pre_registration_record_id,
+            now(),
+        );
+        assert_eq!(
+            baseline,
+            AdmissionBaseline::Known(Some(BASELINE.to_owned()))
+        );
+        assert_eq!(
+            baseline_if_local_id_were_used,
+            AdmissionBaseline::Known(None)
+        );
+
+        let active = worker_json("worker-1", "active", Some(BASELINE), None, None);
+        let worker: WorkerEntry = serde_json::from_value(active).expect("decode worker");
+        assert_eq!(
+            admission_stop_condition(Some(&worker), registered_worker_id, &baseline, now()),
+            AdmissionStopCondition::KeepPolling
+        );
+        assert_eq!(
+            admission_stop_condition(
+                Some(&worker),
+                registered_worker_id,
+                &baseline_if_local_id_were_used,
+                now(),
+            ),
+            AdmissionStopCondition::FreshAttestation
+        );
+    }
+
+    #[test]
+    fn unknown_baseline_requires_recent_attestation_after_clock_skew_margin() {
+        let baseline = admission_baseline_for_registered_worker(None, "worker-1", now());
+        assert_eq!(
+            baseline,
+            AdmissionBaseline::Unknown {
+                registered_after: now()
+            }
+        );
+
+        for (timestamp, expected) in [
+            (
+                "2026-12-11T11:57:59.999Z",
+                AdmissionStopCondition::KeepPolling,
+            ),
+            ("2026-12-11T11:58:00Z", AdmissionStopCondition::KeepPolling),
+            (
+                "2026-12-11T11:58:00.001Z",
+                AdmissionStopCondition::FreshAttestation,
+            ),
+        ] {
+            let active = worker_json("worker-1", "active", Some(timestamp), None, None);
+            let worker: WorkerEntry = serde_json::from_value(active).expect("decode worker");
+            assert_eq!(
+                admission_stop_condition(Some(&worker), "worker-1", &baseline, now()),
+                expected,
+                "attestation time {timestamp}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_probe_hold_at_exactly_60_seconds_keeps_polling() {
+        let held = worker_json(
+            "worker-1",
+            "pending",
+            None,
+            Some("2026-12-11T12:01:00Z"),
+            None,
+        );
+        let worker: WorkerEntry = serde_json::from_value(held).expect("decode worker");
+        assert_eq!(
+            admission_stop_condition(Some(&worker), "worker-1", &known_baseline(None), now()),
+            AdmissionStopCondition::KeepPolling
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_poll_succeeds_after_pending_then_fresh_active_response() {
+        let server = MockServer::start().await;
+        let responses = Arc::new(AtomicUsize::new(0));
+        let responder = Arc::clone(&responses);
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(move |_request: &Request| {
+                let response = if responder.fetch_add(1, Ordering::SeqCst) == 0 {
+                    list_body(&[worker_json("worker-1", "pending", None, None, None)])
+                } else {
+                    serde_json::json!({
+                        "workers": [worker_json(
+                            "worker-1",
+                            "active",
+                            Some("2026-12-11T11:30:00Z"),
+                            None,
+                            None,
+                        )],
+                        "consecutive_ok_required": 7
+                    })
+                };
+                ResponseTemplate::new(200).set_body_json(response)
+            })
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(Some(BASELINE)),
+            Duration::from_millis(1),
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(matches!(
+            &outcome,
+            AdmissionPollOutcome::Checked(_, consecutive_ok_required)
+                if *consecutive_ok_required == 7
+        ));
+        if let AdmissionPollOutcome::Checked(worker, consecutive_ok_required) = outcome {
+            assert_eq!(worker.status, "active");
+            assert_eq!(consecutive_ok_required, 7);
+        }
+        assert_eq!(responses.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn admission_poll_failed_attestation_stops_with_error_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(list_body(&[worker_json(
+                    "worker-1",
+                    "failed_attestation",
+                    None,
+                    None,
+                    Some("quote verification failed"),
+                )])),
+            )
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(None),
+            Duration::from_millis(1),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(
+            admission_outcome_line("worker-1", &outcome, ADMISSION_POLL_TIMEOUT)
+                .contains("quote verification failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_poll_stops_when_worker_is_absent() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(list_body(&[worker_json(
+                    "another-worker",
+                    "active",
+                    Some("2026-12-11T11:30:00Z"),
+                    None,
+                    None,
+                )])),
+            )
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(None),
+            Duration::from_millis(1),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(
+            admission_outcome_line("worker-1", &outcome, ADMISSION_POLL_TIMEOUT)
+                .contains("the registry no longer lists worker worker-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_poll_times_out_for_always_pending_worker() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(list_body(&[worker_json(
+                    "worker-1", "pending", None, None, None,
+                )])),
+            )
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let started_at = Instant::now();
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(None),
+            Duration::from_millis(2),
+            Duration::from_millis(25),
+        )
+        .await;
+        let elapsed = started_at.elapsed();
+        assert!(matches!(outcome, AdmissionPollOutcome::TimedOut));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "poll took {elapsed:?}, expected less than 2 seconds"
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_poll_retries_server_error_then_succeeds() {
+        let server = MockServer::start().await;
+        let responses = Arc::new(AtomicUsize::new(0));
+        let responder = Arc::clone(&responses);
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(move |_request: &Request| {
+                if responder.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(list_body(&[worker_json(
+                        "worker-1",
+                        "active",
+                        Some("2026-12-11T11:30:00Z"),
+                        None,
+                        None,
+                    )]))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(Some(BASELINE)),
+            Duration::from_millis(1),
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(matches!(outcome, AdmissionPollOutcome::Checked(_, _)));
+        assert_eq!(responses.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn admission_poll_stops_on_unauthorized_response() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(serde_json::json!({"detail": "login expired"})),
+            )
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(None),
+            Duration::from_millis(1),
+            Duration::from_millis(100),
+        )
+        .await;
+        let line = admission_outcome_line("worker-1", &outcome, ADMISSION_POLL_TIMEOUT);
+        assert!(
+            line.contains("authentication expired — run `gmcli login` again"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn registry_offer_view_renders_metrics_coverage_eligibility_and_details() {
+        let mut worker = worker("active");
+        worker
+            .supported_models
+            .insert("anthropic".to_owned(), vec!["claude-sonnet-4-6".to_owned()]);
+        worker.provider_slot_status.insert(
+            "deepinfra".to_owned(),
+            std::collections::BTreeMap::from([(
+                "slot-a".to_owned(),
+                serde_json::from_value(serde_json::json!({
+                    "status": "verified",
+                    "models": ["GLM-5.2-upstream"]
+                }))
+                .expect("decode verified slot"),
+            )]),
+        );
+        worker.metrics = serde_json::from_value(serde_json::json!([
+            {
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "ttft_ewma_ms": 12.6,
+                "tps_ewma": 0.05,
+                "success_rate": 0.9,
+                "requests_total": 7
+            },
+            {
+                "provider": "deepinfra",
+                "model": "zai-org/GLM-5.2",
+                "ttft_ewma_ms": null,
+                "tps_ewma": 4.26,
+                "success_rate": 1.0,
+                "requests_total": 3
+            }
+        ]))
+        .expect("decode worker metrics");
+
+        let offers = vec![
+            offer(serde_json::json!({
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "is_offered": true,
+                "is_eligible": true
+            })),
+            offer(serde_json::json!({
+                "provider": "deepinfra",
+                "model": "zai-org/GLM-5.2",
+                "upstream_model": "GLM-5.2-upstream",
+                "is_offered": true,
+                "is_eligible": true
+            })),
+            offer(serde_json::json!({
+                "provider": "openai",
+                "model": "gpt-5.5",
+                "is_offered": true,
+                "is_eligible": false,
+                "ineligible_reason": "capability_probe_failed",
+                "ineligible_hint": "check the upstream key"
+            })),
+            offer(serde_json::json!({
+                "provider": "google",
+                "model": "gemini-2.5-pro",
+                "is_offered": true,
+                "is_eligible": true
+            })),
+            offer(serde_json::json!({
+                "provider": "openai",
+                "model": "withdrawn-model",
+                "is_offered": false,
+                "is_eligible": false
+            })),
+        ];
+
+        let rows = render_offer_table(&worker, &offers);
+        assert_uniform(&rows);
+        assert!(rows[0].contains("ON WORKER"));
+        assert!(rows[0].contains("ELIGIBLE"));
+        assert!(rows[0].contains("TTFT (ms)"));
+        assert!(rows[0].contains("TPS"));
+        assert!(rows[0].contains("REQUESTS"));
+        assert!(rows[2].contains("claude-sonnet-4-6"));
+        assert!(rows[2].contains("yes"));
+        assert!(rows[2].contains("13"));
+        assert!(rows[2].contains("0.1"));
+        assert!(rows[2].contains('7'));
+        assert!(rows[3].contains("zai-org/GLM-5.2"));
+        assert!(rows[3].contains("yes"));
+        assert!(rows[3].contains('-'));
+        assert!(rows[3].contains("4.3"));
+        assert!(rows[3].contains('3'));
+
+        let details = offer_detail_lines(&worker, &offers);
+        assert!(details.iter().any(|line| {
+            line == "  openai/gpt-5.5: capability_probe_failed — check the upstream key"
+        }));
+        assert!(details
+            .iter()
+            .any(|line| line == "  google/gemini-2.5-pro: not served by this worker"));
+        assert!(!details.iter().any(|line| line.contains("withdrawn-model")));
+    }
+
+    #[test]
+    fn fractional_metrics_do_not_truncate_to_zero() {
+        assert_eq!(format_ttft(Some(0.4)), "<1");
+        assert_eq!(format_tps(Some(0.04)), "<0.1");
+        assert_eq!(format_tps(Some(22.26)), "22.3");
+        assert_eq!(format_ttft(None), "-");
+        assert_eq!(format_tps(None), "-");
+    }
+
+    #[test]
+    fn upstream_model_matches_sourcing_offers_but_not_other_providers() {
+        let mut worker = worker("active");
+        worker.supported_models.insert(
+            "deepinfra".to_owned(),
+            vec!["deepinfra-upstream-id".to_owned()],
+        );
+        worker.supported_models.insert(
+            "anthropic".to_owned(),
+            vec!["anthropic-upstream-id".to_owned()],
+        );
+        let deepinfra = offer(serde_json::json!({
+            "provider": "deepinfra",
+            "model": "catalog-model",
+            "upstream_model": "deepinfra-upstream-id",
+            "is_offered": true,
+            "is_eligible": true
+        }));
+        let anthropic = offer(serde_json::json!({
+            "provider": "anthropic",
+            "model": "catalog-model",
+            "upstream_model": "anthropic-upstream-id",
+            "is_offered": true,
+            "is_eligible": true
+        }));
+
+        assert!(worker_serves_offer(&worker, &deepinfra));
+        assert!(!worker_serves_offer(&worker, &anthropic));
+    }
+
+    #[test]
+    fn worker_view_shows_last_attestation_and_attestation_error_once() {
+        let mut worker = worker("failed_attestation");
+        worker.last_attestation_at = Some("2026-12-11T12:00:30Z".to_owned());
+        worker.attestation_error = Some("image hash mismatch".to_owned());
+
+        let lines = worker_view_lines(&worker, &[], None, 0, now());
+
+        assert!(lines
+            .iter()
+            .any(|line| line == "  last checked: 2026-12-11T12:00:30Z (in 30s)"));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("image hash mismatch"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_registry_worker_list_says_nothing_was_checked() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "hotkey": "hotkey",
+                "status": "registered",
+                "last_attestation_at": null,
+                "image_compose_hash": null,
+                "products": []
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(list_body(&[])))
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let lines = check_streaming_lines(&mut client)
+            .await
+            .expect("check view");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("no live worker for hotkey on testnet"));
+        assert!(lines[0].contains("Nothing was checked"));
+    }
+
+    #[tokio::test]
+    async fn check_streaming_end_to_end_renders_registry_offer_view() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "hotkey": "hotkey",
+                "status": "registered",
+                "last_attestation_at": null,
+                "image_compose_hash": null,
+                "products": [{
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-6",
+                    "is_offered": true,
+                    "is_eligible": true
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let mut entry = worker_json(
+            "worker-new",
+            "active",
+            Some("2026-12-11T12:00:00Z"),
+            None,
+            None,
+        );
+        entry["created_at"] = serde_json::json!("2026-12-11T12:00:00Z");
+        entry["supported_models"] = serde_json::json!({
+            "anthropic": ["claude-sonnet-4-6"]
+        });
+        entry["metrics"] = serde_json::json!([{
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-6",
+            "ttft_ewma_ms": 15.4,
+            "tps_ewma": 22.26,
+            "requests_total": 8
+        }]);
+        let mut oldest = worker_json(
+            "worker-old",
+            "active",
+            Some("2026-12-11T11:00:00Z"),
+            None,
+            None,
+        );
+        oldest["created_at"] = serde_json::json!("2026-12-11T11:00:00Z");
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(list_body(&[entry, oldest])))
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let lines = check_streaming_lines(&mut client)
+            .await
+            .expect("check view");
+        let worker_order = ["worker-old (active)", "worker-new (active)"]
+            .iter()
+            .map(|worker| {
+                lines
+                    .iter()
+                    .position(|line| line == worker)
+                    .expect("worker heading")
+            })
+            .collect::<Vec<_>>();
+        let oldest_index = worker_order
+            .first()
+            .copied()
+            .expect("oldest worker heading");
+        let newest_index = worker_order.get(1).copied().expect("newest worker heading");
+        assert!(oldest_index < newest_index);
+        let offer_headers = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains("PROVIDER") && line.contains("ON WORKER"))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let header = offer_headers
+            .get(1)
+            .copied()
+            .expect("new worker offer table");
+        assert_uniform(&lines[header..header + 3]);
+        assert_eq!(
+            lines[header + 2].split_whitespace().collect::<Vec<_>>(),
+            [
+                "anthropic",
+                "claude-sonnet-4-6",
+                "yes",
+                "yes",
+                "15",
+                "22.3",
+                "8"
+            ]
+        );
+        assert!(lines
+            .last()
+            .is_some_and(|line| line.contains("registry's latest checks")));
+    }
+
+    #[tokio::test]
+    async fn check_streaming_uses_me_error_for_non_success_me_response() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/me"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(serde_json::json!({"detail": "registry denied access"})),
+            )
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let error = check_streaming_lines(&mut client)
+            .await
+            .expect_err("registry error should propagate");
+        let message = format!("{error:#}");
+        assert!(message.contains("403 Forbidden"), "{message}");
+        assert!(message.contains("isn't registered on subnet"), "{message}");
+        assert!(!message.contains("registry denied access"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn check_streaming_get_reports_expired_login_for_me_401() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/me"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let error = check_streaming_lines(&mut client)
+            .await
+            .expect_err("401 should stop check-streaming");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("authentication expired — run `gmcli login` again"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_streaming_get_reports_expired_login_for_worker_list_401() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "hotkey": "hotkey",
+                "status": "registered",
+                "last_attestation_at": null,
+                "image_compose_hash": null,
+                "products": []
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let error = check_streaming_lines(&mut client)
+            .await
+            .expect_err("401 should stop check-streaming");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("authentication expired — run `gmcli login` again"),
+            "{message}"
         );
     }
 }

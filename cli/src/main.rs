@@ -301,13 +301,11 @@ enum Command {
         gmcli --network testnet doctor")]
     Doctor,
 
-    /// Check whether the deployed miner streams tokens or buffers upstream output.
+    /// Show the registry's latest checks for each worker: status, attestation
+    /// error, served models, key slots, offer eligibility and reasons, and
+    /// gateway TTFT/TPS.
     ///
-    /// Sends a tiny streaming inference request through the miner's own data
-    /// plane for each configured provider and each offered `KubeTEE` sourcing
-    /// route, using the stored worker node secret.
-    /// Buffered output usually means Azure `OpenAI`'s synchronous content filter
-    /// is delaying token delivery.
+    /// No requests are sent to the worker.
     #[command(after_help = "Examples:\n  \
         gmcli check-streaming\n  \
         gmcli --network testnet check-streaming")]

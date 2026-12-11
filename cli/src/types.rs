@@ -462,7 +462,7 @@ pub struct WorkerCreateResponse {
 /// stopped routing to: when it is re-probed next, and how many consecutive
 /// successful probes still restore it. Every field carries `#[serde(default)]`
 /// so an older registry that does not emit them still decodes.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct WorkerEntry {
     pub worker_id: String,
     pub endpoint: String,
@@ -500,6 +500,10 @@ pub struct WorkerEntry {
     /// capability probe. Empty until that probe has completed.
     #[serde(default)]
     pub supported_models: BTreeMap<String, Vec<String>>,
+    /// Gateway-pushed traffic measurements for this worker. Empty until it
+    /// has served traffic; fields are optional for registry compatibility.
+    #[serde(default)]
+    pub metrics: Vec<WorkerMetrics>,
     /// provider -> slot id -> verification state. The owner's key-health view:
     /// an `unverified` slot is an upstream key the registry could not use.
     #[serde(default)]
@@ -507,7 +511,7 @@ pub struct WorkerEntry {
 }
 
 /// One slot's verification state in [`WorkerEntry::provider_slot_status`].
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SlotStatus {
     #[serde(default)]
     pub status: Option<String>,
@@ -515,6 +519,23 @@ pub struct SlotStatus {
     /// coverage is unknown, not that it supports every declared offer.
     #[serde(default)]
     pub models: Vec<String>,
+}
+
+/// A worker's gateway-pushed measurements for one provider/model pair.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkerMetrics {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub ttft_ewma_ms: Option<f64>,
+    #[serde(default)]
+    pub tps_ewma: Option<f64>,
+    #[serde(default)]
+    pub success_rate: Option<f64>,
+    #[serde(default)]
+    pub requests_total: Option<u64>,
 }
 
 /// Response from `GET /miners/{hotkey}/workers` (`WorkerListResponse`).

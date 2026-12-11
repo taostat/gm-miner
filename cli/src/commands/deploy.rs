@@ -33,7 +33,9 @@ use crate::commands::persist::{
     persist_accepted_terms, persist_worker_record, remove_provisional_worker,
 };
 use crate::commands::status_error;
-use crate::commands::streaming_check::deploy_streaming_advisory;
+use crate::commands::streaming_check::{
+    admission_baseline_for_registered_worker, deploy_registry_advisory, worker_attestation_snapshot,
+};
 use crate::{DeployFlags, PublishImageVersionFlags};
 
 /// Parsed `gmcli deploy` arguments, grouped so the dispatch match arm
@@ -661,8 +663,7 @@ async fn cmd_deploy_with_kms(
              feature; select an image with cloud model binding or wait for this image to be admitted"
         );
     }
-    let bedrock_policy_image_capable =
-        require_bedrock_policy_image(&worker_backends, args, root_approved)?;
+    require_bedrock_policy_image(&worker_backends, args, root_approved)?;
     verify_hashes(&expected, root_approved)
         .context("bundled deployment template does not match the selected KMS root approval; no CVM was created. Use the matching gmcli release")?;
     let mut record = prepare_worker_record(
@@ -697,6 +698,9 @@ async fn cmd_deploy_with_kms(
     println!("  compose_hash  : OK ({})", verified.compose_sha256);
     println!("  os_image_hash : OK ({})", verified.os_image_hash);
     println!("Registering worker with the registry ...");
+    let (hotkey, baseline_snapshot) =
+        resolve_worker_admission_context(cfg, client, registration).await;
+    let registered_after = Utc::now();
     record.worker_id = register_worker(
         client,
         registration,
@@ -711,24 +715,46 @@ async fn cmd_deploy_with_kms(
         },
     )
     .await?;
+    let baseline = admission_baseline_for_registered_worker(
+        baseline_snapshot.as_ref(),
+        &record.worker_id,
+        registered_after,
+    );
     record.provisional_secondary = false;
     persist_worker_record(cfg.active_network(), record.clone())?;
     print_deploy_summary(&record.worker_id, &actual.app_id, registration);
-    deploy_streaming_advisory(
-        cfg,
-        &actual.endpoint,
-        &record.node_secret,
-        bedrock_policy_image_capable,
-    )
-    .await;
+    deploy_registry_advisory(client, cfg, hotkey.as_deref(), &record.worker_id, baseline).await;
     Ok(())
+}
+
+async fn resolve_worker_admission_context(
+    cfg: &Config,
+    client: &mut RegistryClient,
+    registration: &WorkerRegistration,
+) -> (
+    Option<String>,
+    Option<std::collections::HashMap<String, Option<String>>>,
+) {
+    let hotkey = match registration {
+        WorkerRegistration::Add { hotkey } => Some(hotkey.clone()),
+        WorkerRegistration::First => match cfg.token_hotkey() {
+            Some(hotkey) => Some(hotkey),
+            None => fetch_hotkey(client).await.ok(),
+        },
+    };
+    let snapshot = if let Some(hotkey) = hotkey.as_deref() {
+        worker_attestation_snapshot(client, hotkey).await
+    } else {
+        None
+    };
+    (hotkey, snapshot)
 }
 
 fn require_bedrock_policy_image(
     worker_backends: &std::collections::BTreeMap<String, String>,
     args: &DeployArgs,
     approved: &gm_miner_cli::deploy::ImageVersion,
-) -> Result<bool> {
+) -> Result<()> {
     let capable = image_is_bedrock_mantle_capable(args, approved);
     if worker_backends
         .get("anthropic")
@@ -740,7 +766,7 @@ fn require_bedrock_policy_image(
              feature; old or locally built images cannot serve this route"
         );
     }
-    Ok(capable)
+    Ok(())
 }
 
 /// Find the supported release row whose measured pair was computed for the
@@ -879,10 +905,7 @@ async fn register_worker(
 
 /// Fetch the calling miner's hotkey from `GET /miners/me`.
 pub(crate) async fn fetch_hotkey(client: &mut RegistryClient) -> Result<String> {
-    let resp = client
-        .get(gm_miner_cli::client::ME_PATH)
-        .await
-        .context("GET /miners/me")?;
+    let resp = client.get(gm_miner_cli::client::ME_PATH).await?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
