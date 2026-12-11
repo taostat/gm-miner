@@ -11,8 +11,8 @@ use gm_miner_cli::{
         fetch_bedrock_model_bindings, BedrockModelBinding, MODEL_BINDING_REVISION_HEADER,
     },
     client::{
-        build_data_plane_probe_client, build_http_client, RegistryClient, ME_PATH,
-        VIDEO_JOBS_HEADER,
+        build_data_plane_probe_client, build_http_client, require_secure_credential_url,
+        RegistryClient, ME_PATH, VIDEO_JOBS_HEADER,
     },
     config::{Config, ProviderKeys, WorkerRecord},
     deploy::{fetch_supported_versions, normalize_hash, ImageVersion},
@@ -169,8 +169,7 @@ struct ProbeRouteAuthorization {
 /// inline and do not panic.
 pub(crate) async fn cmd_check_streaming(cfg: Config) -> Result<()> {
     let target = resolve_primary_worker(&cfg).await?;
-    run_streaming_checks(&cfg, &target).await;
-    Ok(())
+    run_streaming_checks(&cfg, &target).await
 }
 
 /// Runs the post-deploy streaming self-test as a best-effort advisory.
@@ -196,16 +195,19 @@ pub(crate) async fn deploy_streaming_advisory(
             .unwrap_or_default(),
         bedrock_policy_image_capable,
     };
-    run_streaming_checks(cfg, &target).await;
+    if let Err(err) = run_streaming_checks(cfg, &target).await {
+        println!("  [--] streaming self-test skipped: {err:#}");
+    }
 }
 
-async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget) {
+async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget) -> Result<()> {
+    verify_worker_tls(&target.endpoint).await?;
     let configured = if target.provider_models.is_none() {
         match configured_providers(cfg.provider_keys.as_ref()) {
             Ok(providers) => providers,
             Err(err) => {
                 println!("  [!!] provider config invalid: {err}");
-                return;
+                return Ok(());
             }
         }
     } else {
@@ -217,7 +219,7 @@ async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget) {
     warn_missing_provider_keys(target, &configured, declared.as_ref());
     if providers.is_empty() {
         report_empty_provider_coverage(target, &configured);
-        return;
+        return Ok(());
     }
     if declared.is_none() {
         warn_unreadable_declarations(&providers);
@@ -258,6 +260,62 @@ async fn run_streaming_checks(cfg: &Config, target: &StreamingTarget) {
     for provider in providers {
         check_provider_streaming(cfg, target, provider, &model_catalog, &excluded).await;
     }
+    Ok(())
+}
+
+/// Verify the worker endpoint before a streaming probe can send its node key.
+///
+/// # Errors
+/// Returns an error when the endpoint is insecure, TLS certificate
+/// verification fails, or the worker cannot be reached.
+async fn verify_worker_tls(endpoint: &str) -> Result<()> {
+    let mut url = require_secure_credential_url(endpoint)
+        .context("worker endpoint pre-check was refused; no node key was sent")?;
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+
+    let client = build_data_plane_probe_client()
+        .context("build TLS pre-check client; no node key was sent")?;
+    match client.get(url).send().await {
+        Ok(_response) => Ok(()),
+        Err(err) if is_certificate_rejection(&err) => {
+            bail!(
+                "gmcli could not verify the TLS certificate the worker at {endpoint} presented, \
+                 so it did not send the worker's node key; workers serve a dstack-attested \
+                 (RA-TLS) certificate that gmcli does not verify yet, so the streaming self-test \
+                 cannot run against it. The worker itself is unaffected — the gm gateway verifies \
+                 that attested certificate before routing traffic to it."
+            );
+        }
+        Err(err) => {
+            bail!(
+                "worker at {endpoint} could not be reached for the TLS pre-check; no node key \
+                 was sent: {err:#}"
+            );
+        }
+    }
+}
+
+/// Identify an invalid-certificate error anywhere in reqwest's error chain.
+fn is_certificate_rejection(err: &reqwest::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(error) = source {
+        if matches!(
+            error.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::InvalidCertificate(_))
+        ) {
+            return true;
+        }
+        source = if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
+            io_error
+                .get_ref()
+                .map(|inner| inner as &(dyn std::error::Error + 'static))
+        } else {
+            std::error::Error::source(error)
+        };
+    }
+    false
 }
 
 /// Use the registry snapshot as the only Bedrock model selector. Intersect its
@@ -1434,6 +1492,15 @@ fn fmt_duration(duration: Duration) -> String {
     reason = "test assertions intentionally panic on unexpected values"
 )]
 mod tests {
+    use std::{net::SocketAddr, sync::Arc, sync::Mutex};
+
+    use rcgen::{generate_simple_self_signed, CertifiedKey};
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use rustls::ServerConfig;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
     use super::*;
 
     const TEST_APPROVED_BEDROCK_MODEL: &str = "future-approved-bedrock-model";
@@ -1441,6 +1508,244 @@ mod tests {
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
+    }
+
+    /// Starts a self-signed HTTPS server that records every decrypted request
+    /// byte and answers complete HTTP requests on every accepted connection.
+    async fn spawn_recording_self_signed_https_server() -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(["127.0.0.1".to_owned()])
+                .expect("generate self-signed cert");
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let key_der = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("select TLS protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der.into())
+            .expect("build TLS server config");
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("read bound local addr");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&received);
+
+        let _server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    loop {
+                        let mut chunk = [0_u8; 1024];
+                        let Ok(size) = tls.read(&mut chunk).await else {
+                            return;
+                        };
+                        if size == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&chunk[..size]);
+                        recorded
+                            .lock()
+                            .expect("record request bytes")
+                            .extend_from_slice(&chunk[..size]);
+                        if http_request_is_complete(&request) {
+                            break;
+                        }
+                    }
+                    let body = b"data: [DONE]\n\n";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(response.as_bytes()).await;
+                    let _ = tls.write_all(body).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        (addr, received)
+    }
+
+    fn http_request_is_complete(request: &[u8]) -> bool {
+        let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+            return false;
+        };
+        let body_start = header_end + 4;
+        let header = String::from_utf8_lossy(&request[..body_start]);
+        let content_length = header
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        request.len() >= body_start + content_length
+    }
+
+    fn tls_test_target(endpoint: String, node_secret: &str) -> StreamingTarget {
+        StreamingTarget {
+            endpoint,
+            node_secret: node_secret.to_owned(),
+            provider_models: None,
+            worker_backends: HashMap::new(),
+            bedrock_policy_image_capable: false,
+        }
+    }
+
+    fn tls_test_probe() -> ProviderProbe {
+        ProviderProbe {
+            provider: Provider::OpenAI,
+            model: "probe-model".to_owned(),
+            slot: None,
+            fallback: false,
+            execution_policy: None,
+            model_binding_revision: None,
+            path: "/v1/chat/completions",
+            body: serde_json::json!({"model": "probe-model", "stream": true}),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_provider_probe_rejects_self_signed_tls_before_sending_node_key() {
+        let (addr, received) = spawn_recording_self_signed_https_server().await;
+        let node_secret = "distinctive-worker-node-secret-for-test";
+        let target = tls_test_target(format!("https://127.0.0.1:{}", addr.port()), node_secret);
+
+        let err = run_provider_probe(&target, &tls_test_probe())
+            .await
+            .expect_err("self-signed worker certificate must be rejected");
+        let recorded = received
+            .lock()
+            .expect("read recorded request bytes")
+            .clone();
+        let request = String::from_utf8_lossy(&recorded);
+        assert!(
+            request.is_empty(),
+            "server received request bytes: {request}"
+        );
+        assert!(!request.contains(node_secret));
+        assert!(!request.contains("x-gm-node-key"));
+        assert!(format!("{err:#}").contains("certificate"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn verify_worker_tls_reports_self_signed_certificate_without_sending_key() {
+        let (addr, received) = spawn_recording_self_signed_https_server().await;
+        let endpoint = format!("https://127.0.0.1:{}", addr.port());
+
+        let err = verify_worker_tls(&endpoint)
+            .await
+            .expect_err("self-signed worker certificate must fail preflight");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("could not verify the TLS certificate"),
+            "{message}"
+        );
+        assert!(
+            message.contains("did not send the worker's node key"),
+            "{message}"
+        );
+        assert!(
+            message.contains("streaming self-test cannot run"),
+            "{message}"
+        );
+        let recorded = received
+            .lock()
+            .expect("read recorded request bytes")
+            .clone();
+        assert!(
+            recorded.is_empty(),
+            "server received request bytes: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_worker_tls_reports_unreachable_worker_without_certificate_message() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let port = listener
+            .local_addr()
+            .expect("read bound local address")
+            .port();
+        drop(listener);
+        let endpoint = format!("https://127.0.0.1:{port}");
+
+        let err = verify_worker_tls(&endpoint)
+            .await
+            .expect_err("an unbound port must fail the TLS preflight");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("could not be reached for the TLS pre-check; no node key was sent"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("could not verify the TLS certificate"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_streaming_checks_preflights_tls_before_registry_calls() {
+        let (addr, received) = spawn_recording_self_signed_https_server().await;
+        let node_secret = "distinctive-streaming-check-node-secret";
+        let target = tls_test_target(format!("https://127.0.0.1:{}", addr.port()), node_secret);
+
+        let err = run_streaming_checks(&Config::default(), &target)
+            .await
+            .expect_err("TLS preflight must fail before registry calls");
+        assert!(
+            format!("{err:#}").contains("could not verify the TLS certificate"),
+            "{err:#}"
+        );
+        let recorded = received
+            .lock()
+            .expect("read recorded request bytes")
+            .clone();
+        let request = String::from_utf8_lossy(&recorded);
+        assert!(
+            request.is_empty(),
+            "server received request bytes: {request}"
+        );
+        assert!(!request.contains(node_secret));
+    }
+
+    #[tokio::test]
+    async fn verify_worker_tls_requires_secure_remote_url_and_accepts_loopback_http() {
+        let err = verify_worker_tls("http://example.invalid")
+            .await
+            .expect_err("plain HTTP must be rejected for non-loopback hosts");
+        assert!(format!("{err:#}").contains("must use https"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("no node key was sent"),
+            "{err:#}"
+        );
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/"))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        verify_worker_tls(&server.uri())
+            .await
+            .expect("any HTTP status from loopback proves the preflight connected");
+        server.verify().await;
     }
 
     #[tokio::test]

@@ -78,44 +78,14 @@ pub fn build_http_client() -> Result<Client> {
 ///
 /// That endpoint terminates TLS with a certificate dstack mints inside the
 /// enclave via its `GetTlsKey` RPC (see `attestd::ratls`'s module doc):
-/// self-signed and bound to a TDX quote, not CA-issued. A normal
-/// certificate-verifying client always fails against it with "self signed
-/// certificate in certificate chain", so this client disables certificate
-/// verification. That is an accepted trade-off *only* in this narrow context,
-/// for two reasons:
+/// self-signed and bound to a TDX quote, not CA-issued. This client verifies
+/// the server certificate against the normal `WebPKI` roots, so a worker
+/// presenting its dstack RA-TLS certificate fails the TLS handshake before
+/// any HTTP request bytes — and therefore before the node key — are sent.
 ///
-/// 1. The request is aimed only at a CVM gmcli itself deployed:
-///    `gmcli deploy` verified this CVM's `compose_hash` and `os_image_hash`
-///    against the registry's approved `ImageVersion` list via the trusted
-///    Phala Cloud API (see `deploy::hashes::verify_hashes`), and
-///    `check-streaming` sends only to the endpoint whose host names the
-///    `app_id` tracked for the worker (`workers::endpoint_serves_cvm`), never
-///    to an arbitrary endpoint the registry names. Trust in the CVM comes from
-///    those checks, not from this HTTPS connection. Verifying the RA-TLS
-///    certificate here would need the TDX quote verification the gateway
-///    runs, which gmcli does not carry.
-/// 2. Real buyer traffic never goes through this client or trusts it: the
-///    production gateway performs the full RA-TLS verification described in
-///    `attestd::ratls` (quote validation via `dcap-qvl`, event-log replay)
-///    before trusting this same endpoint for buyer traffic. Disabling
-///    verification here weakens one operator-run diagnostic, not the path
-///    buyers are served on.
-///
-/// The residual risk is real and deliberately accepted: every request sent
-/// with this client carries the per-worker `GM_NODE_SECRET` as
-/// `x-gm-node-key`, so an attacker able to intercept the operator's
-/// connection to the CVM can present any certificate, have it accepted, and
-/// harvest that secret — which is what the CVM's envoy checks before serving
-/// traffic on the operator's upstream provider keys. The node secret does
-/// *not* protect this connection; it is exposed over it. Closing the gap
-/// means verifying the presented certificate against the CVM's TDX quote
-/// (what the gateway does), not adding another header.
-///
-/// Same timeout, user-agent, and no-redirect policy as [`build_http_client`]
-/// (see its doc comment for why redirects are disabled — it applies equally
-/// here). **Never use this client for the registry API or any other
-/// request** — only for hitting a miner CVM's own data-plane endpoint that
-/// gmcli has already hash-verified.
+/// The client keeps the same timeout, user-agent, and no-redirect policy as
+/// [`build_http_client`], plus HTTP/1-only requests, no idle connection pool,
+/// and no request retries. Never use it for the registry API.
 ///
 /// # Errors
 /// Returns an error if the TLS stack cannot be initialised.
@@ -130,7 +100,6 @@ pub fn build_data_plane_probe_client() -> Result<Client> {
         .http1_only()
         .pool_max_idle_per_host(0)
         .retry(reqwest::retry::never())
-        .danger_accept_invalid_certs(true)
         .build()
         .context("build data-plane probe http client")
 }
@@ -971,10 +940,8 @@ mod tests {
     }
 
     /// Starts a bare HTTPS listener on `127.0.0.1` presenting a freshly
-    /// minted, self-signed certificate — standing in for the miner CVM's
-    /// dstack-minted RA-TLS cert (self-signed, not CA-issued; see
-    /// `attestd::ratls`'s module doc). Serves exactly one request with a
-    /// minimal 200 response, then the accept task exits.
+    /// minted, self-signed certificate, then serves one request if TLS allows
+    /// the client to send it.
     async fn spawn_self_signed_https_server() -> SocketAddr {
         let CertifiedKey { cert, signing_key } =
             generate_simple_self_signed(["127.0.0.1".to_owned()])
@@ -1018,43 +985,19 @@ mod tests {
         addr
     }
 
-    /// The regression this whole fix is for: `run_provider_probe` posts to
-    /// the miner CVM's `-8080s` RA-TLS passthrough endpoint, whose
-    /// certificate is self-signed and dstack-minted, not CA-issued. Proves
-    /// two things against the same self-signed server: the dedicated probe
-    /// client connects successfully...
+    /// The probe client rejects the worker's untrusted, self-signed
+    /// certificate during the TLS connection.
     #[tokio::test]
-    async fn data_plane_probe_client_accepts_the_cvms_self_signed_cert() {
+    async fn data_plane_probe_client_rejects_the_cvms_self_signed_cert() {
         let addr = spawn_self_signed_https_server().await;
         let url = format!("https://127.0.0.1:{}/", addr.port());
 
-        let response = build_data_plane_probe_client()
+        let err = build_data_plane_probe_client()
             .expect("build probe client")
             .get(&url)
             .send()
-            .await;
-
-        assert!(
-            response.is_ok(),
-            "the data-plane probe client must accept a self-signed cert: {response:?}"
-        );
-    }
-
-    /// ...while the plain client — what `check-streaming` used before this
-    /// fix — fails with a certificate-verification error against the exact
-    /// same server. This is the assertion that proves the bug was real and
-    /// that the dedicated probe client is the fix, not an unrelated change.
-    #[tokio::test]
-    async fn plain_http_client_rejects_the_same_self_signed_cert() {
-        let addr = spawn_self_signed_https_server().await;
-        let url = format!("https://127.0.0.1:{}/", addr.port());
-
-        let err = build_http_client()
-            .expect("build plain client")
-            .get(&url)
-            .send()
             .await
-            .expect_err("the plain client must reject an unverifiable self-signed cert");
+            .expect_err("the probe client must reject an untrusted self-signed cert");
 
         assert!(
             err.is_connect(),
