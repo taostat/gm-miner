@@ -29,24 +29,27 @@ ignore = [
     # crates move to jiff or time and a dcap-qvl without chrono is adopted;
     # the gm repo carries the same ignore.
     "RUSTSEC-2026-0543",  # chrono unmaintained (direct, and via dcap-qvl)
-    # rsa 0.9 (Marvin Attack timing sidechannel) enters via `sev` 9.0.0's
-    # `crypto_nossl` feature. In `sev` the RSA code lives only under
-    # `certs::sev` — the legacy SEV/SEV-ES v1 certificate key type and its
-    # PKCS#1-PSS signing. `gm-miner-attestd` imports only
-    # `sev::certs::snp::{builtin, Certificate, Chain, Verifiable}`,
-    # `sev::firmware::guest::AttestationReport` and `sev::parser::ByteParser`;
-    # the SNP ARK -> ASK -> VCEK chain is ECDSA P-384 over `x509-cert`
-    # (p384 + sha2) and reaches no rsa code path. KubeTEE appraises SEV-SNP
-    # only and never calls the legacy SEV/SEV-ES cert module. Reviewed
-    # source-level non-reachability exception, not a dependency fix: no rsa
-    # code signs or decrypts anything in this workspace. `sev` also pins
-    # `rsa = "0.9"`, so a `[patch]` to the fixed 0.10 line is semver-inert.
-    # Resolution is upstream in virtee/sev (adopt rsa 0.10's constant-time
-    # draft-irtf-cfrg-rsa-guidance mitigations, or split the legacy SEV cert
-    # module out of `crypto_nossl`); drop this entry when a release does.
-    # Re-audit on any change to the sev import surface or its version, and
-    # review by 2027-02-27.
-    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 is reachable only through sev::certs::sev (legacy SEV/SEV-ES v1 cert keys + PKCS#1-PSS signing), which gm-miner-attestd never calls; the SNP chain is ECDSA P-384/x509-cert. Non-reachability exception, not a fix — wait for virtee/sev to adopt rsa 0.10" },
+    # rsa 0.9 (Marvin Attack: private-key recovery through the timing of
+    # private-key operations) enters via `sev` 9.0.0's `crypto_nossl` feature,
+    # and the SNP path does call it. `gm-miner-attestd` verifies AMD's
+    # ARK -> ASK -> VCEK chain with `sev::certs::snp::Chain::verify`, whose
+    # three legs (ARK self-signed, ARK signs ASK, ASK signs VCEK) each run
+    # RSASSA-PSS / SHA-384 verification in sev-9.0.0
+    # `src/certs/snp/cert_nossl.rs` lines 37-60:
+    # `rsa::pss::VerifyingKey::<sha2::Sha384>::new(..)` (line 44) and
+    # `rsa_verifying_key.verify(&message, &rsa_signature)` (lines 54-55).
+    # That is the crate's only use of `rsa` under `crypto_nossl`, and it is a
+    # public-key operation on AMD's public certificates: `sev` is the only
+    # crate here that depends on `rsa`, and no code in this workspace passes
+    # an RSA private key to it or signs or decrypts with it, so there is no
+    # secret whose timing could leak. The report signature
+    # itself is ECDSA P-384 and is verified with `ring`, not `rsa`.
+    # Reviewed exception, not a dependency fix. `sev` pins `rsa = "0.9"`, so a
+    # `[patch]` to the fixed 0.10 line is semver-inert; drop this entry when a
+    # virtee/sev release moves to rsa >=0.10. Re-audit on any change to the
+    # sev version or features, or if any code here gains an RSA private-key
+    # operation, and review by 2027-02-27.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 is called only by sev 9.0.0 src/certs/snp/cert_nossl.rs:37-60 (rsa::pss::VerifyingKey::verify) to check RSASSA-PSS signatures on AMD's public ARK/ASK/VCEK certificates. The advisory is timing leakage of an RSA private key during private-key operations; sev is the only dependent of rsa here and no code gives it an RSA private key. Not a fix: drop when virtee/sev adopts rsa >=0.10" },
 ]
 
 [licenses]
