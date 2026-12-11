@@ -502,9 +502,6 @@ fn admission_stop_condition(
     now: DateTime<Utc>,
 ) -> AdmissionStopCondition {
     let Some(worker) = worker else {
-        if matches!(baseline, AdmissionBaseline::ObserveFirst) {
-            return AdmissionStopCondition::KeepPolling;
-        }
         return AdmissionStopCondition::Absent {
             worker_id: worker_id.to_owned(),
         };
@@ -568,14 +565,44 @@ fn registry_time_from_date_header(date: &str) -> Option<DateTime<Utc>> {
 enum AdmissionPollOutcome {
     Checked(Box<WorkerEntry>, u32),
     Stopped(AdmissionStopCondition),
-    TimedOut { baseline_observed: bool },
+    TimedOut(AdmissionPollObservations),
     RegistryError(String),
+}
+
+#[derive(Default)]
+struct AdmissionPollObservations {
+    worker_observed: bool,
+    attestation: AdmissionAttestationObservation,
+    observe_first_attestation_baseline: bool,
+    last_poll_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AdmissionAttestationObservation {
+    #[default]
+    Never,
+    Present,
+    Newer,
+}
+
+fn observe_attestation(
+    observations: &mut AdmissionPollObservations,
+    timestamp: &str,
+    baseline: &AdmissionBaseline,
+) {
+    let observe_first = matches!(baseline, AdmissionBaseline::ObserveFirst);
+    observations.observe_first_attestation_baseline |= observe_first;
+    if is_fresh_attestation(Some(timestamp), baseline) {
+        observations.attestation = AdmissionAttestationObservation::Newer;
+    } else if observations.attestation == AdmissionAttestationObservation::Never {
+        observations.attestation = AdmissionAttestationObservation::Present;
+    }
 }
 
 struct PollResponse {
     status: StatusCode,
     date: Option<String>,
-    body: Vec<u8>,
+    response: Response,
 }
 
 async fn fetch_poll_response(client: &mut RegistryClient, path: &str) -> Result<PollResponse> {
@@ -589,12 +616,117 @@ async fn fetch_poll_response(client: &mut RegistryClient, path: &str) -> Result<
         .get(DATE)
         .and_then(|date| date.to_str().ok())
         .map(str::to_owned);
-    let body = response
-        .bytes()
+    Ok(PollResponse {
+        status,
+        date,
+        response,
+    })
+}
+
+async fn read_diagnostic_body(response: Response, deadline: tokio::time::Instant) -> String {
+    tokio::time::timeout_at(deadline, response.text())
         .await
-        .context("read worker list response body")?
-        .to_vec();
-    Ok(PollResponse { status, date, body })
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+enum PollStep {
+    Continue,
+    Checked(Box<WorkerEntry>, u32),
+    Stopped(AdmissionStopCondition),
+    TimedOut,
+    RegistryError(String),
+}
+
+async fn poll_response_step(
+    response: PollResponse,
+    path: &str,
+    worker_id: &str,
+    baseline: &mut AdmissionBaseline,
+    observations: &mut AdmissionPollObservations,
+    deadline: tokio::time::Instant,
+) -> PollStep {
+    if response.status == StatusCode::UNAUTHORIZED {
+        let body = read_diagnostic_body(response.response, deadline).await;
+        let diagnostic = if body.trim().is_empty() {
+            String::new()
+        } else {
+            format!(": {}", status_error(path, response.status, &body))
+        };
+        return PollStep::RegistryError(format!(
+            "authentication expired — run `gmcli login` again{diagnostic}"
+        ));
+    }
+    if response.status.is_server_error() {
+        observations.last_poll_error = Some(format!("GET {path} returned {}", response.status));
+        return PollStep::Continue;
+    }
+    if !response.status.is_success() {
+        let body = read_diagnostic_body(response.response, deadline).await;
+        return PollStep::RegistryError(status_error(path, response.status, &body).to_string());
+    }
+    if tokio::time::Instant::now() >= deadline {
+        observations.last_poll_error = Some("request timed out".to_owned());
+        return PollStep::TimedOut;
+    }
+
+    let body = match tokio::time::timeout_at(deadline, response.response.bytes()).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(error)) => {
+            observations.last_poll_error = Some(format!("read worker list response body: {error}"));
+            return PollStep::Continue;
+        }
+        Err(_) => {
+            observations.last_poll_error =
+                Some("request timed out while reading worker list response body".to_owned());
+            return PollStep::TimedOut;
+        }
+    };
+    if tokio::time::Instant::now() >= deadline {
+        observations.last_poll_error = Some("request timed out".to_owned());
+        return PollStep::TimedOut;
+    }
+
+    let list = match serde_json::from_slice::<WorkerListResponse>(&body) {
+        Ok(list) => list,
+        Err(error) => {
+            return PollStep::RegistryError(format!("parse worker list response: {error}"));
+        }
+    };
+    let worker = list
+        .workers
+        .iter()
+        .find(|worker| worker.worker_id == worker_id);
+    if let Some(worker) = worker {
+        observations.worker_observed = true;
+        if let Some(timestamp) = worker.last_attestation_at.as_deref() {
+            observe_attestation(observations, timestamp, baseline);
+        }
+    }
+    if matches!(baseline, AdmissionBaseline::ObserveFirst) {
+        if let Some(worker) = worker {
+            *baseline = AdmissionBaseline::Known(worker.last_attestation_at.clone());
+        }
+    }
+
+    let now = response
+        .date
+        .as_deref()
+        .and_then(registry_time_from_date_header)
+        .unwrap_or_else(Utc::now);
+    match admission_stop_condition(worker, worker_id, baseline, now) {
+        AdmissionStopCondition::KeepPolling => PollStep::Continue,
+        AdmissionStopCondition::FreshAttestation => worker.map_or_else(
+            || {
+                PollStep::Stopped(AdmissionStopCondition::Absent {
+                    worker_id: worker_id.to_owned(),
+                })
+            },
+            |worker| PollStep::Checked(Box::new(worker.clone()), list.consecutive_ok_required),
+        ),
+        stop => PollStep::Stopped(stop),
+    }
 }
 
 async fn poll_worker_admission(
@@ -608,81 +740,51 @@ async fn poll_worker_admission(
     let path = format!("/miners/{hotkey}/workers");
     let deadline = tokio::time::Instant::now() + timeout;
     let mut baseline = baseline.clone();
-    let mut baseline_observed = false;
+    let mut observations = AdmissionPollObservations::default();
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return AdmissionPollOutcome::TimedOut { baseline_observed };
+            return AdmissionPollOutcome::TimedOut(observations);
         }
         let response = tokio::time::timeout_at(deadline, fetch_poll_response(client, &path)).await;
-        match response {
-            Err(_) => return AdmissionPollOutcome::TimedOut { baseline_observed },
-            Ok(Err(error)) if is_transient_registry_error(&error) => {}
+        let step = match response {
+            Err(_) => {
+                observations.last_poll_error = Some("request timed out".to_owned());
+                return AdmissionPollOutcome::TimedOut(observations);
+            }
+            Ok(Err(error)) if is_transient_registry_error(&error) => {
+                observations.last_poll_error = Some(format!("{error:#}"));
+                PollStep::Continue
+            }
             Ok(Err(error)) => return AdmissionPollOutcome::RegistryError(format!("{error:#}")),
-            Ok(Ok(_)) if tokio::time::Instant::now() >= deadline => {
-                return AdmissionPollOutcome::TimedOut { baseline_observed };
-            }
-            Ok(Ok(response)) if response.status == StatusCode::UNAUTHORIZED => {
-                return AdmissionPollOutcome::RegistryError(
-                    "authentication expired — run `gmcli login` again".to_owned(),
-                );
-            }
-            Ok(Ok(response)) if response.status.is_server_error() => {}
             Ok(Ok(response)) => {
-                if !response.status.is_success() {
-                    return AdmissionPollOutcome::RegistryError(
-                        status_error(
-                            &path,
-                            response.status,
-                            &String::from_utf8_lossy(&response.body),
-                        )
-                        .to_string(),
-                    );
-                }
-                let list = match serde_json::from_slice::<WorkerListResponse>(&response.body) {
-                    Ok(list) => list,
-                    Err(error) => {
-                        return AdmissionPollOutcome::RegistryError(format!(
-                            "parse worker list response: {error}"
-                        ));
-                    }
-                };
-                if tokio::time::Instant::now() >= deadline {
-                    return AdmissionPollOutcome::TimedOut { baseline_observed };
-                }
-                let worker = list
-                    .workers
-                    .iter()
-                    .find(|worker| worker.worker_id == worker_id);
-                if matches!(baseline, AdmissionBaseline::ObserveFirst) {
-                    if let Some(worker) = worker {
-                        baseline = AdmissionBaseline::Known(worker.last_attestation_at.clone());
-                        baseline_observed = true;
-                    }
-                }
-                let now = response
-                    .date
-                    .as_deref()
-                    .and_then(registry_time_from_date_header)
-                    .unwrap_or_else(Utc::now);
-                let condition = admission_stop_condition(worker, worker_id, &baseline, now);
-                match condition {
-                    AdmissionStopCondition::KeepPolling => {}
-                    AdmissionStopCondition::FreshAttestation => {
-                        if let Some(worker) = worker {
-                            return AdmissionPollOutcome::Checked(
-                                Box::new(worker.clone()),
-                                list.consecutive_ok_required,
-                            );
-                        }
-                    }
-                    stop => return AdmissionPollOutcome::Stopped(stop),
-                }
+                poll_response_step(
+                    response,
+                    &path,
+                    worker_id,
+                    &mut baseline,
+                    &mut observations,
+                    deadline,
+                )
+                .await
+            }
+        };
+        match step {
+            PollStep::Continue => {}
+            PollStep::Checked(worker, consecutive_ok_required) => {
+                return AdmissionPollOutcome::Checked(worker, consecutive_ok_required);
+            }
+            PollStep::Stopped(condition) => {
+                return AdmissionPollOutcome::Stopped(condition);
+            }
+            PollStep::TimedOut => return AdmissionPollOutcome::TimedOut(observations),
+            PollStep::RegistryError(error) => {
+                return AdmissionPollOutcome::RegistryError(error);
             }
         }
 
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return AdmissionPollOutcome::TimedOut { baseline_observed };
+            return AdmissionPollOutcome::TimedOut(observations);
         }
         tokio::time::sleep(interval.min(remaining)).await;
     }
@@ -740,12 +842,41 @@ fn admission_outcome_line(
                 format!("the registry is still checking worker {worker_id}")
             }
         },
-        AdmissionPollOutcome::TimedOut { baseline_observed: true } => format!(
-            "the registry has not reported a newer attestation for worker {worker_id} after {} s; a check completed before the first successful poll was used as the baseline and is reported as a timeout; run `gmcli check-streaming`",
-            timeout.as_secs()
+        AdmissionPollOutcome::TimedOut(observations) if !observations.worker_observed => format!(
+            "could not read the registry's worker list for {worker_id} within {} s (last error: {}); run `gmcli check-streaming`",
+            timeout.as_secs(),
+            observations
+                .last_poll_error
+                .as_deref()
+                .unwrap_or("request timed out")
         ),
-        AdmissionPollOutcome::TimedOut { baseline_observed: false } => format!(
-            "the registry has not finished checking worker {worker_id} after {} s; run `gmcli check-streaming`",
+        AdmissionPollOutcome::TimedOut(observations)
+            if observations.attestation == AdmissionAttestationObservation::Never =>
+        {
+            format!(
+                "the registry has not finished checking worker {worker_id} after {} s; run `gmcli check-streaming`",
+                timeout.as_secs()
+            )
+        }
+        AdmissionPollOutcome::TimedOut(observations)
+            if observations.observe_first_attestation_baseline
+                && observations.attestation != AdmissionAttestationObservation::Newer =>
+        {
+            format!(
+                "worker {worker_id} showed no new attestation after {} s (a check may have finished before the first poll); run `gmcli check-streaming`",
+                timeout.as_secs()
+            )
+        }
+        AdmissionPollOutcome::TimedOut(observations)
+            if observations.attestation == AdmissionAttestationObservation::Newer =>
+        {
+            format!(
+                "worker {worker_id} showed a new attestation, but the registry did not finish checking it after {} s; run `gmcli check-streaming`",
+                timeout.as_secs()
+            )
+        }
+        AdmissionPollOutcome::TimedOut(_) => format!(
+            "worker {worker_id} showed no new attestation after {} s; run `gmcli check-streaming`",
             timeout.as_secs()
         ),
         AdmissionPollOutcome::RegistryError(error) => {
@@ -776,6 +907,10 @@ mod tests {
         network::Network,
         types::{ProductOfferStatus, WorkerEntry},
     };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
     use wiremock::{
         matchers::{method, path},
         Mock, MockServer, Request, ResponseTemplate,
@@ -783,9 +918,11 @@ mod tests {
 
     use super::{
         admission_baseline_for_registered_worker, admission_outcome_line, admission_stop_condition,
-        check_streaming_lines, format_tps, format_ttft, offer_detail_lines, poll_worker_admission,
-        render_gateway_traffic, render_offer_table, worker_serves_offer, worker_view_lines,
-        AdmissionBaseline, AdmissionPollOutcome, AdmissionStopCondition, ADMISSION_POLL_TIMEOUT,
+        check_streaming_lines, format_tps, format_ttft, observe_attestation, offer_detail_lines,
+        poll_worker_admission, render_gateway_traffic, render_offer_table, worker_serves_offer,
+        worker_view_lines, AdmissionAttestationObservation, AdmissionBaseline,
+        AdmissionPollObservations, AdmissionPollOutcome, AdmissionStopCondition,
+        ADMISSION_POLL_TIMEOUT,
     };
 
     const NOW: &str = "2026-12-11T12:00:00Z";
@@ -820,11 +957,15 @@ mod tests {
     }
 
     fn config_for(server: &MockServer) -> Config {
+        config_for_uri(server.uri())
+    }
+
+    fn config_for_uri(api_url: String) -> Config {
         let mut networks = HashMap::new();
         networks.insert(
             Network::Testnet.as_str().to_owned(),
             NetworkEntry {
-                api_url: Some(server.uri()),
+                api_url: Some(api_url),
                 tokens: Some(TokenEntry {
                     access_token: Some("test-token".to_owned()),
                     refresh_token: None,
@@ -887,10 +1028,84 @@ mod tests {
     }
 
     #[test]
-    fn observe_first_baseline_keeps_polling_until_worker_appears() {
+    fn absent_worker_stops_even_with_observe_first_baseline() {
         assert_eq!(
             admission_stop_condition(None, "worker-1", &AdmissionBaseline::ObserveFirst, now(),),
-            AdmissionStopCondition::KeepPolling
+            AdmissionStopCondition::Absent {
+                worker_id: "worker-1".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn admission_timeout_messages_match_only_the_observed_state() {
+        let no_list_read = AdmissionPollOutcome::TimedOut(AdmissionPollObservations {
+            last_poll_error: Some(
+                "GET /miners/hotkey/workers returned 503 Service Unavailable".to_owned(),
+            ),
+            ..AdmissionPollObservations::default()
+        });
+        assert_eq!(
+            admission_outcome_line("worker-1", &no_list_read, Duration::from_secs(180)),
+            "could not read the registry's worker list for worker-1 within 180 s (last error: GET /miners/hotkey/workers returned 503 Service Unavailable); run `gmcli check-streaming`"
+        );
+
+        let never_attested = AdmissionPollOutcome::TimedOut(AdmissionPollObservations {
+            worker_observed: true,
+            ..AdmissionPollObservations::default()
+        });
+        assert_eq!(
+            admission_outcome_line("worker-1", &never_attested, Duration::from_secs(180)),
+            "the registry has not finished checking worker worker-1 after 180 s; run `gmcli check-streaming`"
+        );
+
+        let unchanged_observe_first = AdmissionPollOutcome::TimedOut(AdmissionPollObservations {
+            worker_observed: true,
+            attestation: AdmissionAttestationObservation::Present,
+            observe_first_attestation_baseline: true,
+            last_poll_error: None,
+        });
+        assert_eq!(
+            admission_outcome_line("worker-1", &unchanged_observe_first, Duration::from_secs(180)),
+            "worker worker-1 showed no new attestation after 180 s (a check may have finished before the first poll); run `gmcli check-streaming`"
+        );
+
+        let new_attestation = AdmissionPollOutcome::TimedOut(AdmissionPollObservations {
+            worker_observed: true,
+            attestation: AdmissionAttestationObservation::Newer,
+            ..AdmissionPollObservations::default()
+        });
+        assert_eq!(
+            admission_outcome_line("worker-1", &new_attestation, Duration::from_secs(180)),
+            "worker worker-1 showed a new attestation, but the registry did not finish checking it after 180 s; run `gmcli check-streaming`"
+        );
+    }
+
+    #[test]
+    fn observe_first_baseline_tracks_whether_its_attestation_advanced() {
+        let mut observations = AdmissionPollObservations::default();
+        observe_attestation(
+            &mut observations,
+            BASELINE,
+            &AdmissionBaseline::ObserveFirst,
+        );
+        assert_eq!(
+            observations.attestation,
+            AdmissionAttestationObservation::Present
+        );
+        assert!(observations.observe_first_attestation_baseline);
+
+        let baseline = known_baseline(Some(BASELINE));
+        observe_attestation(&mut observations, BASELINE, &baseline);
+        assert_eq!(
+            observations.attestation,
+            AdmissionAttestationObservation::Present
+        );
+
+        observe_attestation(&mut observations, "2026-12-11T11:00:01Z", &baseline);
+        assert_eq!(
+            observations.attestation,
+            AdmissionAttestationObservation::Newer
         );
     }
 
@@ -1211,7 +1426,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observe_first_baseline_waits_for_worker_then_later_attestation() {
+    async fn observe_first_baseline_waits_for_a_later_attestation() {
         let server = MockServer::start().await;
         let responses = Arc::new(AtomicUsize::new(0));
         let responder = Arc::clone(&responses);
@@ -1220,8 +1435,7 @@ mod tests {
             .respond_with(move |_request: &Request| {
                 let response_number = responder.fetch_add(1, Ordering::SeqCst);
                 let worker = match response_number {
-                    0 => worker_json("another-worker", "active", Some(BASELINE), None, None),
-                    1 => worker_json("worker-1", "active", Some(BASELINE), None, None),
+                    0 => worker_json("worker-1", "active", Some(BASELINE), None, None),
                     _ => worker_json(
                         "worker-1",
                         "active",
@@ -1247,7 +1461,7 @@ mod tests {
         .await;
 
         assert!(matches!(outcome, AdmissionPollOutcome::Checked(_, _)));
-        assert_eq!(responses.load(Ordering::SeqCst), 3);
+        assert_eq!(responses.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1279,13 +1493,11 @@ mod tests {
         .await;
         let message = admission_outcome_line("worker-1", &outcome, Duration::from_secs(20));
 
-        assert!(matches!(
-            outcome,
-            AdmissionPollOutcome::TimedOut {
-                baseline_observed: true
-            }
-        ));
-        assert!(message.contains("completed before the first successful poll"));
+        assert!(matches!(outcome, AdmissionPollOutcome::TimedOut(_)));
+        assert_eq!(
+            message,
+            "worker worker-1 showed no new attestation after 20 s (a check may have finished before the first poll); run `gmcli check-streaming`"
+        );
     }
 
     #[tokio::test]
@@ -1427,7 +1639,11 @@ mod tests {
         .await;
         let elapsed = started_at.elapsed();
 
-        assert!(matches!(outcome, AdmissionPollOutcome::TimedOut { .. }));
+        assert!(matches!(outcome, AdmissionPollOutcome::TimedOut(_)));
+        assert_eq!(
+            admission_outcome_line("worker-1", &outcome, Duration::from_secs(180)),
+            "could not read the registry's worker list for worker-1 within 180 s (last error: request timed out); run `gmcli check-streaming`"
+        );
         assert!(
             elapsed < Duration::from_millis(300),
             "poll took {elapsed:?}, expected less than 300 ms"
@@ -1525,10 +1741,40 @@ mod tests {
         )
         .await;
         let elapsed = started_at.elapsed();
-        assert!(matches!(outcome, AdmissionPollOutcome::TimedOut { .. }));
+        assert!(matches!(outcome, AdmissionPollOutcome::TimedOut(_)));
+        assert_eq!(
+            admission_outcome_line("worker-1", &outcome, Duration::from_secs(180)),
+            "the registry has not finished checking worker worker-1 after 180 s; run `gmcli check-streaming`"
+        );
         assert!(
             elapsed < Duration::from_secs(2),
             "poll took {elapsed:?}, expected less than 2 seconds"
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_poll_timeout_reports_the_last_server_error_when_no_list_was_read() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/miners/hotkey/workers"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let mut client = RegistryClient::new(config_for(&server));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(None),
+            Duration::from_millis(1),
+            Duration::from_millis(20),
+        )
+        .await;
+
+        assert_eq!(
+            admission_outcome_line("worker-1", &outcome, Duration::from_secs(180)),
+            "could not read the registry's worker list for worker-1 within 180 s (last error: GET /miners/hotkey/workers returned 503 Service Unavailable); run `gmcli check-streaming`"
         );
     }
 
@@ -1578,6 +1824,7 @@ mod tests {
                 ResponseTemplate::new(401)
                     .set_body_json(serde_json::json!({"detail": "login expired"})),
             )
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -1596,6 +1843,65 @@ mod tests {
             line.contains("authentication expired — run `gmcli login` again"),
             "{line}"
         );
+    }
+
+    #[tokio::test]
+    async fn admission_poll_stops_on_unauthorized_response_with_truncated_body() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test registry listener");
+        let address = listener.local_addr().expect("read test listener address");
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&accepted_connections);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.expect("accept registry request");
+                accepted.fetch_add(1, Ordering::SeqCst);
+
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                loop {
+                    let bytes_read = socket
+                        .read(&mut buffer)
+                        .await
+                        .expect("read registry request");
+                    if bytes_read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..bytes_read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+
+                socket
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 128\r\n\r\n{\"detail\":\"x\"}",
+                    )
+                    .await
+                    .expect("write truncated unauthorized response");
+            }
+        });
+
+        let mut client = RegistryClient::new(config_for_uri(format!("http://{address}")));
+        let outcome = poll_worker_admission(
+            &mut client,
+            "hotkey",
+            "worker-1",
+            &known_baseline(None),
+            Duration::from_millis(1),
+            Duration::from_millis(100),
+        )
+        .await;
+        let line = admission_outcome_line("worker-1", &outcome, ADMISSION_POLL_TIMEOUT);
+
+        assert!(
+            line.contains("authentication expired — run `gmcli login` again"),
+            "{line}"
+        );
+        assert_eq!(accepted_connections.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 
     fn registry_offer_view_fixtures() -> (WorkerEntry, Vec<ProductOfferStatus>) {

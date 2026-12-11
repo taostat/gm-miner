@@ -34,7 +34,8 @@ use crate::commands::persist::{
 };
 use crate::commands::status_error;
 use crate::commands::streaming_check::{
-    admission_baseline_for_registered_worker, deploy_registry_advisory, worker_attestation_snapshot,
+    admission_baseline_for_registered_worker, deploy_registry_advisory,
+    worker_attestation_snapshot, AdmissionBaseline,
 };
 use crate::{DeployFlags, PublishImageVersionFlags};
 
@@ -700,7 +701,7 @@ async fn cmd_deploy_with_kms(
     println!("Registering worker with the registry ...");
     let (hotkey, baseline_snapshot) =
         resolve_worker_admission_context(cfg, client, registration).await;
-    record.worker_id = register_worker(
+    let baseline = register_worker_and_resolve_admission_baseline(
         client,
         registration,
         &WorkerImageArgs {
@@ -712,10 +713,10 @@ async fn cmd_deploy_with_kms(
             provider_slots: record.provider_slots.as_ref(),
             accepted_terms_version: Some(terms::CURRENT_TERMS_VERSION),
         },
+        &mut record.worker_id,
+        baseline_snapshot.as_ref(),
     )
     .await?;
-    let baseline =
-        admission_baseline_for_registered_worker(baseline_snapshot.as_ref(), &record.worker_id);
     record.provisional_secondary = false;
     persist_worker_record(cfg.active_network(), record.clone())?;
     print_deploy_summary(&record.worker_id, &actual.app_id, registration);
@@ -897,6 +898,20 @@ async fn register_worker(
         WorkerRegistration::First => post_register_image(client, args).await,
         WorkerRegistration::Add { hotkey } => post_add_worker(client, hotkey, args).await,
     }
+}
+
+async fn register_worker_and_resolve_admission_baseline(
+    client: &mut RegistryClient,
+    registration: &WorkerRegistration,
+    args: &WorkerImageArgs<'_>,
+    worker_id: &mut String,
+    pre_registration_snapshot: Option<&std::collections::HashMap<String, Option<String>>>,
+) -> Result<AdmissionBaseline> {
+    *worker_id = register_worker(client, registration, args).await?;
+    Ok(admission_baseline_for_registered_worker(
+        pre_registration_snapshot,
+        worker_id,
+    ))
 }
 
 /// Fetch the calling miner's hotkey from `GET /miners/me`.
@@ -1661,6 +1676,61 @@ mod tests {
             )]),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn registration_baseline_uses_registry_returned_id_not_local_record_id() {
+        let server = MockServer::start().await;
+        let registered_id = "existing-registry-worker";
+        Mock::given(method("POST"))
+            .and(path("/miners/register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "worker_id": registered_id,
+                "status": "active"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let local_record_id = "local-record-worker";
+        let mut worker_id = local_record_id.to_owned();
+        let snapshot = HashMap::from([
+            (
+                registered_id.to_owned(),
+                Some("2026-12-11T11:00:00Z".to_owned()),
+            ),
+            (
+                local_record_id.to_owned(),
+                Some("2026-12-11T10:00:00Z".to_owned()),
+            ),
+        ]);
+        let mut client = RegistryClient::new(registry_cfg(&server));
+        let backends = std::collections::BTreeMap::new();
+        let provider_slots = std::collections::BTreeMap::new();
+        let baseline = register_worker_and_resolve_admission_baseline(
+            &mut client,
+            &WorkerRegistration::First,
+            &WorkerImageArgs {
+                compose_hash: "compose",
+                os_image_hash: "os-image",
+                endpoint: "https://worker.example",
+                node_secret: None,
+                backends: Some(&backends),
+                provider_slots: Some(&provider_slots),
+                accepted_terms_version: Some(terms::CURRENT_TERMS_VERSION),
+            },
+            &mut worker_id,
+            Some(&snapshot),
+        )
+        .await
+        .expect("registration and baseline resolution succeed");
+
+        assert_ne!(local_record_id, registered_id);
+        assert_eq!(worker_id, registered_id);
+        assert_eq!(
+            baseline,
+            AdmissionBaseline::Known(Some("2026-12-11T11:00:00Z".to_owned()))
+        );
     }
 
     fn deploy_args() -> DeployArgs {
