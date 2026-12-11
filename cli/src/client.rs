@@ -51,15 +51,11 @@ pub struct AuthConfig {
 }
 
 /// Build a one-shot HTTP client with the gmcli user-agent and a 30 s timeout —
-/// the shared shape for every gmcli request, so the timeout, user-agent, and
+/// the shared shape for registry requests, so the timeout, user-agent, and
 /// redirect policy are set in exactly one place.
 ///
-/// Redirects are never followed. The streaming probe carries the worker's
-/// `x-gm-node-key` to a miner-controlled endpoint, and `reqwest` keeps custom
-/// headers across a cross-host redirect (it only strips `Authorization` /
-/// `Cookie` / `Proxy-Authorization`). A 3xx from a compromised or MITM'd
-/// upstream would otherwise resend the node secret to the redirect target. No
-/// gmcli request — registry API or probe — has a legitimate reason to redirect.
+/// Redirects are never followed. Registry API requests have no legitimate
+/// reason to redirect, and callers should handle the response they requested.
 ///
 /// # Errors
 /// Returns an error if the TLS stack cannot be initialised.
@@ -70,69 +66,6 @@ pub fn build_http_client() -> Result<Client> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build http client")
-}
-
-/// Build an HTTP client for probing a miner CVM's own data-plane endpoint —
-/// the `-8080s` RA-TLS passthrough route `gmcli check-streaming` (and
-/// deploy's post-deploy streaming self-test) sends provider probes to.
-///
-/// That endpoint terminates TLS with a certificate dstack mints inside the
-/// enclave via its `GetTlsKey` RPC (see `attestd::ratls`'s module doc):
-/// self-signed and bound to a TDX quote, not CA-issued. A normal
-/// certificate-verifying client always fails against it with "self signed
-/// certificate in certificate chain", so this client disables certificate
-/// verification. That is an accepted trade-off *only* in this narrow context,
-/// for two reasons:
-///
-/// 1. The request is aimed only at a CVM gmcli itself deployed:
-///    `gmcli deploy` verified this CVM's `compose_hash` and `os_image_hash`
-///    against the registry's approved `ImageVersion` list via the trusted
-///    Phala Cloud API (see `deploy::hashes::verify_hashes`), and
-///    `check-streaming` sends only to the endpoint whose host names the
-///    `app_id` tracked for the worker (`workers::endpoint_serves_cvm`), never
-///    to an arbitrary endpoint the registry names. Trust in the CVM comes from
-///    those checks, not from this HTTPS connection. Verifying the RA-TLS
-///    certificate here would need the TDX quote verification the gateway
-///    runs, which gmcli does not carry.
-/// 2. Real buyer traffic never goes through this client or trusts it: the
-///    production gateway performs the full RA-TLS verification described in
-///    `attestd::ratls` (quote validation via `dcap-qvl`, event-log replay)
-///    before trusting this same endpoint for buyer traffic. Disabling
-///    verification here weakens one operator-run diagnostic, not the path
-///    buyers are served on.
-///
-/// The residual risk is real and deliberately accepted: every request sent
-/// with this client carries the per-worker `GM_NODE_SECRET` as
-/// `x-gm-node-key`, so an attacker able to intercept the operator's
-/// connection to the CVM can present any certificate, have it accepted, and
-/// harvest that secret — which is what the CVM's envoy checks before serving
-/// traffic on the operator's upstream provider keys. The node secret does
-/// *not* protect this connection; it is exposed over it. Closing the gap
-/// means verifying the presented certificate against the CVM's TDX quote
-/// (what the gateway does), not adding another header.
-///
-/// Same timeout, user-agent, and no-redirect policy as [`build_http_client`]
-/// (see its doc comment for why redirects are disabled — it applies equally
-/// here). **Never use this client for the registry API or any other
-/// request** — only for hitting a miner CVM's own data-plane endpoint that
-/// gmcli has already hash-verified.
-///
-/// # Errors
-/// Returns an error if the TLS stack cannot be initialised.
-pub fn build_data_plane_probe_client() -> Result<Client> {
-    Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(concat!("gmcli/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none())
-        // Streaming diagnostics can trigger billable upstream work. Do not
-        // replay a request after an HTTP/2 protocol NACK or reuse an idle
-        // connection for another probe.
-        .http1_only()
-        .pool_max_idle_per_host(0)
-        .retry(reqwest::retry::never())
-        .danger_accept_invalid_certs(true)
-        .build()
-        .context("build data-plane probe http client")
 }
 
 fn is_loopback(url: &reqwest::Url) -> bool {
@@ -309,7 +242,12 @@ impl RegistryClient {
         self.config.api_url()
     }
 
-    async fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response> {
+    async fn send_response(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Response> {
         let api_url = self.api_url();
         let url = format!("{api_url}{path}");
         let token = self
@@ -324,6 +262,11 @@ impl RegistryClient {
             .send()
             .await
             .with_context(|| format!("{method} {url}"))?;
+        Ok(response)
+    }
+
+    async fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response> {
+        let response = self.send_response(method, path, body).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
             bail!("authentication expired — run `gmcli login` again");
         }
@@ -337,6 +280,16 @@ impl RegistryClient {
     /// or the server returns 401.
     pub async fn get(&mut self, path: &str) -> Result<Response> {
         self.send(Method::GET, path, None).await
+    }
+
+    /// Issue an authenticated GET and return the HTTP response regardless of
+    /// status, including 401, so the caller can report the registry's status
+    /// and message alongside its own command context.
+    ///
+    /// # Errors
+    /// Returns an error if the access token is missing or the request fails.
+    pub async fn get_with_status(&mut self, path: &str) -> Result<Response> {
+        self.send_response(Method::GET, path, None).await
     }
 
     /// Issue an unauthenticated GET request to a public registry endpoint.
@@ -602,22 +555,13 @@ fn payout_address_error(operation: &str, status: StatusCode, body: &str) -> anyh
     reason = "test assertions intentionally panic on unexpected values"
 )]
 mod tests {
-    use std::net::SocketAddr;
-    use std::sync::Arc;
-
-    use rcgen::{generate_simple_self_signed, CertifiedKey};
     use reqwest::StatusCode;
-    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-    use rustls::ServerConfig;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
     use wiremock::matchers::any;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
-        build_data_plane_probe_client, build_http_client, ensure_credentials_may_go_to,
-        payout_address_error, require_secure_credential_url, RegistryClient, CAPABILITIES_PATH,
+        build_http_client, ensure_credentials_may_go_to, payout_address_error,
+        require_secure_credential_url, RegistryClient, CAPABILITIES_PATH,
         PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX,
         UPSTREAM_MODEL_ECHO_CAPABILITY,
     };
@@ -716,13 +660,9 @@ mod tests {
         assert!(!rendered.contains('\u{202e}'));
     }
 
-    /// The gmcli HTTP client must never follow a redirect. The streaming
-    /// probe sends the worker's `x-gm-node-key` to a miner-controlled
-    /// endpoint, and `reqwest` keeps custom headers across a cross-host
-    /// redirect — so a 3xx from a compromised or MITM'd upstream would
-    /// otherwise resend the node secret to the redirect target. The 307 is
-    /// surfaced verbatim and the origin is dialled exactly once (no chase to
-    /// the unroutable target the `Location` points at).
+    /// Registry requests must not follow redirects. The 307 is surfaced
+    /// verbatim and the origin is dialled exactly once, without sending the
+    /// authenticated request to the target in `Location`.
     #[tokio::test]
     async fn http_client_does_not_follow_redirects() {
         let server = MockServer::start().await;
@@ -737,7 +677,7 @@ mod tests {
         let response = build_http_client()
             .expect("build client")
             .get(server.uri())
-            .header("x-gm-node-key", "node-secret")
+            .bearer_auth("registry-token")
             .send()
             .await
             .expect("the 307 is returned, not followed");
@@ -968,97 +908,5 @@ mod tests {
             .await
             .expect_err("a mixed capability list must be a hard fence");
         assert!(error.to_string().contains("malformed"), "{error:#}");
-    }
-
-    /// Starts a bare HTTPS listener on `127.0.0.1` presenting a freshly
-    /// minted, self-signed certificate — standing in for the miner CVM's
-    /// dstack-minted RA-TLS cert (self-signed, not CA-issued; see
-    /// `attestd::ratls`'s module doc). Serves exactly one request with a
-    /// minimal 200 response, then the accept task exits.
-    async fn spawn_self_signed_https_server() -> SocketAddr {
-        let CertifiedKey { cert, signing_key } =
-            generate_simple_self_signed(["127.0.0.1".to_owned()])
-                .expect("generate self-signed cert");
-        let cert_der = CertificateDer::from(cert.der().to_vec());
-        let key_der = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("select tls protocol versions")
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der.into())
-            .expect("build tls server config");
-        let acceptor = TlsAcceptor::from(Arc::new(config));
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind ephemeral port");
-        let addr = listener.local_addr().expect("read bound local addr");
-
-        tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let Ok(mut tls) = acceptor.accept(stream).await else {
-                return;
-            };
-            let mut buf = [0_u8; 1024];
-            let _ = tls.read(&mut buf).await;
-            let body = b"ok";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = tls.write_all(response.as_bytes()).await;
-            let _ = tls.write_all(body).await;
-            let _ = tls.shutdown().await;
-        });
-
-        addr
-    }
-
-    /// The regression this whole fix is for: `run_provider_probe` posts to
-    /// the miner CVM's `-8080s` RA-TLS passthrough endpoint, whose
-    /// certificate is self-signed and dstack-minted, not CA-issued. Proves
-    /// two things against the same self-signed server: the dedicated probe
-    /// client connects successfully...
-    #[tokio::test]
-    async fn data_plane_probe_client_accepts_the_cvms_self_signed_cert() {
-        let addr = spawn_self_signed_https_server().await;
-        let url = format!("https://127.0.0.1:{}/", addr.port());
-
-        let response = build_data_plane_probe_client()
-            .expect("build probe client")
-            .get(&url)
-            .send()
-            .await;
-
-        assert!(
-            response.is_ok(),
-            "the data-plane probe client must accept a self-signed cert: {response:?}"
-        );
-    }
-
-    /// ...while the plain client — what `check-streaming` used before this
-    /// fix — fails with a certificate-verification error against the exact
-    /// same server. This is the assertion that proves the bug was real and
-    /// that the dedicated probe client is the fix, not an unrelated change.
-    #[tokio::test]
-    async fn plain_http_client_rejects_the_same_self_signed_cert() {
-        let addr = spawn_self_signed_https_server().await;
-        let url = format!("https://127.0.0.1:{}/", addr.port());
-
-        let err = build_http_client()
-            .expect("build plain client")
-            .get(&url)
-            .send()
-            .await
-            .expect_err("the plain client must reject an unverifiable self-signed cert");
-
-        assert!(
-            err.is_connect(),
-            "expected a connect/TLS-verification error, got: {err}"
-        );
     }
 }

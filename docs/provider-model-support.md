@@ -188,6 +188,9 @@ These definitions, publication, discovery, and declaration are supported on
 both networks. Pass `--network` explicitly when changing an image offer so the
 intended registry is unambiguous.
 
-`gmcli check-streaming` skips every offered product whose registry catalog
-entry publishes image generation because its streaming check targets the
-OpenAI-compatible SSE surface; it never sends an image-generation probe.
+`gmcli check-streaming` prints each worker's status and image, last successful
+attestation, any attestation error, recovery details and unverified key slots.
+For every offered product it prints whether that worker serves it and whether
+it is eligible, with ineligibility reasons and hints beneath. It also prints
+the gateway traffic measurements recorded for each worker by provider/model:
+TTFT, TPS, success percentage and requests. It sends no requests to workers.
