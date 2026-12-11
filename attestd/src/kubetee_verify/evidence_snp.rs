@@ -305,9 +305,10 @@ fn verify_report_signature(raw_report: &[u8], vcek_der: &[u8]) -> Result<()> {
     // ring takes big-endian r||s; the report stores each little-endian in a
     // 72-byte field whose upper 24 bytes are zero for P-384.
     let mut signature = [0_u8; 2 * P384_SCALAR_LEN];
-    let components = raw_report[SIGNED_LEN..SIGNED_LEN + 2 * SIGNATURE_COMPONENT_LEN]
-        .chunks_exact(SIGNATURE_COMPONENT_LEN);
-    for (component, fixed) in components.zip(signature.chunks_exact_mut(P384_SCALAR_LEN)) {
+    let (components, _) = raw_report[SIGNED_LEN..SIGNED_LEN + 2 * SIGNATURE_COMPONENT_LEN]
+        .as_chunks::<SIGNATURE_COMPONENT_LEN>();
+    let (scalars, _) = signature.as_chunks_mut::<P384_SCALAR_LEN>();
+    for (component, fixed) in components.iter().zip(scalars) {
         let (scalar, padding) = component.split_at(P384_SCALAR_LEN);
         if padding.iter().any(|byte| *byte != 0) {
             return Err(refused());
