@@ -970,15 +970,6 @@ fn parse_binding_row(
         .ok_or("registry Bedrock binding has an invalid canonical model")?;
     let endpoint = parse_endpoint(row.get("endpoint"))?;
     let api_format = parse_api_format(row.get("api_format"))?;
-    let retention_modes = match endpoint {
-        Endpoint::Runtime => parse_retention_modes(provider, model, row.get("retention_modes"))?,
-        Endpoint::Mantle => {
-            if row.contains_key("retention_modes") {
-                return Err("registry Mantle binding must not include retention_modes");
-            }
-            Vec::new()
-        }
-    };
     let upstream_model = row
         .get("upstream_model")
         .and_then(Value::as_str)
@@ -987,6 +978,17 @@ fn parse_binding_row(
             Endpoint::Runtime => valid_runtime_selector(selector),
         })
         .ok_or("registry Bedrock binding has an invalid selector")?;
+    let retention_modes = match endpoint {
+        Endpoint::Runtime => {
+            parse_retention_modes(provider, model, upstream_model, row.get("retention_modes"))?
+        }
+        Endpoint::Mantle => {
+            if row.contains_key("retention_modes") {
+                return Err("registry Mantle binding must not include retention_modes");
+            }
+            Vec::new()
+        }
+    };
     let response_model = row
         .get("response_model")
         .and_then(Value::as_str)
@@ -1024,6 +1026,7 @@ fn parse_binding_row(
 fn parse_retention_modes(
     provider: &str,
     model: &str,
+    upstream_model: &str,
     value: Option<&Value>,
 ) -> Result<Vec<String>, &'static str> {
     let modes = value
@@ -1038,7 +1041,7 @@ fn parse_retention_modes(
             .ok_or("registry Runtime binding has an unknown retention mode")?;
         validated.push(mode.to_owned());
     }
-    if !valid_runtime_retention_modes(provider, model, &validated) {
+    if !valid_runtime_retention_modes(provider, model, upstream_model, &validated) {
         return Err("registry Runtime binding has invalid retention_modes");
     }
     Ok(validated)
@@ -1460,7 +1463,9 @@ enum ChatSseFrame {
 }
 
 fn check_chat_result(object: &Map<String, Value>) -> Result<bool, Reject> {
-    if object.get("error").is_some_and(|error| !error.is_null()) {
+    if object.get("error").is_some_and(|error| !error.is_null())
+        || object.get("type").and_then(Value::as_str) == Some("error")
+    {
         return Err(Reject::Upstream);
     }
     match object.get("usage") {
@@ -1527,6 +1532,9 @@ fn data_payload_range(frame: &[u8]) -> Result<Option<(usize, usize)>, Reject> {
         let line = &rest[..line_length];
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if matches!(line, b"event: error" | b"event:error") {
+            return Err(Reject::Upstream);
+        }
         if line.starts_with(b"data:") {
             if found.is_some() {
                 return Err(Reject::Upstream);
@@ -1583,10 +1591,8 @@ fn transform_chat_stream(
                     };
                     if matches!(&rewritten, ChatSseFrame::Done) {
                         let output = state.buffer.split_to(separator_end).freeze();
-                        if !state.buffer.is_empty() {
-                            return Some(failed_chat_stream(state, invalid_stream_error()));
-                        }
-                        if let Err(error) = clean_stream_end(&mut state.source).await {
+                        if let Err(error) = clean_stream_end(&state.buffer, &mut state.source).await
+                        {
                             return Some(failed_chat_stream(state, error));
                         }
                         state.finished = true;
@@ -1650,10 +1656,14 @@ fn invalid_stream_error() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Bedrock Runtime stream")
 }
 
-async fn clean_stream_end(source: &mut BoxBodyStream) -> Result<(), io::Error> {
+async fn clean_stream_end(pending: &[u8], source: &mut BoxBodyStream) -> Result<(), io::Error> {
+    // Empty SSE lines dispatch no event, even across transport chunks.
+    let empty_lines = |bytes: &[u8]| bytes.iter().all(|byte| matches!(byte, b'\r' | b'\n'));
+    if !empty_lines(pending) {
+        return Err(invalid_stream_error());
+    }
     while let Some(chunk) = source.next().await {
-        let chunk = chunk?;
-        if !chunk.is_empty() {
+        if !empty_lines(&chunk?) {
             return Err(invalid_stream_error());
         }
     }
@@ -1678,7 +1688,7 @@ mod tests {
     use wiremock::{matchers::method, matchers::path, Mock, MockServer, ResponseTemplate};
 
     const MODEL: &str = "sample-model";
-    const SELECTOR: &str = "global.amazon.ergo-1.0";
+    const SELECTOR: &str = "global.amazon.sample-model";
     const RESPONSE_MODEL: &str = "raw-bedrock-model";
     const REGION: &str = "us-east-2";
     const REVISION: &str = "41";
@@ -2082,6 +2092,26 @@ mod tests {
         }
         ergo["retention_modes"] = json!(["none"]);
         assert!(snapshot(vec![ergo]).bindings.contains_key("ergo-1.0"));
+    }
+
+    #[test]
+    fn ergo_profile_requires_none_even_under_another_catalog_name() {
+        for profile in ["global.amazon.ergo-1.0", "us.amazon.ergo-1.0"] {
+            let mut alias = runtime_row();
+            alias["upstream_model"] = json!(profile);
+            assert!(snapshot(vec![alias.clone()]).bindings.contains_key(MODEL));
+            for modes in [json!(["default"]), json!(["default", "none"])] {
+                alias["retention_modes"] = modes;
+                assert!(
+                    parse_bindings_payload(
+                        payload(vec![alias.clone()]).to_string().as_bytes(),
+                        "mainnet"
+                    )
+                    .is_err(),
+                    "{profile}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3325,6 +3355,43 @@ mod tests {
     #[tokio::test]
     async fn runtime_stream_error_cannot_be_followed_by_success() {
         assert_incomplete_stream("data: {\"error\":{\"message\":\"stopped\"}}\n\n", false).await;
+    }
+
+    #[tokio::test]
+    async fn runtime_stream_rejects_an_explicit_error_event_without_an_error_wrapper() {
+        assert_incomplete_stream(
+            "event: error\r\ndata: {\"message\":\"stopped\"}\r\n\r\n",
+            false,
+        )
+        .await;
+        assert_incomplete_stream(
+            "data: {\"type\":\"error\",\"message\":\"stopped\"}\n\n",
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn runtime_done_allows_empty_lines_but_no_later_event() {
+        for split in [0, 1, 2, 3] {
+            let tail = b"\r\n\n";
+            let mut pending = BytesMut::from(&b"data: [DONE]\n\n"[..]);
+            pending.extend_from_slice(&tail[..split]);
+            let source = stream::iter([Ok(Bytes::from_static(&tail[split..]))]).boxed();
+            let mut rest = transform_chat_stream(
+                source,
+                pending,
+                RESPONSE_MODEL.to_owned(),
+                MODEL.to_owned(),
+                StreamUsage::Optional,
+            );
+            assert_eq!(
+                rest.next().await.expect("done").expect("empty lines"),
+                "data: [DONE]\n\n"
+            );
+            assert!(rest.next().await.is_none());
+        }
+        assert_incomplete_stream("data: [DONE]\n\n\n", false).await;
     }
 
     #[tokio::test]

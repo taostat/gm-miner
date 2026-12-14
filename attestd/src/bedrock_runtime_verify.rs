@@ -470,6 +470,9 @@ async fn wait_for_attempt(
     retry_after: &mut Option<Duration>,
     refresh: Option<Arc<Notify>>,
 ) -> Result<()> {
+    // A full sweep can renew fast evidence while a retry waits, but reopening
+    // still needs the fast tier's own pass. Keep its original retry deadline.
+    let retry_at = retry_after.take().map(|delay| Instant::now() + delay);
     loop {
         consume_pending_update(
             tier,
@@ -485,8 +488,7 @@ async fn wait_for_attempt(
         if deadline.is_some_and(|at| Instant::now() >= at) {
             anyhow::bail!("verification evidence is stale");
         }
-        if let Some(delay) = retry_after.take() {
-            let wake_at = Instant::now() + delay;
+        if let Some(wake_at) = retry_at {
             if wait_for_time(
                 wake_at,
                 deadline,
@@ -1534,6 +1536,36 @@ mod tests {
         assert_eq!(suspensions.load(std::sync::atomic::Ordering::Relaxed), 3);
         assert!(fatal_rx.try_recv().is_err());
         assert!(!task.is_finished());
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_observation_does_not_cancel_the_fast_retry_needed_to_reopen() {
+        let (tx, rx) = watch::channel(None);
+        let (success_tx, mut successes) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_verification_tier_with(
+            VerificationTier::Fast,
+            "us-east-1".to_owned(),
+            short_settings(),
+            Arc::new(FailureCounters::default()),
+            tx.clone(),
+            rx,
+            None,
+            scripted_check(vec![incomplete(), Ok(())]),
+            move |at, ()| {
+                let _ = success_tx.send(at);
+                async {}
+            },
+            |_| async {},
+            || async {},
+        ));
+        tokio::task::yield_now().await;
+        let retry_at = Instant::now() + retry_backoff(1);
+        advance(Duration::from_millis(500)).await;
+        publish_fast_observation(&tx, Instant::now());
+        tokio::task::yield_now().await;
+        advance(Duration::from_millis(500)).await;
+        assert_eq!(successes.try_recv(), Ok(retry_at));
         task.abort();
     }
 

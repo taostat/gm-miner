@@ -2020,9 +2020,16 @@ pub fn valid_chat_usage(usage: &Value) -> bool {
 
 /// Ergo requires no retention. Other Runtime models use the registry's mode set.
 #[must_use]
-pub fn valid_runtime_retention_modes(provider: &str, model: &str, modes: &[String]) -> bool {
-    valid_retention_modes(modes)
-        && ((provider, model) != ("amazon", "ergo-1.0") || modes == ["none"])
+pub fn valid_runtime_retention_modes(
+    provider: &str,
+    model: &str,
+    upstream_model: &str,
+    modes: &[String],
+) -> bool {
+    let ergo = (provider, model) == ("amazon", "ergo-1.0")
+        || upstream_model == "amazon.ergo-1.0"
+        || matches!(upstream_model.split_once('.'), Some((_, "amazon.ergo-1.0")));
+    valid_retention_modes(modes) && (!ergo || modes == ["none"])
 }
 
 /// Whether a sorted, unique set of supported account retention modes is valid.
