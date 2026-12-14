@@ -1971,6 +1971,28 @@ fn account_suffix(account_id: &str) -> String {
         .map_or_else(|| "????".to_owned(), |suffix| format!("...{suffix}"))
 }
 
+/// Return the end of the first chat SSE frame and the offset after its blank
+/// line. The data line and blank line can independently use LF or CRLF.
+#[must_use]
+pub fn find_chat_sse_frame(bytes: &[u8]) -> Option<(usize, usize)> {
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\n' {
+            continue;
+        }
+        let rest = &bytes[index + 1..];
+        let end = if rest.starts_with(b"\n") {
+            index + 2
+        } else if rest.starts_with(b"\r\n") {
+            index + 3
+        } else {
+            continue;
+        };
+        let cr = usize::from(bytes[..index].ends_with(b"\r"));
+        return Some((index - cr, end));
+    }
+    None
+}
+
 /// Check the token counters on a Bedrock Chat Completions usage object.
 #[must_use]
 pub fn valid_chat_usage(usage: &Value) -> bool {

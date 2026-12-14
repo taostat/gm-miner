@@ -20,8 +20,9 @@ use axum::{
 use bytes::BytesMut;
 use futures_util::{stream, StreamExt};
 use gm_bedrock_verify::{
-    sign_request_with_payload_checksum, valid_chat_usage, valid_model_id, valid_region,
-    valid_runtime_retention_modes, valid_runtime_selector, BedrockCredentials, SigningRequest,
+    find_chat_sse_frame, sign_request_with_payload_checksum, valid_chat_usage, valid_model_id,
+    valid_region, valid_runtime_retention_modes, valid_runtime_selector, BedrockCredentials,
+    SigningRequest,
 };
 #[cfg(test)]
 use reqwest::redirect::Policy;
@@ -42,11 +43,11 @@ use crate::{
         BindingRow, BindingStore, BindingsSnapshot as GenericBindingsSnapshot,
     },
     bedrock_mantle::{
-        find_sse_frame, production_http_client_with_user_agent, read_bounded_body,
-        response as mantle_response, response_with_binding_revision, retry_after_secs,
-        signals_prompt_too_long, valid_bedrock_selector, validate_execution_headers,
-        BoundedBodyError, ERROR_BODY_WAIT, MAX_ERROR_BODY, MAX_REQUEST_BODY, MAX_RESPONSE_BODY,
-        MAX_STREAM_FRAME, MAX_STREAM_PREAMBLE, MODEL_BINDING_REVISION_HEADER,
+        production_http_client_with_user_agent, read_bounded_body, response as mantle_response,
+        response_with_binding_revision, retry_after_secs, signals_prompt_too_long,
+        valid_bedrock_selector, validate_execution_headers, BoundedBodyError, ERROR_BODY_WAIT,
+        MAX_ERROR_BODY, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, MAX_STREAM_FRAME, MAX_STREAM_PREAMBLE,
+        MODEL_BINDING_REVISION_HEADER,
     },
     strict_json::parse_unique_json,
 };
@@ -1317,20 +1318,19 @@ async fn finish_streaming_response(
                 .map_err(|_| io::Error::new(io::ErrorKind::ConnectionReset, "upstream interrupted"))
         })
         .boxed();
-    let mut usage_pending = include_usage;
-    let (first, pending, source) = prime_chat_stream(
-        source,
-        &binding.response_model,
-        &binding.model,
-        &mut usage_pending,
-    )
-    .await?;
+    let mut usage = if include_usage {
+        StreamUsage::Required { received: false }
+    } else {
+        StreamUsage::Optional
+    };
+    let (first, pending, source) =
+        prime_chat_stream(source, &binding.response_model, &binding.model, &mut usage).await?;
     let rewritten = transform_chat_stream(
         source,
         pending,
         binding.response_model.clone(),
         binding.model.clone(),
-        usage_pending,
+        usage,
     );
     let body = Body::from_stream(
         stream::once(async move { Ok::<Bytes, io::Error>(first) })
@@ -1393,17 +1393,22 @@ async fn upstream_rejection(upstream: reqwest::Response) -> Reject {
     }
 }
 
+enum StreamUsage {
+    Optional,
+    Required { received: bool },
+}
+
 async fn prime_chat_stream(
     mut source: BoxBodyStream,
     expected_model: &str,
     canonical_model: &str,
-    usage_pending: &mut bool,
+    usage: &mut StreamUsage,
 ) -> Result<(Bytes, BytesMut, BoxBodyStream), Reject> {
     let mut output = Vec::new();
     let mut pending = BytesMut::new();
     let mut preamble_bytes = 0usize;
     loop {
-        while let Some((frame_end, separator_end)) = find_sse_frame(&pending) {
+        while let Some((frame_end, separator_end)) = find_chat_sse_frame(&pending) {
             if separator_end > MAX_STREAM_FRAME {
                 return Err(Reject::Upstream);
             }
@@ -1411,7 +1416,7 @@ async fn prime_chat_stream(
                 &pending[..frame_end],
                 expected_model,
                 canonical_model,
-                usage_pending,
+                usage,
             )?;
             match rewritten {
                 ChatSseFrame::Done | ChatSseFrame::ObjectWithoutModel => {
@@ -1466,14 +1471,14 @@ fn rewrite_chat_sse_frame(
     frame: &[u8],
     expected_model: &str,
     canonical_model: &str,
-    usage_pending: &mut bool,
+    usage: &mut StreamUsage,
 ) -> Result<ChatSseFrame, Reject> {
     let Some((start, end)) = data_payload_range(frame)? else {
         return Ok(ChatSseFrame::Other);
     };
     let data = &frame[start..end];
     if data == b"[DONE]" {
-        if *usage_pending {
+        if matches!(usage, StreamUsage::Required { received: false }) {
             return Err(Reject::Upstream);
         }
         return Ok(ChatSseFrame::Done);
@@ -1483,10 +1488,11 @@ fn rewrite_chat_sse_frame(
     }
     let mut value = parse_unique_json(data).map_err(|_| Reject::Upstream)?;
     let object = value.as_object_mut().ok_or(Reject::Upstream)?;
-    // Ordinary deltas may carry usage: null. Only actual token counts
-    // satisfy a request for usage, including on a model-less final frame.
-    if check_chat_result(object)? {
-        *usage_pending = false;
+    // Earlier counts cannot cover later deltas. Only the final JSON chunk
+    // before [DONE] can satisfy a request for usage.
+    let has_usage = check_chat_result(object)?;
+    if let StreamUsage::Required { received } = usage {
+        *received = has_usage;
     }
     if !object.contains_key("model") {
         return Ok(ChatSseFrame::ObjectWithoutModel);
@@ -1535,7 +1541,7 @@ struct ChatStreamState {
     buffer: BytesMut,
     expected_model: String,
     canonical_model: String,
-    usage_pending: bool,
+    usage: StreamUsage,
     finished: bool,
 }
 
@@ -1544,7 +1550,7 @@ fn transform_chat_stream(
     buffer: BytesMut,
     expected_model: String,
     canonical_model: String,
-    usage_pending: bool,
+    usage: StreamUsage,
 ) -> BoxBodyStream {
     stream::unfold(
         ChatStreamState {
@@ -1552,7 +1558,7 @@ fn transform_chat_stream(
             buffer,
             expected_model,
             canonical_model,
-            usage_pending,
+            usage,
             finished: false,
         },
         |mut state| async move {
@@ -1560,7 +1566,7 @@ fn transform_chat_stream(
                 return None;
             }
             loop {
-                if let Some((frame_end, separator_end)) = find_sse_frame(&state.buffer) {
+                if let Some((frame_end, separator_end)) = find_chat_sse_frame(&state.buffer) {
                     if separator_end > MAX_STREAM_FRAME {
                         return Some(failed_chat_stream(state, invalid_stream_error()));
                     }
@@ -1568,7 +1574,7 @@ fn transform_chat_stream(
                         &state.buffer[..frame_end],
                         &state.expected_model,
                         &state.canonical_model,
-                        &mut state.usage_pending,
+                        &mut state.usage,
                     ) else {
                         return Some(failed_chat_stream(state, invalid_stream_error()));
                     };
@@ -3226,7 +3232,7 @@ mod tests {
         );
         let source: BoxBodyStream = stream::iter([Ok(Bytes::from(stream))]).boxed();
         assert_eq!(
-            prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut false)
+            prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut StreamUsage::Optional)
                 .await
                 .err(),
             Some(Reject::Upstream)
@@ -3242,7 +3248,7 @@ mod tests {
         );
         let source: BoxBodyStream = stream::iter([Ok(Bytes::from(oversized_preamble))]).boxed();
         assert_eq!(
-            prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut false)
+            prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut StreamUsage::Optional)
                 .await
                 .err(),
             Some(Reject::Upstream)
@@ -3254,7 +3260,7 @@ mod tests {
         );
         let source: BoxBodyStream = stream::iter([Ok(Bytes::from(oversized_frame))]).boxed();
         assert_eq!(
-            prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut false)
+            prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut StreamUsage::Optional)
                 .await
                 .err(),
             Some(Reject::Upstream)
@@ -3286,6 +3292,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_stream_needs_usage_for_the_last_content() {
+        assert_incomplete_stream(
+            concat!(
+                "data: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"more\"}}],\"usage\":null}\n\n",
+            ),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn runtime_stream_accepts_mixed_lf_and_crlf_event_boundaries() {
+        let upstream = MockServer::start().await;
+        let stream = format!("data: {{\"model\":\"{RESPONSE_MODEL}\"}}\n\r\ndata: [DONE]\r\n\n");
+        mount_response(&upstream, 200, "text/event-stream", &stream).await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        let response = run_request(
+            state,
+            request(&json!({"model":MODEL,"stream":true}).to_string(), REVISION),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (bytes, failed) = read_stream(response.into_body()).await;
+        assert!(!failed);
+        assert_eq!(bytes, stream.replace(RESPONSE_MODEL, MODEL).as_bytes());
+    }
+
+    #[tokio::test]
     async fn runtime_stream_rejects_invalid_token_counts() {
         for usage in [
             json!({}),
@@ -3307,15 +3343,16 @@ mod tests {
             stream_frame(RESPONSE_MODEL)
         );
         let source: BoxBodyStream = stream::iter([Ok(Bytes::from(stream))]).boxed();
-        let (_, pending, source) = prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut false)
-            .await
-            .expect("valid prefix");
+        let (_, pending, source) =
+            prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut StreamUsage::Optional)
+                .await
+                .expect("valid prefix");
         let mut rest = transform_chat_stream(
             source,
             pending,
             RESPONSE_MODEL.to_owned(),
             MODEL.to_owned(),
-            false,
+            StreamUsage::Optional,
         );
         assert!(matches!(rest.next().await, Some(Err(_))));
         assert!(rest.next().await.is_none(), "no successful terminator");

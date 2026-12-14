@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
+use gm_bedrock_verify::find_chat_sse_frame as find_sse_frame;
 use gm_miner_cli::{
     bedrock_bindings::{fetch_runtime_model_bindings, BedrockRuntimeModelBinding},
     client::{build_data_plane_probe_client, RegistryClient, ME_PATH},
@@ -518,7 +519,7 @@ struct AmazonStreamObservation {
     content_offsets: Vec<Duration>,
     saw_model: bool,
     saw_done: bool,
-    saw_usage: bool,
+    last_chunk_has_usage: bool,
 }
 
 async fn amazon_runtime_streaming_line(
@@ -825,17 +826,6 @@ async fn read_amazon_stream(
     Ok(observation)
 }
 
-fn find_sse_frame(bytes: &[u8]) -> Option<(usize, usize)> {
-    let lf = bytes.windows(2).position(|window| window == b"\n\n");
-    let crlf = bytes.windows(4).position(|window| window == b"\r\n\r\n");
-    match (lf, crlf) {
-        (Some(lf), Some(crlf)) if crlf <= lf => Some((crlf, crlf + 4)),
-        (Some(lf), _) => Some((lf, lf + 2)),
-        (None, Some(crlf)) => Some((crlf, crlf + 4)),
-        (None, None) => None,
-    }
-}
-
 fn observe_amazon_sse_frame(
     frame: &[u8],
     at: Duration,
@@ -865,7 +855,7 @@ fn observe_amazon_sse_frame(
         if !observation.saw_model {
             bail!("worker did not confirm the requested model");
         }
-        if !observation.saw_usage {
+        if !observation.last_chunk_has_usage {
             bail!("worker did not return the requested usage");
         }
         observation.saw_done = true;
@@ -881,12 +871,15 @@ fn observe_amazon_sse_frame(
         }
         observation.saw_model = true;
     }
-    if let Some(usage) = payload.get("usage").filter(|value| !value.is_null()) {
-        if !gm_bedrock_verify::valid_chat_usage(usage) {
-            bail!("worker returned invalid token counts");
-        }
-        observation.saw_usage = true;
-    }
+    observation.last_chunk_has_usage =
+        if let Some(usage) = payload.get("usage").filter(|value| !value.is_null()) {
+            if !gm_bedrock_verify::valid_chat_usage(usage) {
+                bail!("worker returned invalid token counts");
+            }
+            true
+        } else {
+            false
+        };
     if payload
         .get("choices")
         .and_then(Value::as_array)
@@ -1653,6 +1646,21 @@ mod tests {
     }
 
     #[test]
+    fn amazon_probe_needs_usage_for_the_last_content() {
+        let mut observation = AmazonStreamObservation::default();
+        for frame in [
+            br#"data: {"model":"ergo-1.0","usage":{"prompt_tokens":2,"completion_tokens":1}}"#
+                .as_slice(),
+            br#"data: {"choices":[{"delta":{"content":"more"}}],"usage":null}"#.as_slice(),
+        ] {
+            observe_amazon_sse_frame(frame, Duration::ZERO, &mut observation).expect("chunk");
+        }
+        assert!(
+            observe_amazon_sse_frame(b"data: [DONE]", Duration::ZERO, &mut observation).is_err()
+        );
+    }
+
+    #[test]
     fn amazon_probe_rejects_in_stream_errors_and_data_after_done() {
         let mut observation = AmazonStreamObservation::default();
         let content = br#"data: {"model":"ergo-1.0","choices":[{"delta":{"content":"one"}}]}"#;
@@ -1730,7 +1738,7 @@ mod tests {
                 .expect("valid SSE frame");
         }
         assert_eq!(observation.content_offsets, [Duration::from_millis(300)]);
-        assert!(observation.saw_usage);
+        assert!(observation.last_chunk_has_usage);
         assert!(observation.saw_done);
     }
 
@@ -1738,6 +1746,8 @@ mod tests {
     fn amazon_sse_frame_finder_handles_lf_and_crlf() {
         assert_eq!(find_sse_frame(b"data: x\n\ndata: y"), Some((7, 9)));
         assert_eq!(find_sse_frame(b"data: x\r\n\r\ndata: y"), Some((7, 11)));
+        assert_eq!(find_sse_frame(b"data: x\n\r\ndata: y"), Some((7, 10)));
+        assert_eq!(find_sse_frame(b"data: x\r\n\ndata: y"), Some((7, 10)));
     }
 
     #[tokio::test]
