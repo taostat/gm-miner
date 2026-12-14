@@ -160,15 +160,14 @@ pub(crate) async fn cmd_doctor(cfg: Config) -> Result<()> {
     }
 
     let failures = checks.iter().filter(|c| c.is_failure()).count();
-    let exit_status = doctor_exit_status(&checks);
     println!();
-    if exit_status == 0 {
+    if failures == 0 {
         println!(
-            "No blocking failures — [--] informational checks do not change the exit status; review them before `gmcli deploy`."
+            "No blocking failures — review any informational checks above before `gmcli deploy`."
         );
         Ok(())
     } else {
-        bail!("{failures} [!!] check(s) need attention before deploying; `gmcli doctor` exits nonzero.");
+        bail!("{failures} check(s) need attention before deploying (see above).");
     }
 }
 
@@ -413,10 +412,6 @@ where
         }
     }
     checks
-}
-
-fn doctor_exit_status(checks: &[Check]) -> u8 {
-    u8::from(checks.iter().any(Check::is_failure))
 }
 
 fn bedrock_audit_checks(audit: &BedrockAudit) -> Vec<Check> {
@@ -1274,7 +1269,7 @@ mod tests {
         assert!(checks.iter().any(|check| {
             check.label == "Bedrock change history us-east-2" && check.is_failure()
         }));
-        assert_eq!(super::doctor_exit_status(&checks), 1);
+        assert!(checks.iter().any(Check::is_failure));
         assert_eq!(
             checks
                 .iter()

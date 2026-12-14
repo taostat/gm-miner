@@ -182,18 +182,20 @@ enum Command {
     /// Deploy the miner to Phala Cloud with trust-correct hash verification.
     ///
     /// Reads provider API keys from ~/.gmcli/config.json (set them first
-    /// with `gmcli set-api-keys`), fetches the registry-approved image
-    /// version, builds and pushes the miner image to a public registry,
-    /// submits the compose stack to Phala Cloud, verifies the deployed CVM's
-    /// measured hashes match the registry approval, then registers the
-    /// image automatically.
+    /// with `gmcli set-api-keys`), selects the registry-approved image for
+    /// this gmcli release (no Docker build), submits the compose stack to
+    /// Phala Cloud, verifies the deployed CVM's measured hashes match the
+    /// registry approval, then registers the image automatically.
+    /// `--image-repo` instead builds and pushes your own image, which needs
+    /// Docker and a public registry.
     ///
     /// Authentication uses a Phala Cloud API key — set
     /// `PHALA_API_KEY` / `PHALA_CLOUD_API_KEY`, pass `--phala-api-key`, or
     /// run `phala login` before deploying.
     #[command(after_help = "Examples:\n  \
-        gmcli deploy --image-repo ghcr.io/<owner>/gm-miner\n  \
-        gmcli deploy --image-ref ghcr.io/<owner>/gm-miner@sha256:...")]
+        gmcli deploy\n\n\
+        Advanced (build and push your own image):\n  \
+        gmcli deploy --image-repo ghcr.io/<owner>/gm-miner")]
     Deploy {
         #[command(flatten)]
         flags: Box<DeployFlags>,
@@ -299,13 +301,13 @@ enum Command {
         gmcli --network testnet doctor")]
     Doctor,
 
-    /// Check whether the deployed miner streams tokens or buffers upstream output.
+    /// Show each worker's status and image, last successful attestation, any
+    /// attestation error, recovery details and unverified key slots; each
+    /// offered product's worker coverage and eligibility with ineligibility
+    /// reasons and hints; and the worker's recorded gateway traffic by
+    /// provider/model.
     ///
-    /// Sends a tiny streaming inference request through the miner's own data
-    /// plane for each configured provider and each offered `KubeTEE` sourcing
-    /// route, using the stored worker node secret.
-    /// Buffered output usually means Azure `OpenAI`'s synchronous content filter
-    /// is delaying token delivery.
+    /// No requests are sent to the worker.
     #[command(after_help = "Examples:\n  \
         gmcli check-streaming\n  \
         gmcli --network testnet check-streaming")]
@@ -492,10 +494,11 @@ enum Command {
 
     /// Show how your offers rank on price against the eligible field.
     ///
-    /// Buyers route to the cheapest eligible offer, so an offer that is
-    /// eligible but dearer than the field still wins no traffic. Reports your
-    /// rank, the size of the field, and its best/median cost per product —
-    /// plus the products others serve and you do not. No other miner is named.
+    /// Price is one input to routing: depending on the routing strategy, an
+    /// eligible offer dearer than the field is reached later or less often.
+    /// Reports your rank, the size of the field, and its best/median cost per
+    /// product — plus the products others serve and you do not. No other
+    /// miner is named.
     #[command(after_help = "Examples:\n  \
         gmcli pricing\n  \
         gmcli --network testnet pricing")]
@@ -655,9 +658,9 @@ pub(crate) struct DeployFlags {
     #[arg(long, default_value = "gm-miner-1")]
     pub(crate) app_name: String,
 
-    /// Staging directory for the rendered compose + env files (the full
-    /// path used verbatim). Defaults to `dist/<app_name>` relative to
-    /// the current directory.
+    /// Staging directory for the rendered compose and pre-launch files (the
+    /// full path used verbatim). Defaults to `dist/<app_name>` relative to
+    /// the current directory. The secrets env file is never written here.
     #[arg(long)]
     pub(crate) dist_dir: Option<std::path::PathBuf>,
 
@@ -1258,7 +1261,6 @@ mod tests {
                     ..Default::default()
                 },
             },
-            capabilities: None,
         }
     }
 

@@ -291,8 +291,8 @@ mod tests {
             ("MOONMATH_API_KEY", "sk-AbCdEf0123456789"),
             // Bedrock API keys: `ABSK` then base64 (`+`, `/`, `=`).
             ("BEDROCK_API_KEY", "ABSKQmVkcm9jaw+/AbC=="),
-            // AWS IAM access keys: `AKIA` then 16 uppercase alphanumerics, and
-            // a 40-character base64 secret (`+`, `/`).
+            // Runtime IAM access keys use uppercase alphanumerics and a
+            // base64-style secret.
             ("BEDROCK_RUNTIME_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
             (
                 "BEDROCK_RUNTIME_SECRET_ACCESS_KEY",

@@ -156,6 +156,13 @@ az monitor diagnostic-settings delete --name '<NAME>' --resource "<ACCOUNT_ID>"
 The boot-gate failure message names the offending setting and prints this command
 for you, but clearing the account first saves a wasted deploy.
 
+**Then wait before deploying.** Each deletion in steps 3 and 4 is itself recorded
+in the Azure Activity Log, and verification fails on a capture-setting change
+recorded in at least the last 60 minutes (see
+[change history](../AZURE_VERIFY_NOTES.md#change-history)). Carry on with steps
+5–7 meanwhile, and deploy (step 8) only once `gmcli doctor` no longer reports the
+change as a verification failure; it keeps listing older changes as history.
+
 ## 5. Create a read-only service principal for `attestd`
 
 `attestd` reads the account from ARM using Entra credentials you supply. Start
@@ -255,6 +262,9 @@ prints the `az` command that clears it, here rather than after you have paid for
 a CVM that crashloops. It also lists every ARM deployment with name, format, model
 and version, flags each catalog-named mismatch, and sends one 1-token request per
 honestly named catalog deployment, printing the echoed `model` against its name.
+It also reads the Activity Log: the deletions from steps 3–4 fail the change-history
+check until they age out, and doctor names each one with the time it stops failing
+verification. Deploy once doctor passes.
 
 ## 8. Deploy and validate transport
 
@@ -284,7 +294,9 @@ If the account still has a connection, a capability host or a diagnostic setting
 on it, the CVM starts, the boot gate fails, the container exits non-zero, and the
 runtime restarts it into the same failure. The container logs name the offending
 resource. Fix it in Azure — no redeploy is needed for the next verification pass
-to see the change, but the container must restart to clear the gate.
+to see the change, but the container must restart to clear the gate. The fix is
+itself a recorded change, so the gate keeps failing on change history until it
+ages out of the window.
 
 ## Checking the upstream by hand
 

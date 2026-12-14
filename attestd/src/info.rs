@@ -93,6 +93,10 @@ fn error_response_from(err: &AttestationError) -> Response {
     // the guest agent is unreachable or returned an error. 503 lets the
     // registry's control loop treat it as a retryable probe failure.
     let code = match err {
+        // Not logged: under a flood of probes every refusal would add a line.
+        AttestationError::Busy => {
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, "attestation_busy");
+        }
         AttestationError::DstackQuote(_) => "dstack_quote_failed",
         AttestationError::DstackKey(_) => "dstack_key_failed",
         AttestationError::DstackInfo(_) => "dstack_info_failed",
@@ -148,5 +152,16 @@ mod tests {
         let nonce = [7u8; 32];
         let b64 = BASE64_STANDARD.encode(nonce);
         assert_eq!(decode_nonce(&b64).unwrap().as_slice(), &nonce);
+    }
+
+    #[tokio::test]
+    async fn busy_is_a_retryable_503_with_its_own_code() {
+        let response = error_response_from(&AttestationError::Busy);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, json!({ "error": { "code": "attestation_busy" } }));
     }
 }

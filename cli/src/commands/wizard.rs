@@ -291,12 +291,12 @@ async fn wizard_register_hotkey(cfg: &Config, assume_yes: bool) -> Result<StepOu
         );
         return Ok(StepOutcome::Outstanding("gmcli register-hotkey".to_owned()));
     };
-    let command = describe_register_command(None, Some(&wallet), hotkey.as_deref());
+    let command = describe_register_command(None, Some(&wallet), Some(&hotkey));
     run_wizard_step!(
         title,
         &command,
         assume_yes,
-        cmd_register_hotkey(cfg, None, Some(wallet), hotkey, assume_yes).await
+        cmd_register_hotkey(cfg, None, Some(wallet), Some(hotkey), assume_yes).await
     )
 }
 
@@ -324,12 +324,23 @@ fn prompt_byo_ss58(assume_yes: bool) -> Result<Option<String>> {
 /// Prompt for a wallet name and optional hotkey name for the assisted flow.
 /// Returns `None` in non-interactive mode or when the wallet name is blank.
 /// The hotkey defaults to `"default"` when left blank.
-fn prompt_fresh_inputs(assume_yes: bool) -> Result<Option<(String, Option<String>)>> {
+fn prompt_fresh_inputs(assume_yes: bool) -> Result<Option<(String, String)>> {
     let Some(wallet) = prompt_line("btcli wallet (coldkey) name:", assume_yes)? else {
         return Ok(None);
     };
-    let hotkey = prompt_line("btcli hotkey name (blank for \"default\"):", assume_yes)?;
-    Ok(Some((wallet, hotkey)))
+    let hotkey = prompt_line(
+        &format!("btcli hotkey name (blank for \"{DEFAULT_HOTKEY_NAME}\"):"),
+        assume_yes,
+    )?;
+    Ok(Some((wallet, hotkey_or_default(hotkey))))
+}
+
+/// btcli's own name for a hotkey created without `--wallet.hotkey`.
+const DEFAULT_HOTKEY_NAME: &str = "default";
+
+/// A blank hotkey answer means btcli's default hotkey, as the prompt says.
+fn hotkey_or_default(answer: Option<String>) -> String {
+    answer.unwrap_or_else(|| DEFAULT_HOTKEY_NAME.to_owned())
 }
 
 /// Render the `register-hotkey` command the wizard will run, for display.
@@ -709,16 +720,27 @@ fn prompt_discount(assume_yes: bool) -> Result<Option<u32>> {
 )]
 mod tests {
     use super::{
-        closing_lines, payout_setup_failure, record, run_steps, wizard_declare_products,
-        wizard_deploy, wizard_has_provider_key, wizard_login, wizard_payout_address,
-        wizard_payout_address_choice, wizard_provider_keys, wizard_register_hotkey,
-        wizard_set_payout_address, Config, ProviderKeys, StepOutcome, WizardFlow,
-        PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX,
+        closing_lines, describe_register_command, hotkey_or_default, payout_setup_failure, record,
+        run_steps, wizard_declare_products, wizard_deploy, wizard_has_provider_key, wizard_login,
+        wizard_payout_address, wizard_payout_address_choice, wizard_provider_keys,
+        wizard_register_hotkey, wizard_set_payout_address, Config, ProviderKeys, StepOutcome,
+        WizardFlow, PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX,
     };
     use gm_miner_cli::config::{NetworkEntry, TokenEntry};
     use serde_json::json;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn a_blank_hotkey_answer_registers_the_default_hotkey() {
+        let hotkey = hotkey_or_default(None);
+        assert_eq!(hotkey, "default");
+        assert_eq!(
+            describe_register_command(None, Some("miner"), Some(&hotkey)),
+            "gmcli register-hotkey --wallet miner --hotkey default"
+        );
+        assert_eq!(hotkey_or_default(Some("hk1".to_owned())), "hk1");
+    }
 
     /// The banner that must appear if and only if onboarding actually finished.
     const SUCCESS_BANNER: &str = "All set";

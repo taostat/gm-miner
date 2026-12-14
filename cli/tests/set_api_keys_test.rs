@@ -459,3 +459,19 @@ fn cli_rejects_empty_keys_without_creating_config() {
         assert!(!dir.path().join("config.json").exists());
     }
 }
+
+#[test]
+fn an_unparseable_config_is_named_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, b"{\"active_network\": ").unwrap();
+
+    let out = run_keys(dir.path(), &["--openai", "openai-key"]);
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains(&path.display().to_string()), "{stderr}");
+    assert!(stderr.contains("rather than deleting it"), "{stderr}");
+    assert!(!stderr.contains("delete ~/.gmcli"), "{stderr}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"{\"active_network\": ");
+}

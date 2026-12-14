@@ -96,6 +96,11 @@ jobs:
           GMCLI_BIN: target/debug/gmcli
         run: scripts/validate-envoy.sh
 
+      - name: Check headers and paths an upstream receives
+        env:
+          GMCLI_BIN: target/debug/gmcli
+        run: scripts/check-envoy-upstream-headers.sh
+
   rust-supply-chain:
     name: Rust supply chain (cargo deny)
     runs-on: ubuntu-24.04

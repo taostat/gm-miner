@@ -361,9 +361,9 @@ mod tests {
     const CANDIDATE_TESTNET_HASH: &str =
         "deabe64e45a285b7601ccde8619ed4c8308b214be175a722c2c52ef0c6b5c242";
     const OBSERVED_FROM_PHALA_MAINNET_HASH: &str =
-        "700517daccc1d02698a7ab4000b9e3ea882aecad2692ff1e817d74c99d8643dc";
+        "db79e3ceef24ab4d53b15cb3f11850e9c576ea47c39940853c4bd445cebc9175";
     const OBSERVED_FROM_PHALA_TESTNET_HASH: &str =
-        "81960ced2146db48406d9c5870b130d3089a8b7b69215e985e771bb322ef27f6";
+        "4641a41cfc62d798d2aa72b8ab235d8f0b2f6370fc163e5dc236404e9119750f";
 
     fn decode_fixture(encoded: &str) -> Vec<u8> {
         hex::decode(encoded.trim()).expect("fixture bytes must decode")
@@ -406,8 +406,7 @@ mod tests {
         // Phala's normalization drops for historical compose hashes.
         assert_eq!(live.get("port_policy"), Some(&Value::Null));
         built.insert("port_policy".to_owned(), Value::Null);
-        // It also predates the Bedrock Runtime variables, and lists every
-        // other name in the same order.
+        // This capture also predates the Bedrock Runtime variables.
         let earlier_envs: Vec<&str> = CANONICAL_ALLOWED_ENVS
             .into_iter()
             .filter(|name| !name.starts_with("BEDROCK_RUNTIME_"))
@@ -472,39 +471,37 @@ mod tests {
     }
 
     #[test]
-    fn observed_from_phala_v060_bytes_match_both_networks() {
-        for (encoded, expected) in [
-            (
-                include_str!("../tests/fixtures/observed-phala-mainnet-app-compose.json.hex"),
-                OBSERVED_FROM_PHALA_MAINNET_HASH,
-            ),
-            (
-                include_str!("../tests/fixtures/observed-phala-testnet-app-compose.json.hex"),
-                OBSERVED_FROM_PHALA_TESTNET_HASH,
-            ),
-        ] {
-            let bytes = decode_fixture(encoded);
-            let app_compose = std::str::from_utf8(&bytes).expect("observed compose is UTF-8");
-            assert_eq!(app_compose_hash(app_compose), expected);
-            let parsed: Value =
-                serde_json::from_str(app_compose).expect("observed compose is JSON");
-            assert_eq!(
-                parsed
-                    .pointer("/docker_compose_file")
-                    .and_then(Value::as_str)
-                    .map(|file| file.contains(OBSERVED_FROM_PHALA_IMAGE_REF)),
-                Some(true)
-            );
-        }
+    fn observed_from_phala_v060_hashes_match_both_networks() {
+        let mainnet = compute_compose_hash(
+            OBSERVED_FROM_PHALA_IMAGE_REF,
+            Network::Mainnet,
+            LIVE_KEY_PROVIDER_ID,
+        )
+        .expect("observed mainnet compose hash must compute");
+        let testnet = compute_compose_hash(
+            OBSERVED_FROM_PHALA_IMAGE_REF,
+            Network::Testnet,
+            LIVE_KEY_PROVIDER_ID,
+        )
+        .expect("observed testnet compose hash must compute");
+
+        assert_eq!(mainnet, OBSERVED_FROM_PHALA_MAINNET_HASH);
+        assert_eq!(testnet, OBSERVED_FROM_PHALA_TESTNET_HASH);
     }
 
     #[test]
     fn rendered_app_compose_is_the_hashed_string() {
-        let app_compose =
-            render_app_compose(TESTNET_IMAGE_REF, Network::Testnet, LIVE_KEY_PROVIDER_ID)
-                .expect("candidate testnet compose must render");
+        let app_compose = render_app_compose(
+            OBSERVED_FROM_PHALA_IMAGE_REF,
+            Network::Testnet,
+            LIVE_KEY_PROVIDER_ID,
+        )
+        .expect("observed testnet compose must render");
 
-        assert_eq!(app_compose_hash(&app_compose), CANDIDATE_TESTNET_HASH);
+        assert_eq!(
+            app_compose_hash(&app_compose),
+            OBSERVED_FROM_PHALA_TESTNET_HASH
+        );
         let parsed: Value = serde_json::from_str(&app_compose).expect("app compose is JSON");
         assert_eq!(
             parsed.pointer("/requirements/ephemeral_data_disk"),

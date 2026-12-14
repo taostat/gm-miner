@@ -120,7 +120,7 @@ The account must export nothing. The diagnostic-settings list must be **empty** 
 
 Earlier releases only *warned* on unexpected Azure `OpenAI` log categories. That was weaker than this document claimed, and it is now enforced.
 
-**Operator migration.** The gate lives in the miner image, so an already-running miner is unaffected until it deploys a newer image version. A miner that redeploys — including for an unrelated reason, such as adding a provider key — picks up the newest approved image and must pass the complete capture and RAI policy checks. Existing policies that previously passed the mode check can now fail if they contain a disallowed filter or field. Run `gmcli doctor` before upgrading and adjust Azure AI Foundry **Content filters** or the policy's ARM `properties` to the allowlist. A diagnostic setting also fails the boot gate; the failure names the setting and prints the `az monitor diagnostic-settings delete` command to remove it.
+**Operator migration.** The gate lives in the miner image, so an already-running miner is unaffected until it deploys a newer image version. `gmcli deploy` selects the approved image for the gmcli release it runs, not the newest approved image, so run `gmcli update` before redeploying to get a newer image (see [Updating a running worker](README.md#updating-a-running-worker)). A redeployed miner on such an image must pass the complete capture and RAI policy checks. Existing policies that previously passed the mode check can now fail if they contain a disallowed filter or field. Run `gmcli doctor` before upgrading and adjust Azure AI Foundry **Content filters** or the policy's ARM `properties` to the allowlist. A diagnostic setting also fails the boot gate; the failure names the setting and prints the `az monitor diagnostic-settings delete` command to remove it. That deletion is itself recorded in the Activity Log and fails the [change history](#change-history) check until it ages out, so wait until `gmcli doctor` passes before deploying.
 
 ## Microsoft Foundry (`ANTHROPIC_UPSTREAM=foundry`)
 
@@ -208,8 +208,11 @@ retain the registry capability fence `upstream-model-echo`; deployment retains
 the image feature name `upstream-model-hop`. Azure OpenAI chat completions and
 Foundry Messages each use one HMAC slot for their single cloud key and return 421
 for any other slot id. Azure Responses is still rejected with a typed JSON 400
-because its echo is the deployment name; Bedrock inference remains disabled
-(421 with a slot header, typed 400 without). The registry/gateway contract is unchanged.
+because its echo is the deployment name. Bedrock is served only through the
+Mantle adapter on the exact Messages route, in `us-east-1`, with a single cloud
+key slot; it requires a current registry model binding and the approved
+`bedrock-mantle-model-bindings-v1` image feature (see
+[sourcing](docs/sourcing.md)). The registry/gateway contract is unchanged.
 
 The operator procedure for satisfying these checks — which resource kind to
 create, the `az` calls that list and clear the connections, capability hosts and

@@ -379,7 +379,9 @@ async fn registry_selection_reaches_phala_on_every_creation_route() {
                     .find(|pair| pair[0] == flag)
                     .expect("staged file argument")[1];
                 let path = std::path::Path::new(value);
-                assert!(path.is_absolute() && path.is_file(), "{flag}: {value}");
+                assert!(path.is_absolute(), "{flag}: {value}");
+                // The plaintext env file must not outlive the deploy.
+                assert_eq!(path.exists(), flag != "--env", "{flag}: {value}");
             }
             assert!(!fixture
                 .calls()

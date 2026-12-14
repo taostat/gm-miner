@@ -317,8 +317,7 @@ pub(crate) fn cmd_set_api_keys(
     validate_update(&update)?;
     // Re-read and merge under the lock so a concurrent deploy save is not lost.
     let lines = config::with_config_lock(|| {
-        let mut cfg = config::load()
-            .context("load gmcli config (delete ~/.gmcli/config.json if corrupted)")?;
+        let mut cfg = config::load().context("load gmcli config")?;
         if let Some(network) = explicit_network {
             cfg.set_network(network);
         }
@@ -335,7 +334,7 @@ pub(crate) fn cmd_set_api_keys(
         for line in &lines {
             println!("{line}");
         }
-        println!("\nNext: gmcli deploy --image-repo ghcr.io/<owner>/gm-miner");
+        println!("\nNext: gmcli doctor, then gmcli deploy");
     }
     Ok(())
 }

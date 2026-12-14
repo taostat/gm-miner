@@ -3,7 +3,7 @@
 //! `base.yaml` holds everything shared: the listeners, the attestation route,
 //! the catch-all, the loopback clusters and the data-plane Lua filter. Each
 //! file in `upstreams/` holds one upstream's routes, clusters and key-slot
-//! settings. See `image/envoy/upstreams/README.md` for the file format.
+//! settings. See `image/envoy/README.md` for the file format.
 //!
 //! Rendering runs inside the TEE at container start (`start.sh` calls the
 //! hidden `gmcli render-envoy`), in three steps:
@@ -45,6 +45,10 @@ const GM_INTERNAL_HEADERS: [&str; 7] = [
     "x-gm-upstream-slot",
     "x-gm-session-id",
 ];
+
+/// Envoy's route match needs `x-forwarded-proto`, so the Lua filter keeps it
+/// and every upstream route drops it instead.
+const ROUTE_STRIPPED_HEADERS: [&str; 1] = ["x-forwarded-proto"];
 
 /// Key-slot settings for one upstream, rendered into the Lua `slot_config`.
 #[derive(Debug, Deserialize)]
@@ -274,7 +278,10 @@ fn add_internal_header_strip(route: &mut Value, provider: &str) -> Result<()> {
             .and_then(|matched| matched.get("path"))
             .and_then(Value::as_str)
             == Some("/v1/chat/completions");
-    for header in GM_INTERNAL_HEADERS {
+    for header in GM_INTERNAL_HEADERS
+        .into_iter()
+        .chain(ROUTE_STRIPPED_HEADERS)
+    {
         if keep_kubetee_chat_session && header == "x-gm-session-id" {
             continue;
         }
@@ -498,6 +505,7 @@ clusters:
                     .into_iter()
                     .filter(|h| *h != "x-gm-provider"),
             )
+            .chain(["x-forwarded-proto"])
             .collect();
         assert_eq!(*removed, serde_json::json!(expected));
         assert_eq!(out["clusters"][0]["host"], "api.acme.test");

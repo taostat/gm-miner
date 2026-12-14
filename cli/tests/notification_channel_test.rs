@@ -1019,7 +1019,7 @@ async fn help_describes_stdin_and_short_channel_examples() {
 }
 
 #[tokio::test]
-async fn explicit_network_sticks_and_api_url_overrides_remain_ephemeral() {
+async fn explicit_network_sticks_and_foreign_api_url_gets_no_credentials() {
     let testnet = MockServer::start().await;
     let mainnet = MockServer::start().await;
     let override_server = MockServer::start().await;
@@ -1049,13 +1049,6 @@ async fn explicit_network_sticks_and_api_url_overrides_remain_ephemeral() {
         assert!(output.status.success(), "{}", stderr(&output));
         assert!(stdout(&output).contains("mainnet"));
     }
-    Mock::given(method("GET"))
-        .and(path(PATH))
-        .and(header("authorization", "Bearer test-token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(channel(true)))
-        .expect(1)
-        .mount(&override_server)
-        .await;
     let output = run_in(
         &dir,
         &["status", "--testnet", "--api-url", &override_server.uri()],
@@ -1063,8 +1056,20 @@ async fn explicit_network_sticks_and_api_url_overrides_remain_ephemeral() {
         "warn",
     )
     .await;
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert!(stdout(&output).contains("testnet"));
+    assert!(
+        !output.status.success(),
+        "a foreign override must get no token"
+    );
+    assert!(
+        stderr(&output).contains(&format!("gmcli login --api-url {}", override_server.uri())),
+        "{}",
+        stderr(&output)
+    );
+    assert!(override_server
+        .received_requests()
+        .await
+        .expect("requests")
+        .is_empty());
     let saved: Value = serde_json::from_slice(
         &std::fs::read(dir.path().join("config.json")).expect("read config"),
     )

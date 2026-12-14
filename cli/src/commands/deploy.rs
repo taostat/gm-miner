@@ -33,7 +33,10 @@ use crate::commands::persist::{
     persist_accepted_terms, persist_worker_record, remove_provisional_worker,
 };
 use crate::commands::status_error;
-use crate::commands::streaming_check::deploy_streaming_advisory;
+use crate::commands::streaming_check::{
+    admission_baseline_for_registered_worker, deploy_registry_advisory,
+    worker_attestation_snapshot, AdmissionBaseline,
+};
 use crate::{DeployFlags, PublishImageVersionFlags};
 
 /// Parsed `gmcli deploy` arguments, grouped so the dispatch match arm
@@ -499,20 +502,40 @@ fn image_is_cloud_binding_capable(args: &DeployArgs, approved: &ImageVersion) ->
 /// Whether the root-matched image row carries the dynamic Bedrock binding
 /// adapter stamp. Generic cloud model-hop support does not authorize Bedrock.
 fn image_is_bedrock_mantle_capable(args: &DeployArgs, approved: &ImageVersion) -> bool {
-    approved.bedrock_mantle_model_bindings_capable() && image_is_the_measured_row(args, approved)
+    if (args.image_ref.is_none() && args.image_repo.is_some())
+        || approved.status != "supported"
+        || !approved.bedrock_mantle_model_bindings_capable()
+    {
+        return false;
+    }
+    let Some(image_ref) = approved
+        .image_ref
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    if args
+        .image_ref
+        .as_deref()
+        .is_some_and(|explicit| explicit != image_ref)
+    {
+        return false;
+    }
+    let compose_hash = normalize_hash(&approved.compose_hash);
+    let os_hash = normalize_hash(&approved.os_image_hash);
+    [&compose_hash, &os_hash]
+        .iter()
+        .all(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// Whether the root-matched image row carries the Bedrock Runtime adapter
-/// stamp. Neither the Mantle stamp nor generic cloud model-hop support
-/// authorizes Runtime.
+/// stamp for the exact image that will deploy.
 fn image_is_bedrock_runtime_capable(args: &DeployArgs, approved: &ImageVersion) -> bool {
-    approved.bedrock_runtime_bindings_capable() && image_is_the_measured_row(args, approved)
-}
-
-/// Whether the deploy runs exactly the supported, fully measured image row
-/// whose feature stamps are being relied on.
-fn image_is_the_measured_row(args: &DeployArgs, approved: &ImageVersion) -> bool {
-    if (args.image_ref.is_none() && args.image_repo.is_some()) || approved.status != "supported" {
+    if (args.image_ref.is_none() && args.image_repo.is_some())
+        || approved.status != "supported"
+        || !approved.bedrock_runtime_bindings_capable()
+    {
         return false;
     }
     let Some(image_ref) = approved
@@ -671,8 +694,7 @@ async fn cmd_deploy_with_kms(
              feature; select an image with cloud model binding or wait for this image to be admitted"
         );
     }
-    let bedrock_policy_image_capable =
-        require_bedrock_policy_image(&worker_backends, args, root_approved)?;
+    require_bedrock_policy_image(&worker_backends, args, root_approved)?;
     verify_hashes(&expected, root_approved)
         .context("bundled deployment template does not match the selected KMS root approval; no CVM was created. Use the matching gmcli release")?;
     let mut record = prepare_worker_record(
@@ -707,7 +729,9 @@ async fn cmd_deploy_with_kms(
     println!("  compose_hash  : OK ({})", verified.compose_sha256);
     println!("  os_image_hash : OK ({})", verified.os_image_hash);
     println!("Registering worker with the registry ...");
-    record.worker_id = register_worker(
+    let (hotkey, baseline_snapshot) =
+        resolve_worker_admission_context(cfg, client, registration).await;
+    let baseline = register_worker_and_resolve_admission_baseline(
         client,
         registration,
         &WorkerImageArgs {
@@ -719,26 +743,45 @@ async fn cmd_deploy_with_kms(
             provider_slots: record.provider_slots.as_ref(),
             accepted_terms_version: Some(terms::CURRENT_TERMS_VERSION),
         },
+        &mut record.worker_id,
+        baseline_snapshot.as_ref(),
     )
     .await?;
     record.provisional_secondary = false;
     persist_worker_record(cfg.active_network(), record.clone())?;
     print_deploy_summary(&record.worker_id, &actual.app_id, registration);
-    deploy_streaming_advisory(
-        cfg,
-        &actual.endpoint,
-        &record.node_secret,
-        bedrock_policy_image_capable,
-    )
-    .await;
+    deploy_registry_advisory(client, cfg, hotkey.as_deref(), &record.worker_id, baseline).await;
     Ok(())
+}
+
+async fn resolve_worker_admission_context(
+    cfg: &Config,
+    client: &mut RegistryClient,
+    registration: &WorkerRegistration,
+) -> (
+    Option<String>,
+    Option<std::collections::HashMap<String, Option<String>>>,
+) {
+    let hotkey = match registration {
+        WorkerRegistration::Add { hotkey } => Some(hotkey.clone()),
+        WorkerRegistration::First => match cfg.token_hotkey() {
+            Some(hotkey) => Some(hotkey),
+            None => fetch_hotkey(client).await.ok(),
+        },
+    };
+    let snapshot = if let Some(hotkey) = hotkey.as_deref() {
+        worker_attestation_snapshot(client, hotkey).await
+    } else {
+        None
+    };
+    (hotkey, snapshot)
 }
 
 fn require_bedrock_policy_image(
     worker_backends: &std::collections::BTreeMap<String, String>,
     args: &DeployArgs,
     approved: &gm_miner_cli::deploy::ImageVersion,
-) -> Result<bool> {
+) -> Result<()> {
     let capable = image_is_bedrock_mantle_capable(args, approved);
     if worker_backends
         .get("anthropic")
@@ -761,7 +804,7 @@ fn require_bedrock_policy_image(
              this route. No CVM was created"
         );
     }
-    Ok(capable)
+    Ok(())
 }
 
 /// Find the supported release row whose measured pair was computed for the
@@ -898,12 +941,23 @@ async fn register_worker(
     }
 }
 
+async fn register_worker_and_resolve_admission_baseline(
+    client: &mut RegistryClient,
+    registration: &WorkerRegistration,
+    args: &WorkerImageArgs<'_>,
+    worker_id: &mut String,
+    pre_registration_snapshot: Option<&std::collections::HashMap<String, Option<String>>>,
+) -> Result<AdmissionBaseline> {
+    *worker_id = register_worker(client, registration, args).await?;
+    Ok(admission_baseline_for_registered_worker(
+        pre_registration_snapshot,
+        worker_id,
+    ))
+}
+
 /// Fetch the calling miner's hotkey from `GET /miners/me`.
 pub(crate) async fn fetch_hotkey(client: &mut RegistryClient) -> Result<String> {
-    let resp = client
-        .get(gm_miner_cli::client::ME_PATH)
-        .await
-        .context("GET /miners/me")?;
+    let resp = client.get(gm_miner_cli::client::ME_PATH).await?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -1455,6 +1509,9 @@ pub(crate) async fn cmd_worker_remove(cfg: Config, id: &str, cvm: CvmTeardown) -
 
     let mut client = RegistryClient::new(cfg);
     let hotkey = fetch_hotkey(&mut client).await?;
+    if let Some(app_id) = app_id.as_deref() {
+        ensure_registered_worker_runs_on(&mut client, &hotkey, &worker_id, app_id).await?;
+    }
     let path = format!("/miners/{hotkey}/workers/{worker_id}");
     let resp = client
         .delete(&path)
@@ -1498,6 +1555,53 @@ pub(crate) async fn cmd_worker_remove(cfg: Config, id: &str, cvm: CvmTeardown) -
             }
         }
     }
+}
+
+/// Refuse to remove `worker_id` when the registry now serves it from a CVM
+/// other than `app_id`, the one gmcli tracked for it.
+///
+/// The local `worker_id → app_id` pairing goes stale whenever the registry's
+/// row moves to another CVM without this config hearing about it (a redeploy
+/// from another machine, `register-image --app-id`, a failed record save).
+/// Acting on the stale pairing would deregister the worker that is serving
+/// now and delete the idle CVM, leaving the serving CVM running unregistered.
+/// A worker the registry no longer lists has nothing to compare and is left
+/// to the DELETE, as before.
+async fn ensure_registered_worker_runs_on(
+    client: &mut RegistryClient,
+    hotkey: &str,
+    worker_id: &str,
+    app_id: &str,
+) -> Result<()> {
+    let path = format!("/miners/{hotkey}/workers");
+    let resp = client
+        .get(&path)
+        .await
+        .with_context(|| format!("GET {path}"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    if !status.is_success() {
+        bail!(
+            "could not read your registered workers ({status}) to confirm worker {worker_id} \
+             still runs on CVM {app_id}; nothing was deregistered or deleted. Retry shortly."
+        );
+    }
+    let list: WorkerListResponse = resp.json().await.context("parse worker list response")?;
+    let Some(entry) = list.workers.iter().find(|w| w.worker_id == worker_id) else {
+        return Ok(());
+    };
+    if gm_miner_cli::workers::endpoint_serves_cvm(&entry.endpoint, app_id) {
+        return Ok(());
+    }
+    bail!(
+        "{}\n  Nothing was deregistered or deleted: removing it now would take down the \
+         worker serving that endpoint and delete a different CVM. Run `gmcli worker list` to \
+         compare. If CVM {app_id} is no longer in use, delete it directly with \
+         `phala cvms delete {app_id}`.",
+        gm_miner_cli::workers::endpoint_mismatch(worker_id, &entry.endpoint, app_id)
+    )
 }
 
 /// Fail before anything changes when the CVM delete could not run: no `phala`
@@ -1613,6 +1717,61 @@ mod tests {
             )]),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn registration_baseline_uses_registry_returned_id_not_local_record_id() {
+        let server = MockServer::start().await;
+        let registered_id = "existing-registry-worker";
+        Mock::given(method("POST"))
+            .and(path("/miners/register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "worker_id": registered_id,
+                "status": "active"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let local_record_id = "local-record-worker";
+        let mut worker_id = local_record_id.to_owned();
+        let snapshot = HashMap::from([
+            (
+                registered_id.to_owned(),
+                Some("2026-12-11T11:00:00Z".to_owned()),
+            ),
+            (
+                local_record_id.to_owned(),
+                Some("2026-12-11T10:00:00Z".to_owned()),
+            ),
+        ]);
+        let mut client = RegistryClient::new(registry_cfg(&server));
+        let backends = std::collections::BTreeMap::new();
+        let provider_slots = std::collections::BTreeMap::new();
+        let baseline = register_worker_and_resolve_admission_baseline(
+            &mut client,
+            &WorkerRegistration::First,
+            &WorkerImageArgs {
+                compose_hash: "compose",
+                os_image_hash: "os-image",
+                endpoint: "https://worker.example",
+                node_secret: None,
+                backends: Some(&backends),
+                provider_slots: Some(&provider_slots),
+                accepted_terms_version: Some(terms::CURRENT_TERMS_VERSION),
+            },
+            &mut worker_id,
+            Some(&snapshot),
+        )
+        .await
+        .expect("registration and baseline resolution succeed");
+
+        assert_ne!(local_record_id, registered_id);
+        assert_eq!(worker_id, registered_id);
+        assert_eq!(
+            baseline,
+            AdmissionBaseline::Known(Some("2026-12-11T11:00:00Z".to_owned()))
+        );
     }
 
     fn deploy_args() -> DeployArgs {
@@ -2055,9 +2214,7 @@ mod tests {
     }
 
     #[test]
-    fn bedrock_runtime_requires_its_own_image_feature() {
-        let runtime =
-            std::collections::BTreeMap::from([("amazon".to_owned(), "bedrock".to_owned())]);
+    fn bedrock_runtime_requires_its_own_approved_image_feature() {
         let mantle_only = ImageVersion {
             git_tag: None,
             compose_hash: "a".repeat(64),
@@ -2067,37 +2224,36 @@ mod tests {
             notes: None,
             created_at: "2025-01-01T00:00:00Z".to_owned(),
             image_ref: Some("registry.example/miner@sha256:chosen".to_owned()),
-            features: vec![
-                "upstream-model-hop".to_owned(),
-                "bedrock-mantle-model-bindings-v1".to_owned(),
-            ],
+            features: vec!["bedrock-mantle-model-bindings-v1".to_owned()],
+        };
+        let runtime = ImageVersion {
+            features: vec!["bedrock-runtime-bindings-v1".to_owned()],
+            ..mantle_only.clone()
         };
         let mut args = deploy_args();
-        args.image_ref.clone_from(&mantle_only.image_ref);
-        let error = require_bedrock_policy_image(&runtime, &args, &mantle_only)
-            .expect_err("Mantle stamp does not admit Runtime")
+        args.image_ref.clone_from(&runtime.image_ref);
+        let backend =
+            std::collections::BTreeMap::from([("amazon".to_owned(), "bedrock".to_owned())]);
+
+        let error = require_bedrock_policy_image(&backend, &args, &mantle_only)
+            .expect_err("Mantle support does not admit Runtime")
             .to_string();
         assert!(error.contains("bedrock-runtime-bindings-v1"), "{error}");
-
-        let mut current = mantle_only.clone();
-        current
-            .features
-            .push("bedrock-runtime-bindings-v1".to_owned());
-        assert!(require_bedrock_policy_image(&runtime, &args, &current).is_ok());
+        assert!(image_is_bedrock_runtime_capable(&args, &runtime));
+        assert!(require_bedrock_policy_image(&backend, &args, &runtime).is_ok());
 
         let blocked = ImageVersion {
             status: "blocked".to_owned(),
-            ..current.clone()
+            ..runtime.clone()
         };
-        assert!(require_bedrock_policy_image(&runtime, &args, &blocked).is_err());
+        assert!(!image_is_bedrock_runtime_capable(&args, &blocked));
+        assert!(require_bedrock_policy_image(&backend, &args, &blocked).is_err());
+
         args.image_ref = Some("registry.example/other".to_owned());
-        assert!(require_bedrock_policy_image(&runtime, &args, &current).is_err());
-        assert!(require_bedrock_policy_image(
-            &std::collections::BTreeMap::new(),
-            &args,
-            &mantle_only
-        )
-        .is_ok());
+        assert!(!image_is_bedrock_runtime_capable(&args, &runtime));
+        args.image_repo = Some("local/image".to_owned());
+        args.image_ref = None;
+        assert!(!image_is_bedrock_runtime_capable(&args, &runtime));
     }
 
     #[tokio::test]
