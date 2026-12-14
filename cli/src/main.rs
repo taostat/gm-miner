@@ -307,8 +307,7 @@ enum Command {
     /// reasons and hints; and the worker's recorded gateway traffic by
     /// provider/model.
     ///
-    /// With a verified Bedrock Runtime worker, this also sends one potentially
-    /// billable Ergo streaming request through that worker.
+    /// No requests are sent to the worker.
     #[command(after_help = "Examples:\n  \
         gmcli check-streaming\n  \
         gmcli --network testnet check-streaming")]
@@ -1211,16 +1210,6 @@ pub(crate) fn greeting() -> &'static str {
 mod tests {
     use super::{filter_catalog, status_error, Cli, Command, Product, Provider, WorkerCommand};
     use gm_miner_cli::types::{RetailDimensions, RetailPrice};
-
-    #[test]
-    fn streaming_help_discloses_the_billable_probe() {
-        let help = <Cli as clap::Parser>::try_parse_from(["gmcli", "check-streaming", "--help"])
-            .err()
-            .expect("help")
-            .to_string();
-        assert!(help.contains("billable") && help.contains("Ergo"), "{help}");
-        assert!(!help.contains("No requests are sent"));
-    }
 
     #[test]
     fn status_error_surfaces_non_json_5xx_body() {

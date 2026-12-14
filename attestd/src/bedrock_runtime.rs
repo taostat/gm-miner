@@ -839,6 +839,9 @@ fn prepare_request_body(bytes: &[u8]) -> Result<PreparedRequest, Reject> {
         || fields
             .get("store")
             .is_some_and(|store| *store != Value::Bool(false))
+        || fields.get("service_tier").is_some_and(|service_tier| {
+            !service_tier.is_null() && !matches!(service_tier.as_str(), Some("auto" | "default"))
+        })
     {
         return Err(Reject::InvalidBody);
     }
@@ -2320,6 +2323,44 @@ mod tests {
             prepare_request_body(br#"{"model":"sample-model","model":"other"}"#).err(),
             Some(Reject::InvalidBody)
         );
+    }
+
+    #[test]
+    fn request_body_accepts_only_supported_service_tiers() {
+        let without_tier = prepare_request_body(json!({"model":MODEL}).to_string().as_bytes())
+            .expect("an omitted service tier is allowed");
+        assert!(!without_tier.fields.contains_key("service_tier"));
+
+        for service_tier in [Value::Null, json!("auto"), json!("default")] {
+            let body = json!({"model":MODEL,"service_tier":service_tier});
+            let prepared = prepare_request_body(body.to_string().as_bytes())
+                .expect("supported service tier is allowed");
+            assert_eq!(prepared.fields["service_tier"], body["service_tier"]);
+        }
+
+        for service_tier in [
+            json!("priority"),
+            json!("flex"),
+            json!("reserved_capacity"),
+            json!("unsupported"),
+            json!(0),
+            json!(false),
+            json!({}),
+            json!([]),
+        ] {
+            let body = json!({"model":MODEL,"service_tier":service_tier});
+            assert_eq!(
+                prepare_request_body(body.to_string().as_bytes()).err(),
+                Some(Reject::InvalidBody),
+                "refused service tier: {}",
+                body["service_tier"]
+            );
+        }
+
+        let (status, error_type, message) = Reject::InvalidBody.public_error();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error_type, "invalid_request_error");
+        assert_eq!(message, "Bedrock Chat Completions body is invalid");
     }
 
     #[tokio::test]

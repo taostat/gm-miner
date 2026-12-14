@@ -206,11 +206,7 @@ impl BedrockVerifier {
     /// # Errors
     /// Returns an error if the HTTP client cannot be initialized.
     pub fn new() -> Result<Self> {
-        let client = Client::builder()
-            .https_only(true)
-            .timeout(Duration::from_secs(10))
-            .build()
-            .context("build Bedrock verification HTTP client")?;
+        let client = build_verifier_client(Duration::from_secs(10), true)?;
         Ok(Self::with_client_and_endpoints(
             client,
             Endpoints {
@@ -1491,6 +1487,21 @@ impl BedrockVerifier {
         );
         endpoint(&base, "/", None)
     }
+}
+
+fn build_verifier_client(timeout: Duration, https_only: bool) -> Result<Client> {
+    let builder = Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    let builder = if https_only {
+        builder.https_only(true)
+    } else {
+        builder
+    };
+    builder
+        .build()
+        .context("build Bedrock verification HTTP client")
 }
 
 struct PaginatedJson {

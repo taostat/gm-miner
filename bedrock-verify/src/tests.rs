@@ -464,10 +464,7 @@ async fn verifier_with_fixture(
         .respond_with(FixtureResponder(Arc::clone(&fixture)))
         .mount(&server)
         .await;
-    let client = Client::builder()
-        .timeout(timeout)
-        .build()
-        .expect("test HTTP client");
+    let client = super::build_verifier_client(timeout, false).expect("test HTTP client");
     let base = server.uri();
     let verifier = BedrockVerifier::with_client_and_endpoints(
         client,
@@ -944,6 +941,27 @@ async fn chat_completion_probe_requires_a_model_echo() {
         classify_verification_error(&error),
         VerificationFailureKind::Transient
     );
+}
+
+#[tokio::test]
+async fn chat_completion_redirect_is_a_failed_call_and_is_not_followed() {
+    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let location = format!("{}/redirect-target", server.uri());
+    put_override(
+        &fixture,
+        "POST /openai/v1/chat/completions",
+        ResponseTemplate::new(302).insert_header("Location", location),
+    );
+
+    let error = verifier
+        .chat_completion_model_echo(&credentials(), REGION, SELECTOR)
+        .await
+        .expect_err("a redirect response must fail the model check");
+    assert!(error.to_string().contains("302"), "{error}");
+
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(requests.len(), 1, "the redirect target is not requested");
+    assert_eq!(requests[0].url.path(), "/openai/v1/chat/completions");
 }
 
 #[tokio::test]

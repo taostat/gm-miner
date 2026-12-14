@@ -153,6 +153,8 @@ When `BEDROCK_RUNTIME_ACCESS_KEY_ID` and `BEDROCK_RUNTIME_SECRET_ACCESS_KEY` are
 set, the miner image runs `gm-bedrock-runtime-proxy` on `127.0.0.1:8086`. The
 image advertises the `bedrock-runtime-bindings-v1` feature, and the registry
 admits `amazon` routes only for workers whose approved image carries it.
+`gmcli check-streaming` reports Amazon Runtime worker health and gateway traffic
+from registry data, using the same health view as other providers.
 
 For each region named by a registry binding, the adapter runs the account
 checks above before serving that region and answers HTTP 503 for it until they
