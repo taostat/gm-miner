@@ -68,6 +68,28 @@ pub fn build_http_client() -> Result<Client> {
         .context("build http client")
 }
 
+/// Build a one-shot client for a worker's RA-TLS data-plane endpoint.
+///
+/// The endpoint does not use a public CA certificate. Callers must first
+/// confirm its host belongs to the locally tracked CVM, and this client must
+/// never be used for registry requests. Billable probes are not retried.
+///
+/// # Errors
+/// Returns an error if the TLS stack cannot be initialised.
+pub fn build_data_plane_probe_client() -> Result<Client> {
+    Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .user_agent(concat!("gmcli/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .retry(reqwest::retry::never())
+        .danger_accept_invalid_certs(true)
+        .build()
+        .context("build data-plane probe http client")
+}
+
 fn is_loopback(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
