@@ -41,12 +41,13 @@ use crate::bedrock_bindings::{
     MAX_MODEL_BINDINGS,
 };
 use crate::bedrock_bindings::{
-    object_has_only_keys, registry_url_for_network, valid_model_id,
-    BindingCache as GenericBindingCache, BindingLookupFailure, BindingRefreshControl, BindingRow,
+    object_has_only_keys, registry_url_for_network, BindingCache as GenericBindingCache,
+    BindingLookupFailure, BindingRefreshControl, BindingRow,
     BindingsSnapshot as GenericBindingsSnapshot, MAX_MODEL_ID_BYTES, MAX_SAFE_INTEGER,
 };
 use crate::mantle_rejection::{self, MantleRejection, PublicRejection};
 use crate::strict_json::parse_unique_json;
+use gm_bedrock_verify::valid_model_id;
 
 pub const BEDROCK_MANTLE_FEATURE: &str = "bedrock-mantle-model-bindings-v1";
 pub const BEDROCK_MANTLE_BIND_ADDR: &str = "127.0.0.1:8085";
@@ -263,6 +264,13 @@ fn parse_mantle_binding_row(
                     "response_model",
                     "revision",
                 ],
+                &[
+                    "provider",
+                    "model",
+                    "upstream_model",
+                    "response_model",
+                    "revision",
+                ],
             )
         })
         .ok_or("registry model binding has an invalid shape")?;
@@ -304,7 +312,7 @@ fn parse_mantle_binding_row(
     ))
 }
 
-fn valid_bedrock_selector(value: &str) -> bool {
+pub(crate) fn valid_bedrock_selector(value: &str) -> bool {
     let Some(suffix) = value.strip_prefix("anthropic.") else {
         return false;
     };
@@ -404,6 +412,21 @@ enum Reject {
     UpstreamInvalidRequest(Box<PublicRejection>),
     UpstreamTooLarge,
     ModelIdentityMismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundedBodyError {
+    TooLarge,
+    Transport,
+}
+
+impl From<BoundedBodyError> for Reject {
+    fn from(error: BoundedBodyError) -> Self {
+        match error {
+            BoundedBodyError::TooLarge => Self::Upstream,
+            BoundedBodyError::Transport => Self::UpstreamTransport,
+        }
+    }
 }
 
 impl From<BindingLookupFailure> for Reject {
@@ -892,13 +915,22 @@ fn prepare_request_body(bytes: &[u8]) -> Result<PreparedRequestBody, Reject> {
     })
 }
 
-async fn read_bounded_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Reject> {
+pub(crate) async fn read_bounded_body(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, BoundedBodyError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(BoundedBodyError::TooLarge);
+    }
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| Reject::UpstreamTransport)?;
+        let chunk = chunk.map_err(|_| BoundedBodyError::Transport)?;
         if body.len().saturating_add(chunk.len()) > limit {
-            return Err(Reject::Upstream);
+            return Err(BoundedBodyError::TooLarge);
         }
         body.extend_from_slice(&chunk);
     }
@@ -1250,7 +1282,11 @@ pub(crate) fn find_sse_frame(bytes: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-fn response(status: StatusCode, content_type: &'static str, body: Body) -> Response<Body> {
+pub(crate) fn response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: Body,
+) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type)
@@ -1258,7 +1294,7 @@ fn response(status: StatusCode, content_type: &'static str, body: Body) -> Respo
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-fn response_with_binding_revision(
+pub(crate) fn response_with_binding_revision(
     status: StatusCode,
     content_type: &'static str,
     body: Body,
@@ -1681,7 +1717,7 @@ mod tests {
         );
         assert_eq!(
             read_bounded_body(response, MAX_RESPONSE_BODY).await,
-            Err(Reject::UpstreamTransport)
+            Err(BoundedBodyError::Transport)
         );
         assert!(matches!(
             validate_stream_identity(failed().boxed(), TEST_RESPONSE_MODEL_A, TEST_MODEL_A).await,

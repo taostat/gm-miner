@@ -1,6 +1,10 @@
 //! Registry bindings and image features for the Bedrock adapters.
 
 use anyhow::{bail, Context as _, Result};
+use gm_bedrock_verify::{
+    valid_model_id, valid_region, valid_runtime_retention_modes, valid_runtime_selector,
+    MAX_MODEL_ID_BYTES,
+};
 use reqwest::header::CONTENT_TYPE;
 use serde::Deserialize;
 
@@ -122,19 +126,26 @@ fn parse_runtime_model_bindings(
         bail!("fixed Bedrock Runtime binding response has invalid bounds");
     }
 
-    let mut seen_runtime_models = std::collections::BTreeSet::new();
+    let mut seen_models = std::collections::BTreeSet::new();
     let mut runtime = Vec::new();
     for row in snapshot.bindings {
-        if !valid_model_id(&row.model)
-            || !valid_model_id(&row.upstream_model)
+        let mut regions = std::collections::BTreeSet::new();
+        if !valid_model_id(&row.provider)
+            || row.provider.len() > 20
+            || !valid_model_id(&row.model)
+            || !seen_models.insert(row.model.clone())
+            || !matches!(
+                row.api_format.as_str(),
+                "openai_chat" | "anthropic_messages"
+            )
             || !valid_model_id(&row.response_model)
             || !valid_region(&row.region)
-            || row.verify_regions.is_empty()
+            || !row.verify_regions.contains(&row.region)
             || row.verify_regions.len() > 8
             || row
                 .verify_regions
                 .iter()
-                .any(|region| !valid_region(region))
+                .any(|region| !valid_region(region) || !regions.insert(region))
             || row.revision == 0
             || row.revision > snapshot.revision
             || row.revision > MAX_SAFE_INTEGER
@@ -143,15 +154,29 @@ fn parse_runtime_model_bindings(
         }
         match row.endpoint.as_str() {
             "runtime" => {
+                if !valid_runtime_selector(&row.upstream_model) {
+                    bail!("Runtime binding has an invalid selector");
+                }
                 let modes = row
                     .retention_modes
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("Runtime binding is missing retention_modes"))?;
-                if !valid_retention_modes(modes) {
+                if !valid_runtime_retention_modes(&row.provider, &row.model, modes) {
                     bail!("Runtime binding has invalid retention_modes");
                 }
             }
             "mantle" => {
+                if row.provider != "anthropic"
+                    || row.api_format != "anthropic_messages"
+                    || row.region != "us-east-1"
+                    || row.upstream_model.len() > MAX_MODEL_ID_BYTES
+                    || !row
+                        .upstream_model
+                        .strip_prefix("anthropic.")
+                        .is_some_and(valid_model_id)
+                {
+                    bail!("fixed Bedrock Runtime binding response has an invalid Mantle row");
+                }
                 if row.retention_modes.is_some() {
                     bail!("Mantle binding must not have retention_modes");
                 }
@@ -160,9 +185,6 @@ fn parse_runtime_model_bindings(
         }
         if row.provider == "amazon" && row.endpoint == "runtime" && row.api_format == "openai_chat"
         {
-            if !seen_runtime_models.insert(row.model.clone()) {
-                bail!("fixed Bedrock Runtime binding response has duplicate Amazon models");
-            }
             runtime.push(BedrockRuntimeModelBinding {
                 model: row.model,
                 revision: row.revision,
@@ -170,47 +192,6 @@ fn parse_runtime_model_bindings(
         }
     }
     Ok(runtime)
-}
-
-fn valid_model_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 256
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
-}
-
-fn valid_region(value: &str) -> bool {
-    if value.len() > 32 {
-        return false;
-    }
-    let mut parts = value.split('-');
-    let Some(prefix) = parts.next() else {
-        return false;
-    };
-    let middle = parts.by_ref().collect::<Vec<_>>();
-    let Some(last) = middle.last() else {
-        return false;
-    };
-    middle.len() >= 2
-        && prefix.len() == 2
-        && prefix.bytes().all(|byte| byte.is_ascii_lowercase())
-        && last.len() == 1
-        && last.bytes().all(|byte| byte.is_ascii_digit())
-        && middle[..middle.len() - 1]
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase()))
-}
-
-fn valid_retention_modes(modes: &[String]) -> bool {
-    !modes.is_empty()
-        && modes.len() <= 2
-        && modes.iter().all(|mode| mode == "none" || mode == "default")
-        && modes.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 #[cfg(test)]
@@ -271,6 +252,29 @@ mod tests {
     }
 
     #[test]
+    fn probe_rejects_rows_the_worker_cannot_install() {
+        let ergo = row("ergo-1.0", json!(["none"]));
+        let parse = |value: &Value| {
+            parse_runtime_model_bindings(value.to_string().as_bytes(), Network::Mainnet)
+        };
+        for (field, value) in [
+            ("verify_regions", json!(["us-west-2"])),
+            ("verify_regions", json!(["us-east-2", "us-east-2"])),
+            ("upstream_model", json!("unnamespaced")),
+            ("retention_modes", json!(["default", "none"])),
+        ] {
+            let mut binding = ergo.clone();
+            binding[field] = value;
+            assert!(parse(&snapshot(&binding)).is_err(), "{field}");
+        }
+        let mut duplicate = ergo.clone();
+        duplicate["provider"] = json!("other");
+        let mut response = snapshot(&ergo);
+        response["bindings"] = json!([ergo, duplicate]);
+        assert!(parse(&response).is_err());
+    }
+
+    #[test]
     fn runtime_binding_parser_rejects_missing_or_unsorted_retention_modes() {
         for modes in [json!(null), json!([]), json!(["none", "default"])] {
             assert!(parse_runtime_model_bindings(
@@ -294,6 +298,15 @@ mod tests {
             parse_runtime_model_bindings(snapshot(row).to_string().as_bytes(), Network::Mainnet)
         };
         assert!(parse(&mantle).is_ok());
+        for (field, value) in [
+            ("provider", "amazon"),
+            ("api_format", "openai_chat"),
+            ("upstream_model", "global.amazon.ergo-1.0"),
+        ] {
+            let mut invalid = mantle.clone();
+            invalid[field] = json!(value);
+            assert!(parse(&invalid).is_err(), "{field}");
+        }
         mantle["retention_modes"] = Value::Null;
         assert!(parse(&mantle).is_err());
     }

@@ -22,7 +22,7 @@ use crate::strict_json::parse_unique_json;
 
 pub(crate) const MAX_BINDINGS_BODY: usize = 1024 * 1024;
 pub(crate) const MAX_MODEL_BINDINGS: usize = 1024;
-pub(crate) const MAX_MODEL_ID_BYTES: usize = 256;
+pub(crate) use gm_bedrock_verify::MAX_MODEL_ID_BYTES;
 pub(crate) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub(crate) const BINDINGS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const BINDINGS_ON_DEMAND_MIN_INTERVAL: Duration = Duration::from_secs(3);
@@ -305,6 +305,7 @@ pub(crate) fn parse_bindings_envelope<R>(
             object_has_only_keys(
                 object,
                 &["schema_version", "network", "revision", "bindings"],
+                &["schema_version", "network", "revision", "bindings"],
             )
         })
         .ok_or("registry binding response has an invalid envelope")?;
@@ -344,21 +345,13 @@ pub(crate) fn parse_bindings_envelope<R>(
     })
 }
 
-pub(crate) fn object_has_only_keys(object: &Map<String, Value>, allowed: &[&str]) -> bool {
+pub(crate) fn object_has_only_keys(
+    object: &Map<String, Value>,
+    allowed: &[&str],
+    required: &[&str],
+) -> bool {
     object.keys().all(|key| allowed.contains(&key.as_str()))
-        && allowed.iter().all(|key| object.contains_key(*key))
-}
-
-pub(crate) fn valid_model_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_MODEL_ID_BYTES
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
+        && required.iter().all(|key| object.contains_key(*key))
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -3205,6 +3205,39 @@ async fn a_throttled_lookup_is_reported_even_when_its_retry_succeeds() {
 }
 
 #[tokio::test]
+async fn recovered_throttles_each_advance_the_verification_cutoff() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    for event in [
+        "PutModelInvocationLoggingConfiguration",
+        "PutAccountDataRetention",
+    ] {
+        put_history_responses(
+            &fixture,
+            REGION,
+            event,
+            vec![
+                ResponseTemplate::new(400).set_body_json(json!({"__type":"ThrottlingException"})),
+                cloudtrail_response(Vec::new(), None),
+            ],
+        );
+    }
+    // A fast check can run between two throttles in one successful poll.
+    let reports = std::sync::atomic::AtomicUsize::new(0);
+    verifier
+        .verify_since(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_secs(60),
+            &|| {
+                reports.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .await
+        .expect("both retries recover");
+    assert_eq!(reports.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn cloudtrail_denial_under_a_throttling_code_is_not_retried() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
     let event_name = "PutModelInvocationLoggingConfiguration";

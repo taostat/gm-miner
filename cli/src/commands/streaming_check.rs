@@ -11,7 +11,7 @@ use gm_miner_cli::{
     bedrock_bindings::{fetch_runtime_model_bindings, BedrockRuntimeModelBinding},
     client::{build_data_plane_probe_client, RegistryClient, ME_PATH},
     config::{Config, ProviderKeys},
-    deploy::{fetch_all_versions, normalize_hash, ImageVersion},
+    deploy::{fetch_all_versions, is_sha256_hex, normalize_hash, ImageVersion},
     table,
     types::{MinerStatus, ProductOfferStatus, Provider, WorkerEntry, WorkerListResponse},
     workers::{endpoint_serves_cvm, worker_detail_lines},
@@ -551,11 +551,7 @@ async fn amazon_runtime_streaming_line(
                 .last()
                 .zip(observation.content_offsets.first())
                 .map_or(Duration::ZERO, |(last, first)| last.saturating_sub(*first));
-            let usage = if observation.saw_usage {
-                "usage chunk received"
-            } else {
-                "no usage chunk received"
-            };
+            let usage = "usage chunk received";
             match verdict {
                 StreamingVerdict::Streaming => format!(
                     "  [ok] amazon/{} on worker {}: streaming chat completion ({} content chunks over {:.2}s; {usage})",
@@ -682,20 +678,12 @@ fn image_has_runtime_feature(worker: &WorkerEntry, versions: Option<&[ImageVersi
         })
 }
 
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 fn select_amazon_binding(
     bindings: &[BedrockRuntimeModelBinding],
 ) -> Option<&BedrockRuntimeModelBinding> {
     bindings
         .iter()
         .find(|binding| binding.model == AMAZON_PROBE_MODEL)
-}
-
-fn build_amazon_probe(model: &str, slot: &str, revision: u64) -> AmazonStreamingProbe {
-    openai_compatible_probe(Provider::Amazon, model, slot, revision)
 }
 
 fn openai_compatible_probe(
@@ -771,11 +759,16 @@ async fn run_amazon_streaming_probe(
     binding: &BedrockRuntimeModelBinding,
 ) -> Result<AmazonStreamObservation> {
     let client = build_data_plane_probe_client()?;
-    let probe = build_amazon_probe(&binding.model, &target.slot, binding.revision);
+    let probe = openai_compatible_probe(
+        Provider::Amazon,
+        &binding.model,
+        &target.slot,
+        binding.revision,
+    );
     let url = endpoint_url(&target.endpoint, AMAZON_RUNTIME_PATH)?;
     let request = build_amazon_probe_request(&client, target, &probe)?;
     let started = Instant::now();
-    let mut response = client
+    let response = client
         .execute(request)
         .await
         .with_context(|| format!("POST {url}"))?;
@@ -796,7 +789,13 @@ async fn run_amazon_streaming_probe(
     if !response_confirms_binding_revision(response.headers(), binding.revision) {
         bail!("worker did not confirm the selected model-binding revision");
     }
+    read_amazon_stream(response, started).await
+}
 
+async fn read_amazon_stream(
+    mut response: Response,
+    started: Instant,
+) -> Result<AmazonStreamObservation> {
     let mut observation = AmazonStreamObservation::default();
     let mut pending = Vec::new();
     let mut total_bytes = 0_usize;
@@ -815,7 +814,7 @@ async fn run_amazon_streaming_probe(
         }
     }
     if !pending.is_empty() {
-        observe_amazon_sse_frame(&pending, started.elapsed(), &mut observation)?;
+        bail!("worker SSE response ended mid-event");
     }
     if !observation.saw_done {
         bail!("worker SSE response ended without data: [DONE]");
@@ -866,6 +865,9 @@ fn observe_amazon_sse_frame(
         if !observation.saw_model {
             bail!("worker did not confirm the requested model");
         }
+        if !observation.saw_usage {
+            bail!("worker did not return the requested usage");
+        }
         observation.saw_done = true;
         return Ok(());
     }
@@ -879,9 +881,12 @@ fn observe_amazon_sse_frame(
         }
         observation.saw_model = true;
     }
-    observation.saw_usage |= payload
-        .get("usage")
-        .is_some_and(|usage| usage.is_object() && !usage.is_null());
+    if let Some(usage) = payload.get("usage").filter(|value| !value.is_null()) {
+        if !gm_bedrock_verify::valid_chat_usage(usage) {
+            bail!("worker returned invalid token counts");
+        }
+        observation.saw_usage = true;
+    }
     if payload
         .get("choices")
         .and_then(Value::as_array)
@@ -1398,13 +1403,12 @@ mod tests {
 
     use super::{
         admission_baseline_for_registered_worker, admission_outcome_line, admission_stop_condition,
-        build_amazon_probe, build_amazon_probe_request, check_streaming_lines,
-        classify_amazon_streaming, find_sse_frame, format_tps, format_ttft,
-        observe_amazon_sse_frame, observe_attestation, offer_detail_lines, poll_worker_admission,
-        render_gateway_traffic, render_offer_table, worker_serves_offer, worker_view_lines,
-        AdmissionAttestationObservation, AdmissionBaseline, AdmissionPollObservations,
-        AdmissionPollOutcome, AdmissionStopCondition, AmazonRuntimeTarget, AmazonStreamObservation,
-        StreamingVerdict, ADMISSION_POLL_TIMEOUT,
+        build_amazon_probe_request, check_streaming_lines, classify_amazon_streaming,
+        find_sse_frame, format_tps, format_ttft, observe_amazon_sse_frame, observe_attestation,
+        offer_detail_lines, poll_worker_admission, render_gateway_traffic, render_offer_table,
+        worker_serves_offer, worker_view_lines, AdmissionAttestationObservation, AdmissionBaseline,
+        AdmissionPollObservations, AdmissionPollOutcome, AdmissionStopCondition,
+        AmazonRuntimeTarget, AmazonStreamObservation, StreamingVerdict, ADMISSION_POLL_TIMEOUT,
     };
 
     const NOW: &str = "2026-12-11T12:00:00Z";
@@ -1509,6 +1513,61 @@ mod tests {
     }
 
     #[test]
+    fn amazon_target_requires_the_locally_tracked_cvm_endpoint() {
+        use gm_miner_cli::config::WorkerRecord;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let versions = serde_json::from_value::<Vec<super::ImageVersion>>(json!([{
+            "compose_hash": "a".repeat(64), "os_image_hash": "b".repeat(64),
+            "created_at": NOW, "status": "supported", "features": ["bedrock-runtime-bindings-v1"]
+        }]))
+        .expect("approved image");
+        let mut worker = worker("active");
+        worker.endpoint = "https://app_123-8080s.node.phala.network".to_owned();
+        worker.image_compose_hash = Some("a".repeat(64));
+        worker.provider_slot_status = serde_json::from_value(json!({
+            "amazon": {"slot":{"status":"verified", "models":["ergo-1.0"]}}
+        }))
+        .expect("verified slot");
+        let mut record = WorkerRecord {
+            worker_id: "worker-1".to_owned(),
+            app_id: "app_123".to_owned(),
+            app_name: "worker".to_owned(),
+            node_secret: "private-worker-secret".to_owned(),
+            backends: Some(BTreeMap::from([(
+                "amazon".to_owned(),
+                "bedrock".to_owned(),
+            )])),
+            provider_slots: Some(BTreeMap::from([(
+                "amazon".to_owned(),
+                vec!["slot".to_owned()],
+            )])),
+            provisional_secondary: false,
+        };
+
+        let build_request = |worker: &WorkerEntry, record: &WorkerRecord| {
+            let target = super::amazon_target_for_worker(worker, record, Some(&versions)).ok()?;
+            let probe =
+                super::openai_compatible_probe(Provider::Amazon, "ergo-1.0", &target.slot, 7);
+            let client = gm_miner_cli::client::build_data_plane_probe_client().ok()?;
+            super::build_amazon_probe_request(&client, &target, &probe).ok()
+        };
+
+        let request = build_request(&worker, &record).expect("tracked CVM request");
+        assert_eq!(request.headers()["x-gm-node-key"], "private-worker-secret");
+
+        worker.endpoint = "https://another-app-8080s.node.phala.network".to_owned();
+        assert!(super::amazon_target_for_worker(&worker, &record, Some(&versions)).is_err());
+        assert!(build_request(&worker, &record).is_none());
+
+        worker.endpoint = "https://app_123-8080s.node.phala.network".to_owned();
+        record.app_id.clear();
+        assert!(super::amazon_target_for_worker(&worker, &record, Some(&versions)).is_err());
+        assert!(build_request(&worker, &record).is_none());
+    }
+
+    #[test]
     fn amazon_probe_does_not_substitute_another_offered_model_for_ergo() {
         let bindings = [
             super::BedrockRuntimeModelBinding {
@@ -1573,6 +1632,27 @@ mod tests {
     }
 
     #[test]
+    fn amazon_probe_requires_the_requested_token_counts() {
+        let content = br#"data: {"model":"ergo-1.0","choices":[{"delta":{"content":"one"}}]}"#;
+        for usage in [
+            "null",
+            "{}",
+            r#"{"prompt_tokens":1,"completion_tokens":1,"total_tokens":3}"#,
+        ] {
+            let mut observation = AmazonStreamObservation::default();
+            observe_amazon_sse_frame(content, Duration::ZERO, &mut observation).expect("content");
+            let frame = format!(r#"data: {{"choices":[],"usage":{usage}}}"#);
+            let result =
+                observe_amazon_sse_frame(frame.as_bytes(), Duration::ZERO, &mut observation)
+                    .and_then(|()| {
+                        observe_amazon_sse_frame(b"data: [DONE]", Duration::ZERO, &mut observation)
+                    });
+            assert!(result.is_err(), "accepted {usage}");
+            assert!(!observation.saw_done);
+        }
+    }
+
+    #[test]
     fn amazon_probe_rejects_in_stream_errors_and_data_after_done() {
         let mut observation = AmazonStreamObservation::default();
         let content = br#"data: {"model":"ergo-1.0","choices":[{"delta":{"content":"one"}}]}"#;
@@ -1583,6 +1663,12 @@ mod tests {
             &mut observation
         )
         .is_err());
+        observe_amazon_sse_frame(
+            br#"data: {"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+            Duration::ZERO,
+            &mut observation,
+        )
+        .expect("usage");
         observe_amazon_sse_frame(b"data: [DONE]", Duration::ZERO, &mut observation).expect("done");
         assert!(observe_amazon_sse_frame(content, Duration::ZERO, &mut observation).is_err());
     }
@@ -1595,7 +1681,7 @@ mod tests {
             node_secret: "node-secret-test-1234".to_owned(),
             slot: "slot-abc".to_owned(),
         };
-        let probe = build_amazon_probe("ergo-1.0", &target.slot, 17);
+        let probe = super::openai_compatible_probe(Provider::Amazon, "ergo-1.0", &target.slot, 17);
         assert_eq!(probe.provider, Provider::Amazon);
 
         let client = gm_miner_cli::client::build_data_plane_probe_client()
@@ -1636,7 +1722,7 @@ mod tests {
         let mut observation = AmazonStreamObservation::default();
         let frames = [
             br#"data: {"model":"ergo-1.0","choices":[{"delta":{"content":"one"}}]}"#.as_slice(),
-            br#"data: {"choices":[],"usage":{"total_tokens":1}}"#.as_slice(),
+            br#"data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#.as_slice(),
             b"data: [DONE]".as_slice(),
         ];
         for frame in frames {
@@ -1652,6 +1738,33 @@ mod tests {
     fn amazon_sse_frame_finder_handles_lf_and_crlf() {
         assert_eq!(find_sse_frame(b"data: x\n\ndata: y"), Some((7, 9)));
         assert_eq!(find_sse_frame(b"data: x\r\n\r\ndata: y"), Some((7, 11)));
+    }
+
+    #[tokio::test]
+    async fn probe_requires_a_complete_done_event() {
+        let server = MockServer::start().await;
+        let body = concat!(
+            "data: {\"model\":\"ergo-1.0\",\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n",
+            "data: [DONE]\n"
+        );
+        for (route, ending, valid) in [("complete", "\n", true), ("cut", "", false)] {
+            Mock::given(method("GET"))
+                .and(path(format!("/{route}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(format!("{body}{ending}")))
+                .mount(&server)
+                .await;
+            let response = reqwest::get(format!("{}/{route}", server.uri()))
+                .await
+                .expect("response");
+            assert_eq!(
+                super::read_amazon_stream(response, Instant::now())
+                    .await
+                    .is_ok(),
+                valid,
+                "{route}"
+            );
+        }
     }
 
     #[test]

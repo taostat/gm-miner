@@ -30,6 +30,7 @@ pub use history::{
 pub use signing::{sign_request, sign_request_with_payload_checksum, SigningRequest};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub const MAX_MODEL_ID_BYTES: usize = 256;
 const DENIAL_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PAGES: usize = 100;
 const DEFAULT_BINDING: &str = "global.amazon.ergo-1.0";
@@ -77,8 +78,8 @@ pub struct BedrockTransient {
     pub message: String,
 }
 
-/// Called once, as soon as a gate check cannot complete, while the rest of
-/// the sweep continues.
+/// Reports an incomplete check while the sweep continues. History also
+/// reports each throttle before retrying the lookup.
 pub type OnIncomplete<'a> = dyn Fn() + Send + Sync + 'a;
 
 /// How a gate sweep runs: whether it stops at the first finding, and whom
@@ -1567,7 +1568,12 @@ fn endpoint(
     Ok(url)
 }
 
-fn valid_region(region: &str) -> bool {
+/// Whether a string follows the supported AWS region shape.
+#[must_use]
+pub fn valid_region(region: &str) -> bool {
+    if region.len() > 32 {
+        return false;
+    }
     let mut parts = region.split('-');
     let Some(prefix) = parts.next() else {
         return false;
@@ -1586,6 +1592,40 @@ fn valid_region(region: &str) -> bool {
         && last.bytes().all(|byte| byte.is_ascii_digit())
         && !last.is_empty()
         && parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase()))
+}
+
+/// Whether a registry model identifier uses the supported ASCII form.
+#[must_use]
+pub fn valid_model_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_MODEL_ID_BYTES
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
+}
+
+/// Validate the namespaced selector on a Runtime binding.
+#[must_use]
+pub fn valid_runtime_selector(value: &str) -> bool {
+    if value.len() > MAX_MODEL_ID_BYTES || value.starts_with("arn:") || value.contains('/') {
+        return false;
+    }
+    let Some((namespace, suffix)) = value.split_once('.') else {
+        return false;
+    };
+    let namespace_valid = !namespace.is_empty()
+        && namespace
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+    let suffix_valid = !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'));
+    namespace_valid && suffix_valid
 }
 
 fn valid_selector(selector: &str) -> bool {
@@ -1931,10 +1971,38 @@ fn account_suffix(account_id: &str) -> String {
         .map_or_else(|| "????".to_owned(), |suffix| format!("...{suffix}"))
 }
 
-fn valid_retention_modes(modes: &[&str]) -> bool {
-    modes.len() <= 2
-        && modes.iter().all(|mode| matches!(*mode, "default" | "none"))
-        && modes.windows(2).all(|pair| pair[0] < pair[1])
+/// Check the token counters on a Bedrock Chat Completions usage object.
+#[must_use]
+pub fn valid_chat_usage(usage: &Value) -> bool {
+    let count = |name: &str| usage.get(name).and_then(Value::as_u64);
+    let Some(total) =
+        count("prompt_tokens").and_then(|prompt| prompt.checked_add(count("completion_tokens")?))
+    else {
+        return false;
+    };
+    usage
+        .get("total_tokens")
+        .is_none_or(|value| value.as_u64() == Some(total))
+}
+
+/// Ergo requires no retention. Other Runtime models use the registry's mode set.
+#[must_use]
+pub fn valid_runtime_retention_modes(provider: &str, model: &str, modes: &[String]) -> bool {
+    valid_retention_modes(modes)
+        && ((provider, model) != ("amazon", "ergo-1.0") || modes == ["none"])
+}
+
+/// Whether a sorted, unique set of supported account retention modes is valid.
+#[must_use]
+pub fn valid_retention_modes<T: AsRef<str>>(modes: &[T]) -> bool {
+    !modes.is_empty()
+        && modes.len() <= 2
+        && modes
+            .iter()
+            .all(|mode| matches!(mode.as_ref(), "default" | "none"))
+        && modes
+            .windows(2)
+            .all(|pair| pair[0].as_ref() < pair[1].as_ref())
 }
 
 fn retention_modes_label(modes: &[&str]) -> String {

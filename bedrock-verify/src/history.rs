@@ -194,7 +194,7 @@ struct RequestPacer<'a> {
     last_request: Option<Instant>,
     /// Told when a lookup is throttled, before the retry waits: a throttled
     /// call is one that did not complete, even when its retry does.
-    gate: Option<&'a Gate<'a>>,
+    on_throttle: Option<&'a OnIncomplete<'a>>,
 }
 
 impl HistoryBudget {
@@ -588,8 +588,8 @@ impl BedrockVerifier {
     /// Returns a definitive error for a finding, future anchor, or malformed
     /// response, and a transient error when `CloudTrail` could not complete a read.
     ///
-    /// `on_incomplete` is called once, as soon as a lookup cannot complete,
-    /// while the remaining lookups still run.
+    /// `on_incomplete` reports each throttled retry and the first incomplete
+    /// lookup while the remaining lookups still run.
     pub async fn verify_since(
         &self,
         credentials: &BedrockCredentials,
@@ -709,7 +709,7 @@ impl BedrockVerifier {
         let budget = Arc::new(HistoryBudget::new(limits));
         let mut pacer = RequestPacer {
             last_request: None,
-            gate: Some(&gate),
+            on_throttle: Some(on_incomplete),
         };
         let regional_rules = rules_for_scope(EventScope::Regional)
             .filter(|rule| rule.behavior != EventBehavior::Informational)
@@ -897,8 +897,10 @@ impl BedrockVerifier {
             {
                 return Err(error);
             }
-            if let Some(gate) = pacer.gate {
-                gate.report();
+            if let Some(report) = pacer.on_throttle {
+                // Even a successful poll can have several throttles. A fast
+                // check between them cannot count towards recovery.
+                report();
             }
             budget.run(sleep(THROTTLE_BACKOFF[retries])).await?;
             retries += 1;

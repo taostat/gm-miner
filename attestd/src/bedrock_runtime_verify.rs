@@ -91,25 +91,29 @@ impl BedrockVerificationSettings {
 
     fn from_values(fast: Option<&str>, full: Option<&str>, limit: Option<&str>) -> Result<Self> {
         Ok(Self {
-            fast_interval: Duration::from_secs(parse_u64_setting(
+            fast_interval: Duration::from_secs(parse_setting(
                 FAST_INTERVAL_ENV,
                 fast,
                 DEFAULT_FAST_INTERVAL_SECS,
                 MIN_FAST_INTERVAL_SECS,
-                MAX_FAST_INTERVAL_SECS,
+                Some(MAX_FAST_INTERVAL_SECS),
+                "an integer number of seconds",
             )?),
-            full_interval: Duration::from_secs(parse_u64_setting(
+            full_interval: Duration::from_secs(parse_setting(
                 FULL_INTERVAL_ENV,
                 full,
                 DEFAULT_FULL_INTERVAL_SECS,
                 MIN_FULL_INTERVAL_SECS,
-                MAX_FULL_INTERVAL_SECS,
+                Some(MAX_FULL_INTERVAL_SECS),
+                "an integer number of seconds",
             )?),
-            transient_failure_limit: parse_u32_setting(
+            transient_failure_limit: parse_setting(
                 TRANSIENT_LIMIT_ENV,
                 limit,
                 DEFAULT_TRANSIENT_FAILURE_LIMIT,
                 MIN_TRANSIENT_FAILURE_LIMIT,
+                None,
+                "a positive integer",
             )?,
         })
     }
@@ -125,19 +129,24 @@ fn environment_value(name: &str) -> Result<Option<String>> {
     }
 }
 
-fn parse_u64_setting(
+fn parse_setting<T>(
     name: &str,
     value: Option<&str>,
-    default: u64,
-    floor: u64,
-    ceiling: u64,
-) -> Result<u64> {
+    default: T,
+    floor: T,
+    ceiling: Option<T>,
+    parse_error: &str,
+) -> Result<T>
+where
+    T: std::str::FromStr + Copy + Ord + std::fmt::Display + tracing::Value,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
     let Some(value) = value else {
         return Ok(default);
     };
     let parsed = value
-        .parse::<u64>()
-        .with_context(|| format!("{name} must be an integer number of seconds"))?;
+        .parse::<T>()
+        .with_context(|| format!("{name} must be {parse_error}"))?;
     if parsed < floor {
         tracing::warn!(
             name,
@@ -146,28 +155,8 @@ fn parse_u64_setting(
             "Bedrock verification setting is below its floor"
         );
         Ok(floor)
-    } else if parsed > ceiling {
+    } else if let Some(ceiling) = ceiling.filter(|ceiling| parsed > *ceiling) {
         anyhow::bail!("{name} must be within the allowed range [{floor}, {ceiling}] seconds")
-    } else {
-        Ok(parsed)
-    }
-}
-
-fn parse_u32_setting(name: &str, value: Option<&str>, default: u32, floor: u32) -> Result<u32> {
-    let Some(value) = value else {
-        return Ok(default);
-    };
-    let parsed = value
-        .parse::<u32>()
-        .with_context(|| format!("{name} must be a positive integer"))?;
-    if parsed < floor {
-        tracing::warn!(
-            name,
-            configured = parsed,
-            floor,
-            "Bedrock verification setting is below its floor"
-        );
-        Ok(floor)
     } else {
         Ok(parsed)
     }
@@ -1091,36 +1080,40 @@ async fn verify_full_region(
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let region_retention_modes = retention_modes.clone();
-    let history_retention_modes = retention_modes.clone();
-    verify_full_sweep_with_selectors(
+    verify_full_sweep_with(
         std::future::ready(inputs.selectors),
         Arc::clone(history_lock),
-        |selectors| async move {
-            verifier
-                .verify_region_with_retention_modes(
-                    credentials,
-                    region,
-                    &selectors,
-                    &region_retention_modes,
-                    on_incomplete,
-                )
-                .await
+        |selectors| {
+            let retention_modes = &retention_modes;
+            async move {
+                verifier
+                    .verify_region_with_retention_modes(
+                        credentials,
+                        region,
+                        &selectors,
+                        retention_modes,
+                        on_incomplete,
+                    )
+                    .await
+            }
         },
-        || async {
-            let anchor = SystemTime::now()
-                .checked_sub(settings.change_history_window())
-                .unwrap_or(UNIX_EPOCH);
-            verifier
-                .verify_since_with_retention_modes(
-                    credentials,
-                    region,
-                    anchor,
-                    &history_retention_modes,
-                    on_incomplete,
-                )
-                .await
-                .map(|_| ())
+        || {
+            let retention_modes = &retention_modes;
+            async move {
+                let anchor = SystemTime::now()
+                    .checked_sub(settings.change_history_window())
+                    .unwrap_or(UNIX_EPOCH);
+                verifier
+                    .verify_since_with_retention_modes(
+                        credentials,
+                        region,
+                        anchor,
+                        retention_modes,
+                        on_incomplete,
+                    )
+                    .await
+                    .map(|_| ())
+            }
         },
     )
     .await
@@ -1138,23 +1131,7 @@ where
     verify_history().await
 }
 
-async fn verify_full_sweep_with<RegionCheck, RegionFuture, HistoryCheck, HistoryFuture>(
-    history_lock: Arc<Mutex<()>>,
-    verify_region: RegionCheck,
-    verify_history: HistoryCheck,
-) -> anyhow::Result<()>
-where
-    RegionCheck: FnOnce() -> RegionFuture,
-    RegionFuture: Future<Output = anyhow::Result<()>>,
-    HistoryCheck: FnOnce() -> HistoryFuture,
-    HistoryFuture: Future<Output = anyhow::Result<()>>,
-{
-    verify_region().await?;
-    verify_history_serialized(&history_lock, verify_history).await?;
-    Ok(())
-}
-
-async fn verify_full_sweep_with_selectors<
+async fn verify_full_sweep_with<
     SelectorFuture,
     RegionCheck,
     RegionFuture,
@@ -1175,7 +1152,8 @@ where
 {
     let selectors = selectors.await;
     let verified_selectors = selectors.clone();
-    verify_full_sweep_with(history_lock, || verify_region(selectors), verify_history).await?;
+    verify_region(selectors).await?;
+    verify_history_serialized(&history_lock, verify_history).await?;
     Ok(verified_selectors)
 }
 
@@ -1394,8 +1372,9 @@ mod tests {
             let ordinal = call_count.fetch_add(1, Ordering::Relaxed);
             async move {
                 verify_full_sweep_with(
+                    std::future::ready(Vec::new()),
                     Arc::new(tokio::sync::Mutex::new(())),
-                    || async { Ok(()) },
+                    |_| async { Ok(()) },
                     || async move {
                         if ordinal == 0 {
                             Ok(())
@@ -1423,7 +1402,7 @@ mod tests {
             observations_rx,
             None,
             verify,
-            |_, ()| async {},
+            |_, _selectors| async {},
             send_fatal,
             || async {},
         ));
@@ -1450,8 +1429,9 @@ mod tests {
         let first_maximum = Arc::clone(&maximum);
         let first = tokio::spawn(async move {
             verify_full_sweep_with(
+                std::future::ready(Vec::new()),
                 Arc::clone(&first_lock),
-                || async { Ok(()) },
+                |_| async { Ok(()) },
                 || async move {
                     let count = first_active.fetch_add(1, Ordering::Relaxed) + 1;
                     first_maximum.fetch_max(count, Ordering::Relaxed);
@@ -1468,8 +1448,9 @@ mod tests {
         let second_maximum = Arc::clone(&maximum);
         let second = tokio::spawn(async move {
             verify_full_sweep_with(
+                std::future::ready(Vec::new()),
                 Arc::clone(&second_lock),
-                || async { Ok(()) },
+                |_| async { Ok(()) },
                 || async move {
                     let count = second_active.fetch_add(1, Ordering::Relaxed) + 1;
                     second_maximum.fetch_max(count, Ordering::Relaxed);
@@ -1501,7 +1482,7 @@ mod tests {
         let history_lock = Arc::new(tokio::sync::Mutex::new(()));
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-        let sweep = tokio::spawn(verify_full_sweep_with_selectors(
+        let sweep = tokio::spawn(verify_full_sweep_with(
             selector_source,
             history_lock,
             move |selectors| async move {

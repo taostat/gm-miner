@@ -17,8 +17,12 @@ use axum::{
     routing::any,
     Router,
 };
+use bytes::BytesMut;
 use futures_util::{stream, StreamExt};
-use gm_bedrock_verify::{sign_request_with_payload_checksum, BedrockCredentials, SigningRequest};
+use gm_bedrock_verify::{
+    sign_request_with_payload_checksum, valid_chat_usage, valid_model_id, valid_region,
+    valid_runtime_retention_modes, valid_runtime_selector, BedrockCredentials, SigningRequest,
+};
 #[cfg(test)]
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
@@ -33,15 +37,16 @@ use tracing::info;
 use crate::bedrock_runtime_verify::BedrockVerificationSettings;
 use crate::{
     bedrock_bindings::{
-        parse_bindings_envelope, registry_url_for_network, valid_model_id,
+        object_has_only_keys, parse_bindings_envelope, registry_url_for_network,
         BindingCache as GenericBindingCache, BindingLookupFailure, BindingRefreshControl,
-        BindingRow, BindingStore, BindingsSnapshot as GenericBindingsSnapshot, MAX_MODEL_ID_BYTES,
+        BindingRow, BindingStore, BindingsSnapshot as GenericBindingsSnapshot,
     },
     bedrock_mantle::{
-        find_sse_frame, production_http_client_with_user_agent, retry_after_secs,
-        signals_prompt_too_long, validate_execution_headers, ERROR_BODY_WAIT, MAX_ERROR_BODY,
-        MAX_REQUEST_BODY, MAX_RESPONSE_BODY, MAX_STREAM_FRAME, MAX_STREAM_PREAMBLE,
-        MODEL_BINDING_REVISION_HEADER,
+        find_sse_frame, production_http_client_with_user_agent, read_bounded_body,
+        response as mantle_response, response_with_binding_revision, retry_after_secs,
+        signals_prompt_too_long, valid_bedrock_selector, validate_execution_headers,
+        BoundedBodyError, ERROR_BODY_WAIT, MAX_ERROR_BODY, MAX_REQUEST_BODY, MAX_RESPONSE_BODY,
+        MAX_STREAM_FRAME, MAX_STREAM_PREAMBLE, MODEL_BINDING_REVISION_HEADER,
     },
     strict_json::parse_unique_json,
 };
@@ -91,6 +96,7 @@ impl BindingRow for ModelBinding {
 
 struct RuntimeSharedState {
     bindings: BindingCache,
+    verification_inputs: BTreeMap<String, RegionVerificationInputs>,
     verification_gate: VerificationGate,
     snapshot_updates: watch::Sender<u64>,
 }
@@ -100,6 +106,7 @@ impl Default for RuntimeSharedState {
         let (snapshot_updates, _) = watch::channel(0);
         Self {
             bindings: BindingCache::default(),
+            verification_inputs: BTreeMap::new(),
             verification_gate: VerificationGate::default(),
             snapshot_updates,
         }
@@ -107,12 +114,11 @@ impl Default for RuntimeSharedState {
 }
 
 impl RuntimeSharedState {
-    fn verification_inputs(&self) -> BTreeMap<String, RegionVerificationInputs> {
-        let Some(snapshot) = self.bindings.current.as_ref() else {
-            return BTreeMap::new();
-        };
+    fn verification_inputs(
+        snapshot: &BindingsSnapshot,
+    ) -> BTreeMap<String, RegionVerificationInputs> {
         let mut inputs = BTreeMap::<String, RegionVerificationAccumulator>::new();
-        for binding in snapshot.snapshot.bindings.values() {
+        for binding in snapshot.bindings.values() {
             for region in &binding.verify_regions {
                 let input = inputs.entry(region.clone()).or_default();
                 input.selectors.insert(binding.upstream_model.clone());
@@ -149,21 +155,28 @@ impl BindingStore<ModelBinding> for RuntimeSharedState {
         snapshot: BindingsSnapshot,
         now: Instant,
     ) -> Result<(), &'static str> {
-        let previous = self.verification_inputs();
+        let inputs = Self::verification_inputs(&snapshot);
+        let regions_to_suspend = inputs
+            .iter()
+            .filter(|&(region, next)| {
+                self.verification_inputs.get(region).is_none_or(|previous| {
+                    previous
+                        .retention_modes
+                        .iter()
+                        .any(|mode| !next.retention_modes.contains(mode))
+                })
+            })
+            .map(|(region, _)| region.clone())
+            .collect::<Vec<_>>();
         self.bindings.apply(snapshot, now)?;
         // Close the gate under the snapshot write lock. A check already in
         // flight can still finish against the wider policy after publication.
         // A removal and re-addition can coalesce into one watch notification.
         let changed_at = TokioInstant::now();
-        for (region, inputs) in self.verification_inputs() {
-            if previous.get(&region).is_none_or(|old| {
-                old.retention_modes
-                    .iter()
-                    .any(|mode| !inputs.retention_modes.contains(mode))
-            }) {
-                self.verification_gate.suspend(&region, changed_at);
-            }
+        for region in regions_to_suspend {
+            self.verification_gate.suspend(&region, changed_at);
         }
+        self.verification_inputs = inputs;
         self.snapshot_updates
             .send_modify(|generation| *generation = generation.wrapping_add(1));
         Ok(())
@@ -429,6 +442,7 @@ impl BedrockRuntimeState {
         reason = "the test transport must fail immediately if its local builder breaks"
     )]
     fn for_test(upstream_url: &str, snapshot: BindingsSnapshot) -> Self {
+        let verification_inputs = RuntimeSharedState::verification_inputs(&snapshot);
         let client = Client::builder()
             .no_proxy()
             .http1_only()
@@ -440,6 +454,7 @@ impl BedrockRuntimeState {
             .expect("test HTTP client");
         let shared = Arc::new(RwLock::new(RuntimeSharedState {
             bindings: BindingCache::with_snapshot(snapshot, Instant::now()),
+            verification_inputs,
             ..RuntimeSharedState::default()
         }));
         let refresh = BindingRefreshControl::new(
@@ -505,15 +520,19 @@ impl BedrockRuntimeState {
     }
 
     pub(crate) async fn verification_inputs(&self) -> BTreeMap<String, RegionVerificationInputs> {
-        let shared = self.shared.read().await;
-        shared.verification_inputs()
+        self.shared.read().await.verification_inputs.clone()
     }
 
     pub(crate) async fn verification_input_for_region(
         &self,
         region: &str,
     ) -> Option<RegionVerificationInputs> {
-        self.verification_inputs().await.remove(region)
+        self.shared
+            .read()
+            .await
+            .verification_inputs
+            .get(region)
+            .cloned()
     }
 
     #[cfg(test)]
@@ -657,6 +676,15 @@ enum Reject {
     ModelIdentityMismatch,
 }
 
+impl From<BoundedBodyError> for Reject {
+    fn from(error: BoundedBodyError) -> Self {
+        match error {
+            BoundedBodyError::TooLarge => Self::Upstream,
+            BoundedBodyError::Transport => Self::UpstreamTransport,
+        }
+    }
+}
+
 impl From<BindingLookupFailure> for Reject {
     fn from(failure: BindingLookupFailure) -> Self {
         match failure {
@@ -766,11 +794,7 @@ impl Reject {
             "error": {"message": message, "type": error_type, "code": Value::Null}
         })
         .to_string();
-        let mut response = Response::builder()
-            .status(status)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(body))
-            .unwrap_or_else(|_| Response::new(Body::empty()));
+        let mut response = mantle_response(status, "application/json", Body::from(body));
         if let Some(revision) = binding_revision {
             if let Ok(value) = HeaderValue::from_str(&revision.to_string()) {
                 response
@@ -903,35 +927,32 @@ fn parse_binding_row(
     value: &Value,
     snapshot_revision: u64,
 ) -> Result<(String, ParsedBinding), &'static str> {
+    let required = [
+        "provider",
+        "model",
+        "endpoint",
+        "api_format",
+        "upstream_model",
+        "response_model",
+        "region",
+        "verify_regions",
+        "revision",
+    ];
+    let allowed = [
+        "provider",
+        "model",
+        "endpoint",
+        "api_format",
+        "upstream_model",
+        "response_model",
+        "region",
+        "verify_regions",
+        "revision",
+        "retention_modes",
+    ];
     let row = value
         .as_object()
-        .filter(|row| {
-            let required = [
-                "provider",
-                "model",
-                "endpoint",
-                "api_format",
-                "upstream_model",
-                "response_model",
-                "region",
-                "verify_regions",
-                "revision",
-            ];
-            let allowed = [
-                "provider",
-                "model",
-                "endpoint",
-                "api_format",
-                "upstream_model",
-                "response_model",
-                "region",
-                "verify_regions",
-                "revision",
-                "retention_modes",
-            ];
-            row.keys().all(|key| allowed.contains(&key.as_str()))
-                && required.iter().all(|key| row.contains_key(*key))
-        })
+        .filter(|row| object_has_only_keys(row, &allowed, &required))
         .ok_or("registry Bedrock binding has an invalid shape")?;
     let provider = row
         .get("provider")
@@ -946,7 +967,7 @@ fn parse_binding_row(
     let endpoint = parse_endpoint(row.get("endpoint"))?;
     let api_format = parse_api_format(row.get("api_format"))?;
     let retention_modes = match endpoint {
-        Endpoint::Runtime => parse_retention_modes(row.get("retention_modes"))?,
+        Endpoint::Runtime => parse_retention_modes(provider, model, row.get("retention_modes"))?,
         Endpoint::Mantle => {
             if row.contains_key("retention_modes") {
                 return Err("registry Mantle binding must not include retention_modes");
@@ -958,7 +979,7 @@ fn parse_binding_row(
         .get("upstream_model")
         .and_then(Value::as_str)
         .filter(|selector| match endpoint {
-            Endpoint::Mantle => valid_mantle_selector(selector),
+            Endpoint::Mantle => valid_bedrock_selector(selector),
             Endpoint::Runtime => valid_runtime_selector(selector),
         })
         .ok_or("registry Bedrock binding has an invalid selector")?;
@@ -996,7 +1017,11 @@ fn parse_binding_row(
     ))
 }
 
-fn parse_retention_modes(value: Option<&Value>) -> Result<Vec<String>, &'static str> {
+fn parse_retention_modes(
+    provider: &str,
+    model: &str,
+    value: Option<&Value>,
+) -> Result<Vec<String>, &'static str> {
     let modes = value
         .and_then(Value::as_array)
         .filter(|modes| (1..=2).contains(&modes.len()))
@@ -1009,8 +1034,8 @@ fn parse_retention_modes(value: Option<&Value>) -> Result<Vec<String>, &'static 
             .ok_or("registry Runtime binding has an unknown retention mode")?;
         validated.push(mode.to_owned());
     }
-    if !validated.windows(2).all(|pair| pair[0] < pair[1]) {
-        return Err("registry Runtime binding retention_modes must be unique and sorted");
+    if !valid_runtime_retention_modes(provider, model, &validated) {
+        return Err("registry Runtime binding has invalid retention_modes");
     }
     Ok(validated)
 }
@@ -1072,52 +1097,6 @@ fn parse_verify_regions(value: Option<&Value>, region: &str) -> Result<Vec<Strin
 
 fn valid_provider_id(value: &str) -> bool {
     value.len() <= 20 && valid_model_id(value)
-}
-
-fn valid_region(value: &str) -> bool {
-    if value.len() > 32 {
-        return false;
-    }
-    let mut parts = value.split('-');
-    let Some(prefix) = parts.next() else {
-        return false;
-    };
-    let middle = parts.by_ref().collect::<Vec<_>>();
-    let Some(last) = middle.last() else {
-        return false;
-    };
-    middle.len() >= 2
-        && prefix.len() == 2
-        && prefix.bytes().all(|byte| byte.is_ascii_lowercase())
-        && last.len() == 1
-        && last.bytes().all(|byte| byte.is_ascii_digit())
-        && middle[..middle.len() - 1]
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase()))
-}
-
-fn valid_mantle_selector(value: &str) -> bool {
-    value
-        .strip_prefix("anthropic.")
-        .is_some_and(|suffix| valid_model_id(suffix) && value.len() <= MAX_MODEL_ID_BYTES)
-}
-
-fn valid_runtime_selector(value: &str) -> bool {
-    if value.len() > MAX_MODEL_ID_BYTES || value.starts_with("arn:") || value.contains('/') {
-        return false;
-    }
-    let Some((namespace, suffix)) = value.split_once('.') else {
-        return false;
-    };
-    let namespace_valid = !namespace.is_empty()
-        && namespace
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
-    let suffix_valid = !suffix.is_empty()
-        && suffix
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'));
-    namespace_valid && suffix_valid
 }
 
 fn binding_verification_is_current(
@@ -1377,25 +1356,6 @@ fn response_has_content_type(response: &reqwest::Response, expected: &str) -> bo
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
 }
 
-async fn read_bounded_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Reject> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err(Reject::Upstream);
-    }
-    let mut body = Vec::new();
-    let mut source = response.bytes_stream();
-    while let Some(chunk) = source.next().await {
-        let chunk = chunk.map_err(|_| Reject::UpstreamTransport)?;
-        if body.len().saturating_add(chunk.len()) > limit {
-            return Err(Reject::Upstream);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
 fn canonicalize_chat_response(
     bytes: &[u8],
     expected_model: &str,
@@ -1406,6 +1366,7 @@ fn canonicalize_chat_response(
     if object.get("model").and_then(Value::as_str) != Some(expected_model) {
         return Err(Reject::ModelIdentityMismatch);
     }
+    check_chat_result(object)?;
     object.insert(
         "model".to_owned(),
         Value::String(canonical_model.to_owned()),
@@ -1432,33 +1393,14 @@ async fn upstream_rejection(upstream: reqwest::Response) -> Reject {
     }
 }
 
-fn response_with_binding_revision(
-    status: StatusCode,
-    content_type: &'static str,
-    body: Body,
-    revision: u64,
-) -> Response<Body> {
-    let mut response = Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, content_type)
-        .body(body)
-        .unwrap_or_else(|_| Response::new(Body::empty()));
-    if let Ok(value) = HeaderValue::from_str(&revision.to_string()) {
-        response
-            .headers_mut()
-            .insert(MODEL_BINDING_REVISION_HEADER, value);
-    }
-    response
-}
-
 async fn prime_chat_stream(
     mut source: BoxBodyStream,
     expected_model: &str,
     canonical_model: &str,
     usage_pending: &mut bool,
-) -> Result<(Bytes, Vec<u8>, BoxBodyStream), Reject> {
+) -> Result<(Bytes, BytesMut, BoxBodyStream), Reject> {
     let mut output = Vec::new();
-    let mut pending = Vec::new();
+    let mut pending = BytesMut::new();
     let mut preamble_bytes = 0usize;
     loop {
         while let Some((frame_end, separator_end)) = find_sse_frame(&pending) {
@@ -1480,13 +1422,13 @@ async fn prime_chat_stream(
                     if preamble_bytes > MAX_STREAM_PREAMBLE {
                         return Err(Reject::Upstream);
                     }
-                    output.extend_from_slice(&pending[..separator_end]);
-                    pending.drain(..separator_end);
+                    let consumed = pending.split_to(separator_end).freeze();
+                    output.extend_from_slice(&consumed);
                 }
                 ChatSseFrame::Model(frame) => {
+                    let consumed = pending.split_to(separator_end).freeze();
                     output.extend_from_slice(&frame);
-                    output.extend_from_slice(&pending[frame_end..separator_end]);
-                    pending.drain(..separator_end);
+                    output.extend_from_slice(&consumed[frame_end..]);
                     return Ok((Bytes::from(output), pending, source));
                 }
             }
@@ -1507,6 +1449,17 @@ enum ChatSseFrame {
     ObjectWithoutModel,
     Model(Vec<u8>),
     Done,
+}
+
+fn check_chat_result(object: &Map<String, Value>) -> Result<bool, Reject> {
+    if object.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(Reject::Upstream);
+    }
+    match object.get("usage") {
+        None | Some(Value::Null) => Ok(false),
+        Some(usage) if valid_chat_usage(usage) => Ok(true),
+        Some(_) => Err(Reject::Upstream),
+    }
 }
 
 fn rewrite_chat_sse_frame(
@@ -1530,24 +1483,9 @@ fn rewrite_chat_sse_frame(
     }
     let mut value = parse_unique_json(data).map_err(|_| Reject::Upstream)?;
     let object = value.as_object_mut().ok_or(Reject::Upstream)?;
-    if object.get("error").is_some_and(|error| !error.is_null()) {
-        return Err(Reject::Upstream);
-    }
     // Ordinary deltas may carry usage: null. Only actual token counts
     // satisfy a request for usage, including on a model-less final frame.
-    if let Some(usage) = object.get("usage").filter(|value| !value.is_null()) {
-        let count = |name: &str| {
-            usage
-                .get(name)
-                .and_then(Value::as_u64)
-                .ok_or(Reject::Upstream)
-        };
-        let total = count("prompt_tokens")?
-            .checked_add(count("completion_tokens")?)
-            .ok_or(Reject::Upstream)?;
-        if usage.get("total_tokens").is_some() && count("total_tokens")? != total {
-            return Err(Reject::Upstream);
-        }
+    if check_chat_result(object)? {
         *usage_pending = false;
     }
     if !object.contains_key("model") {
@@ -1594,7 +1532,7 @@ fn data_payload_range(frame: &[u8]) -> Result<Option<(usize, usize)>, Reject> {
 
 struct ChatStreamState {
     source: BoxBodyStream,
-    buffer: Vec<u8>,
+    buffer: BytesMut,
     expected_model: String,
     canonical_model: String,
     usage_pending: bool,
@@ -1603,7 +1541,7 @@ struct ChatStreamState {
 
 fn transform_chat_stream(
     source: BoxBodyStream,
-    buffer: Vec<u8>,
+    buffer: BytesMut,
     expected_model: String,
     canonical_model: String,
     usage_pending: bool,
@@ -1635,8 +1573,7 @@ fn transform_chat_stream(
                         return Some(failed_chat_stream(state, invalid_stream_error()));
                     };
                     if matches!(&rewritten, ChatSseFrame::Done) {
-                        let output = state.buffer[..separator_end].to_vec();
-                        state.buffer.drain(..separator_end);
+                        let output = state.buffer.split_to(separator_end).freeze();
                         if !state.buffer.is_empty() {
                             return Some(failed_chat_stream(state, invalid_stream_error()));
                         }
@@ -1644,21 +1581,26 @@ fn transform_chat_stream(
                             return Some(failed_chat_stream(state, error));
                         }
                         state.finished = true;
-                        return Some((Ok(Bytes::from(output)), state));
+                        return Some((Ok(output), state));
                     }
                     let output = match rewritten {
                         ChatSseFrame::Other | ChatSseFrame::ObjectWithoutModel => {
-                            state.buffer[..frame_end].to_vec()
+                            state.buffer.split_to(separator_end).freeze()
                         }
-                        ChatSseFrame::Model(frame) => frame,
+                        ChatSseFrame::Model(frame) => {
+                            let consumed = state.buffer.split_to(separator_end).freeze();
+                            let mut output = BytesMut::with_capacity(
+                                frame.len() + consumed.len().saturating_sub(frame_end),
+                            );
+                            output.extend_from_slice(&frame);
+                            output.extend_from_slice(&consumed[frame_end..]);
+                            output.freeze()
+                        }
                         ChatSseFrame::Done => {
                             return Some(failed_chat_stream(state, invalid_stream_error()))
                         }
                     };
-                    let mut output = output;
-                    output.extend_from_slice(&state.buffer[frame_end..separator_end]);
-                    state.buffer.drain(..separator_end);
-                    return Some((Ok(Bytes::from(output)), state));
+                    return Some((Ok(output), state));
                 }
                 if state.buffer.len() > MAX_STREAM_FRAME {
                     return Some(failed_chat_stream(state, invalid_stream_error()));
@@ -2003,7 +1945,10 @@ mod tests {
             ("model", json!("bad/model")),
             (
                 "model",
-                json!(format!("m{}", "x".repeat(MAX_MODEL_ID_BYTES))),
+                json!(format!(
+                    "m{}",
+                    "x".repeat(gm_bedrock_verify::MAX_MODEL_ID_BYTES)
+                )),
             ),
             ("endpoint", json!("unknown")),
             ("api_format", json!("unknown")),
@@ -2112,6 +2057,22 @@ mod tests {
         .is_err());
         let duplicated = br#"{"schema_version":2,"schema_version":2,"network":"mainnet","revision":41,"bindings":[]}"#;
         assert!(parse_bindings_payload(duplicated, "mainnet").is_err());
+    }
+
+    #[test]
+    fn ergo_binding_requires_none_retention() {
+        let mut ergo = runtime_row();
+        ergo["model"] = json!("ergo-1.0");
+        for modes in [json!(["default"]), json!(["default", "none"])] {
+            ergo["retention_modes"] = modes;
+            assert!(parse_bindings_payload(
+                payload(vec![ergo.clone()]).to_string().as_bytes(),
+                "mainnet"
+            )
+            .is_err());
+        }
+        ergo["retention_modes"] = json!(["none"]);
+        assert!(snapshot(vec![ergo]).bindings.contains_key("ergo-1.0"));
     }
 
     #[test]
@@ -3194,6 +3155,8 @@ mod tests {
     async fn response_identity_mismatch_is_502_and_provider_errors_are_not_echoed() {
         for (status, provider_body) in [
             (200, json!({"model":"other-private-model"}).to_string()),
+            (200, json!({"model":RESPONSE_MODEL,"error":{"message":"provider-secret-text"}}).to_string()),
+            (200, json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":3}}).to_string()),
             (500, "provider-secret-text".to_owned()),
         ] {
             let upstream = MockServer::start().await;

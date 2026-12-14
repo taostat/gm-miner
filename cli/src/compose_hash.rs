@@ -361,8 +361,13 @@ mod tests {
     const CANDIDATE_TESTNET_HASH: &str =
         "deabe64e45a285b7601ccde8619ed4c8308b214be175a722c2c52ef0c6b5c242";
     const OBSERVED_FROM_PHALA_MAINNET_HASH: &str =
-        "db79e3ceef24ab4d53b15cb3f11850e9c576ea47c39940853c4bd445cebc9175";
+        "700517daccc1d02698a7ab4000b9e3ea882aecad2692ff1e817d74c99d8643dc";
     const OBSERVED_FROM_PHALA_TESTNET_HASH: &str =
+        "81960ced2146db48406d9c5870b130d3089a8b7b69215e985e771bb322ef27f6";
+    // Local measurements for the same image with the candidate template.
+    const CANDIDATE_V060_MAINNET_HASH: &str =
+        "db79e3ceef24ab4d53b15cb3f11850e9c576ea47c39940853c4bd445cebc9175";
+    const CANDIDATE_V060_TESTNET_HASH: &str =
         "4641a41cfc62d798d2aa72b8ab235d8f0b2f6370fc163e5dc236404e9119750f";
 
     fn decode_fixture(encoded: &str) -> Vec<u8> {
@@ -471,7 +476,30 @@ mod tests {
     }
 
     #[test]
-    fn observed_from_phala_v060_hashes_match_both_networks() {
+    fn observed_hashes_match_the_captured_phala_bytes() {
+        for (fixture, expected) in [
+            (
+                include_str!("../tests/fixtures/observed-phala-mainnet-app-compose.json.hex"),
+                OBSERVED_FROM_PHALA_MAINNET_HASH,
+            ),
+            (
+                include_str!("../tests/fixtures/observed-phala-testnet-app-compose.json.hex"),
+                OBSERVED_FROM_PHALA_TESTNET_HASH,
+            ),
+        ] {
+            let bytes = decode_fixture(fixture);
+            let compose = std::str::from_utf8(&bytes).expect("captured app compose");
+            assert_eq!(app_compose_hash(compose), expected);
+            let parsed = serde_json::from_str(compose).expect("parse historical compose");
+            assert_eq!(
+                hash_app_compose(&parsed).expect("hash historical compose"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn candidate_v060_hashes_match_both_networks() {
         let mainnet = compute_compose_hash(
             OBSERVED_FROM_PHALA_IMAGE_REF,
             Network::Mainnet,
@@ -485,8 +513,8 @@ mod tests {
         )
         .expect("observed testnet compose hash must compute");
 
-        assert_eq!(mainnet, OBSERVED_FROM_PHALA_MAINNET_HASH);
-        assert_eq!(testnet, OBSERVED_FROM_PHALA_TESTNET_HASH);
+        assert_eq!(mainnet, CANDIDATE_V060_MAINNET_HASH);
+        assert_eq!(testnet, CANDIDATE_V060_TESTNET_HASH);
     }
 
     #[test]
@@ -498,10 +526,7 @@ mod tests {
         )
         .expect("observed testnet compose must render");
 
-        assert_eq!(
-            app_compose_hash(&app_compose),
-            OBSERVED_FROM_PHALA_TESTNET_HASH
-        );
+        assert_eq!(app_compose_hash(&app_compose), CANDIDATE_V060_TESTNET_HASH);
         let parsed: Value = serde_json::from_str(&app_compose).expect("app compose is JSON");
         assert_eq!(
             parsed.pointer("/requirements/ephemeral_data_disk"),
