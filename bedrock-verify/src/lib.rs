@@ -4,6 +4,7 @@
 mod error;
 mod history;
 mod signing;
+pub mod strict_json;
 mod sts;
 
 use std::{

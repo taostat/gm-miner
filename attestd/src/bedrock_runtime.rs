@@ -369,9 +369,14 @@ impl VerificationGate {
 
     /// Remove the region's evidence and return whether it was ever servable.
     fn clear_region(&mut self, region: &str) -> bool {
-        self.regions
-            .remove(region)
-            .is_some_and(|times| times.admitted)
+        let Some(times) = self.regions.get_mut(region) else {
+            return false;
+        };
+        // Both tier callbacks live across admission retries and still write
+        // to this handle. Reset only the evidence they collected.
+        let previous = std::mem::take(times);
+        times.suspension = previous.suspension;
+        previous.admitted
     }
 
     #[cfg(test)]
@@ -2820,6 +2825,22 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), refresh.notified())
             .await
             .expect("a recovered lookup must reschedule the suspended sweep");
+    }
+
+    #[tokio::test]
+    async fn admission_retry_keeps_the_running_tiers_suspension_handle() {
+        let upstream = MockServer::start().await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        let handle = state.region_suspension(REGION).await;
+        state
+            .report_fatal_if_region_is_served(REGION, |admitted| assert!(!admitted))
+            .await;
+        let observed_at = TokioInstant::now();
+        handle.record(observed_at);
+        assert_eq!(
+            state.region_suspension(REGION).await.latest(),
+            Some(observed_at)
+        );
     }
 
     #[tokio::test]

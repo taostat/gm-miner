@@ -404,7 +404,14 @@ where
                         );
                         last_success = None;
                         interval = None;
-                        retry_after = Some(delay);
+                        // Neither a full-sweep request nor expiry of an observation
+                        // from the other tier can shorten the history window.
+                        time::sleep(delay).await;
+                        fast_observation_rx.mark_unchanged();
+                        if let Some(refresh) = &refresh {
+                            // The upcoming sweep already reads the latest inputs.
+                            let _ = futures_util::FutureExt::now_or_never(refresh.notified());
+                        }
                         continue;
                     }
                     return reason;
@@ -1334,18 +1341,28 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn pre_admission_definitive_failure_retries_after_the_history_lookback() {
+        assert_admission_delay(VerificationTier::Fast).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_admission_full_retry_ignores_sweep_requests_during_lookback() {
+        assert_admission_delay(VerificationTier::Full).await;
+    }
+
+    async fn assert_admission_delay(tier: VerificationTier) {
         let settings = short_settings();
+        let refresh = Arc::new(Notify::new());
         let (observations_tx, observations_rx) = watch::channel(None);
         let (success_tx, mut successes) = mpsc::unbounded_channel();
         let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(run_verification_tier_with(
-            VerificationTier::Fast,
+            tier,
             "us-east-1".to_owned(),
             settings,
             Arc::new(FailureCounters::default()),
-            observations_tx,
+            observations_tx.clone(),
             observations_rx,
-            None,
+            (tier == VerificationTier::Full).then(|| Arc::clone(&refresh)),
             scripted_check(vec![finding(), Ok(())]),
             move |at, ()| {
                 let _ = success_tx.send(at);
@@ -1359,11 +1376,12 @@ mod tests {
         ));
         tokio::task::yield_now().await;
         assert_eq!(successes.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-        assert_eq!(
-            fatal_rx.try_recv(),
-            Ok(FatalVerificationReason::FastDefinitive)
-        );
+        assert_eq!(fatal_rx.try_recv(), Ok(tier.definitive_reason()));
         let delay = settings.admission_retry_delay();
+        // The other tier can still publish an observation or request a sweep.
+        publish_fast_observation(&observations_tx, Instant::now());
+        refresh.notify_one();
+        advance(Duration::ZERO).await;
         advance(delay.saturating_sub(Duration::from_secs(1))).await;
         assert_eq!(successes.try_recv(), Err(mpsc::error::TryRecvError::Empty));
         assert!(!task.is_finished());

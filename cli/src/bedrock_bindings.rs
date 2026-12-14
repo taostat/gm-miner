@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
 use gm_bedrock_verify::{
-    valid_model_id, valid_region, valid_runtime_retention_modes, valid_runtime_selector,
-    MAX_MODEL_ID_BYTES,
+    strict_json::parse_unique_json, valid_model_id, valid_region, valid_runtime_retention_modes,
+    valid_runtime_selector, MAX_MODEL_ID_BYTES,
 };
 use reqwest::{header::CONTENT_TYPE, Client, StatusCode};
 use serde_json::Value;
@@ -23,6 +23,8 @@ const MAX_MODEL_BINDINGS: usize = 1024;
 /// One validated Bedrock Runtime binding from the selected registry snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeBinding {
+    /// Only Amazon Chat Completions bindings have an inference probe here.
+    pub amazon_chat: bool,
     /// Canonical registry model ID.
     pub model: String,
     /// AWS inference-profile selector used by the Runtime endpoint.
@@ -110,7 +112,7 @@ async fn fetch_runtime_bindings_from(
     reason = "one parser applies the fixed v2 envelope and row contract before exposing modes"
 )]
 fn parse_runtime_bindings(bytes: &[u8], expected_network: Network) -> Result<Vec<RuntimeBinding>> {
-    let value: Value = serde_json::from_slice(bytes).context("parse registry binding JSON")?;
+    let value = parse_unique_json(bytes).context("parse registry binding JSON")?;
     let envelope = value
         .as_object()
         .filter(|object| {
@@ -195,14 +197,14 @@ fn parse_runtime_bindings(bytes: &[u8], expected_network: Network) -> Result<Vec
         let verify_regions = parse_verify_regions(object.get("verify_regions"), region)?;
         match endpoint {
             "runtime" => {
-                if provider != "amazon"
-                    || api_format != "openai_chat"
+                if !matches!(api_format, "openai_chat" | "anthropic_messages")
                     || !valid_runtime_selector(upstream_model)
                 {
                     bail!("registry Runtime binding does not meet the Runtime contract");
                 }
                 let retention_modes = parse_retention_modes(object.get("retention_modes"))?;
                 runtime_bindings.push(RuntimeBinding {
+                    amazon_chat: provider == "amazon" && api_format == "openai_chat",
                     model: model.to_owned(),
                     upstream_model: upstream_model.to_owned(),
                     response_model: response_model.to_owned(),
@@ -401,9 +403,55 @@ mod tests {
     }
 
     #[test]
+    fn doctor_includes_other_runtime_formats_in_regional_modes() {
+        let chat = runtime_row(
+            "chat",
+            "global.amazon.chat",
+            &["us-east-1"],
+            &["default", "none"],
+        );
+        let mut other = runtime_row(
+            "messages",
+            "global.anthropic.messages",
+            &["us-east-1"],
+            &["none"],
+        );
+        other["provider"] = json!("anthropic");
+        other["api_format"] = json!("anthropic_messages");
+        let bindings = parse_runtime_bindings(
+            payload("mainnet", &[chat, other]).to_string().as_bytes(),
+            Network::Mainnet,
+        )
+        .expect("mixed Runtime snapshot");
+        let inputs = verification_inputs(&bindings);
+        assert_eq!(inputs["us-east-1"].retention_modes, ["none"]);
+        assert_eq!(inputs["us-east-1"].selectors.len(), 2);
+        assert!(bindings[0].amazon_chat);
+        assert!(!bindings[1].amazon_chat);
+    }
+
+    #[test]
+    fn doctor_rejects_duplicate_registry_fields() {
+        let row = runtime_row("chat", "global.amazon.chat", &["us-east-1"], &["none"]);
+        let body = payload("mainnet", &[row]).to_string();
+        for (field, value) in [("revision", "2"), ("retention_modes", r#"["default"]"#)] {
+            let duplicate = body.replacen(
+                &format!(r#""{field}":"#),
+                &format!(r#""{field}":{value},"{field}":"#),
+                1,
+            );
+            assert!(
+                parse_runtime_bindings(duplicate.as_bytes(), Network::Mainnet).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
     fn empty_registry_mode_intersection_is_reported_without_a_fallback() {
         let bindings = vec![
             RuntimeBinding {
+                amazon_chat: true,
                 model: "first".to_owned(),
                 upstream_model: "global.amazon.first".to_owned(),
                 response_model: "first-raw".to_owned(),
@@ -412,6 +460,7 @@ mod tests {
                 retention_modes: vec!["default".to_owned()],
             },
             RuntimeBinding {
+                amazon_chat: true,
                 model: "second".to_owned(),
                 upstream_model: "global.amazon.second".to_owned(),
                 response_model: "second-raw".to_owned(),

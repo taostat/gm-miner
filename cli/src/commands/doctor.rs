@@ -467,7 +467,7 @@ where
     if audit.passed() {
         for binding in bindings
             .iter()
-            .filter(|binding| binding.verify_regions.contains(&audit.region))
+            .filter(|binding| binding.amazon_chat && binding.region == audit.region)
         {
             checks.push(bedrock_model_probe_check(
                 binding,
@@ -1133,6 +1133,7 @@ mod tests {
         let mut clean_checks =
             super::bedrock_audit_checks(&clean, &["default".to_owned(), "none".to_owned()]);
         let binding = super::RuntimeBinding {
+            amazon_chat: true,
             model: "sample-model".to_owned(),
             upstream_model: "global.amazon.sample-model".to_owned(),
             response_model: "raw-bedrock-model".to_owned(),
@@ -1331,6 +1332,7 @@ mod tests {
         };
         let server = MockServer::start().await;
         let binding = super::RuntimeBinding {
+            amazon_chat: true,
             model: "sample-model".to_owned(),
             upstream_model: "global.amazon.sample-model".to_owned(),
             response_model: "raw-bedrock-model".to_owned(),
@@ -1348,11 +1350,20 @@ mod tests {
             .await;
         let client = reqwest::Client::new();
         let probe_url = format!("{}/openai/v1/chat/completions", server.uri());
+        let other_format = super::RuntimeBinding {
+            amazon_chat: false,
+            ..binding.clone()
+        };
+        let verification_only = super::RuntimeBinding {
+            region: "us-west-2".to_owned(),
+            verify_regions: vec!["us-west-2".to_owned(), "us-east-2".to_owned()],
+            ..binding.clone()
+        };
         let checks = super::bedrock_checks_after_audit(
             current,
             Ok(report),
             &["none".to_owned()],
-            &[binding],
+            &[binding, verification_only, other_format],
             |_| {
                 let client = client.clone();
                 let probe_url = probe_url.clone();
