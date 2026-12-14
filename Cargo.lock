@@ -3020,6 +3020,7 @@ dependencies = [
  "hyper",
  "quick-xml",
  "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "sha2 0.11.0",
  "thiserror 2.0.20",
@@ -3035,6 +3036,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "bytes",
  "chrono",
  "dcap-qvl",
  "dstack-sdk",
@@ -3042,6 +3044,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "gm-azure-verify",
+ "gm-bedrock-verify",
  "hex",
  "http-body-util",
  "hyper",
@@ -3061,6 +3064,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
+ "wiremock",
  "x509-parser 0.18.1",
 ]
 

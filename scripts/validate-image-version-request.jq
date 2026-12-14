@@ -19,6 +19,8 @@ def valid_app_compose($image_ref; $network; $compose_template; $pre_launch_scrip
           "ANTHROPIC_UPSTREAM",
           "BEDROCK_REGION",
           "BEDROCK_API_KEY",
+          "BEDROCK_RUNTIME_ACCESS_KEY_ID",
+          "BEDROCK_RUNTIME_SECRET_ACCESS_KEY",
           "AZURE_FOUNDRY_ENDPOINT",
           "AZURE_FOUNDRY_API_KEY",
           "AZURE_FOUNDRY_TENANT_ID",
@@ -84,6 +86,7 @@ def valid_app_compose($image_ref; $network; $compose_template; $pre_launch_scrip
 def expected_features:
   [
     "bedrock-mantle-model-bindings-v1",
+    "bedrock-runtime-bindings-v1",
     "chutes-verified-chat",
     "deepinfra-native-images",
     "engy-video-v2",

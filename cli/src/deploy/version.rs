@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 
-use crate::bedrock_bindings::BEDROCK_MANTLE_IMAGE_FEATURE;
+use crate::bedrock_bindings::{BEDROCK_MANTLE_IMAGE_FEATURE, BEDROCK_RUNTIME_IMAGE_FEATURE};
 
 /// A single approved (`compose_hash`, `os_image_hash`) entry from the registry.
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +60,15 @@ impl ImageVersion {
         self.features
             .iter()
             .any(|feature| feature == BEDROCK_MANTLE_IMAGE_FEATURE)
+    }
+
+    /// The measured image runs the Bedrock Runtime adapter behind its
+    /// regional account checks.
+    #[must_use]
+    pub fn bedrock_runtime_bindings_capable(&self) -> bool {
+        self.features
+            .iter()
+            .any(|feature| feature == BEDROCK_RUNTIME_IMAGE_FEATURE)
     }
 }
 

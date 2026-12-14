@@ -32,7 +32,7 @@ const ATTESTATION_LIMIT: usize = 2 * 1024 * 1024;
 const ATTESTATION_TIMEOUT: Duration = Duration::from_secs(120);
 // Match the Envoy route timeout: non-streaming inference may not return
 // response headers until generation completes.
-const INFERENCE_TIMEOUT: Duration = Duration::from_secs(1800);
+const INFERENCE_TIMEOUT: Duration = Duration::from_mins(30);
 const NRAS_TIMEOUT: Duration = Duration::from_secs(60);
 const NRAS_URL: &str = "https://nras.attestation.nvidia.com/v3/attest/gpu";
 const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
@@ -1650,7 +1650,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "NEAR inference timed out");
-        assert_eq!(started.elapsed(), Duration::from_secs(1800));
+        assert_eq!(started.elapsed(), Duration::from_mins(30));
     }
 
     fn attestation(nonce: [u8; 32], spki: [u8; 32], model: &str) -> NearAttestation {

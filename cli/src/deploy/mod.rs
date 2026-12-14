@@ -55,7 +55,7 @@ pub use cvm::{
     PhalaDeployArgs, RealPhalaClient, PHALA_APP_ID_FIELD, PHALA_COMPOSE_HASH_FIELD,
     PHALA_ENDPOINT_FIELD, PHALA_OS_IMAGE_HASH_FIELD, POLL_INTERVAL_SECS,
 };
-pub use hashes::{normalize_hash, verify_hashes, DeployOutcome, DstackDeployResult};
+pub use hashes::{is_sha256_hex, normalize_hash, verify_hashes, DeployOutcome, DstackDeployResult};
 pub use kms_roots::{fetch_approved_kms_roots, resolve_kms_contract_id, resolve_kms_root, KmsRoot};
 pub use registry_auth::{
     fetch_anonymous_token, image_is_public, non_empty_env, parse_bearer_challenge, registry_host,

@@ -460,6 +460,11 @@ fn configured_providers(keys: Option<&ProviderKeys>) -> Result<Vec<Provider>> {
     if non_empty(keys.near.as_deref()) {
         providers.push(Provider::Near);
     }
+    if non_empty(keys.bedrock_runtime_access_key_id.as_deref())
+        && non_empty(keys.bedrock_runtime_secret_access_key.as_deref())
+    {
+        providers.push(Provider::Amazon);
+    }
     Ok(providers)
 }
 

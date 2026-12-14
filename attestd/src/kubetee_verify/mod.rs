@@ -81,7 +81,7 @@ const REQUEST_LIMIT: usize = 32 * 1024 * 1024;
 const READY_TIMEOUT: Duration = Duration::from_secs(1);
 /// Envoy's route timeout: a non-streaming completion sends its headers
 /// only when it is done.
-const INFERENCE_TIMEOUT: Duration = Duration::from_secs(1800);
+const INFERENCE_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// Verifies a quote's Intel signature chain.
 #[async_trait]

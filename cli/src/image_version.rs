@@ -9,7 +9,7 @@
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
-use crate::bedrock_bindings::BEDROCK_MANTLE_IMAGE_FEATURE;
+use crate::bedrock_bindings::{BEDROCK_MANTLE_IMAGE_FEATURE, BEDROCK_RUNTIME_IMAGE_FEATURE};
 use crate::compose_hash::app_compose_hash;
 use crate::deploy::normalize_hash;
 use crate::network::Network;
@@ -51,10 +51,11 @@ pub struct AdminImageVersionRequest {
 /// Features this release's image supports. Stamped verbatim onto every
 /// published whitelist row. These are registry features, unrelated to the
 /// `app_compose` `features` that [`crate::compose_hash`] measures.
-pub const IMAGE_FEATURES: [&str; 9] = [
+pub const IMAGE_FEATURES: [&str; 10] = [
     "upstream-key-slots",
     "upstream-model-hop",
     BEDROCK_MANTLE_IMAGE_FEATURE,
+    BEDROCK_RUNTIME_IMAGE_FEATURE,
     "deepinfra-native-images",
     "chutes-verified-chat",
     "kubetee-attested-chat",
@@ -442,6 +443,7 @@ mod tests {
                 "upstream-key-slots",
                 "upstream-model-hop",
                 BEDROCK_MANTLE_IMAGE_FEATURE,
+                "bedrock-runtime-bindings-v1",
                 "deepinfra-native-images",
                 "chutes-verified-chat",
                 "kubetee-attested-chat",

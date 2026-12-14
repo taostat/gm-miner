@@ -1,0 +1,44 @@
+slots:
+  direct_env: BEDROCK_RUNTIME_SECRET_ACCESS_KEY
+  cloud: true
+  no_retry: true
+
+routes:
+  ## Envoy only reaches the loopback Bedrock Runtime adapter, which signs the
+  ## fixed upstream request and refuses a region until its account checks
+  ## pass. No retry: a replayed inference can be billed twice.
+  - match:
+      path: "/v1/chat/completions"
+      headers:
+        - name: ":method"
+          string_match:
+            exact: "POST"
+        - name: "x-gm-provider"
+          string_match:
+            exact: "amazon"
+    route:
+      cluster: bedrock_runtime_adapter
+      timeout: 1800s
+    request_headers_to_remove:
+      - authorization
+      - api-key
+      - x-api-key
+      - x-goog-api-key
+      - x-envoy-retry-on
+      - x-envoy-retry-grpc-on
+      - x-envoy-max-retries
+      - x-envoy-hedge-on-per-try-timeout
+
+clusters:
+  - name: bedrock_runtime_adapter
+    type: STATIC
+    connect_timeout: 5s
+    load_assignment:
+      cluster_name: bedrock_runtime_adapter
+      endpoints:
+        - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: 127.0.0.1
+                    port_value: 8086

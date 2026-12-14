@@ -16,8 +16,8 @@ use gm_miner_cli::{
     dependency::{check_dependency_presence, ensure_dependency, PHALA},
     deploy::{
         delete_phala_cvm, fetch_all_versions, fetch_supported_versions, format_created_at,
-        normalize_hash, parse_phala_cvm_detail, parse_phala_cvm_endpoint, parse_phala_cvm_name,
-        prepare_deploy_target, resolve_image_source, resolve_kms_root,
+        is_sha256_hex, normalize_hash, parse_phala_cvm_detail, parse_phala_cvm_endpoint,
+        parse_phala_cvm_name, prepare_deploy_target, resolve_image_source, resolve_kms_root,
         resolve_registry_credentials, select_version, to_ratls_passthrough_endpoint, verify_hashes,
         CvmDeletion, ImageProvisioner, ImageSource, ImageVersion, KmsRoot, PhalaClient,
         PHALA_ENDPOINT_FIELD,
@@ -524,9 +524,36 @@ fn image_is_bedrock_mantle_capable(args: &DeployArgs, approved: &ImageVersion) -
     }
     let compose_hash = normalize_hash(&approved.compose_hash);
     let os_hash = normalize_hash(&approved.os_image_hash);
-    [&compose_hash, &os_hash]
-        .iter()
-        .all(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    is_sha256_hex(&compose_hash) && is_sha256_hex(&os_hash)
+}
+
+/// Whether the root-matched image row carries the Bedrock Runtime adapter
+/// stamp for the exact image that will deploy.
+fn image_is_bedrock_runtime_capable(args: &DeployArgs, approved: &ImageVersion) -> bool {
+    if (args.image_ref.is_none() && args.image_repo.is_some())
+        || approved.status != "supported"
+        || !approved.bedrock_runtime_bindings_capable()
+        || !approved.slot_capable()
+    {
+        return false;
+    }
+    let Some(image_ref) = approved
+        .image_ref
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    if args
+        .image_ref
+        .as_deref()
+        .is_some_and(|explicit| explicit != image_ref)
+    {
+        return false;
+    }
+    let compose_hash = normalize_hash(&approved.compose_hash);
+    let os_hash = normalize_hash(&approved.os_image_hash);
+    is_sha256_hex(&compose_hash) && is_sha256_hex(&os_hash)
 }
 
 /// Keep every worker registration path behind the registry's authoritative
@@ -761,6 +788,17 @@ fn require_bedrock_policy_image(
         anyhow::bail!(
             "Bedrock requires a registry-approved image with the `bedrock-mantle-model-bindings-v1` \
              feature; old or locally built images cannot serve this route"
+        );
+    }
+    if worker_backends
+        .get("amazon")
+        .is_some_and(|backend| backend == "bedrock")
+        && !image_is_bedrock_runtime_capable(args, approved)
+    {
+        anyhow::bail!(
+            "Bedrock Runtime requires a registry-approved image with the \
+             `bedrock-runtime-bindings-v1` and `upstream-key-slots` features; old or locally built images cannot serve \
+             this route. No CVM was created"
         );
     }
     Ok(())
@@ -2170,6 +2208,68 @@ mod tests {
         assert!(image_is_bedrock_mantle_capable(&args, &current));
         args.image_ref = None;
         assert!(!image_is_bedrock_mantle_capable(&args, &current));
+    }
+
+    #[test]
+    fn bedrock_runtime_requires_its_own_approved_image_feature() {
+        let mantle_only = ImageVersion {
+            git_tag: None,
+            compose_hash: "a".repeat(64),
+            os_image_hash: "b".repeat(64),
+            status: "supported".to_owned(),
+            deprecation_end_epoch: None,
+            notes: None,
+            created_at: "2025-01-01T00:00:00Z".to_owned(),
+            image_ref: Some("registry.example/miner@sha256:chosen".to_owned()),
+            features: vec![
+                "bedrock-mantle-model-bindings-v1".to_owned(),
+                "upstream-model-hop".to_owned(),
+                "upstream-key-slots".to_owned(),
+            ],
+        };
+        let runtime = ImageVersion {
+            features: vec![
+                "bedrock-runtime-bindings-v1".to_owned(),
+                "upstream-model-hop".to_owned(),
+                "upstream-key-slots".to_owned(),
+            ],
+            ..mantle_only.clone()
+        };
+        let mut args = deploy_args();
+        args.image_ref.clone_from(&runtime.image_ref);
+        let backend =
+            std::collections::BTreeMap::from([("amazon".to_owned(), "bedrock".to_owned())]);
+
+        let error = require_bedrock_policy_image(&backend, &args, &mantle_only)
+            .expect_err("Mantle support does not admit Runtime")
+            .to_string();
+        assert!(error.contains("bedrock-runtime-bindings-v1"), "{error}");
+        assert!(image_is_bedrock_runtime_capable(&args, &runtime));
+        assert!(require_bedrock_policy_image(&backend, &args, &runtime).is_ok());
+
+        let slotless = ImageVersion {
+            features: vec![
+                "upstream-model-hop".to_owned(),
+                "bedrock-runtime-bindings-v1".to_owned(),
+            ],
+            ..runtime.clone()
+        };
+        assert!(image_is_cloud_binding_capable(&args, &slotless));
+        assert!(!image_is_slot_capable(&args, &slotless));
+        assert!(require_bedrock_policy_image(&backend, &args, &slotless).is_err());
+
+        let blocked = ImageVersion {
+            status: "blocked".to_owned(),
+            ..runtime.clone()
+        };
+        assert!(!image_is_bedrock_runtime_capable(&args, &blocked));
+        assert!(require_bedrock_policy_image(&backend, &args, &blocked).is_err());
+
+        args.image_ref = Some("registry.example/other".to_owned());
+        assert!(!image_is_bedrock_runtime_capable(&args, &runtime));
+        args.image_repo = Some("local/image".to_owned());
+        args.image_ref = None;
+        assert!(!image_is_bedrock_runtime_capable(&args, &runtime));
     }
 
     #[tokio::test]

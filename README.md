@@ -21,14 +21,29 @@ keep the 20 MiB body limit and require a strict duplicate-key-free top-level JSO
 bound model id and optional boolean `stream`. It rewrites only the model and lets Bedrock
 validate every other body field. It forwards one optional validated `anthropic-beta` header
 unchanged; other buyer headers are not forwarded. The adapter supplies the worker credential
-and fixed protocol headers. Older images and unadmitted models remain
+and fixed protocol headers. Bedrock Runtime serves `amazon` Chat Completions models listed in
+the network-selected registry binding snapshot through a separate measured adapter; it requires
+the `bedrock-runtime-bindings-v1` approved image feature. Unary responses require a valid
+`usage` block before the adapter returns HTTP 200. The adapter refuses a region until
+that region's account checks pass, refuses it again whenever a check cannot complete until both
+check tiers pass again. A definitive failure after admission stops the container; transient
+failures and stale evidence close the affected region until checks pass again. `gmcli doctor`
+reads the selected network's fixed registry v2 bindings
+over verified HTTPS and checks every verification region using the bindings' shared retention
+modes. If the registry cannot be read, doctor reports that without substituting a default region
+or mode. An empty regional mode intersection rejects the new snapshot, keeps the last accepted
+snapshot, and makes the adapter's `/healthz` return 503; inference remains available through the
+last accepted bindings, or returns 503 when no snapshot has been accepted. A definitive failure
+before first admission schedules another attempt after the CloudTrail history lookback window
+plus overlap.
+Older images and unadmitted models remain
 unavailable. Direct Anthropic/OpenAI routes use
 verified key slots enforced by the miner runtime. The `gmcli` tool
 handles the full operator lifecycle from your laptop.
 
 | Path | Description |
 |---|---|
-| `image/` | Miner container image with eleven provider routes (Anthropic / OpenAI / Gemini / Chutes / Z.ai / Moonshot / DeepInfra / KubeTEE / Engy / Moonmath / NEAR) and an optional `benchmark` route to a synthetic upstream. Anthropic can target direct Anthropic, AWS Bedrock, or Microsoft Foundry; OpenAI can target direct OpenAI or Azure OpenAI. NEAR requests pass through an in-image verifier which attests the exact upstream TLS connection before forwarding. Chutes `-TEE` requests pass through an in-image verifier which admits the Chutes instance on verified TDX, GPU and measurement evidence and encrypts each request end to end to its attested key. KubeTEE chat requests pass through an in-image verifier which attests each upstream TLS connection before forwarding on it. Pinned to digest. At startup the entrypoint mints the data-plane RA-TLS certificate (one-shot), then runs the attestation server, optional NEAR, Chutes, KubeTEE and Bedrock Mantle adapters, and the Envoy data plane. |
+| `image/` | Miner container image with eleven provider routes (Anthropic / OpenAI / Gemini / Chutes / Z.ai / Moonshot / DeepInfra / KubeTEE / Engy / Moonmath / NEAR) and an optional `benchmark` route to a synthetic upstream. Anthropic can target direct Anthropic, AWS Bedrock, or Microsoft Foundry; OpenAI can target direct OpenAI or Azure OpenAI. NEAR requests pass through an in-image verifier which attests the exact upstream TLS connection before forwarding. Chutes `-TEE` requests pass through an in-image verifier which admits the Chutes instance on verified TDX, GPU and measurement evidence and encrypts each request end to end to its attested key. KubeTEE chat requests pass through an in-image verifier which attests each upstream TLS connection before forwarding on it. Pinned to digest. At startup the entrypoint mints the data-plane RA-TLS certificate (one-shot), then runs the attestation server, optional NEAR, Chutes, KubeTEE, Bedrock Mantle and Bedrock Runtime adapters, and the Envoy data plane. |
 | `cli/` | `gmcli` CLI (Rust + clap). Operator commands handle login, image registration, products, and prices. The image also uses its hidden `slot-env` command to derive upstream key slots inside the TEE. |
 | `dstack/` | Docker Compose template for the miner workload; `gmcli deploy` renders it and submits it to Phala Cloud. |
 | `docs/` | Operator-facing docs including reproducibility caveats. |
@@ -214,6 +229,23 @@ deployment name. Bedrock Mantle uses the fixed network-selected model-binding en
 `us-east-1` and needs the `bedrock-mantle-model-bindings-v1` approved image feature. The
 gateway supplies the selected binding's row revision; the measured adapter validates the raw
 provider identity and rewrites it to the canonical model before content release.
+Bedrock Runtime needs the `bedrock-runtime-bindings-v1` approved image feature and uses one
+HMAC slot under provider `amazon`, derived from the runtime secret access key. Configure it with
+both IAM user access key values:
+
+```sh
+gmcli set-api-keys \
+  --bedrock-runtime-access-key-id <AKIA...> \
+  --bedrock-runtime-secret-access-key <secret>
+```
+
+The image starts the Runtime adapter beside every other route. A region whose first definitive
+account check fails remains refused (HTTP 503) while the rest of the miner keeps serving, and the
+adapter schedules another attempt after the CloudTrail history lookback window plus overlap. A
+check that cannot complete, or evidence that expires, closes the region until both check tiers pass
+again; a failed check after the region was admitted stops the container. A permission error on a
+check call is a failed check. See
+[Bedrock verifier operator requirements](BEDROCK_VERIFY_NOTES.md).
 Azure OpenAI and Foundry each accept exactly one HMAC slot derived from their single cloud key;
 all other slot ids return 421. Cloud keys cannot contain semicolons.
 
@@ -523,7 +555,7 @@ shows it `active`. gmcli reuses the worker's `worker_id` and node secret.
 | `gmcli payout-address confirm <signature>` | Submit the coldkey signature returned by `btcli wallet sign` |
 | `gmcli payout-address show` | Show the current payout address, any pending challenge and history |
 | `gmcli doctor` | Preflight checklist (network, login, keys, Phala CLI + key, hotkey) |
-| `gmcli check-streaming` | Show each worker's status and image, last successful attestation, any attestation error, recovery details and unverified key slots; each offered product's worker coverage and eligibility with ineligibility reasons and hints; and recorded gateway traffic by provider/model (TTFT, TPS, success percentage, requests). No requests are sent to workers |
+| `gmcli check-streaming` | Show registry-reported worker health, each offered product's coverage and eligibility, and recorded gateway traffic by provider/model (TTFT, TPS, success percentage, requests) |
 | `gmcli update` | Upgrade gmcli in place to the latest release (no login required) |
 | `gmcli worker add` | Attach a new Phala CVM as an additional worker |
 | `gmcli worker list` | List workers with per-worker status, last attestation, and image version (supported, deprecated with its grace epoch, or revoked) |
@@ -550,6 +582,8 @@ over https (plain http only to localhost); to use a different registry, run
 
 **`gmcli doctor` is the first diagnostic step.** It prints a green/red checklist of everything
 deploy needs and names the command that fixes each red item.
+For Bedrock runtime credentials, doctor also checks the account's change history for
+capture-setting changes; see [Bedrock verifier operator requirements](BEDROCK_VERIFY_NOTES.md).
 
 | Symptom | Fix |
 |---|---|

@@ -300,13 +300,15 @@ static_resources:
                             -- loopback verifiers, KubeTEE's session id for chat,
                             -- Chutes' selector and ordinary marker,
                             -- and the execution policy plus model-binding revision only
-                            -- on the exact guarded loopback adapter route. The adapter
-                            -- builds the fixed upstream request itself.
+                            -- on the exact guarded Bedrock adapter routes. The adapters
+                            -- build the fixed upstream request themselves.
                             local cfg = slot_config[provider]
-                            local keep_execution_policy = provider == "anthropic"
+                            local adapter_route =
+                              (provider == "anthropic" and headers:get(":path") == "/v1/messages")
+                              or (provider == "amazon" and headers:get(":path") == "/v1/chat/completions")
+                            local keep_execution_policy = adapter_route
                               and cfg ~= nil and cfg.no_retry
                               and headers:get(":method") == "POST"
-                              and headers:get(":path") == "/v1/messages"
                             local names = {}
                             for name in pairs(headers) do
                               if name:sub(1, 5) == "x-gm-"
