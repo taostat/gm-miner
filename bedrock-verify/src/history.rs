@@ -35,6 +35,7 @@ const HISTORY_DEADLINE: Duration = Duration::from_secs(30);
 const HISTORY_REQUEST_BUDGET: usize = 256;
 const CLOUDTRAIL_TARGET: &str =
     "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.LookupEvents";
+const DEFAULT_RETENTION_MODES: &[&str] = &["none"];
 
 #[derive(Clone, Copy)]
 pub(super) struct HistoryBudgetLimits {
@@ -468,6 +469,7 @@ impl BedrockVerifier {
                         &budget,
                         false,
                         &mut report.lookup_count,
+                        DEFAULT_RETENTION_MODES,
                     )
                     .await;
                 append_read(&mut report.audits[audit_index], read);
@@ -521,6 +523,7 @@ impl BedrockVerifier {
                             &informational_budget,
                             false,
                             &mut lookup_count,
+                            DEFAULT_RETENTION_MODES,
                         )
                         .await;
                     report.lookup_count += lookup_count;
@@ -552,6 +555,7 @@ impl BedrockVerifier {
                         &informational_budget,
                         false,
                         &mut lookup_count,
+                        DEFAULT_RETENTION_MODES,
                     )
                     .await;
                 report.lookup_count += lookup_count;
@@ -593,15 +597,58 @@ impl BedrockVerifier {
         anchor: SystemTime,
         on_incomplete: &OnIncomplete<'_>,
     ) -> anyhow::Result<BedrockHistoryPoll> {
+        self.verify_since_with_retention_modes(
+            credentials,
+            region,
+            anchor,
+            DEFAULT_RETENTION_MODES,
+            on_incomplete,
+        )
+        .await
+    }
+
+    /// Verify regional Bedrock history using the retention modes shared by its Runtime bindings.
+    ///
+    /// # Errors
+    /// Returns an error for a finding, invalid region, future anchor, or incomplete history read.
+    pub async fn verify_since_with_retention_modes(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+        anchor: SystemTime,
+        allowed_retention_modes: &[&str],
+        on_incomplete: &OnIncomplete<'_>,
+    ) -> anyhow::Result<BedrockHistoryPoll> {
         if !super::valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
-        self.verify_since_at_with_limits(
+        self.verify_since_at_with_retention_modes(
             credentials,
             region,
             anchor,
             SystemTime::now(),
+            allowed_retention_modes,
+            on_incomplete,
+        )
+        .await
+    }
+
+    pub(super) async fn verify_since_at_with_retention_modes(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+        anchor: SystemTime,
+        now: SystemTime,
+        allowed_retention_modes: &[&str],
+        on_incomplete: &OnIncomplete<'_>,
+    ) -> anyhow::Result<BedrockHistoryPoll> {
+        self.verify_since_at_with_limits_and_modes(
+            credentials,
+            region,
+            anchor,
+            now,
             HISTORY_BUDGET,
+            allowed_retention_modes,
             on_incomplete,
         )
         .await
@@ -619,6 +666,7 @@ impl BedrockVerifier {
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn verify_since_at_with_limits(
         &self,
         credentials: &BedrockCredentials,
@@ -626,6 +674,32 @@ impl BedrockVerifier {
         anchor: SystemTime,
         now: SystemTime,
         limits: HistoryBudgetLimits,
+        on_incomplete: &OnIncomplete<'_>,
+    ) -> anyhow::Result<BedrockHistoryPoll> {
+        self.verify_since_at_with_limits_and_modes(
+            credentials,
+            region,
+            anchor,
+            now,
+            limits,
+            DEFAULT_RETENTION_MODES,
+            on_incomplete,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the bounded poll carries its clock, request budget, retention policy, and callback"
+    )]
+    async fn verify_since_at_with_limits_and_modes(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+        anchor: SystemTime,
+        now: SystemTime,
+        limits: HistoryBudgetLimits,
+        allowed_retention_modes: &[&str],
         on_incomplete: &OnIncomplete<'_>,
     ) -> anyhow::Result<BedrockHistoryPoll> {
         let gate = Gate::new(false, on_incomplete);
@@ -654,6 +728,7 @@ impl BedrockVerifier {
                     &budget,
                     true,
                     &mut poll.lookup_count,
+                    allowed_retention_modes,
                 )
                 .await;
             append_read(&mut audit, read);
@@ -699,6 +774,7 @@ impl BedrockVerifier {
         budget: &HistoryBudget,
         fail_fast: bool,
         lookup_count: &mut usize,
+        allowed_retention_modes: &[&str],
     ) -> HistoryRead {
         let mut result = HistoryRead::default();
         let mut next_token = None;
@@ -721,13 +797,14 @@ impl BedrockVerifier {
                     return result;
                 }
             };
-            let page = match parse_lookup_page(&response.body, rule, region) {
-                Ok(page) => page,
-                Err(error) => {
-                    result.failure = Some(history_read_error(error, region));
-                    return result;
-                }
-            };
+            let page =
+                match parse_lookup_page(&response.body, rule, region, allowed_retention_modes) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        result.failure = Some(history_read_error(error, region));
+                        return result;
+                    }
+                };
             let LookupPage {
                 events,
                 next_token: page_next_token,
@@ -910,6 +987,7 @@ fn parse_lookup_page(
     body: &[u8],
     rule: EventRule,
     query_region: &str,
+    allowed_retention_modes: &[&str],
 ) -> Result<LookupPage, VerificationError> {
     let response: Value = serde_json::from_slice(body)
         .map_err(|_| VerificationError::CloudTrailMalformed("LookupEvents JSON"))?;
@@ -933,7 +1011,7 @@ fn parse_lookup_page(
     };
     let mut parsed = Vec::new();
     for event in events {
-        match parse_cloudtrail_event(event, rule, query_region) {
+        match parse_cloudtrail_event(event, rule, query_region, allowed_retention_modes) {
             Ok(Some(event)) => parsed.push(event),
             Ok(None) => {}
             Err(error) => {
@@ -954,6 +1032,7 @@ fn parse_cloudtrail_event(
     event: &Value,
     rule: EventRule,
     query_region: &str,
+    allowed_retention_modes: &[&str],
 ) -> Result<Option<ParsedEvent>, VerificationError> {
     let event_source = event.get("EventSource").and_then(Value::as_str);
     if event_source.is_some_and(|source| !source.eq_ignore_ascii_case(rule.source)) {
@@ -1026,7 +1105,11 @@ fn parse_cloudtrail_event(
         .and_then(Value::as_str)
         .filter(|region| !region.is_empty())
         .unwrap_or(query_region);
-    let disposition = event_disposition(rule.behavior, detail.get("requestParameters"));
+    let disposition = event_disposition(
+        rule.behavior,
+        detail.get("requestParameters"),
+        allowed_retention_modes,
+    );
     if disposition == EventDisposition::Ignore {
         return Ok(None);
     }
@@ -1075,19 +1158,25 @@ fn event_rule_by_name(event_name: &str) -> Option<EventRule> {
         .find(|rule| rule.name == event_name)
 }
 
-fn event_disposition(behavior: EventBehavior, params: Option<&Value>) -> EventDisposition {
+fn event_disposition(
+    behavior: EventBehavior,
+    params: Option<&Value>,
+    allowed_retention_modes: &[&str],
+) -> EventDisposition {
     match behavior {
         EventBehavior::Finding => EventDisposition::Finding,
         EventBehavior::Informational => EventDisposition::Informational,
         EventBehavior::LoggingConfiguration => logging_configuration_disposition(params),
         EventBehavior::AccountRetention => {
-            if parameter_value(params, &["mode"]) == Some("none") {
+            if parameter_value(params, &["mode"])
+                .is_some_and(|mode| allowed_retention_modes.contains(&mode))
+            {
                 EventDisposition::Informational
             } else {
                 EventDisposition::Finding
             }
         }
-        EventBehavior::DefaultProject => project_disposition(params),
+        EventBehavior::DefaultProject => project_disposition(params, allowed_retention_modes),
     }
 }
 
@@ -1116,7 +1205,10 @@ fn logging_configuration_disposition(params: Option<&Value>) -> EventDisposition
     EventDisposition::Informational
 }
 
-fn project_disposition(params: Option<&Value>) -> EventDisposition {
+fn project_disposition(
+    params: Option<&Value>,
+    allowed_retention_modes: &[&str],
+) -> EventDisposition {
     let Some(params) = params.and_then(Value::as_object) else {
         return EventDisposition::Finding;
     };
@@ -1134,15 +1226,10 @@ fn project_disposition(params: Option<&Value>) -> EventDisposition {
     let Some(retention) = params.get("dataRetention").and_then(Value::as_object) else {
         return EventDisposition::Finding;
     };
-    if retention
-        .get("mode")
-        .and_then(Value::as_str)
-        .filter(|mode| !mode.is_empty())
-        .is_some_and(|mode| matches!(mode, "none" | "inherit"))
-    {
-        EventDisposition::Informational
-    } else {
-        EventDisposition::Finding
+    match retention.get("mode").and_then(Value::as_str) {
+        Some("inherit") => EventDisposition::Informational,
+        Some(mode) if allowed_retention_modes.contains(&mode) => EventDisposition::Informational,
+        _ => EventDisposition::Finding,
     }
 }
 

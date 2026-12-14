@@ -661,6 +661,108 @@ async fn capture_settings_pass_when_logging_and_retention_are_clean() {
 }
 
 #[tokio::test]
+async fn account_retention_passes_when_none_is_allowed() {
+    let (verifier, _, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    verifier
+        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
+        .await
+        .expect("none is allowed by every binding in the region");
+}
+
+#[tokio::test]
+async fn account_retention_rejects_default_when_only_none_is_allowed() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_override(
+        &fixture,
+        "GET /data-retention",
+        json_response(200, json!({"mode":"default"})),
+    );
+    let error = verifier
+        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
+        .await
+        .expect_err("default is outside the shared retention modes");
+    assert!(error.to_string().contains("allowed mode(s) are none"));
+    assert!(error.to_string().contains("--mode none"));
+}
+
+#[tokio::test]
+async fn default_account_and_project_retention_pass_when_both_modes_are_allowed() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_override(
+        &fixture,
+        "GET /data-retention",
+        json_response(200, json!({"mode":"default"})),
+    );
+    put_override(
+        &fixture,
+        "GET /projects/default",
+        json_response(
+            200,
+            json!({"id":"default","dataRetention":{"mode":"default"}}),
+        ),
+    );
+    verifier
+        .verify_region_with_retention_modes(
+            &credentials(),
+            REGION,
+            &selectors(),
+            &["default", "none"],
+            &|| {},
+        )
+        .await
+        .expect("default is allowed by every binding in the region");
+}
+
+#[tokio::test]
+async fn account_retention_fails_when_bindings_disagree_on_the_account_mode() {
+    let (verifier, _, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let error = verifier
+        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["default"], &|| {})
+        .await
+        .expect_err("the intersection excludes the account's none mode");
+    assert!(error.to_string().contains("allowed mode(s) are default"));
+}
+
+#[tokio::test]
+async fn account_retention_fails_when_binding_intersection_is_empty() {
+    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let error = verifier
+        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &[], &|| {})
+        .await
+        .expect_err("no account mode is shared by every binding");
+    assert!(error
+        .to_string()
+        .contains("no shared supported data-retention mode"));
+    assert!(error.to_string().contains("Update the Runtime bindings"));
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert!(!requests
+        .iter()
+        .any(|request| request.url.path() == "/data-retention"));
+}
+
+#[tokio::test]
+async fn default_project_retention_names_the_region_allowed_modes() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_override(
+        &fixture,
+        "GET /projects/default",
+        json_response(
+            200,
+            json!({"id":"default","dataRetention":{"mode":"default"}}),
+        ),
+    );
+    let error = verifier
+        .verify_region_with_retention_modes(&credentials(), REGION, &selectors(), &["none"], &|| {})
+        .await
+        .expect_err("default project retention must use an allowed mode");
+    assert!(error.to_string().contains("C5"));
+    assert!(error
+        .to_string()
+        .contains("allowed explicit mode(s) are inherit or none"));
+    assert!(error.to_string().contains("--mode none"));
+}
+
+#[tokio::test]
 async fn capture_settings_reject_configured_logging() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
     put_override(
@@ -2230,6 +2332,55 @@ async fn regional_capture_write_history_is_classified_by_check() {
 }
 
 #[tokio::test]
+async fn runtime_denial_does_not_wait_for_a_stalled_body() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut request = [0; 4096];
+        assert!(socket.read(&mut request).await.expect("request") > 0);
+        socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n")
+            .await
+            .expect("headers");
+        std::future::pending::<()>().await;
+    });
+    let verifier = BedrockVerifier::with_client_and_endpoints(
+        Client::new(),
+        Endpoints {
+            bedrock: Some(format!("http://{address}")),
+            bedrock_runtime: None,
+            sts: None,
+            organizations: None,
+            cloudtrail: None,
+        },
+    )
+    .for_runtime();
+    let refused = tokio::time::timeout(
+        Duration::from_secs(1),
+        verifier.verify_capture_settings_with_retention_modes(
+            &credentials(),
+            REGION,
+            &["none"],
+            &|| {},
+        ),
+    )
+    .await;
+    server.abort();
+    let error = refused
+        .expect("act on the status before the body arrives")
+        .expect_err("refused");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+}
+
+#[tokio::test]
 async fn cloudtrail_denial_headers_remain_definitive_when_body_exceeds_history_deadline() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -3500,6 +3651,34 @@ async fn verify_since_reads_from_its_anchor() {
         .as_secs_f64();
     assert_eq!(request["StartTime"].as_f64(), Some(expected_start));
     assert_eq!(request["MaxResults"], 50);
+}
+
+#[tokio::test]
+async fn verify_since_accepts_account_retention_changes_allowed_by_bindings() {
+    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    put_history_events(
+        &fixture,
+        REGION,
+        [cloudtrail_event(
+            "bedrock.amazonaws.com",
+            "PutAccountDataRetention",
+            REGION,
+            Some(json!({"mode":"default"})),
+            None,
+        )],
+    );
+    let now = UNIX_EPOCH + Duration::from_secs(1_796_724_100);
+    verifier
+        .verify_since_at_with_retention_modes(
+            &credentials(),
+            REGION,
+            now - Duration::from_hours(1),
+            now,
+            &["default", "none"],
+            &|| {},
+        )
+        .await
+        .expect("an allowed retention mode in CloudTrail history is informational");
 }
 
 #[tokio::test]

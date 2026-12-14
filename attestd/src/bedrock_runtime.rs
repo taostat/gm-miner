@@ -25,7 +25,7 @@ use reqwest::{Client, Url};
 use serde_json::{Map, Value};
 use tokio::{
     net::TcpListener,
-    sync::{watch, RwLock},
+    sync::{watch, Notify, RwLock},
     time::Instant as TokioInstant,
 };
 use tracing::info;
@@ -33,7 +33,7 @@ use tracing::info;
 use crate::bedrock_runtime_verify::BedrockVerificationSettings;
 use crate::{
     bedrock_bindings::{
-        object_has_only_keys, parse_bindings_envelope, registry_url_for_network, valid_model_id,
+        parse_bindings_envelope, registry_url_for_network, valid_model_id,
         BindingCache as GenericBindingCache, BindingLookupFailure, BindingRefreshControl,
         BindingRow, BindingStore, BindingsSnapshot as GenericBindingsSnapshot, MAX_MODEL_ID_BYTES,
     },
@@ -59,12 +59,28 @@ type BoxBodyStream = futures_util::stream::BoxStream<'static, Result<Bytes, io::
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModelBinding {
+    provider: String,
     model: String,
     upstream_model: String,
     response_model: String,
     region: String,
     verify_regions: Vec<String>,
+    retention_modes: Vec<String>,
     revision: u64,
+    api_format: ApiFormat,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RegionVerificationInputs {
+    pub(crate) selectors: Vec<String>,
+    pub(crate) retention_modes: Vec<String>,
+}
+
+#[derive(Default)]
+struct RegionVerificationAccumulator {
+    selectors: BTreeSet<String>,
+    retention_modes: BTreeSet<String>,
+    has_binding: bool,
 }
 
 impl BindingRow for ModelBinding {
@@ -90,16 +106,91 @@ impl Default for RuntimeSharedState {
     }
 }
 
+impl RuntimeSharedState {
+    fn verification_inputs(&self) -> BTreeMap<String, RegionVerificationInputs> {
+        let Some(snapshot) = self.bindings.current.as_ref() else {
+            return BTreeMap::new();
+        };
+        let mut inputs = BTreeMap::<String, RegionVerificationAccumulator>::new();
+        for binding in snapshot.snapshot.bindings.values() {
+            for region in &binding.verify_regions {
+                let input = inputs.entry(region.clone()).or_default();
+                input.selectors.insert(binding.upstream_model.clone());
+                if input.has_binding {
+                    input
+                        .retention_modes
+                        .retain(|mode| binding.retention_modes.contains(mode));
+                } else {
+                    input
+                        .retention_modes
+                        .extend(binding.retention_modes.iter().cloned());
+                    input.has_binding = true;
+                }
+            }
+        }
+        inputs
+            .into_iter()
+            .map(|(region, input)| {
+                (
+                    region,
+                    RegionVerificationInputs {
+                        selectors: input.selectors.into_iter().collect(),
+                        retention_modes: input.retention_modes.into_iter().collect(),
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
 impl BindingStore<ModelBinding> for RuntimeSharedState {
     fn apply_snapshot(
         &mut self,
         snapshot: BindingsSnapshot,
         now: Instant,
     ) -> Result<(), &'static str> {
+        let previous = self.verification_inputs();
         self.bindings.apply(snapshot, now)?;
+        // Close the gate under the snapshot write lock. A check already in
+        // flight can still finish against the wider policy after publication.
+        // A removal and re-addition can coalesce into one watch notification.
+        let changed_at = TokioInstant::now();
+        for (region, inputs) in self.verification_inputs() {
+            if previous.get(&region).is_none_or(|old| {
+                old.retention_modes
+                    .iter()
+                    .any(|mode| !inputs.retention_modes.contains(mode))
+            }) {
+                self.verification_gate.suspend(&region, changed_at);
+            }
+        }
         self.snapshot_updates
             .send_modify(|generation| *generation = generation.wrapping_add(1));
         Ok(())
+    }
+}
+
+// A verifier can report a failed call synchronously, even when a request
+// holds the snapshot read lock. No lock is held across an await.
+#[derive(Clone, Default)]
+pub(crate) struct RegionSuspension(Arc<std::sync::Mutex<Option<TokioInstant>>>);
+
+impl RegionSuspension {
+    pub(crate) fn record(&self, at: TokioInstant) {
+        let mut since = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if since.is_none_or(|previous| at > previous) {
+            *since = Some(at);
+        }
+    }
+
+    fn latest(&self) -> Option<TokioInstant> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -114,7 +205,7 @@ struct RegionVerificationTimes {
     admitted: bool,
     /// A check hit a transient error at this instant; the region stays closed
     /// until both tiers pass a check started after it.
-    suspended_since: Option<TokioInstant>,
+    suspension: RegionSuspension,
     /// Start of the latest passing fast check. Unlike `fast_verified_at`, a
     /// full sweep does not advance it, so reopening needs the fast tier's own
     /// pass.
@@ -128,21 +219,13 @@ impl RegionVerificationTimes {
         fast_freshness: Duration,
         full_freshness: Duration,
     ) -> bool {
-        self.suspended_since.is_none()
-            && self.fast_admitted
+        self.suspension.latest().is_none_or(|since| {
+            self.fast_checked_at.is_some_and(|at| at > since)
+                && self.full_verified_at.is_some_and(|at| at > since)
+        }) && self.fast_admitted
             && self.full_admitted
             && is_fresh(self.fast_verified_at, now, fast_freshness)
             && is_fresh(self.full_verified_at, now, full_freshness)
-    }
-
-    fn lift_suspension(&mut self) {
-        let Some(since) = self.suspended_since else {
-            return;
-        };
-        let after = |at: Option<TokioInstant>| at.is_some_and(|at| at > since);
-        if after(self.fast_checked_at) && after(self.full_verified_at) {
-            self.suspended_since = None;
-        }
     }
 }
 
@@ -216,17 +299,10 @@ impl VerificationGate {
     /// Close `region` until both tiers pass a check started after `at`.
     pub(crate) fn suspend(&mut self, region: &str, at: TokioInstant) {
         let times = self.regions.entry(region.to_owned()).or_default();
-        if times.suspended_since.is_none_or(|since| at > since) {
-            times.suspended_since = Some(at);
-        }
+        times.suspension.record(at);
     }
 
-    /// Lift a suspension both tiers have since cleared, then record that
-    /// `region` became servable if both tiers are fresh now.
     fn note_admission(&mut self, region: &str) {
-        if let Some(times) = self.regions.get_mut(region) {
-            times.lift_suspension();
-        }
         if self.region_is_fresh(region, TokioInstant::now()) {
             if let Some(times) = self.regions.get_mut(region) {
                 times.admitted = true;
@@ -428,31 +504,23 @@ impl BedrockRuntimeState {
         self.shared.read().await.snapshot_updates.subscribe()
     }
 
-    pub(crate) async fn verification_inputs(&self) -> BTreeMap<String, Vec<String>> {
+    pub(crate) async fn verification_inputs(&self) -> BTreeMap<String, RegionVerificationInputs> {
         let shared = self.shared.read().await;
-        let Some(snapshot) = shared.bindings.current.as_ref() else {
-            return BTreeMap::new();
-        };
-        let mut selectors = BTreeMap::<String, BTreeSet<String>>::new();
-        for binding in snapshot.snapshot.bindings.values() {
-            for region in &binding.verify_regions {
-                selectors
-                    .entry(region.clone())
-                    .or_default()
-                    .insert(binding.upstream_model.clone());
-            }
-        }
-        selectors
-            .into_iter()
-            .map(|(region, values)| (region, values.into_iter().collect()))
-            .collect()
+        shared.verification_inputs()
     }
 
+    pub(crate) async fn verification_input_for_region(
+        &self,
+        region: &str,
+    ) -> Option<RegionVerificationInputs> {
+        self.verification_inputs().await.remove(region)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn selectors_for_region(&self, region: &str) -> Vec<String> {
-        self.verification_inputs()
+        self.verification_input_for_region(region)
             .await
-            .remove(region)
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |input| input.selectors)
     }
 
     pub(crate) async fn reconcile_verification_regions(&self, regions: &[String]) {
@@ -463,12 +531,16 @@ impl BedrockRuntimeState {
             .retain_regions(regions);
     }
 
-    pub(crate) async fn suspend_region(&self, region: &str, at: TokioInstant) {
+    pub(crate) async fn region_suspension(&self, region: &str) -> RegionSuspension {
         self.shared
             .write()
             .await
             .verification_gate
-            .suspend(region, at);
+            .regions
+            .entry(region.to_owned())
+            .or_default()
+            .suspension
+            .clone()
     }
 
     pub(crate) async fn mark_fast_verified(&self, region: &str, at: TokioInstant) {
@@ -484,8 +556,21 @@ impl BedrockRuntimeState {
         region: &str,
         at: TokioInstant,
         selectors: &[String],
+        refresh: &Notify,
     ) {
         let mut shared = self.shared.write().await;
+        // A throttled lookup can succeed on retry. This sweep still started
+        // before the suspension, so it cannot renew evidence or reopen service.
+        if shared
+            .verification_gate
+            .regions
+            .get(region)
+            .and_then(|times| times.suspension.latest())
+            .is_some_and(|since| at <= since)
+        {
+            refresh.notify_one();
+            return;
+        }
         shared.verification_gate.mark_fast_observed(region, at);
         shared
             .verification_gate
@@ -759,18 +844,20 @@ fn parse_bindings_payload(
         .bindings
         .into_iter()
         .filter_map(|(model, binding)| {
-            (binding.endpoint == Endpoint::Runtime && binding.api_format == ApiFormat::OpenAiChat)
-                .then_some((
-                    model,
-                    ModelBinding {
-                        model: binding.model,
-                        upstream_model: binding.upstream_model,
-                        response_model: binding.response_model,
-                        region: binding.region,
-                        verify_regions: binding.verify_regions,
-                        revision: binding.revision,
-                    },
-                ))
+            (binding.endpoint == Endpoint::Runtime).then_some((
+                model,
+                ModelBinding {
+                    provider: binding.provider,
+                    model: binding.model,
+                    upstream_model: binding.upstream_model,
+                    response_model: binding.response_model,
+                    region: binding.region,
+                    verify_regions: binding.verify_regions,
+                    retention_modes: binding.retention_modes,
+                    revision: binding.revision,
+                    api_format: binding.api_format,
+                },
+            ))
         })
         .collect();
     Ok(GenericBindingsSnapshot {
@@ -794,11 +881,13 @@ enum ApiFormat {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedBinding {
+    provider: String,
     model: String,
     upstream_model: String,
     response_model: String,
     region: String,
     verify_regions: Vec<String>,
+    retention_modes: Vec<String>,
     revision: u64,
     endpoint: Endpoint,
     api_format: ApiFormat,
@@ -817,20 +906,31 @@ fn parse_binding_row(
     let row = value
         .as_object()
         .filter(|row| {
-            object_has_only_keys(
-                row,
-                &[
-                    "provider",
-                    "model",
-                    "endpoint",
-                    "api_format",
-                    "upstream_model",
-                    "response_model",
-                    "region",
-                    "verify_regions",
-                    "revision",
-                ],
-            )
+            let required = [
+                "provider",
+                "model",
+                "endpoint",
+                "api_format",
+                "upstream_model",
+                "response_model",
+                "region",
+                "verify_regions",
+                "revision",
+            ];
+            let allowed = [
+                "provider",
+                "model",
+                "endpoint",
+                "api_format",
+                "upstream_model",
+                "response_model",
+                "region",
+                "verify_regions",
+                "revision",
+                "retention_modes",
+            ];
+            row.keys().all(|key| allowed.contains(&key.as_str()))
+                && required.iter().all(|key| row.contains_key(*key))
         })
         .ok_or("registry Bedrock binding has an invalid shape")?;
     let provider = row
@@ -845,6 +945,15 @@ fn parse_binding_row(
         .ok_or("registry Bedrock binding has an invalid canonical model")?;
     let endpoint = parse_endpoint(row.get("endpoint"))?;
     let api_format = parse_api_format(row.get("api_format"))?;
+    let retention_modes = match endpoint {
+        Endpoint::Runtime => parse_retention_modes(row.get("retention_modes"))?,
+        Endpoint::Mantle => {
+            if row.contains_key("retention_modes") {
+                return Err("registry Mantle binding must not include retention_modes");
+            }
+            Vec::new()
+        }
+    };
     let upstream_model = row
         .get("upstream_model")
         .and_then(Value::as_str)
@@ -873,16 +982,37 @@ fn parse_binding_row(
     Ok((
         model.to_owned(),
         ParsedBinding {
+            provider: provider.to_owned(),
             model: model.to_owned(),
             upstream_model: upstream_model.to_owned(),
             response_model: response_model.to_owned(),
             region: region.to_owned(),
             verify_regions,
+            retention_modes,
             revision,
             endpoint,
             api_format,
         },
     ))
+}
+
+fn parse_retention_modes(value: Option<&Value>) -> Result<Vec<String>, &'static str> {
+    let modes = value
+        .and_then(Value::as_array)
+        .filter(|modes| (1..=2).contains(&modes.len()))
+        .ok_or("registry Runtime binding has invalid retention_modes")?;
+    let mut validated = Vec::with_capacity(modes.len());
+    for mode in modes {
+        let mode = mode
+            .as_str()
+            .filter(|mode| matches!(*mode, "default" | "none"))
+            .ok_or("registry Runtime binding has an unknown retention mode")?;
+        validated.push(mode.to_owned());
+    }
+    if !validated.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err("registry Runtime binding retention_modes must be unique and sorted");
+    }
+    Ok(validated)
 }
 
 fn validate_endpoint_contract(
@@ -1038,6 +1168,9 @@ async fn forward_request(
             .current_binding(&model, requested_revision, Instant::now());
     }
     let binding = lookup.into_result()?;
+    if binding.provider != "amazon" || binding.api_format != ApiFormat::OpenAiChat {
+        return Err(Reject::UnsupportedModel);
+    }
     if !binding_verification_is_current(&binding, &shared.verification_gate, TokioInstant::now()) {
         return Ok(Reject::VerificationNotCurrent.into_response(Some(binding.revision)));
     }
@@ -1045,6 +1178,10 @@ async fn forward_request(
         "model".to_owned(),
         Value::String(binding.upstream_model.clone()),
     );
+    let include_usage = fields
+        .get("stream_options")
+        .and_then(|options| options.get("include_usage"))
+        == Some(&Value::Bool(true));
     let Ok(upstream_body) = serde_json::to_vec(&fields) else {
         return Ok(Reject::InvalidBody.into_response(Some(binding.revision)));
     };
@@ -1081,7 +1218,7 @@ async fn forward_request(
     let Ok(upstream) = state.client.execute(upstream_request).await else {
         return Ok(Reject::UpstreamTransport.into_response(Some(binding.revision)));
     };
-    match finish_upstream_response(upstream, &binding, streaming).await {
+    match finish_upstream_response(upstream, &binding, streaming, include_usage).await {
         Ok(response) => Ok(response),
         Err(error) => Ok(error.into_response(Some(binding.revision))),
     }
@@ -1157,12 +1294,13 @@ async fn finish_upstream_response(
     upstream: reqwest::Response,
     binding: &ModelBinding,
     streaming: bool,
+    include_usage: bool,
 ) -> Result<Response<Body>, Reject> {
     if upstream.status() != StatusCode::OK {
         return Err(upstream_rejection(upstream).await);
     }
     if streaming {
-        finish_streaming_response(upstream, binding).await
+        finish_streaming_response(upstream, binding, include_usage).await
     } else {
         finish_json_response(upstream, binding).await
     }
@@ -1188,6 +1326,7 @@ async fn finish_json_response(
 async fn finish_streaming_response(
     upstream: reqwest::Response,
     binding: &ModelBinding,
+    include_usage: bool,
 ) -> Result<Response<Body>, Reject> {
     if !response_has_content_type(&upstream, "text/event-stream") {
         return Err(Reject::Upstream);
@@ -1199,13 +1338,20 @@ async fn finish_streaming_response(
                 .map_err(|_| io::Error::new(io::ErrorKind::ConnectionReset, "upstream interrupted"))
         })
         .boxed();
-    let (first, pending, source) =
-        prime_chat_stream(source, &binding.response_model, &binding.model).await?;
+    let mut usage_pending = include_usage;
+    let (first, pending, source) = prime_chat_stream(
+        source,
+        &binding.response_model,
+        &binding.model,
+        &mut usage_pending,
+    )
+    .await?;
     let rewritten = transform_chat_stream(
         source,
         pending,
         binding.response_model.clone(),
         binding.model.clone(),
+        usage_pending,
     );
     let body = Body::from_stream(
         stream::once(async move { Ok::<Bytes, io::Error>(first) })
@@ -1309,6 +1455,7 @@ async fn prime_chat_stream(
     mut source: BoxBodyStream,
     expected_model: &str,
     canonical_model: &str,
+    usage_pending: &mut bool,
 ) -> Result<(Bytes, Vec<u8>, BoxBodyStream), Reject> {
     let mut output = Vec::new();
     let mut pending = Vec::new();
@@ -1318,8 +1465,12 @@ async fn prime_chat_stream(
             if separator_end > MAX_STREAM_FRAME {
                 return Err(Reject::Upstream);
             }
-            let rewritten =
-                rewrite_chat_sse_frame(&pending[..frame_end], expected_model, canonical_model)?;
+            let rewritten = rewrite_chat_sse_frame(
+                &pending[..frame_end],
+                expected_model,
+                canonical_model,
+                usage_pending,
+            )?;
             match rewritten {
                 ChatSseFrame::Done | ChatSseFrame::ObjectWithoutModel => {
                     return Err(Reject::Upstream)
@@ -1362,23 +1513,43 @@ fn rewrite_chat_sse_frame(
     frame: &[u8],
     expected_model: &str,
     canonical_model: &str,
+    usage_pending: &mut bool,
 ) -> Result<ChatSseFrame, Reject> {
     let Some((start, end)) = data_payload_range(frame)? else {
         return Ok(ChatSseFrame::Other);
     };
     let data = &frame[start..end];
     if data == b"[DONE]" {
-        return Ok(ChatSseFrame::Done);
-    }
-    let Ok(mut value) = parse_unique_json(data) else {
-        if serde_json::from_slice::<Value>(data).is_ok_and(|value| value.is_object()) {
+        if *usage_pending {
             return Err(Reject::Upstream);
         }
+        return Ok(ChatSseFrame::Done);
+    }
+    if data.is_empty() {
         return Ok(ChatSseFrame::Other);
-    };
-    let Some(object) = value.as_object_mut() else {
-        return Ok(ChatSseFrame::Other);
-    };
+    }
+    let mut value = parse_unique_json(data).map_err(|_| Reject::Upstream)?;
+    let object = value.as_object_mut().ok_or(Reject::Upstream)?;
+    if object.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(Reject::Upstream);
+    }
+    // Ordinary deltas may carry usage: null. Only actual token counts
+    // satisfy a request for usage, including on a model-less final frame.
+    if let Some(usage) = object.get("usage").filter(|value| !value.is_null()) {
+        let count = |name: &str| {
+            usage
+                .get(name)
+                .and_then(Value::as_u64)
+                .ok_or(Reject::Upstream)
+        };
+        let total = count("prompt_tokens")?
+            .checked_add(count("completion_tokens")?)
+            .ok_or(Reject::Upstream)?;
+        if usage.get("total_tokens").is_some() && count("total_tokens")? != total {
+            return Err(Reject::Upstream);
+        }
+        *usage_pending = false;
+    }
     if !object.contains_key("model") {
         return Ok(ChatSseFrame::ObjectWithoutModel);
     }
@@ -1426,6 +1597,7 @@ struct ChatStreamState {
     buffer: Vec<u8>,
     expected_model: String,
     canonical_model: String,
+    usage_pending: bool,
     finished: bool,
 }
 
@@ -1434,6 +1606,7 @@ fn transform_chat_stream(
     buffer: Vec<u8>,
     expected_model: String,
     canonical_model: String,
+    usage_pending: bool,
 ) -> BoxBodyStream {
     stream::unfold(
         ChatStreamState {
@@ -1441,6 +1614,7 @@ fn transform_chat_stream(
             buffer,
             expected_model,
             canonical_model,
+            usage_pending,
             finished: false,
         },
         |mut state| async move {
@@ -1456,6 +1630,7 @@ fn transform_chat_stream(
                         &state.buffer[..frame_end],
                         &state.expected_model,
                         &state.canonical_model,
+                        &mut state.usage_pending,
                     ) else {
                         return Some(failed_chat_stream(state, invalid_stream_error()));
                     };
@@ -1544,6 +1719,11 @@ mod tests {
     use crate::bedrock_mantle::{EXACT_CANONICAL_NO_REPLAY_POLICY, EXECUTION_POLICY_HEADER};
     use axum::{body::to_bytes, http::HeaderMap};
     use serde_json::json;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+    };
     use wiremock::{matchers::method, matchers::path, Mock, MockServer, ResponseTemplate};
 
     const MODEL: &str = "sample-model";
@@ -1566,7 +1746,7 @@ mod tests {
         verify_regions: &[&str],
         revision: u64,
     ) -> Value {
-        json!({
+        let mut row = json!({
             "provider": "amazon",
             "model": model,
             "endpoint": endpoint,
@@ -1576,7 +1756,11 @@ mod tests {
             "region": region,
             "verify_regions": verify_regions,
             "revision": revision,
-        })
+        });
+        if endpoint == "runtime" {
+            row["retention_modes"] = json!(["none"]);
+        }
+        row
     }
 
     fn runtime_row() -> Value {
@@ -1637,6 +1821,48 @@ mod tests {
             .await;
     }
 
+    async fn read_http_request_body(stream: &mut TcpStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let header_end = loop {
+            let count = stream.read(&mut buffer).await.expect("read request bytes");
+            assert_ne!(count, 0, "upstream request ended before its headers");
+            bytes.extend_from_slice(&buffer[..count]);
+            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().expect("valid content length"))
+            })
+            .expect("content length header");
+        while bytes.len() < header_end + content_length {
+            let count = stream.read(&mut buffer).await.expect("read request body");
+            assert_ne!(count, 0, "upstream request body was truncated");
+            bytes.extend_from_slice(&buffer[..count]);
+        }
+        bytes[header_end..header_end + content_length].to_vec()
+    }
+
+    async fn write_chunk(stream: &mut TcpStream, chunk: &[u8]) {
+        let prefix = format!("{:X}\r\n", chunk.len());
+        stream
+            .write_all(prefix.as_bytes())
+            .await
+            .expect("write chunk prefix");
+        stream.write_all(chunk).await.expect("write chunk body");
+        stream
+            .write_all(b"\r\n")
+            .await
+            .expect("write chunk terminator");
+        stream.flush().await.expect("flush chunk");
+    }
+
     #[test]
     fn bindings_v2_serves_runtime_chat_and_ignores_valid_mantle_rows() {
         let alternate_selector = row(
@@ -1677,9 +1903,64 @@ mod tests {
             mantle,
         ]);
         assert_eq!(parsed.revision, 41);
-        assert_eq!(parsed.bindings.len(), 2);
+        assert_eq!(parsed.bindings.len(), 3);
         assert!(parsed.bindings.contains_key(MODEL));
         assert!(parsed.bindings.contains_key("selector-model"));
+        assert!(parsed.bindings.contains_key("runtime-anthropic-format"));
+    }
+
+    #[tokio::test]
+    async fn amazon_chat_does_not_dispatch_another_providers_runtime_binding() {
+        let upstream = MockServer::start().await;
+        let mut other = runtime_row();
+        other["provider"] = json!("openai");
+        let state = test_state(&upstream, vec![other]);
+        assert_eq!(state.selectors_for_region(REGION).await, [SELECTOR]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        let response = run_request(
+            state,
+            request(&json!({"model":MODEL}).to_string(), REVISION),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(upstream
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn runtime_anthropic_binding_contributes_verification_but_not_chat_routing() {
+        let upstream = MockServer::start().await;
+        let mut runtime_anthropic = row(
+            "runtime-anthropic-format",
+            "runtime",
+            "anthropic_messages",
+            SELECTOR,
+            "another-echo",
+            REGION,
+            &[REGION],
+            40,
+        );
+        runtime_anthropic["provider"] = json!("anthropic");
+        let state = test_state(&upstream, vec![runtime_anthropic]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+
+        let response = run_request(
+            state,
+            request(
+                &json!({"model":"runtime-anthropic-format"}).to_string(),
+                "40",
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(upstream
+            .received_requests()
+            .await
+            .expect("upstream request count")
+            .is_empty());
     }
 
     #[test]
@@ -1820,8 +2101,126 @@ mod tests {
             )
             .is_err());
         }
+        let mut mantle_with_retention_modes = mantle.clone();
+        mantle_with_retention_modes["retention_modes"] = json!(["none"]);
+        assert!(parse_bindings_payload(
+            payload(vec![mantle_with_retention_modes])
+                .to_string()
+                .as_bytes(),
+            "mainnet"
+        )
+        .is_err());
         let duplicated = br#"{"schema_version":2,"schema_version":2,"network":"mainnet","revision":41,"bindings":[]}"#;
         assert!(parse_bindings_payload(duplicated, "mainnet").is_err());
+    }
+
+    #[test]
+    fn bindings_v2_validates_runtime_retention_modes() {
+        for modes in [json!(["default"]), json!(["default", "none"])] {
+            let mut row = runtime_row();
+            row["retention_modes"] = modes.clone();
+            let parsed = snapshot(vec![row]);
+            assert_eq!(
+                parsed
+                    .bindings
+                    .get(MODEL)
+                    .expect("runtime binding")
+                    .retention_modes,
+                serde_json::from_value::<Vec<String>>(modes).expect("valid modes")
+            );
+        }
+
+        let mut missing = runtime_row();
+        missing
+            .as_object_mut()
+            .expect("runtime row object")
+            .remove("retention_modes");
+        let mut invalid = vec![payload(vec![missing])];
+        for modes in [
+            json!([]),
+            json!(["default", "none", "none"]),
+            json!(["none", "default"]),
+            json!(["none", "none"]),
+            json!(["inherit"]),
+            json!([1]),
+        ] {
+            let mut row = runtime_row();
+            row["retention_modes"] = modes;
+            invalid.push(payload(vec![row]));
+        }
+        for payload in invalid {
+            assert!(parse_bindings_payload(payload.to_string().as_bytes(), "mainnet").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_inputs_intersect_retention_modes_per_region() {
+        let upstream = MockServer::start().await;
+        let mut allows_both = row(
+            "allows-both",
+            "runtime",
+            "openai_chat",
+            SELECTOR,
+            RESPONSE_MODEL,
+            REGION,
+            &[REGION],
+            41,
+        );
+        allows_both["retention_modes"] = json!(["default", "none"]);
+        let mut default_only = row(
+            "default-only",
+            "runtime",
+            "openai_chat",
+            "us.amazon.default-only",
+            RESPONSE_MODEL,
+            REGION,
+            &[REGION],
+            41,
+        );
+        default_only["retention_modes"] = json!(["default"]);
+        let state = test_state(&upstream, vec![allows_both, default_only]);
+
+        let inputs = state.verification_inputs().await;
+        let region = inputs.get(REGION).expect("region verification inputs");
+        assert_eq!(region.selectors, vec![SELECTOR, "us.amazon.default-only"]);
+        assert_eq!(region.retention_modes, vec!["default"]);
+    }
+
+    #[tokio::test]
+    async fn verification_inputs_keep_an_empty_retention_intersection() {
+        let upstream = MockServer::start().await;
+        let mut default_only = row(
+            "default-only",
+            "runtime",
+            "openai_chat",
+            SELECTOR,
+            RESPONSE_MODEL,
+            REGION,
+            &[REGION],
+            41,
+        );
+        default_only["retention_modes"] = json!(["default"]);
+        let mut none_only = row(
+            "none-only",
+            "runtime",
+            "openai_chat",
+            "us.amazon.none-only",
+            RESPONSE_MODEL,
+            REGION,
+            &[REGION],
+            41,
+        );
+        none_only["retention_modes"] = json!(["none"]);
+        let state = test_state(&upstream, vec![default_only, none_only]);
+
+        let inputs = state.verification_inputs().await;
+        assert_eq!(
+            inputs
+                .get(REGION)
+                .expect("region verification inputs")
+                .retention_modes,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -2116,11 +2515,13 @@ mod tests {
         };
         assert_eq!(status(state.clone()).await, StatusCode::OK);
 
-        state.suspend_region(REGION, back(5)).await;
+        state.region_suspension(REGION).await.record(back(5));
         assert_eq!(status(state.clone()).await, StatusCode::SERVICE_UNAVAILABLE);
 
         let selectors = state.selectors_for_region(REGION).await;
-        state.mark_full_verified(REGION, back(4), &selectors).await;
+        state
+            .mark_full_verified(REGION, back(4), &selectors, &Notify::new())
+            .await;
         assert_eq!(
             status(state.clone()).await,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2129,15 +2530,19 @@ mod tests {
         state.mark_fast_verified(REGION, back(3)).await;
         assert_eq!(status(state.clone()).await, StatusCode::OK);
 
-        state.suspend_region(REGION, back(2)).await;
+        state.region_suspension(REGION).await.record(back(2));
         state.mark_fast_verified(REGION, back(1)).await;
-        state.mark_full_verified(REGION, back(3), &selectors).await;
+        state
+            .mark_full_verified(REGION, back(3), &selectors, &Notify::new())
+            .await;
         assert_eq!(
             status(state.clone()).await,
             StatusCode::SERVICE_UNAVAILABLE,
             "a full sweep started before the error does not reopen the region"
         );
-        state.mark_full_verified(REGION, back(1), &selectors).await;
+        state
+            .mark_full_verified(REGION, back(1), &selectors, &Notify::new())
+            .await;
         assert_eq!(status(state.clone()).await, StatusCode::OK);
         assert_eq!(
             upstream
@@ -2156,9 +2561,10 @@ mod tests {
         let state = test_state(&upstream, vec![runtime_row()]);
         state.set_region_fresh(REGION, TokioInstant::now()).await;
         let refresh = Arc::new(tokio::sync::Notify::new());
-        let mut hook =
-            crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, Some(&refresh));
-        hook().await;
+        let hook =
+            crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, Some(&refresh))
+                .await;
+        hook();
         assert!(!state
             .shared
             .read()
@@ -2175,8 +2581,8 @@ mod tests {
         let upstream = MockServer::start().await;
         let state = test_state(&upstream, vec![runtime_row()]);
         state.set_region_fresh(REGION, TokioInstant::now()).await;
-        let mut hook = crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, None);
-        hook().await;
+        let hook = crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, None).await;
+        hook();
         assert!(!state
             .shared
             .read()
@@ -2191,10 +2597,19 @@ mod tests {
         let state = test_state(&upstream, vec![runtime_row()]);
         state.set_region_fresh(REGION, TokioInstant::now()).await;
         let refresh = Arc::new(tokio::sync::Notify::new());
-        let report = crate::bedrock_runtime_verify::incomplete_reporter(
-            crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, Some(&refresh)),
-        );
+        let report =
+            crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, Some(&refresh))
+                .await;
         report();
+        assert!(
+            !state
+                .shared
+                .read()
+                .await
+                .verification_gate
+                .region_is_fresh(REGION, TokioInstant::now()),
+            "the gate must close before the verifier callback returns"
+        );
         tokio::time::timeout(Duration::from_millis(500), refresh.notified())
             .await
             .expect("the full sweep is woken");
@@ -2204,6 +2619,25 @@ mod tests {
             .await
             .verification_gate
             .region_is_fresh(REGION, TokioInstant::now()));
+    }
+
+    #[tokio::test]
+    async fn a_recovered_lookup_still_needs_a_new_full_sweep() {
+        let upstream = MockServer::start().await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        let started_at = TokioInstant::now();
+        state.set_region_fresh(REGION, started_at).await;
+        let refresh = Arc::new(tokio::sync::Notify::new());
+        let report =
+            crate::bedrock_runtime_verify::suspend_on_transient(&state, REGION, None).await;
+        report();
+        let selectors = state.selectors_for_region(REGION).await;
+        state
+            .mark_full_verified(REGION, started_at, &selectors, &refresh)
+            .await;
+        tokio::time::timeout(Duration::from_millis(100), refresh.notified())
+            .await
+            .expect("a recovered lookup must reschedule the suspended sweep");
     }
 
     #[tokio::test]
@@ -2224,7 +2658,9 @@ mod tests {
             .checked_sub(Duration::from_secs(60))
             .expect("an instant a minute back");
         state.mark_fast_verified(REGION, a_minute_ago).await;
-        state.mark_full_verified(REGION, a_minute_ago, &[]).await;
+        state
+            .mark_full_verified(REGION, a_minute_ago, &[], &Notify::new())
+            .await;
         {
             let shared = state.shared.read().await;
             let times = &shared.verification_gate.regions[REGION];
@@ -2409,10 +2845,13 @@ mod tests {
         assert!(updates.changed().await.is_ok());
 
         let inputs = state.verification_inputs().await;
-        assert_eq!(inputs.get(REGION), Some(&vec![SELECTOR.to_owned()]));
+        let main_region = inputs.get(REGION).expect("main region inputs");
+        assert_eq!(main_region.selectors, vec![SELECTOR.to_owned()]);
+        assert_eq!(main_region.retention_modes, vec!["none"]);
+        let other_region = inputs.get("us-west-2").expect("new region inputs");
         assert_eq!(
-            inputs.get("us-west-2"),
-            Some(&vec!["us.amazon.new-model".to_owned()])
+            other_region.selectors,
+            vec!["us.amazon.new-model".to_owned()]
         );
         let regions = inputs.keys().cloned().collect::<Vec<_>>();
         state.reconcile_verification_regions(&regions).await;
@@ -2442,6 +2881,83 @@ mod tests {
             .await
             .expect("upstream request count");
         assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reintroduced_region_cannot_reuse_the_removed_policy() {
+        let upstream = MockServer::start().await;
+        let mut original = runtime_row();
+        original["retention_modes"] = json!(["default"]);
+        let state = test_state(&upstream, vec![original]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        let mut removed = snapshot(vec![]);
+        removed.revision = 42;
+        let mut next = snapshot(vec![runtime_row()]);
+        next.revision = 43;
+        next.bindings.get_mut(MODEL).expect("binding").revision = 43;
+        // The snapshot watch can coalesce both updates before reconciliation.
+        let mut shared = state.shared.write().await;
+        shared
+            .apply_snapshot(removed, Instant::now())
+            .expect("remove");
+        shared.apply_snapshot(next, Instant::now()).expect("re-add");
+        assert!(!shared
+            .verification_gate
+            .region_is_fresh(REGION, TokioInstant::now()));
+    }
+
+    #[tokio::test]
+    async fn tighter_regional_modes_require_both_checks_to_start_again() {
+        let upstream = MockServer::start().await;
+        let mut original = runtime_row();
+        original["retention_modes"] = json!(["default", "none"]);
+        let state = test_state(&upstream, vec![original.clone()]);
+        let before = TokioInstant::now();
+        state.set_region_fresh(REGION, before).await;
+
+        // A second binding narrows the region even for the unchanged first row.
+        let mut second = runtime_row();
+        second["model"] = json!("other-model");
+        let mut updated = snapshot(vec![original, second]);
+        updated.revision += 1;
+        state
+            .shared
+            .write()
+            .await
+            .apply_snapshot(updated, Instant::now())
+            .expect("refresh");
+        let status = |state| async move {
+            run_request(
+                state,
+                request(&json!({"model":MODEL}).to_string(), REVISION),
+            )
+            .await
+            .status()
+        };
+        assert_eq!(status(state.clone()).await, StatusCode::SERVICE_UNAVAILABLE);
+        let selectors = state.selectors_for_region(REGION).await;
+        state
+            .mark_full_verified(REGION, before, &selectors, &Notify::new())
+            .await;
+        state.mark_fast_verified(REGION, TokioInstant::now()).await;
+        assert_eq!(status(state.clone()).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(upstream
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty());
+
+        mount_response(
+            &upstream,
+            200,
+            "application/json",
+            &json!({"model":RESPONSE_MODEL}).to_string(),
+        )
+        .await;
+        state
+            .mark_full_verified(REGION, TokioInstant::now(), &selectors, &Notify::new())
+            .await;
+        assert_eq!(status(state).await, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -2508,7 +3024,12 @@ mod tests {
 
         let verified_selectors = vec![SELECTOR.to_owned(), NEW_SELECTOR.to_owned()];
         state
-            .mark_full_verified(REGION, TokioInstant::now(), &verified_selectors)
+            .mark_full_verified(
+                REGION,
+                TokioInstant::now(),
+                &verified_selectors,
+                &Notify::new(),
+            )
             .await;
         let served = run_request(
             state,
@@ -2742,7 +3263,9 @@ mod tests {
         );
         let source: BoxBodyStream = stream::iter([Ok(Bytes::from(stream))]).boxed();
         assert_eq!(
-            prime_chat_stream(source, RESPONSE_MODEL, MODEL).await.err(),
+            prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut false)
+                .await
+                .err(),
             Some(Reject::Upstream)
         );
     }
@@ -2756,7 +3279,9 @@ mod tests {
         );
         let source: BoxBodyStream = stream::iter([Ok(Bytes::from(oversized_preamble))]).boxed();
         assert_eq!(
-            prime_chat_stream(source, RESPONSE_MODEL, MODEL).await.err(),
+            prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut false)
+                .await
+                .err(),
             Some(Reject::Upstream)
         );
 
@@ -2766,9 +3291,71 @@ mod tests {
         );
         let source: BoxBodyStream = stream::iter([Ok(Bytes::from(oversized_frame))]).boxed();
         assert_eq!(
-            prime_chat_stream(source, RESPONSE_MODEL, MODEL).await.err(),
+            prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut false)
+                .await
+                .err(),
             Some(Reject::Upstream)
         );
+    }
+
+    async fn assert_incomplete_stream(last: &str, include_usage: bool) {
+        let upstream = MockServer::start().await;
+        let stream = format!("{}{last}data: [DONE]\n\n", stream_frame(RESPONSE_MODEL));
+        mount_response(&upstream, 200, "text/event-stream", &stream).await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        let body = json!({"model": MODEL, "stream": true, "stream_options": {"include_usage": include_usage}});
+        let response = run_request(state, request(&body.to_string(), REVISION)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (bytes, failed) = read_stream(response.into_body()).await;
+        assert!(failed, "stream succeeded with {last:?}");
+        assert!(!String::from_utf8_lossy(&bytes).contains("[DONE]"));
+    }
+
+    #[tokio::test]
+    async fn runtime_stream_error_cannot_be_followed_by_success() {
+        assert_incomplete_stream("data: {\"error\":{\"message\":\"stopped\"}}\n\n", false).await;
+    }
+
+    #[tokio::test]
+    async fn runtime_stream_requires_requested_usage() {
+        assert_incomplete_stream("", true).await;
+    }
+
+    #[tokio::test]
+    async fn runtime_stream_rejects_invalid_token_counts() {
+        for usage in [
+            json!({}),
+            json!({"prompt_tokens":1,"completion_tokens":-1}),
+            json!({"prompt_tokens":1,"completion_tokens":2,"total_tokens":4}),
+        ] {
+            assert_incomplete_stream(
+                &format!("data: {{\"choices\":[],\"usage\":{usage}}}\n\n"),
+                true,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_usage_cannot_complete_a_chat_stream() {
+        let stream = format!(
+            "{}data: {{\"usage\":\n\ndata: [DONE]\n\n",
+            stream_frame(RESPONSE_MODEL)
+        );
+        let source: BoxBodyStream = stream::iter([Ok(Bytes::from(stream))]).boxed();
+        let (_, pending, source) = prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut false)
+            .await
+            .expect("valid prefix");
+        let mut rest = transform_chat_stream(
+            source,
+            pending,
+            RESPONSE_MODEL.to_owned(),
+            MODEL.to_owned(),
+            false,
+        );
+        assert!(matches!(rest.next().await, Some(Err(_))));
+        assert!(rest.next().await.is_none(), "no successful terminator");
     }
 
     #[tokio::test]
@@ -2814,6 +3401,90 @@ mod tests {
         let (bytes, failed) = read_stream(response.into_body()).await;
         assert!(failed);
         assert!(String::from_utf8_lossy(&bytes).contains(MODEL));
+    }
+
+    #[tokio::test]
+    async fn streaming_usage_request_is_forwarded_and_sse_is_relayed_incrementally() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local upstream");
+        let address = listener.local_addr().expect("local upstream address");
+        let first_frame = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"one\"}}}}],\"id\":\"chatcmpl-1\",\"model\":\"{MODEL}\"}}\n\n"
+        );
+        let usage_frame =
+            "data: {\"choices\":[],\"id\":\"chatcmpl-1\",\"usage\":{\"completion_tokens\":1,\"prompt_tokens\":1,\"total_tokens\":2}}\n\n";
+        let done_frame = "data: [DONE]\n\n";
+        let upstream_first_frame = first_frame.clone();
+        let (request_tx, request_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let upstream_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let request_body = read_http_request_body(&mut stream).await;
+            request_tx
+                .send(request_body)
+                .expect("send request body to test");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write upstream response headers");
+            write_chunk(&mut stream, upstream_first_frame.as_bytes()).await;
+            release_rx
+                .await
+                .expect("test releases remaining SSE frames");
+            write_chunk(&mut stream, usage_frame.as_bytes()).await;
+            write_chunk(&mut stream, done_frame.as_bytes()).await;
+            stream
+                .write_all(b"0\r\n\r\n")
+                .await
+                .expect("finish chunked response");
+        });
+
+        let upstream = format!("http://{address}{BEDROCK_RUNTIME_UPSTREAM_PATH}");
+        let mut binding = runtime_row();
+        binding["response_model"] = json!(MODEL);
+        let state = BedrockRuntimeState::for_test(&upstream, snapshot(vec![binding]));
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        let input = json!({
+            "model": MODEL,
+            "messages": [{"role":"user","content":"hello"}],
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            forward_request(state, request(&input.to_string(), REVISION)),
+        )
+        .await
+        .expect("adapter should return after priming the first SSE frame")
+        .expect("valid streaming response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let forwarded: Value =
+            serde_json::from_slice(&request_rx.await.expect("capture upstream request body"))
+                .expect("parse forwarded request body");
+        assert_eq!(forwarded["stream"], true);
+        assert_eq!(forwarded["stream_options"]["include_usage"], true);
+        assert_eq!(forwarded["model"], SELECTOR);
+
+        let mut caller = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(1), caller.next())
+            .await
+            .expect("first caller frame must not wait for the final usage chunk")
+            .expect("first caller frame")
+            .expect("valid first caller frame");
+        assert_eq!(first.as_ref(), first_frame.as_bytes());
+
+        release_tx.send(()).expect("release usage and done frames");
+        let mut received = first.to_vec();
+        while let Some(chunk) = caller.next().await {
+            received.extend_from_slice(&chunk.expect("caller SSE chunk"));
+        }
+        let expected = format!("{first_frame}{usage_frame}{done_frame}");
+        assert_eq!(received, expected.as_bytes());
+        upstream_task.await.expect("upstream task completed");
     }
 
     #[tokio::test]

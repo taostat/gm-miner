@@ -44,7 +44,11 @@ async fn run() -> Result<ExitCode> {
     let state = BedrockRuntimeState::from_environment()
         .map_err(anyhow::Error::msg)
         .context("validate fixed Bedrock Runtime configuration")?;
-    let verifier = Arc::new(BedrockVerifier::new().context("build Bedrock verifier")?);
+    let verifier = Arc::new(
+        BedrockVerifier::new()
+            .context("build Bedrock verifier")?
+            .for_runtime(),
+    );
     let listener = TcpListener::bind(BEDROCK_RUNTIME_BIND_ADDR)
         .await
         .context("bind Bedrock Runtime adapter")?;

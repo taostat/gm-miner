@@ -23,7 +23,7 @@ use tokio::{
     time::{self, Instant, Interval, MissedTickBehavior},
 };
 
-use crate::bedrock_runtime::BedrockRuntimeState;
+use crate::bedrock_runtime::{BedrockRuntimeState, RegionVerificationInputs};
 
 const DEFAULT_FAST_INTERVAL_SECS: u64 = 15;
 const MIN_FAST_INTERVAL_SECS: u64 = 5;
@@ -809,18 +809,18 @@ struct RegionTaskChanges {
 }
 
 struct ActiveRegionTask {
-    selectors: Vec<String>,
+    inputs: RegionVerificationInputs,
     full_refresh: Arc<Notify>,
     task: JoinHandle<()>,
 }
 
 fn reconcile_region_task_handles<F>(
     active: &mut BTreeMap<String, ActiveRegionTask>,
-    desired: BTreeMap<String, Vec<String>>,
+    desired: BTreeMap<String, RegionVerificationInputs>,
     mut start: F,
 ) -> RegionTaskChanges
 where
-    F: FnMut(String, Vec<String>, Arc<Notify>) -> JoinHandle<()>,
+    F: FnMut(String, RegionVerificationInputs, Arc<Notify>) -> JoinHandle<()>,
 {
     let current_regions = desired.keys().cloned().collect::<Vec<_>>();
     let removed = active
@@ -833,19 +833,19 @@ where
             task.task.abort();
         }
     }
-    for (region, selectors) in desired {
+    for (region, inputs) in desired {
         if let Some(task) = active.get_mut(&region) {
-            if task.selectors != selectors {
-                task.selectors = selectors;
+            if task.inputs != inputs {
+                task.inputs = inputs;
                 task.full_refresh.notify_one();
             }
         } else {
             let full_refresh = Arc::new(Notify::new());
-            let handle = start(region.clone(), selectors.clone(), Arc::clone(&full_refresh));
+            let handle = start(region.clone(), inputs.clone(), Arc::clone(&full_refresh));
             active.insert(
                 region,
                 ActiveRegionTask {
-                    selectors,
+                    inputs,
                     full_refresh,
                     task: handle,
                 },
@@ -876,26 +876,44 @@ async fn run_region_verification(
         &state,
         &region,
         sweep_requested_by(VerificationTier::Fast, &full_refresh),
-    );
+    )
+    .await;
     let full_suspend = suspend_on_transient(
         &state,
         &region,
         sweep_requested_by(VerificationTier::Full, &full_refresh),
-    );
+    )
+    .await;
 
     let fast_state = state.clone();
+    let fast_check_state = fast_state.clone();
     let fast_region = region.clone();
     let fast_verifier = Arc::clone(&verifier);
     let fast_credentials = Arc::clone(&credentials);
-    let fast_incomplete = incomplete_reporter(fast_suspend.clone());
+    let fast_incomplete = Arc::clone(&fast_suspend);
     let fast_check = move || {
         let verifier = Arc::clone(&fast_verifier);
         let credentials = Arc::clone(&fast_credentials);
+        let state = fast_check_state.clone();
         let region = fast_region.clone();
         let on_incomplete = Arc::clone(&fast_incomplete);
         async move {
+            let inputs = state
+                .verification_input_for_region(&region)
+                .await
+                .unwrap_or_default();
+            let retention_modes = inputs
+                .retention_modes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
             verifier
-                .verify_capture_settings(&credentials, &region, &*on_incomplete)
+                .verify_capture_settings_with_retention_modes(
+                    &credentials,
+                    &region,
+                    &retention_modes,
+                    &*on_incomplete,
+                )
                 .await
         }
     };
@@ -921,7 +939,7 @@ async fn run_region_verification(
     let full_verifier = Arc::clone(&verifier);
     let full_credentials = Arc::clone(&credentials);
     let full_history_lock = Arc::clone(&history_lock);
-    let full_incomplete = incomplete_reporter(full_suspend.clone());
+    let full_incomplete = Arc::clone(&full_suspend);
     let full_check = move || {
         let state = full_state.clone();
         let verifier = Arc::clone(&full_verifier);
@@ -944,10 +962,16 @@ async fn run_region_verification(
     };
     let full_mark_state = state.clone();
     let full_mark_region = region.clone();
+    let refresh_after_success = Arc::clone(&full_refresh);
     let full_mark = move |at, selectors: Vec<String>| {
         let state = full_mark_state.clone();
         let region = full_mark_region.clone();
-        async move { state.mark_full_verified(&region, at, &selectors).await }
+        let refresh = Arc::clone(&refresh_after_success);
+        async move {
+            state
+                .mark_full_verified(&region, at, &selectors, &refresh)
+                .await;
+        }
     };
     let full_report_state = state.clone();
     let full_report_region = region.clone();
@@ -970,7 +994,10 @@ async fn run_region_verification(
         fast_check,
         move |at, ()| fast_mark(at),
         fast_report,
-        fast_suspend,
+        move || {
+            fast_suspend();
+            std::future::ready(())
+        },
     );
     let full_loop = run_verification_tier_with(
         VerificationTier::Full,
@@ -983,7 +1010,10 @@ async fn run_region_verification(
         full_check,
         full_mark,
         full_report,
-        full_suspend,
+        move || {
+            full_suspend();
+            std::future::ready(())
+        },
     );
     tokio::pin!(fast_loop, full_loop);
     tokio::select! {
@@ -1005,42 +1035,18 @@ fn sweep_requested_by(tier: VerificationTier, full_refresh: &Arc<Notify>) -> Opt
     }
 }
 
-pub(crate) fn suspend_on_transient(
+pub(crate) async fn suspend_on_transient(
     state: &BedrockRuntimeState,
     region: &str,
     full_refresh: Option<&Arc<Notify>>,
-) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Clone + Send {
-    let state = state.clone();
-    let region = region.to_owned();
+) -> Arc<OnIncomplete<'static>> {
+    let suspension = state.region_suspension(region).await;
     let full_refresh = full_refresh.map(Arc::clone);
-    move || {
-        let at = Instant::now();
-        let state = state.clone();
-        let region = region.clone();
-        let full_refresh = full_refresh.clone();
-        Box::pin(async move {
-            state.suspend_region(&region, at).await;
-            if let Some(full_refresh) = full_refresh {
-                full_refresh.notify_one();
-            }
-        })
-    }
-}
-
-/// The verifier's synchronous report that a check could not complete, while
-/// its sweep goes on: run the suspend hook on its own task, timed from the
-/// report.
-pub(crate) fn incomplete_reporter<H>(suspend: H) -> Arc<OnIncomplete<'static>>
-where
-    H: FnMut() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
-        + Clone
-        + Send
-        + Sync
-        + 'static,
-{
     Arc::new(move || {
-        let mut suspend = suspend.clone();
-        drop(tokio::spawn(suspend()));
+        suspension.record(Instant::now());
+        if let Some(full_refresh) = &full_refresh {
+            full_refresh.notify_one();
+        }
     })
 }
 
@@ -1076,12 +1082,29 @@ async fn verify_full_region(
     history_lock: &Arc<Mutex<()>>,
     on_incomplete: &OnIncomplete<'_>,
 ) -> anyhow::Result<Vec<String>> {
+    let inputs = state
+        .verification_input_for_region(region)
+        .await
+        .unwrap_or_default();
+    let retention_modes = inputs
+        .retention_modes
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let region_retention_modes = retention_modes.clone();
+    let history_retention_modes = retention_modes.clone();
     verify_full_sweep_with_selectors(
-        state.selectors_for_region(region),
+        std::future::ready(inputs.selectors),
         Arc::clone(history_lock),
         |selectors| async move {
             verifier
-                .verify_region(credentials, region, &selectors, on_incomplete)
+                .verify_region_with_retention_modes(
+                    credentials,
+                    region,
+                    &selectors,
+                    &region_retention_modes,
+                    on_incomplete,
+                )
                 .await
         },
         || async {
@@ -1089,7 +1112,13 @@ async fn verify_full_region(
                 .checked_sub(settings.change_history_window())
                 .unwrap_or(UNIX_EPOCH);
             verifier
-                .verify_since(credentials, region, anchor, on_incomplete)
+                .verify_since_with_retention_modes(
+                    credentials,
+                    region,
+                    anchor,
+                    &history_retention_modes,
+                    on_incomplete,
+                )
                 .await
                 .map(|_| ())
         },
@@ -1184,6 +1213,16 @@ mod tests {
             fast_interval: Duration::from_secs(5),
             full_interval: Duration::from_secs(60),
             transient_failure_limit: 3,
+        }
+    }
+
+    fn region_inputs(selectors: &[&str], retention_modes: &[&str]) -> RegionVerificationInputs {
+        RegionVerificationInputs {
+            selectors: selectors.iter().map(|value| (*value).to_owned()).collect(),
+            retention_modes: retention_modes
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
         }
     }
 
@@ -1757,7 +1796,10 @@ mod tests {
         let task_aborted = Arc::clone(&aborted);
         let task_changes = reconcile_region_task_handles(
             &mut active,
-            BTreeMap::from([("us-east-1".to_owned(), vec!["model-a".to_owned()])]),
+            BTreeMap::from([(
+                "us-east-1".to_owned(),
+                region_inputs(&["model-a"], &["none"]),
+            )]),
             move |_, _, _| {
                 let tx = fatal_tx.clone();
                 let marker = AbortMarker(Arc::clone(&task_aborted));
@@ -1781,11 +1823,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn selector_change_notifies_the_region_full_tier() {
+    async fn verification_input_change_notifies_the_region_full_tier() {
         let mut active = BTreeMap::new();
         reconcile_region_task_handles(
             &mut active,
-            BTreeMap::from([("us-east-1".to_owned(), vec!["model-a".to_owned()])]),
+            BTreeMap::from([(
+                "us-east-1".to_owned(),
+                region_inputs(&["model-a"], &["none"]),
+            )]),
             |_, _, _| tokio::spawn(std::future::pending()),
         );
         let refresh = Arc::clone(
@@ -1799,7 +1844,7 @@ mod tests {
             &mut active,
             BTreeMap::from([(
                 "us-east-1".to_owned(),
-                vec!["model-a".to_owned(), "model-b".to_owned()],
+                region_inputs(&["model-a"], &["default"]),
             )]),
             |_, _, _| tokio::spawn(std::future::pending()),
         );
@@ -1807,7 +1852,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(100), refresh.notified())
                 .await
                 .is_ok(),
-            "the updated selector set wakes the full tier"
+            "the updated selector or retention mode set wakes the full tier"
         );
         for task in active.into_values() {
             task.task.abort();

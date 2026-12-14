@@ -33,6 +33,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const DENIAL_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PAGES: usize = 100;
 const DEFAULT_BINDING: &str = "global.amazon.ergo-1.0";
+const DEFAULT_RETENTION_MODES: &[&str] = &["none"];
 const KNOWN_LOGGING_FIELDS: &[&str] = &[
     "audioDataDeliveryEnabled",
     "cloudWatchConfig",
@@ -194,6 +195,7 @@ pub struct BedrockVerifier {
     client: Client,
     endpoints: Endpoints,
     account_id_pins: Mutex<HashMap<String, String>>,
+    read_denial_body: bool,
 }
 
 impl BedrockVerifier {
@@ -225,7 +227,16 @@ impl BedrockVerifier {
             client,
             endpoints,
             account_id_pins: Mutex::new(HashMap::new()),
+            read_denial_body: true,
         }
+    }
+
+    /// Refuse a serving check as soon as the status or headers establish
+    /// a denial. Doctor can wait for the body for additional diagnostics.
+    #[must_use]
+    pub fn for_runtime(mut self) -> Self {
+        self.read_denial_body = false;
+        self
     }
 
     /// Audit every configured control-plane check in one region, keeping all
@@ -240,8 +251,37 @@ impl BedrockVerifier {
         region: &str,
         selectors: &[String],
     ) -> Result<BedrockAudit> {
-        self.audit_region_with_mode(credentials, region, selectors, false, &|| {})
-            .await
+        self.audit_region_with_mode(
+            credentials,
+            region,
+            selectors,
+            DEFAULT_RETENTION_MODES,
+            false,
+            &|| {},
+        )
+        .await
+    }
+
+    /// Audit a region using the retention modes shared by its active Runtime bindings.
+    ///
+    /// # Errors
+    /// Returns an error if `region` is invalid or an endpoint cannot be constructed.
+    pub async fn audit_region_with_retention_modes(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+        selectors: &[String],
+        allowed_retention_modes: &[&str],
+    ) -> Result<BedrockAudit> {
+        self.audit_region_with_mode(
+            credentials,
+            region,
+            selectors,
+            allowed_retention_modes,
+            false,
+            &|| {},
+        )
+        .await
     }
 
     async fn audit_region_with_mode(
@@ -249,6 +289,7 @@ impl BedrockVerifier {
         credentials: &BedrockCredentials,
         region: &str,
         selectors: &[String],
+        allowed_retention_modes: &[&str],
         fail_fast: bool,
         on_incomplete: &OnIncomplete<'_>,
     ) -> Result<BedrockAudit> {
@@ -273,7 +314,7 @@ impl BedrockVerifier {
         if gate.stops(&audit) {
             return Ok(audit);
         }
-        self.check_account_retention(credentials, region, &mut audit)
+        self.check_account_retention(credentials, region, allowed_retention_modes, &mut audit)
             .await;
         if gate.stops(&audit) {
             return Ok(audit);
@@ -288,8 +329,14 @@ impl BedrockVerifier {
         if gate.stops(&audit) {
             return Ok(audit);
         }
-        self.check_default_project(credentials, region, &mut audit, fail_fast)
-            .await;
+        self.check_default_project(
+            credentials,
+            region,
+            allowed_retention_modes,
+            &mut audit,
+            fail_fast,
+        )
+        .await;
         if gate.stops(&audit) {
             return Ok(audit);
         }
@@ -326,9 +373,38 @@ impl BedrockVerifier {
         selectors: &[String],
         on_incomplete: &OnIncomplete<'_>,
     ) -> Result<()> {
-        self.audit_region_with_mode(credentials, region, selectors, true, on_incomplete)
-            .await?
-            .into_result()
+        self.verify_region_with_retention_modes(
+            credentials,
+            region,
+            selectors,
+            DEFAULT_RETENTION_MODES,
+            on_incomplete,
+        )
+        .await
+    }
+
+    /// Verify a region using the retention modes shared by its active Runtime bindings.
+    ///
+    /// # Errors
+    /// Returns an error for a finding, incomplete sweep, invalid region, or invalid endpoint.
+    pub async fn verify_region_with_retention_modes(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+        selectors: &[String],
+        allowed_retention_modes: &[&str],
+        on_incomplete: &OnIncomplete<'_>,
+    ) -> Result<()> {
+        self.audit_region_with_mode(
+            credentials,
+            region,
+            selectors,
+            allowed_retention_modes,
+            true,
+            on_incomplete,
+        )
+        .await?
+        .into_result()
     }
 
     /// Verify only invocation logging and account data-retention settings.
@@ -345,14 +421,41 @@ impl BedrockVerifier {
         region: &str,
         on_incomplete: &OnIncomplete<'_>,
     ) -> Result<()> {
-        self.verify_capture_settings_with_mode(credentials, region, true, on_incomplete)
-            .await
+        self.verify_capture_settings_with_retention_modes(
+            credentials,
+            region,
+            DEFAULT_RETENTION_MODES,
+            on_incomplete,
+        )
+        .await
+    }
+
+    /// Verify invocation logging and account retention against the active Runtime bindings.
+    ///
+    /// # Errors
+    /// Returns an error for an unsafe setting, an incomplete read, an invalid region, or an invalid endpoint.
+    pub async fn verify_capture_settings_with_retention_modes(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+        allowed_retention_modes: &[&str],
+        on_incomplete: &OnIncomplete<'_>,
+    ) -> Result<()> {
+        self.verify_capture_settings_with_mode(
+            credentials,
+            region,
+            allowed_retention_modes,
+            true,
+            on_incomplete,
+        )
+        .await
     }
 
     async fn verify_capture_settings_with_mode(
         &self,
         credentials: &BedrockCredentials,
         region: &str,
+        allowed_retention_modes: &[&str],
         fail_fast: bool,
         on_incomplete: &OnIncomplete<'_>,
     ) -> Result<()> {
@@ -370,7 +473,7 @@ impl BedrockVerifier {
         };
         self.check_logging(credentials, region, &mut audit).await;
         if !gate.stops(&audit) {
-            self.check_account_retention(credentials, region, &mut audit)
+            self.check_account_retention(credentials, region, allowed_retention_modes, &mut audit)
                 .await;
             gate.stops(&audit);
         }
@@ -603,26 +706,43 @@ impl BedrockVerifier {
         &self,
         credentials: &BedrockCredentials,
         region: &str,
+        allowed_retention_modes: &[&str],
         audit: &mut BedrockAudit,
     ) {
+        if allowed_retention_modes.is_empty() || !valid_retention_modes(allowed_retention_modes) {
+            add_finding(
+                audit,
+                "C2",
+                "the Runtime bindings for this region have no shared supported data-retention mode",
+                retention_modes_fix(region, allowed_retention_modes),
+                None,
+            );
+            return;
+        }
         match self
             .bedrock_json(credentials, region, Method::GET, "/data-retention", None)
             .await
         {
             Ok(value) => match value.get("mode").and_then(Value::as_str) {
-                Some("none") => {}
+                Some(mode) if allowed_retention_modes.contains(&mode) => {}
                 Some(mode) => add_finding(
                     audit,
                     "C2",
-                    format!("the account data-retention mode is {mode}; it must be none"),
-                    format!("aws bedrock put-account-data-retention --mode none --region {region}"),
+                    format!(
+                        "the account data-retention mode is {mode}; allowed mode(s) are {}",
+                        retention_modes_label(allowed_retention_modes)
+                    ),
+                    retention_modes_fix(region, allowed_retention_modes),
                     None,
                 ),
                 None => add_finding(
                     audit,
                     "C2",
-                    "the account data-retention mode is missing or unknown",
-                    format!("aws bedrock put-account-data-retention --mode none --region {region}"),
+                    format!(
+                        "the account data-retention mode is missing or unknown; allowed mode(s) are {}",
+                        retention_modes_label(allowed_retention_modes)
+                    ),
+                    retention_modes_fix(region, allowed_retention_modes),
                     None,
                 ),
             },
@@ -704,16 +824,23 @@ impl BedrockVerifier {
         &self,
         credentials: &BedrockCredentials,
         region: &str,
+        allowed_retention_modes: &[&str],
         audit: &mut BedrockAudit,
         fail_fast: bool,
     ) {
         if !self
-            .find_default_project(credentials, region, audit, fail_fast)
+            .find_default_project(
+                credentials,
+                region,
+                allowed_retention_modes,
+                audit,
+                fail_fast,
+            )
             .await
         {
             return;
         }
-        self.check_default_project_retention(credentials, region, audit)
+        self.check_default_project_retention(credentials, region, allowed_retention_modes, audit)
             .await;
     }
 
@@ -721,6 +848,7 @@ impl BedrockVerifier {
         &self,
         credentials: &BedrockCredentials,
         region: &str,
+        allowed_retention_modes: &[&str],
         audit: &mut BedrockAudit,
         fail_fast: bool,
     ) -> bool {
@@ -738,6 +866,7 @@ impl BedrockVerifier {
                         value,
                         audit,
                         region,
+                        allowed_retention_modes,
                         &mut found_default,
                         &mut list_shape_valid,
                     );
@@ -767,7 +896,7 @@ impl BedrockVerifier {
                 audit,
                 "C5",
                 "the default Bedrock project was not returned by ListProjects",
-                default_project_fix(region),
+                default_project_fix(region, allowed_retention_modes),
                 None,
             );
             return false;
@@ -779,6 +908,7 @@ impl BedrockVerifier {
         &self,
         credentials: &BedrockCredentials,
         region: &str,
+        allowed_retention_modes: &[&str],
         audit: &mut BedrockAudit,
     ) {
         let value = match self
@@ -801,7 +931,7 @@ impl BedrockVerifier {
                 audit,
                 "C5",
                 "the default-project response is not an object",
-                default_project_fix(region),
+                default_project_fix(region, allowed_retention_modes),
                 None,
             );
             return;
@@ -811,7 +941,7 @@ impl BedrockVerifier {
                 audit,
                 "C5",
                 "the GetProject response does not identify the default project",
-                default_project_fix(region),
+                default_project_fix(region, allowed_retention_modes),
                 None,
             );
             return;
@@ -819,19 +949,26 @@ impl BedrockVerifier {
         match project.get("dataRetention") {
             None | Some(Value::Null) => {}
             Some(retention) => match retention.get("mode").and_then(Value::as_str) {
-                Some("inherit" | "none") => {}
+                Some("inherit") => {}
+                Some(mode) if allowed_retention_modes.contains(&mode) => {}
                 Some(mode) => add_finding(
                     audit,
                     "C5",
-                    format!("the default project's data-retention mode is {mode}"),
-                    default_project_fix(region),
+                    format!(
+                        "the default project's data-retention mode is {mode}; allowed explicit mode(s) are inherit or {}",
+                        retention_modes_label(allowed_retention_modes)
+                    ),
+                    default_project_fix(region, allowed_retention_modes),
                     None,
                 ),
                 None => add_finding(
                     audit,
                     "C5",
-                    "the default project's data-retention mode is unknown",
-                    default_project_fix(region),
+                    format!(
+                        "the default project's data-retention mode is unknown; allowed explicit mode(s) are inherit or {}",
+                        retention_modes_label(allowed_retention_modes)
+                    ),
+                    default_project_fix(region, allowed_retention_modes),
                     None,
                 ),
             },
@@ -1267,6 +1404,9 @@ impl BedrockVerifier {
             body: Vec::new(),
             error_type: error_type.clone(),
         };
+        if denial && !self.read_denial_body {
+            return Ok(timeout_fallback);
+        }
         let read_body = async move {
             let mut stream = response.bytes_stream();
             let mut body = Vec::new();
@@ -1598,6 +1738,7 @@ fn audit_default_project_page(
     value: &Value,
     audit: &mut BedrockAudit,
     region: &str,
+    allowed_retention_modes: &[&str],
     found_default: &mut bool,
     list_shape_valid: &mut bool,
 ) {
@@ -1606,7 +1747,7 @@ fn audit_default_project_page(
             audit,
             "C5",
             "the project list response is not an object",
-            default_project_fix(region),
+            default_project_fix(region, allowed_retention_modes),
             None,
         );
         *list_shape_valid = false;
@@ -1617,7 +1758,7 @@ fn audit_default_project_page(
             audit,
             "C5",
             format!("unknown project-list response field {unknown}"),
-            default_project_fix(region),
+            default_project_fix(region, allowed_retention_modes),
             None,
         );
     }
@@ -1626,7 +1767,7 @@ fn audit_default_project_page(
             audit,
             "C5",
             "the project list is missing or has an unknown shape",
-            default_project_fix(region),
+            default_project_fix(region, allowed_retention_modes),
             None,
         );
         *list_shape_valid = false;
@@ -1790,8 +1931,44 @@ fn account_suffix(account_id: &str) -> String {
         .map_or_else(|| "????".to_owned(), |suffix| format!("...{suffix}"))
 }
 
-fn default_project_fix(region: &str) -> String {
-    format!("Keep the account data-retention mode at none with `aws bedrock put-account-data-retention --mode none --region {region}`. The default project cannot be updated directly; if this finding persists with the account mode at none, contact AWS Support about the default project's data retention.")
+fn valid_retention_modes(modes: &[&str]) -> bool {
+    modes.len() <= 2
+        && modes.iter().all(|mode| matches!(*mode, "default" | "none"))
+        && modes.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+fn retention_modes_label(modes: &[&str]) -> String {
+    if modes.is_empty() {
+        "no shared mode".to_owned()
+    } else {
+        modes.join(", ")
+    }
+}
+
+fn retention_modes_fix(region: &str, modes: &[&str]) -> String {
+    if modes.is_empty() || !valid_retention_modes(modes) {
+        return format!(
+            "Update the Runtime bindings verified in {region} so their retention_modes have a non-empty intersection of supported modes (`default` and/or `none`)."
+        );
+    }
+    format!(
+        "aws bedrock put-account-data-retention --mode {} --region {region} (allowed mode(s): {})",
+        modes[0],
+        retention_modes_label(modes)
+    )
+}
+
+fn default_project_fix(region: &str, modes: &[&str]) -> String {
+    if modes.is_empty() || !valid_retention_modes(modes) {
+        return format!(
+            "Update the Runtime bindings verified in {region} so their retention_modes have a non-empty intersection of supported modes (`default` and/or `none`). The default project cannot be updated directly; if this finding persists, contact AWS Support about its data retention."
+        );
+    }
+    let command = retention_modes_fix(region, modes);
+    format!(
+        "Keep the account data-retention mode within the allowed mode(s) {} using `{command}`. The default project cannot be updated directly; if this finding persists, contact AWS Support about its data retention.",
+        retention_modes_label(modes)
+    )
 }
 
 #[cfg(test)]
