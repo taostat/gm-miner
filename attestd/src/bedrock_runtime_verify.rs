@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use gm_bedrock_verify::VerificationError;
 use gm_bedrock_verify::{
     classify_verification_error, BedrockCredentials, BedrockVerifier, OnIncomplete,
-    VerificationFailureKind,
+    VerificationFailureKind, VERIFY_OVERLAP,
 };
 use tokio::{
     sync::{mpsc, watch, Mutex, Notify},
@@ -87,6 +87,10 @@ impl BedrockVerificationSettings {
             self.full_freshness()
                 .saturating_add(Duration::from_secs(CHANGE_HISTORY_MARGIN_SECS)),
         )
+    }
+
+    fn admission_retry_delay(self) -> Duration {
+        self.change_history_window().saturating_add(VERIFY_OVERLAP)
     }
 
     fn from_values(fast: Option<&str>, full: Option<&str>, limit: Option<&str>) -> Result<Self> {
@@ -275,6 +279,10 @@ enum PollWait {
     clippy::too_many_arguments,
     reason = "each tier owns independent verification, freshness, observation, and fatal callbacks"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the tier loop coordinates evidence, definitive findings, transient retries, and scheduled admission retries"
+)]
 async fn run_verification_tier_with<Evidence, F, Fut, S, SFut, R, RFut, T, TFut>(
     tier: VerificationTier,
     region: String,
@@ -295,7 +303,7 @@ where
     S: FnMut(Instant, Evidence) -> SFut + Send,
     SFut: Future<Output = ()> + Send,
     R: FnMut(FatalVerificationReason) -> RFut + Send,
-    RFut: Future<Output = ()> + Send,
+    RFut: Future<Output = bool> + Send,
     T: FnMut() -> TFut + Send,
     TFut: Future<Output = ()> + Send,
 {
@@ -303,7 +311,6 @@ where
     let interval_duration = tier.interval(settings);
     let mut interval = None;
     let mut last_success = None;
-    let mut tier_passed = false;
     let mut retry_after = None;
     let mut updates_open = tier == VerificationTier::Fast;
 
@@ -371,7 +378,6 @@ where
                 on_success(started_at, evidence).await;
                 publish_fast_observation(&fast_observation_tx, started_at);
                 counters.record_success(tier);
-                tier_passed = true;
                 last_success = Some(started_at);
                 retry_after = None;
                 interval = Some(poll_interval(
@@ -381,18 +387,26 @@ where
             }
             CheckOutcome::Result(Err(err)) => {
                 if classify_verification_error(&err) == VerificationFailureKind::Definitive {
-                    let reason = if tier_passed {
-                        tier.definitive_reason()
-                    } else {
-                        FatalVerificationReason::AdmissionDefinitive
-                    };
+                    let reason = tier.definitive_reason();
                     tracing::error!(
                         region,
                         tier = tier.label(),
                         error = %format!("{err:#}"),
                         "Bedrock Runtime verification failed definitively"
                     );
-                    send_fatal(reason).await;
+                    if !send_fatal(reason).await {
+                        let delay = settings.admission_retry_delay();
+                        tracing::warn!(
+                            region,
+                            tier = tier.label(),
+                            retry_after_secs = delay.as_secs(),
+                            "Bedrock Runtime region retry scheduled after the CloudTrail history window"
+                        );
+                        last_success = None;
+                        interval = None;
+                        retry_after = Some(delay);
+                        continue;
+                    }
                     return reason;
                 }
                 on_transient().await;
@@ -1046,12 +1060,15 @@ async fn send_fatal_if_region_is_served(
     region: &str,
     fatal_tx: &mpsc::UnboundedSender<FatalVerificationReason>,
     reason: FatalVerificationReason,
-) {
+) -> bool {
+    let mut was_admitted = false;
     state
         .report_fatal_if_region_is_served(region, |admitted| {
+            was_admitted = admitted;
             let _ = fatal_tx.send(served_reason(admitted, reason));
         })
         .await;
+    was_admitted
 }
 
 /// A region that never passed both tiers has served nothing, so any failure
@@ -1247,7 +1264,7 @@ mod tests {
         let (fatal_tx, fatal_rx) = mpsc::unbounded_channel();
         let send_fatal = move |reason| {
             let _ = fatal_tx.send(reason);
-            async {}
+            async { true }
         };
         let task = tokio::spawn(run_verification_tier_with(
             tier,
@@ -1283,6 +1300,7 @@ mod tests {
         assert_eq!(settings.fast_freshness(), Duration::from_secs(45));
         assert_eq!(settings.full_freshness(), Duration::from_secs(540));
         assert_eq!(settings.change_history_window(), Duration::from_secs(3600));
+        assert_eq!(settings.admission_retry_delay(), Duration::from_mins(75));
 
         let maximums = BedrockVerificationSettings::from_values(Some("15"), Some("240"), None)
             .expect("maximum intervals parse");
@@ -1315,17 +1333,44 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn definitive_admission_failure_is_sent_as_fatal() {
-        let (task, _, mut fatal_rx, _) =
-            start_tier(VerificationTier::Fast, short_settings(), vec![finding()]);
+    async fn pre_admission_definitive_failure_retries_after_the_history_lookback() {
+        let settings = short_settings();
+        let (observations_tx, observations_rx) = watch::channel(None);
+        let (success_tx, mut successes) = mpsc::unbounded_channel();
+        let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_verification_tier_with(
+            VerificationTier::Fast,
+            "us-east-1".to_owned(),
+            settings,
+            Arc::new(FailureCounters::default()),
+            observations_tx,
+            observations_rx,
+            None,
+            scripted_check(vec![finding(), Ok(())]),
+            move |at, ()| {
+                let _ = success_tx.send(at);
+                async {}
+            },
+            move |reason| {
+                let _ = fatal_tx.send(reason);
+                async { false }
+            },
+            || async {},
+        ));
+        tokio::task::yield_now().await;
+        assert_eq!(successes.try_recv(), Err(mpsc::error::TryRecvError::Empty));
         assert_eq!(
-            fatal_rx.recv().await,
-            Some(FatalVerificationReason::AdmissionDefinitive)
+            fatal_rx.try_recv(),
+            Ok(FatalVerificationReason::FastDefinitive)
         );
-        assert_eq!(
-            task.await.expect("admission task"),
-            FatalVerificationReason::AdmissionDefinitive
-        );
+        let delay = settings.admission_retry_delay();
+        advance(delay.saturating_sub(Duration::from_secs(1))).await;
+        assert_eq!(successes.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert!(!task.is_finished());
+        advance(Duration::from_secs(1)).await;
+        assert!(successes.try_recv().is_ok());
+        assert!(!task.is_finished());
+        task.abort();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1393,7 +1438,7 @@ mod tests {
         let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
         let send_fatal = move |reason| {
             let _ = fatal_tx.send(reason);
-            async {}
+            async { true }
         };
         let task = tokio::spawn(run_verification_tier_with(
             VerificationTier::Full,
@@ -1556,7 +1601,7 @@ mod tests {
                 let _ = success_tx.send(at);
                 async {}
             },
-            |_| async {},
+            |_| async { true },
             || async {},
         ));
         tokio::task::yield_now().await;
@@ -1619,7 +1664,7 @@ mod tests {
         let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
         let send_fatal = move |reason| {
             let _ = fatal_tx.send(reason);
-            async {}
+            async { true }
         };
         let success_gate = Arc::clone(&gate);
         let mark_success = move |at| {
@@ -1699,7 +1744,7 @@ mod tests {
             |_, ()| async {},
             move |reason| {
                 let _ = full_fatal_tx.send(reason);
-                async {}
+                async { true }
             },
             || async {},
         ));
@@ -1718,7 +1763,7 @@ mod tests {
             |_, ()| async {},
             move |reason| {
                 let _ = fast_fatal_tx.send(reason);
-                async {}
+                async { true }
             },
             move || {
                 fast_counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1778,7 +1823,7 @@ mod tests {
             |_, ()| async {},
             move |reason| {
                 let _ = fatal_tx.send(reason);
-                async {}
+                async { true }
             },
             || async {},
         ));

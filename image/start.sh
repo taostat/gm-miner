@@ -32,10 +32,10 @@
 #   7. gm-bedrock-runtime-proxy (when Bedrock Runtime credentials are
 #      configured) — accepts registry-bound Chat Completions models on
 #      127.0.0.1:8086 and refuses each region until that region's account
-#      checks pass, and again while a check cannot complete. A region
-#      refused at its first check stays refused while the rest of the miner
-#      serves; a failed check after a region was admitted stops the
-#      adapter, which stops the container.
+#      checks pass, and again while a check cannot complete. A region that
+#      fails its first definitive check is retried after the CloudTrail
+#      history lookback; a failed check after admission stops the adapter,
+#      which stops the container.
 #   8. envoy — the data plane on :8080. Terminates RA-TLS with the
 #      minted certificate, proxies provider inference traffic and the
 #      registry's x-gm-provider capability probes, and forwards

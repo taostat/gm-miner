@@ -14,7 +14,7 @@ use axum::{
         header::{CONTENT_TYPE, RETRY_AFTER},
         HeaderValue, Method, Request, Response, StatusCode,
     },
-    routing::any,
+    routing::{any, get},
     Router,
 };
 use bytes::BytesMut;
@@ -59,6 +59,8 @@ const BEDROCK_RUNTIME_BINDINGS_PATH: &str = "/model-bindings/bedrock/v2";
 const BEDROCK_RUNTIME_PATH: &str = "/v1/chat/completions";
 const BEDROCK_RUNTIME_USER_AGENT: &str = "gm-bedrock-runtime-adapter/1";
 const BEDROCK_RUNTIME_UPSTREAM_PATH: &str = "/openai/v1/chat/completions";
+const EMPTY_RETENTION_INTERSECTION_ERROR: &str =
+    "Runtime binding verification region has no shared retention mode";
 type BindingsSnapshot = GenericBindingsSnapshot<ModelBinding>;
 type BindingCache = GenericBindingCache<ModelBinding, Reject>;
 type BoxBodyStream = futures_util::stream::BoxStream<'static, Result<Bytes, io::Error>>;
@@ -98,6 +100,7 @@ impl BindingRow for ModelBinding {
 struct RuntimeSharedState {
     bindings: BindingCache,
     verification_inputs: BTreeMap<String, RegionVerificationInputs>,
+    binding_snapshot_error: Option<&'static str>,
     verification_gate: VerificationGate,
     snapshot_updates: watch::Sender<u64>,
 }
@@ -108,6 +111,7 @@ impl Default for RuntimeSharedState {
         Self {
             bindings: BindingCache::default(),
             verification_inputs: BTreeMap::new(),
+            binding_snapshot_error: None,
             verification_gate: VerificationGate::default(),
             snapshot_updates,
         }
@@ -157,6 +161,21 @@ impl BindingStore<ModelBinding> for RuntimeSharedState {
         now: Instant,
     ) -> Result<(), &'static str> {
         let inputs = Self::verification_inputs(&snapshot);
+        let empty_regions = inputs
+            .iter()
+            .filter(|(_, input)| input.retention_modes.is_empty())
+            .map(|(region, _)| region.clone())
+            .collect::<Vec<_>>();
+        if !empty_regions.is_empty() {
+            self.binding_snapshot_error = Some(EMPTY_RETENTION_INTERSECTION_ERROR);
+            for region in empty_regions {
+                tracing::error!(
+                    region,
+                    "Bedrock Runtime registry snapshot has no shared retention mode; snapshot rejected"
+                );
+            }
+            return Err(EMPTY_RETENTION_INTERSECTION_ERROR);
+        }
         let regions_to_suspend = inputs
             .iter()
             .filter(|&(region, next)| {
@@ -178,6 +197,7 @@ impl BindingStore<ModelBinding> for RuntimeSharedState {
             self.verification_gate.suspend(&region, changed_at);
         }
         self.verification_inputs = inputs;
+        self.binding_snapshot_error = None;
         self.snapshot_updates
             .send_modify(|generation| *generation = generation.wrapping_add(1));
         Ok(())
@@ -524,6 +544,10 @@ impl BedrockRuntimeState {
         self.shared.read().await.verification_inputs.clone()
     }
 
+    async fn binding_snapshot_is_healthy(&self) -> bool {
+        self.shared.read().await.binding_snapshot_error.is_none()
+    }
+
     pub(crate) async fn verification_input_for_region(
         &self,
         region: &str,
@@ -634,6 +658,7 @@ impl BedrockRuntimeState {
 pub async fn serve(listener: TcpListener, state: BedrockRuntimeState) -> Result<(), &'static str> {
     state.start_binding_refresher();
     let app = Router::new()
+        .route("/healthz", get(health))
         .route(BEDROCK_RUNTIME_PATH, any(handle_request))
         .with_state(AppState(state));
     info!(
@@ -647,6 +672,14 @@ pub async fn serve(listener: TcpListener, state: BedrockRuntimeState) -> Result<
 
 #[derive(Clone)]
 struct AppState(BedrockRuntimeState);
+
+async fn health(State(state): State<AppState>) -> StatusCode {
+    if state.0.binding_snapshot_is_healthy().await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
 
 async fn handle_request(State(state): State<AppState>, request: Request<Body>) -> Response<Body> {
     match forward_request(state.0, request).await {
@@ -979,9 +1012,7 @@ fn parse_binding_row(
         })
         .ok_or("registry Bedrock binding has an invalid selector")?;
     let retention_modes = match endpoint {
-        Endpoint::Runtime => {
-            parse_retention_modes(provider, model, upstream_model, row.get("retention_modes"))?
-        }
+        Endpoint::Runtime => parse_retention_modes(row.get("retention_modes"))?,
         Endpoint::Mantle => {
             if row.contains_key("retention_modes") {
                 return Err("registry Mantle binding must not include retention_modes");
@@ -1023,12 +1054,7 @@ fn parse_binding_row(
     ))
 }
 
-fn parse_retention_modes(
-    provider: &str,
-    model: &str,
-    upstream_model: &str,
-    value: Option<&Value>,
-) -> Result<Vec<String>, &'static str> {
+fn parse_retention_modes(value: Option<&Value>) -> Result<Vec<String>, &'static str> {
     let modes = value
         .and_then(Value::as_array)
         .filter(|modes| (1..=2).contains(&modes.len()))
@@ -1041,7 +1067,7 @@ fn parse_retention_modes(
             .ok_or("registry Runtime binding has an unknown retention mode")?;
         validated.push(mode.to_owned());
     }
-    if !valid_runtime_retention_modes(provider, model, upstream_model, &validated) {
+    if !valid_runtime_retention_modes(&validated) {
         return Err("registry Runtime binding has invalid retention_modes");
     }
     Ok(validated)
@@ -1372,7 +1398,9 @@ fn canonicalize_chat_response(
     if object.get("model").and_then(Value::as_str) != Some(expected_model) {
         return Err(Reject::ModelIdentityMismatch);
     }
-    check_chat_result(object)?;
+    if !check_chat_result(object)? {
+        return Err(Reject::Upstream);
+    }
     object.insert(
         "model".to_owned(),
         Value::String(canonical_model.to_owned()),
@@ -2079,38 +2107,15 @@ mod tests {
     }
 
     #[test]
-    fn ergo_binding_requires_none_retention() {
-        let mut ergo = runtime_row();
-        ergo["model"] = json!("ergo-1.0");
+    fn binding_name_does_not_override_registry_retention_modes() {
         for modes in [json!(["default"]), json!(["default", "none"])] {
-            ergo["retention_modes"] = modes;
-            assert!(parse_bindings_payload(
-                payload(vec![ergo.clone()]).to_string().as_bytes(),
-                "mainnet"
-            )
-            .is_err());
-        }
-        ergo["retention_modes"] = json!(["none"]);
-        assert!(snapshot(vec![ergo]).bindings.contains_key("ergo-1.0"));
-    }
-
-    #[test]
-    fn ergo_profile_requires_none_even_under_another_catalog_name() {
-        for profile in ["global.amazon.ergo-1.0", "us.amazon.ergo-1.0"] {
-            let mut alias = runtime_row();
-            alias["upstream_model"] = json!(profile);
-            assert!(snapshot(vec![alias.clone()]).bindings.contains_key(MODEL));
-            for modes in [json!(["default"]), json!(["default", "none"])] {
-                alias["retention_modes"] = modes;
-                assert!(
-                    parse_bindings_payload(
-                        payload(vec![alias.clone()]).to_string().as_bytes(),
-                        "mainnet"
-                    )
-                    .is_err(),
-                    "{profile}"
-                );
-            }
+            let mut binding = runtime_row();
+            binding["model"] = json!("sample-model");
+            binding["upstream_model"] = json!("global.amazon.sample-model");
+            binding["retention_modes"] = modes;
+            assert!(snapshot(vec![binding])
+                .bindings
+                .contains_key("sample-model"));
         }
     }
 
@@ -2187,7 +2192,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verification_inputs_keep_an_empty_retention_intersection() {
+    async fn verification_input_calculation_reports_an_empty_retention_intersection() {
         let upstream = MockServer::start().await;
         let mut default_only = row(
             "default-only",
@@ -2220,6 +2225,143 @@ mod tests {
                 .expect("region verification inputs")
                 .retention_modes,
             Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_intersection_rejects_snapshot_and_keeps_last_good_serving() {
+        let upstream = MockServer::start().await;
+        mount_response(
+            &upstream,
+            200,
+            "application/json",
+            &json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1}})
+                .to_string(),
+        )
+        .await;
+        let state = test_state(&upstream, vec![runtime_row()]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        let mut default_only = row(
+            "default-only",
+            "runtime",
+            "openai_chat",
+            SELECTOR,
+            RESPONSE_MODEL,
+            REGION,
+            &[REGION],
+            42,
+        );
+        default_only["retention_modes"] = json!(["default"]);
+        let mut none_only = row(
+            "none-only",
+            "runtime",
+            "openai_chat",
+            "us.amazon.none-only",
+            RESPONSE_MODEL,
+            REGION,
+            &[REGION],
+            42,
+        );
+        none_only["retention_modes"] = json!(["none"]);
+        let mut invalid = payload(vec![default_only, none_only]);
+        invalid["revision"] = json!(42);
+        let invalid = parse_bindings_payload(&invalid.to_string().into_bytes(), "mainnet")
+            .expect("well-formed registry bindings");
+
+        let result = state
+            .shared
+            .write()
+            .await
+            .apply_snapshot(invalid, Instant::now());
+        assert_eq!(result, Err(EMPTY_RETENTION_INTERSECTION_ERROR));
+        assert_eq!(
+            health(State(AppState(state.clone()))).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let response = run_request(
+            state.clone(),
+            request(&json!({"model":MODEL}).to_string(), REVISION),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut recovered = payload(vec![runtime_row()]);
+        recovered["revision"] = json!(42);
+        recovered["bindings"][0]["revision"] = json!(42);
+        state
+            .shared
+            .write()
+            .await
+            .apply_snapshot(
+                parse_bindings_payload(&recovered.to_string().into_bytes(), "mainnet")
+                    .expect("valid replacement snapshot"),
+                Instant::now(),
+            )
+            .expect("valid registry snapshot applies");
+        assert_eq!(health(State(AppState(state))).await, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn empty_intersection_without_a_snapshot_leaves_requests_unavailable() {
+        let upstream = MockServer::start().await;
+        let registry = MockServer::start().await;
+        let mut default_only = row(
+            "default-only",
+            "runtime",
+            "openai_chat",
+            SELECTOR,
+            RESPONSE_MODEL,
+            REGION,
+            &[REGION],
+            42,
+        );
+        default_only["retention_modes"] = json!(["default"]);
+        let mut none_only = row(
+            "none-only",
+            "runtime",
+            "openai_chat",
+            "us.amazon.none-only",
+            RESPONSE_MODEL,
+            REGION,
+            &[REGION],
+            42,
+        );
+        none_only["retention_modes"] = json!(["none"]);
+        let mut invalid_payload = payload(vec![default_only, none_only]);
+        invalid_payload["revision"] = json!(42);
+        Mock::given(method("GET"))
+            .and(path(BEDROCK_RUNTIME_BINDINGS_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(invalid_payload.clone()))
+            .mount(&registry)
+            .await;
+        let state = test_state(&upstream, vec![]).with_test_registry_url(&format!(
+            "{}{BEDROCK_RUNTIME_BINDINGS_PATH}",
+            registry.uri()
+        ));
+        {
+            let mut shared = state.shared.write().await;
+            shared.bindings = BindingCache::default();
+        }
+        let invalid = parse_bindings_payload(&invalid_payload.to_string().into_bytes(), "mainnet")
+            .expect("well-formed registry bindings");
+        assert_eq!(
+            state
+                .shared
+                .write()
+                .await
+                .apply_snapshot(invalid, Instant::now()),
+            Err(EMPTY_RETENTION_INTERSECTION_ERROR)
+        );
+
+        let response = run_request(
+            state.clone(),
+            request(&json!({"model":MODEL}).to_string(), REVISION),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            health(State(AppState(state))).await,
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 
@@ -2492,7 +2634,8 @@ mod tests {
             &upstream,
             200,
             "application/json",
-            &json!({"model":RESPONSE_MODEL}).to_string(),
+            &json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1}})
+                .to_string(),
         )
         .await;
         let state = test_state(&upstream, vec![runtime_row()]);
@@ -2533,7 +2676,8 @@ mod tests {
             &upstream,
             200,
             "application/json",
-            &json!({"model":RESPONSE_MODEL}).to_string(),
+            &json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1}})
+                .to_string(),
         )
         .await;
         let state = test_state(&upstream, vec![runtime_row()]);
@@ -2732,7 +2876,8 @@ mod tests {
             &upstream,
             200,
             "application/json",
-            &json!({"model":RESPONSE_MODEL}).to_string(),
+            &json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1}})
+                .to_string(),
         )
         .await;
         let state = test_state(&upstream, vec![runtime_row()]);
@@ -2783,7 +2928,8 @@ mod tests {
             &upstream,
             200,
             "application/json",
-            &json!({"model":RESPONSE_MODEL}).to_string(),
+            &json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1}})
+                .to_string(),
         )
         .await;
         let state = test_state(&upstream, vec![runtime_row()]);
@@ -2810,7 +2956,8 @@ mod tests {
             &upstream,
             200,
             "application/json",
-            &json!({"model":RESPONSE_MODEL}).to_string(),
+            &json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1}})
+                .to_string(),
         )
         .await;
         let mut state = test_state(&upstream, vec![runtime_row()]);
@@ -2838,7 +2985,8 @@ mod tests {
             &upstream,
             200,
             "application/json",
-            &json!({"model":RESPONSE_MODEL}).to_string(),
+            &json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1}})
+                .to_string(),
         )
         .await;
         let state = test_state(&upstream, vec![runtime_row()]);
@@ -2989,7 +3137,8 @@ mod tests {
             &upstream,
             200,
             "application/json",
-            &json!({"model":RESPONSE_MODEL}).to_string(),
+            &json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1}})
+                .to_string(),
         )
         .await;
         state
@@ -3001,14 +3150,15 @@ mod tests {
     #[tokio::test]
     async fn new_selector_in_an_admitted_region_waits_for_full_evidence() {
         const NEW_MODEL: &str = "new-sample-model";
-        const NEW_SELECTOR: &str = "us.amazon.ergo-2.0";
+        const NEW_SELECTOR: &str = "us.amazon.sample-2.0";
 
         let upstream = MockServer::start().await;
         mount_response(
             &upstream,
             200,
             "application/json",
-            &json!({"model":RESPONSE_MODEL}).to_string(),
+            &json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1}})
+                .to_string(),
         )
         .await;
         let state = test_state(&upstream, vec![runtime_row()]);
@@ -3092,14 +3242,15 @@ mod tests {
             &upstream,
             200,
             "application/json",
-            &json!({"model":RESPONSE_MODEL}).to_string(),
+            &json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1}})
+                .to_string(),
         )
         .await;
         let second = row(
             "stale-model",
             "runtime",
             "openai_chat",
-            "us.amazon.ergo-1.0",
+            "us.amazon.stale-model",
             RESPONSE_MODEL,
             "us-west-2",
             &["us-west-2"],
@@ -3147,7 +3298,7 @@ mod tests {
             &upstream,
             200,
             "application/json",
-            &json!({"id":"chatcmpl-1","model":RESPONSE_MODEL}).to_string(),
+            &json!({"id":"chatcmpl-1","model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1}}).to_string(),
         )
         .await;
         let state = test_state(&upstream, vec![runtime_row()]);
@@ -3229,10 +3380,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn response_identity_mismatch_is_502_and_provider_errors_are_not_echoed() {
+    async fn malformed_or_incomplete_unary_responses_are_502_and_not_echoed() {
         for (status, provider_body) in [
             (200, json!({"model":"other-private-model"}).to_string()),
             (200, json!({"model":RESPONSE_MODEL,"error":{"message":"provider-secret-text"}}).to_string()),
+            (200, json!({"model":RESPONSE_MODEL}).to_string()),
+            (200, json!({"model":RESPONSE_MODEL,"usage":null}).to_string()),
             (200, json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":3}}).to_string()),
             (500, "provider-secret-text".to_owned()),
         ] {
@@ -3249,9 +3402,11 @@ mod tests {
             let body = to_bytes(response.into_body(), 1024)
                 .await
                 .expect("fixed gateway error");
-            let body = String::from_utf8_lossy(&body);
-            assert!(!body.contains("other-private-model"));
-            assert!(!body.contains("provider-secret-text"));
+            let body: Value = serde_json::from_slice(&body).expect("fixed JSON error");
+            assert_eq!(body["error"]["type"], "api_error");
+            assert_eq!(body["error"]["message"], "Bedrock Runtime request failed");
+            assert!(!body.to_string().contains("other-private-model"));
+            assert!(!body.to_string().contains("provider-secret-text"));
         }
     }
 

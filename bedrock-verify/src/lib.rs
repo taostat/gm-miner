@@ -25,7 +25,7 @@ use sts::parse_identity as parse_sts_identity;
 pub use error::{classify_verification_error, VerificationError, VerificationFailureKind};
 pub use history::{
     BedrockHistoryAudit, BedrockHistoryAuditReport, BedrockHistoryEvent, BedrockHistoryPoll,
-    BedrockHistoryReadError,
+    BedrockHistoryReadError, VERIFY_OVERLAP,
 };
 pub use signing::{sign_request, sign_request_with_payload_checksum, SigningRequest};
 
@@ -33,8 +33,6 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_MODEL_ID_BYTES: usize = 256;
 const DENIAL_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PAGES: usize = 100;
-const DEFAULT_BINDING: &str = "global.amazon.ergo-1.0";
-const DEFAULT_RETENTION_MODES: &[&str] = &["none"];
 const KNOWN_LOGGING_FIELDS: &[&str] = &[
     "audioDataDeliveryEnabled",
     "cloudWatchConfig",
@@ -236,29 +234,6 @@ impl BedrockVerifier {
         self
     }
 
-    /// Audit every configured control-plane check in one region, keeping all
-    /// findings and every transient read failure for doctor output.
-    ///
-    /// # Errors
-    /// Returns an error if `region` is not a valid AWS region name or an
-    /// endpoint URL cannot be constructed.
-    pub async fn audit_region(
-        &self,
-        credentials: &BedrockCredentials,
-        region: &str,
-        selectors: &[String],
-    ) -> Result<BedrockAudit> {
-        self.audit_region_with_mode(
-            credentials,
-            region,
-            selectors,
-            DEFAULT_RETENTION_MODES,
-            false,
-            &|| {},
-        )
-        .await
-    }
-
     /// Audit a region using the retention modes shared by its active Runtime bindings.
     ///
     /// # Errors
@@ -356,30 +331,6 @@ impl BedrockVerifier {
         Ok(audit)
     }
 
-    /// Gate form of the regional audit. Any finding is definitive even if a
-    /// later read was throttled or unavailable.
-    ///
-    /// # Errors
-    /// Returns an error when a check finds a policy violation or the sweep is
-    /// incomplete. Findings are definitive; an otherwise clean incomplete
-    /// sweep is classified as transient.
-    pub async fn verify_region(
-        &self,
-        credentials: &BedrockCredentials,
-        region: &str,
-        selectors: &[String],
-        on_incomplete: &OnIncomplete<'_>,
-    ) -> Result<()> {
-        self.verify_region_with_retention_modes(
-            credentials,
-            region,
-            selectors,
-            DEFAULT_RETENTION_MODES,
-            on_incomplete,
-        )
-        .await
-    }
-
     /// Verify a region using the retention modes shared by its active Runtime bindings.
     ///
     /// # Errors
@@ -402,29 +353,6 @@ impl BedrockVerifier {
         )
         .await?
         .into_result()
-    }
-
-    /// Verify only invocation logging and account data-retention settings.
-    ///
-    /// This fast check applies the same C1 and C2 rules and result ordering as
-    /// [`Self::audit_region`].
-    ///
-    /// # Errors
-    /// Returns an error when either setting is unsafe or a check cannot be
-    /// completed. Findings remain definitive when a later read is transient.
-    pub async fn verify_capture_settings(
-        &self,
-        credentials: &BedrockCredentials,
-        region: &str,
-        on_incomplete: &OnIncomplete<'_>,
-    ) -> Result<()> {
-        self.verify_capture_settings_with_retention_modes(
-            credentials,
-            region,
-            DEFAULT_RETENTION_MODES,
-            on_incomplete,
-        )
-        .await
     }
 
     /// Verify invocation logging and account retention against the active Runtime bindings.
@@ -1093,14 +1021,19 @@ impl BedrockVerifier {
         audit: &mut BedrockAudit,
         gate: &Gate<'_>,
     ) {
-        let selectors = if selectors.is_empty() {
-            vec![DEFAULT_BINDING.to_owned()]
-        } else {
-            selectors.to_vec()
-        };
+        if selectors.is_empty() {
+            add_finding(
+                audit,
+                "C8",
+                "no Runtime inference-profile selectors were supplied by the registry",
+                "Select a Runtime binding with an active catalog-bound inference profile.",
+                None,
+            );
+            return;
+        }
         for selector in selectors {
-            if !valid_selector(&selector) {
-                add_finding(audit, "C8", format!("the configured inference-profile selector {selector:?} has an unsupported path shape"), "Use the catalog-bound inference-profile ID global.amazon.ergo-1.0.", Some(selector));
+            if !valid_selector(selector) {
+                add_finding(audit, "C8", format!("the configured inference-profile selector {selector:?} has an unsupported path shape"), "Use the catalog-bound inference-profile ID supplied by the Runtime binding.", Some(selector.clone()));
                 if gate.fail_fast {
                     return;
                 }
@@ -1116,7 +1049,7 @@ impl BedrockVerifier {
                             audit,
                             "C8",
                             format!("the inference-profile response does not identify {selector} as a SYSTEM_DEFINED profile"),
-                            "Use the catalog-bound inference-profile ID global.amazon.ergo-1.0.",
+                            "Use the catalog-bound inference-profile ID supplied by the Runtime binding.",
                             Some(selector.clone()),
                         );
                     }
@@ -1126,7 +1059,7 @@ impl BedrockVerifier {
                             "C8",
                             format!("the inference profile {selector} is not ACTIVE or its status is unknown"),
                             "Use an ACTIVE catalog-bound inference profile.",
-                            Some(selector),
+                            Some(selector.clone()),
                         );
                     }
                 }
@@ -2018,18 +1951,10 @@ pub fn valid_chat_usage(usage: &Value) -> bool {
         .is_none_or(|value| value.as_u64() == Some(total))
 }
 
-/// Ergo requires no retention. Other Runtime models use the registry's mode set.
+/// Whether a registry Runtime retention mode set is valid.
 #[must_use]
-pub fn valid_runtime_retention_modes(
-    provider: &str,
-    model: &str,
-    upstream_model: &str,
-    modes: &[String],
-) -> bool {
-    let ergo = (provider, model) == ("amazon", "ergo-1.0")
-        || upstream_model == "amazon.ergo-1.0"
-        || matches!(upstream_model.split_once('.'), Some((_, "amazon.ergo-1.0")));
-    valid_retention_modes(modes) && (!ergo || modes == ["none"])
+pub fn valid_runtime_retention_modes(modes: &[String]) -> bool {
+    valid_retention_modes(modes)
 }
 
 /// Whether a sorted, unique set of supported account retention modes is valid.

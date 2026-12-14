@@ -23,10 +23,20 @@ validate every other body field. It forwards one optional validated `anthropic-b
 unchanged; other buyer headers are not forwarded. The adapter supplies the worker credential
 and fixed protocol headers. Bedrock Runtime serves `amazon` Chat Completions models listed in
 the network-selected registry binding snapshot through a separate measured adapter; it requires
-the `bedrock-runtime-bindings-v1` approved image feature. The adapter refuses a region until
+the `bedrock-runtime-bindings-v1` approved image feature. Unary responses require a valid
+`usage` block before the adapter returns HTTP 200. The adapter refuses a region until
 that region's account checks pass, refuses it again whenever a check cannot complete until both
-check tiers pass again, and stops the container on a failed check or stale evidence after the
-region was admitted. Older images and unadmitted models remain
+check tiers pass again. A definitive failure after admission stops the container; transient
+failures and stale evidence close the affected region until checks pass again. `gmcli doctor`
+reads the selected network's fixed registry v2 bindings
+over verified HTTPS and checks every verification region using the bindings' shared retention
+modes. If the registry cannot be read, doctor reports that without substituting a default region
+or mode. An empty regional mode intersection rejects the new snapshot, keeps the last accepted
+snapshot, and makes the adapter's `/healthz` return 503; inference remains available through the
+last accepted bindings, or returns 503 when no snapshot has been accepted. A definitive failure
+before first admission schedules another attempt after the CloudTrail history lookback window
+plus overlap.
+Older images and unadmitted models remain
 unavailable. Direct Anthropic/OpenAI routes use
 verified key slots enforced by the miner runtime. The `gmcli` tool
 handles the full operator lifecycle from your laptop.
@@ -229,11 +239,12 @@ gmcli set-api-keys \
   --bedrock-runtime-secret-access-key <secret>
 ```
 
-The image starts the Runtime adapter beside every other route. A region whose first account
-check fails stays refused (HTTP 503) while the rest of the miner keeps serving. A check that
-cannot complete, or evidence that expires, closes the region until both check tiers pass again; a
-failed check after the region was admitted stops the container. A permission error on a check call is
-a failed check. See
+The image starts the Runtime adapter beside every other route. A region whose first definitive
+account check fails remains refused (HTTP 503) while the rest of the miner keeps serving, and the
+adapter schedules another attempt after the CloudTrail history lookback window plus overlap. A
+check that cannot complete, or evidence that expires, closes the region until both check tiers pass
+again; a failed check after the region was admitted stops the container. A permission error on a
+check call is a failed check. See
 [Bedrock verifier operator requirements](BEDROCK_VERIFY_NOTES.md).
 Azure OpenAI and Foundry each accept exactly one HMAC slot derived from their single cloud key;
 all other slot ids return 421. Cloud keys cannot contain semicolons.

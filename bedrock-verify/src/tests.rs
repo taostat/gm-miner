@@ -14,12 +14,12 @@ use serde_json::{json, Value};
 use wiremock::{matchers::any, Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::{
-    classify_verification_error, BedrockCredentials, BedrockVerifier, Endpoints,
-    VerificationFailureKind,
+    classify_verification_error, valid_runtime_retention_modes, BedrockCredentials,
+    BedrockVerifier, Endpoints, VerificationFailureKind,
 };
 
 const REGION: &str = "us-east-2";
-const SELECTOR: &str = "global.amazon.ergo-1.0";
+const SELECTOR: &str = "global.amazon.sample-model";
 const CLOUDTRAIL_TARGET: &str =
     "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.LookupEvents";
 const ORGANIZATIONS_REGION: &str = "us-east-1";
@@ -123,12 +123,12 @@ impl Respond for FixtureResponder {
                 400,
                 json!({"__type":"EffectivePolicyNotFoundException","message":"not found"}),
             ),
-            "GET /inference-profiles/global.amazon.ergo-1.0" => json_response(
+            "GET /inference-profiles/global.amazon.sample-model" => json_response(
                 200,
                 json!({"inferenceProfileId":SELECTOR,"type":"SYSTEM_DEFINED","status":"ACTIVE"}),
             ),
             "POST /openai/v1/chat/completions" => {
-                json_response(200, json!({"model":"us.amazon.ergo-1.0"}))
+                json_response(200, json!({"model":"us.amazon.sample-model"}))
             }
             _ => unmatched_request(
                 &self.0,
@@ -494,11 +494,42 @@ fn selectors() -> Vec<String> {
     vec![SELECTOR.to_owned()]
 }
 
+#[test]
+fn runtime_retention_modes_follow_the_binding_policy_set() {
+    assert!(valid_runtime_retention_modes(&["default".to_owned()]));
+    assert!(valid_runtime_retention_modes(&["none".to_owned()]));
+    assert!(valid_runtime_retention_modes(&[
+        "default".to_owned(),
+        "none".to_owned()
+    ]));
+    assert!(!valid_runtime_retention_modes(&["unknown".to_owned()]));
+    assert!(!valid_runtime_retention_modes(&[]));
+}
+
 async fn audit(verifier: &BedrockVerifier) -> super::BedrockAudit {
     verifier
-        .audit_region(&credentials(), REGION, &selectors())
+        .audit_region_with_retention_modes(&credentials(), REGION, &selectors(), &["none"])
         .await
         .expect("valid test region and endpoints")
+}
+
+#[tokio::test]
+async fn an_empty_selector_list_does_not_select_a_profile_implicitly() {
+    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let audit = verifier
+        .audit_region_with_retention_modes(&credentials(), REGION, &[], &["none"])
+        .await
+        .expect("valid region audit");
+    assert!(audit
+        .findings
+        .iter()
+        .any(|finding| finding.check == "C8" && finding.selector.is_none()));
+    assert!(!server
+        .received_requests()
+        .await
+        .expect("recorded AWS requests")
+        .iter()
+        .any(|request| request.url.path().starts_with("/inference-profiles/")));
 }
 
 fn put_override(fixture: &Arc<Mutex<Fixture>>, key: &str, response: ResponseTemplate) {
@@ -652,7 +683,7 @@ async fn clean_account_passes_every_check() {
 async fn capture_settings_pass_when_logging_and_retention_are_clean() {
     let (verifier, _, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
     assert!(verifier
-        .verify_capture_settings(&credentials(), REGION, &|| {})
+        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
         .await
         .is_ok());
 }
@@ -768,7 +799,7 @@ async fn capture_settings_reject_configured_logging() {
         json_response(200, json!({"loggingConfig":{"s3Config":{}}})),
     );
     let error = verifier
-        .verify_capture_settings(&credentials(), REGION, &|| {})
+        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
         .await
         .expect_err("configured logging is a finding");
     assert_eq!(
@@ -786,7 +817,7 @@ async fn capture_settings_reject_retention_inherit() {
         json_response(200, json!({"mode":"inherit"})),
     );
     let error = verifier
-        .verify_capture_settings(&credentials(), REGION, &|| {})
+        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
         .await
         .expect_err("only mode none passes");
     assert_eq!(
@@ -804,7 +835,7 @@ async fn capture_settings_classify_access_denied_as_definitive() {
         json_response(403, json!({"message":"denied"})),
     );
     let error = verifier
-        .verify_capture_settings(&credentials(), REGION, &|| {})
+        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
         .await
         .expect_err("access denied is a definitive failure");
     assert_eq!(
@@ -823,7 +854,7 @@ async fn capture_settings_classify_throttle_server_and_timeout_as_transient() {
             json_response(status, json!({"message":"temporary"})),
         );
         let error = verifier
-            .verify_capture_settings(&credentials(), REGION, &|| {})
+            .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
             .await
             .expect_err("throttling and server failures are transient");
         assert_eq!(
@@ -839,7 +870,7 @@ async fn capture_settings_classify_throttle_server_and_timeout_as_transient() {
         ResponseTemplate::new(200).set_delay(Duration::from_millis(200)),
     );
     let error = verifier
-        .verify_capture_settings(&credentials(), REGION, &|| {})
+        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
         .await
         .expect_err("a timed out check is transient");
     assert_eq!(
@@ -865,7 +896,12 @@ async fn capture_gate_returns_before_a_delayed_retention_read() {
     );
     let error = tokio::time::timeout(
         Duration::from_millis(250),
-        verifier.verify_capture_settings(&credentials(), REGION, &|| {}),
+        verifier.verify_capture_settings_with_retention_modes(
+            &credentials(),
+            REGION,
+            &["none"],
+            &|| {},
+        ),
     )
     .await
     .expect("the C1 finding returns before the delayed C2 read")
@@ -891,7 +927,7 @@ async fn chat_completion_probe_signs_the_documented_runtime_request() {
         .chat_completion_model_echo(&credentials(), REGION, SELECTOR)
         .await
         .expect("the test model probe returns its raw model identifier");
-    assert_eq!(echoed, "us.amazon.ergo-1.0");
+    assert_eq!(echoed, "us.amazon.sample-model");
 
     let requests = server.received_requests().await.expect("recorded requests");
     let probe = requests
@@ -1023,7 +1059,7 @@ async fn every_check_rejects_its_dirty_state() {
     );
     put_override(
         &fixture,
-        "GET /inference-profiles/global.amazon.ergo-1.0",
+        "GET /inference-profiles/global.amazon.sample-model",
         json_response(
             200,
             json!({"inferenceProfileId":SELECTOR,"type":"APPLICATION","status":"ACTIVE"}),
@@ -1685,7 +1721,7 @@ async fn a_denied_check_read_fails_the_fast_check_definitively() {
                 .set_body_raw("denied", "text/plain"),
         );
         let error = verifier
-            .verify_capture_settings(&credentials(), REGION, &|| {})
+            .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
             .await
             .expect_err("a denied read cannot pass");
         assert_eq!(
@@ -1721,7 +1757,7 @@ async fn a_header_denial_is_definitive_whatever_the_body_or_status() {
         let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
         put_override(&fixture, "GET /logging/modelinvocations", response);
         let error = verifier
-            .verify_capture_settings(&credentials(), REGION, &|| {})
+            .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
             .await
             .expect_err("a denied read cannot pass");
         assert_eq!(
@@ -1744,7 +1780,7 @@ async fn an_sts_error_document_under_a_success_status_is_a_denial() {
         ),
     );
     let error = verifier
-        .verify_region(&credentials(), REGION, &selectors(), &|| {})
+        .verify_region_with_retention_modes(&credentials(), REGION, &selectors(), &["none"], &|| {})
         .await
         .expect_err("a denied identity read cannot pass");
     assert_eq!(
@@ -1808,7 +1844,13 @@ async fn an_incomplete_check_is_reported_before_the_sweep_returns() {
     );
     assert_reported_before_the_sweep_returns(|report| async move {
         verifier
-            .verify_region(&credentials(), REGION, &selectors(), &*report)
+            .verify_region_with_retention_modes(
+                &credentials(),
+                REGION,
+                &selectors(),
+                &["none"],
+                &*report,
+            )
             .await
             .is_err()
     })
@@ -1832,7 +1874,13 @@ async fn an_incomplete_call_inside_a_multi_call_check_is_reported_at_once() {
     );
     assert_reported_before_the_sweep_returns(|report| async move {
         verifier
-            .verify_region(&credentials(), REGION, &selectors(), &*report)
+            .verify_region_with_retention_modes(
+                &credentials(),
+                REGION,
+                &selectors(),
+                &["none"],
+                &*report,
+            )
             .await
             .is_err()
     })
@@ -1856,10 +1904,11 @@ async fn an_incomplete_history_lookup_is_reported_before_the_poll_returns() {
     );
     assert_reported_before_the_sweep_returns(|report| async move {
         verifier
-            .verify_since(
+            .verify_since_with_retention_modes(
                 &credentials(),
                 REGION,
                 SystemTime::now() - Duration::from_secs(60),
+                &["none"],
                 &*report,
             )
             .await
@@ -1914,7 +1963,13 @@ async fn region_gate_returns_before_a_delayed_retention_read() {
     );
     let error = tokio::time::timeout(
         Duration::from_millis(250),
-        verifier.verify_region(&credentials(), REGION, &selectors(), &|| {}),
+        verifier.verify_region_with_retention_modes(
+            &credentials(),
+            REGION,
+            &selectors(),
+            &["none"],
+            &|| {},
+        ),
     )
     .await
     .expect("the C1 finding returns before the delayed C2 read")
@@ -1953,7 +2008,7 @@ async fn a_later_finding_remains_definitive_after_an_earlier_transient_read() {
     );
 
     let error = verifier
-        .verify_region(&credentials(), REGION, &selectors(), &|| {})
+        .verify_region_with_retention_modes(&credentials(), REGION, &selectors(), &["none"], &|| {})
         .await
         .expect_err("the C1 finding is definitive after a transient C0 read");
     assert_eq!(
@@ -1988,7 +2043,13 @@ async fn region_gate_stops_paginated_reads_after_a_finding() {
 
     let error = tokio::time::timeout(
         Duration::from_millis(250),
-        verifier.verify_region(&credentials(), REGION, &selectors(), &|| {}),
+        verifier.verify_region_with_retention_modes(
+            &credentials(),
+            REGION,
+            &selectors(),
+            &["none"],
+            &|| {},
+        ),
     )
     .await
     .expect("the C4 finding returns before the next page")
@@ -2019,7 +2080,7 @@ async fn transient_error_on_clean_account_stays_retryable() {
         json_response(429, json!({"__type":"TooManyRequestsException"})),
     );
     let error = verifier
-        .verify_region(&credentials(), REGION, &selectors(), &|| {})
+        .verify_region_with_retention_modes(&credentials(), REGION, &selectors(), &["none"], &|| {})
         .await
         .expect_err("the account could not be fully read");
     assert_eq!(
@@ -2130,7 +2191,7 @@ async fn cloudtrail_history_uses_sigv4_and_reads_every_page() {
     );
 
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     assert_eq!(audits.len(), 1);
@@ -2189,7 +2250,7 @@ async fn redacted_live_cloudtrail_samples_use_the_observed_event_shapes() {
     put_history_events(&fixture, REGION, samples);
 
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     assert_eq!(audits[0].findings.len(), 3);
@@ -2302,7 +2363,7 @@ async fn regional_capture_write_history_is_classified_by_check() {
     put_history_events(&fixture, "us-east-1", organization_events);
 
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     let finding_names = audits[0]
@@ -2450,6 +2511,7 @@ async fn cloudtrail_denial_headers_remain_definitive_when_body_exceeds_history_d
                 deadline: Duration::from_millis(250),
                 max_requests: 1,
             },
+            &["none"],
             &|| {},
         )
         .await
@@ -2487,7 +2549,7 @@ async fn failed_cloudtrail_events_are_ignored() {
         )],
     );
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     assert!(audits[0].passed());
@@ -2516,7 +2578,7 @@ async fn delete_only_history_is_informational_and_passes() {
     put_history_events(&fixture, "us-east-1", organization_events);
 
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     assert!(audits[0].passed());
@@ -2587,7 +2649,7 @@ async fn recognized_disable_parameters_are_informational() {
     ];
     put_history_events(&fixture, REGION, events);
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     assert!(audits[0].passed());
@@ -2609,7 +2671,7 @@ async fn unknown_logging_destination_fields_fail_closed() {
         )],
     );
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     assert_eq!(audits[0].findings.len(), 1);
@@ -2676,7 +2738,7 @@ async fn project_identifier_handles_ids_arns_and_malformed_default_updates() {
         ],
     );
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     assert_eq!(audits[0].findings.len(), 3);
@@ -2725,7 +2787,7 @@ async fn organizations_policy_events_are_informational_for_any_policy_type() {
         ],
     );
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     assert_eq!(audits[0].findings, Vec::new());
@@ -2770,7 +2832,7 @@ async fn malformed_error_code_and_string_lookup_time_fail_closed() {
             vec![cloudtrail_response(vec![event], None)],
         );
         let audits = verifier
-            .audit_history(&credentials(), &[REGION.to_owned()])
+            .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
             .await
             .expect("history errors are represented in the audit");
         assert_eq!(audits[0].read_errors.len(), 1);
@@ -2785,7 +2847,7 @@ async fn malformed_error_code_and_string_lookup_time_fail_closed() {
 async fn cloudtrail_queries_use_only_closed_event_names() {
     let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     assert!(audits[0].passed());
@@ -2858,7 +2920,11 @@ async fn organization_retention_storage_is_scoped_to_its_event_region() {
     );
 
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned(), "eu-west-1".to_owned()])
+        .audit_history(
+            &credentials(),
+            &[REGION.to_owned(), "eu-west-1".to_owned()],
+            &["none"],
+        )
         .await
         .expect("regional history reads complete");
     assert!(audits[0]
@@ -2891,7 +2957,7 @@ async fn history_doctor_keeps_findings_and_gate_stops_after_a_finding() {
     };
 
     let report = verifier
-        .audit_history_with_limits(&credentials(), &[REGION.to_owned()], limits)
+        .audit_history_with_limits(&credentials(), &[REGION.to_owned()], limits, &["none"])
         .await
         .expect("an exhausted audit returns collected results");
     assert!(report.audits[0]
@@ -2914,6 +2980,7 @@ async fn history_doctor_keeps_findings_and_gate_stops_after_a_finding() {
             now - Duration::from_hours(1),
             now,
             poll_limits,
+            &["none"],
             &|| {},
         )
         .await
@@ -2948,10 +3015,11 @@ async fn verify_since_stops_after_a_definitive_read_error_before_the_next_lookup
 
     let error = tokio::time::timeout(
         Duration::from_secs(1),
-        verifier.verify_since(
+        verifier.verify_since_with_retention_modes(
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_hours(2),
+            &["none"],
             &|| {},
         ),
     )
@@ -3003,7 +3071,13 @@ async fn verify_since_stops_after_a_finding_without_reading_the_next_page() {
 
     let error = tokio::time::timeout(
         Duration::from_millis(250),
-        verifier.verify_since(&credentials(), REGION, anchor, &|| {}),
+        verifier.verify_since_with_retention_modes(
+            &credentials(),
+            REGION,
+            anchor,
+            &["none"],
+            &|| {},
+        ),
     )
     .await
     .expect("the CloudTrail finding returns before the next page")
@@ -3039,6 +3113,7 @@ async fn clean_history_poll_budget_exhaustion_is_transient() {
             now - Duration::from_hours(1),
             now,
             limits,
+            &["none"],
             &|| {},
         )
         .await
@@ -3079,7 +3154,7 @@ async fn unrelated_event_source_is_skipped_and_pagination_continues() {
     );
 
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("an unrelated service event is skipped");
     assert!(audits[0]
@@ -3111,17 +3186,18 @@ async fn cloudtrail_access_denial_is_definitive_and_names_the_permission() {
             vec![response],
         );
         let audits = verifier
-            .audit_history(&credentials(), &[REGION.to_owned()])
+            .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
             .await
             .expect("history API errors are returned in the audit");
         let read_error = &audits[0].read_errors[0];
         assert_eq!(read_error.kind, VerificationFailureKind::Definitive);
         assert!(read_error.fix.contains("cloudtrail:LookupEvents"));
         let verify_error = verifier
-            .verify_since(
+            .verify_since_with_retention_modes(
                 &credentials(),
                 REGION,
                 SystemTime::now() - Duration::from_secs(60),
+                &["none"],
                 &|| {},
             )
             .await
@@ -3146,7 +3222,7 @@ async fn unavailable_organizations_history_is_informational() {
             .set_body_json(json!({"__type":"AccessDeniedException","message":"denied"}))],
     );
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("C7 history read failures are informational");
 
@@ -3172,7 +3248,7 @@ async fn cloudtrail_throttling_retries_after_backoff_then_succeeds() {
         vec![throttled, cloudtrail_response(Vec::new(), None)],
     );
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     assert!(audits[0].passed(), "history audit failed: {:?}", audits[0]);
@@ -3209,10 +3285,11 @@ async fn a_throttled_lookup_is_reported_even_when_its_retry_succeeds() {
     let reported = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::clone(&reported);
     verifier
-        .verify_since(
+        .verify_since_with_retention_modes(
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &["none"],
             &move || {
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
@@ -3242,10 +3319,11 @@ async fn recovered_throttles_each_advance_the_verification_cutoff() {
     // A fast check can run between two throttles in one successful poll.
     let reports = std::sync::atomic::AtomicUsize::new(0);
     verifier
-        .verify_since(
+        .verify_since_with_retention_modes(
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &["none"],
             &|| {
                 reports.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
@@ -3269,7 +3347,7 @@ async fn cloudtrail_denial_under_a_throttling_code_is_not_retried() {
         vec![denied, cloudtrail_response(Vec::new(), None)],
     );
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     assert_eq!(
@@ -3293,7 +3371,7 @@ async fn cloudtrail_server_errors_are_transient() {
         vec![json_response(503, json!({"message":"service unavailable"}))],
     );
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("history API errors are returned in the audit");
     assert_eq!(
@@ -3301,10 +3379,11 @@ async fn cloudtrail_server_errors_are_transient() {
         VerificationFailureKind::Transient
     );
     let error = verifier
-        .verify_since(
+        .verify_since_with_retention_modes(
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &["none"],
             &|| {},
         )
         .await
@@ -3334,7 +3413,7 @@ async fn malformed_cloudtrail_event_fails_closed() {
         vec![cloudtrail_response(vec![malformed], None)],
     );
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("history API errors are returned in the audit");
     assert!(
@@ -3346,10 +3425,11 @@ async fn malformed_cloudtrail_event_fails_closed() {
         VerificationFailureKind::Definitive
     );
     let error = verifier
-        .verify_since(
+        .verify_since_with_retention_modes(
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &["none"],
             &|| {},
         )
         .await
@@ -3384,7 +3464,7 @@ async fn cloudtrail_event_source_falls_back_to_embedded_event_when_outer_source_
     );
 
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("history API errors are returned in the audit");
     assert!(audits[0]
@@ -3421,7 +3501,7 @@ async fn cloudtrail_event_without_a_string_source_is_malformed() {
     );
 
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("history API errors are returned in the audit");
     assert!(audits[0]
@@ -3458,10 +3538,11 @@ async fn cloudtrail_page_preserves_events_before_a_malformed_event() {
     );
 
     let error = verifier
-        .verify_since(
+        .verify_since_with_retention_modes(
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &["none"],
             &|| {},
         )
         .await
@@ -3498,7 +3579,7 @@ async fn cloudtrail_page_preserves_events_after_a_malformed_event() {
     );
 
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("history API errors are returned in the audit");
     assert!(audits[0]
@@ -3511,10 +3592,11 @@ async fn cloudtrail_page_preserves_events_after_a_malformed_event() {
         .any(|error| error.message.contains("malformed response")));
 
     let error = verifier
-        .verify_since(
+        .verify_since_with_retention_modes(
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &["none"],
             &|| {},
         )
         .await
@@ -3552,7 +3634,7 @@ async fn cloudtrail_page_preserves_findings_with_an_invalid_next_token() {
     );
 
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("history API errors are returned in the audit");
     assert!(audits[0]
@@ -3565,10 +3647,11 @@ async fn cloudtrail_page_preserves_findings_with_an_invalid_next_token() {
         .any(|error| error.message.contains("malformed response")));
 
     let error = verifier
-        .verify_since(
+        .verify_since_with_retention_modes(
             &credentials(),
             REGION,
             SystemTime::now() - Duration::from_secs(60),
+            &["none"],
             &|| {},
         )
         .await
@@ -3629,7 +3712,11 @@ async fn history_events_follow_supplied_regions_and_organizations_scope() {
         )],
     );
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned(), "eu-west-1".to_owned()])
+        .audit_history(
+            &credentials(),
+            &[REGION.to_owned(), "eu-west-1".to_owned()],
+            &["none"],
+        )
         .await
         .expect("valid history regions");
     assert_eq!(audits.len(), 2);
@@ -3681,7 +3768,7 @@ async fn verify_since_reads_from_its_anchor() {
         )],
     );
     let error = verifier
-        .verify_since(&credentials(), REGION, anchor, &|| {})
+        .verify_since_with_retention_modes(&credentials(), REGION, anchor, &["none"], &|| {})
         .await
         .expect_err("a change in the queried history fails verification");
     assert_eq!(
@@ -3737,7 +3824,7 @@ async fn history_audit_checks_cloudtrail_events_for_the_account() {
     let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
     let before = SystemTime::now();
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("valid history region");
     let after = SystemTime::now();
@@ -3782,7 +3869,7 @@ async fn verify_since_at_now_sends_the_anchor_start_and_end() {
     let now = UNIX_EPOCH + Duration::from_hours(500_000);
     let anchor = now;
     let poll = verifier
-        .verify_since_at(&credentials(), REGION, anchor, now)
+        .verify_since_at(&credentials(), REGION, anchor, now, &["none"])
         .await
         .expect("clean history passes without C7 history");
     assert_eq!(poll.lookup_count, 6);
@@ -3831,10 +3918,11 @@ fn cloudtrail_anchor_limits_are_enforced() {
 async fn verify_since_rejects_a_future_anchor_without_reading_history() {
     let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
     let error = verifier
-        .verify_since(
+        .verify_since_with_retention_modes(
             &credentials(),
             REGION,
             SystemTime::now() + Duration::from_secs(5),
+            &["none"],
             &|| {},
         )
         .await
@@ -3866,7 +3954,7 @@ async fn organizations_history_is_informational_and_not_complete() {
         )],
     );
     let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("C7 history remains informational");
 
@@ -3890,7 +3978,13 @@ async fn verify_since_reads_only_regional_events_in_the_supplied_region() {
     let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
     let now = UNIX_EPOCH + Duration::from_hours(500_000);
     let poll = verifier
-        .verify_since_at(&credentials(), REGION, now - Duration::from_hours(1), now)
+        .verify_since_at(
+            &credentials(),
+            REGION,
+            now - Duration::from_hours(1),
+            now,
+            &["none"],
+        )
         .await
         .expect("regional history completed");
 
@@ -3936,14 +4030,14 @@ async fn account_identity_cache_is_bound_to_the_access_key() {
     let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
     let selectors = vec![SELECTOR.to_owned()];
     verifier
-        .audit_region(&credentials(), REGION, &selectors)
+        .audit_region_with_retention_modes(&credentials(), REGION, &selectors, &["none"])
         .await
         .expect("first account audit");
 
     fixture.lock().expect("fixture lock").account_id = "210987654321".to_owned();
     let other_credentials = BedrockCredentials::new("AKIAOTHER", "other-secret");
     let other_account = verifier
-        .audit_region(&other_credentials, REGION, &selectors)
+        .audit_region_with_retention_modes(&other_credentials, REGION, &selectors, &["none"])
         .await
         .expect("another access key can audit its account");
     assert!(!other_account
@@ -3953,7 +4047,7 @@ async fn account_identity_cache_is_bound_to_the_access_key() {
 
     fixture.lock().expect("fixture lock").account_id = "345678901234".to_owned();
     let changed_same_key = verifier
-        .audit_region(&other_credentials, REGION, &selectors)
+        .audit_region_with_retention_modes(&other_credentials, REGION, &selectors, &["none"])
         .await
         .expect("identity changes are reported in the audit");
     assert!(changed_same_key
@@ -3966,7 +4060,7 @@ async fn account_identity_cache_is_bound_to_the_access_key() {
 async fn doctor_history_report_labels_the_requested_range() {
     let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(10)).await;
     let report = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("history reads complete");
     let requests = server.received_requests().await.expect("recorded requests");
@@ -4002,7 +4096,7 @@ async fn regional_informational_page_cap_is_non_blocking() {
     );
 
     let report = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()])
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
         .await
         .expect("audit returns when optional regional history reaches its page cap");
 
@@ -4047,6 +4141,7 @@ async fn regional_informational_deadline_is_non_blocking() {
                 deadline: Duration::from_secs(5),
                 max_requests: 256,
             },
+            &["none"],
         )
         .await
         .expect("audit returns when optional regional history reaches its deadline");
@@ -4082,6 +4177,7 @@ async fn c7_informational_budget_exhaustion_does_not_fail_audit() {
                 deadline: Duration::from_secs(20),
                 max_requests: 16,
             },
+            &["none"],
         )
         .await
         .expect("audit returns required results when optional history stops");

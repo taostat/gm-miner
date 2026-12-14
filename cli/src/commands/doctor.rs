@@ -19,6 +19,9 @@ use cloud_probe::cloud_identity_check;
 #[cfg(test)]
 use cloud_probe::{cloud_probe_body, cloud_probe_url};
 use gm_miner_cli::{
+    bedrock_bindings::{
+        fetch_runtime_bindings, verification_inputs, RegionVerificationInputs, RuntimeBinding,
+    },
     client::{build_http_client, RegistryClient, PAYOUT_ADDRESS_CAPABILITY},
     config::{Config, ProviderKeys},
     network::Network,
@@ -27,9 +30,6 @@ use gm_miner_cli::{
 };
 
 use crate::commands::persist::try_refresh_token;
-
-const BEDROCK_RUNTIME_SELECTOR: &str = "global.amazon.ergo-1.0";
-const BEDROCK_RUNTIME_RESPONSE_MODEL: &str = "global.amazon.ergo-1.0";
 
 /// The state of one `doctor` checklist line.
 #[derive(Debug, PartialEq, Eq)]
@@ -150,7 +150,7 @@ pub(crate) async fn cmd_doctor(cfg: Config) -> Result<()> {
         phala_api_key_check(&cfg),
     ];
     checks.extend(azure_checks(cfg.provider_keys.as_ref()).await);
-    checks.extend(bedrock_checks(cfg.provider_keys.as_ref()).await);
+    checks.extend(bedrock_checks(cfg.provider_keys.as_ref(), network).await);
     checks.extend(unqualified_checks(cfg.provider_keys.as_ref()));
     checks.push(hotkey_check(cfg.clone()).await);
     checks.push(payout_address_check(cfg).await);
@@ -324,9 +324,8 @@ async fn azure_checks(keys: Option<&ProviderKeys>) -> Vec<Check> {
     checks
 }
 
-/// Run the stage 1 Bedrock account audit for the documented first runtime
-/// binding. The account key pair is independent of the existing Mantle API key.
-async fn bedrock_checks(keys: Option<&ProviderKeys>) -> Vec<Check> {
+/// Audit every region selected by the fixed registry Runtime bindings.
+async fn bedrock_checks(keys: Option<&ProviderKeys>, network: Network) -> Vec<Check> {
     let Some(keys) = keys else { return Vec::new() };
     let access_key_id = keys.bedrock_runtime_access_key_id.as_deref();
     let secret_access_key = keys.bedrock_runtime_secret_access_key.as_deref();
@@ -354,45 +353,108 @@ async fn bedrock_checks(keys: Option<&ProviderKeys>) -> Vec<Check> {
         }
     };
     let credentials = BedrockCredentials::new(access_key_id, secret_access_key);
-    let selectors = vec![BEDROCK_RUNTIME_SELECTOR.to_owned()];
-    match verifier
-        .audit_region(&credentials, "us-east-2", &selectors)
-        .await
-    {
-        Ok(audit) => {
-            let histories = verifier
-                .audit_history(&credentials, std::slice::from_ref(&audit.region))
-                .await;
-            bedrock_checks_after_audit(audit, histories, || {
-                verifier.chat_completion_model_echo(
-                    &credentials,
-                    "us-east-2",
-                    BEDROCK_RUNTIME_SELECTOR,
-                )
-            })
-            .await
+    let bindings = match fetch_runtime_bindings(network).await {
+        Ok(bindings) => bindings,
+        Err(error) => {
+            return vec![Check::fail(
+                "Bedrock Runtime registry bindings",
+                format!(
+                    "couldn't read the fixed {network} registry v2 bindings over verified HTTPS: {error:#}; account settings were not checked"
+                ),
+            )]
         }
-        Err(error) => vec![Check::fail(
-            "Bedrock runtime account",
-            format!("couldn't run the Bedrock verification: {error:#}; check the two Bedrock runtime credential flags"),
-        )],
+    };
+    let inputs = verification_inputs(&bindings);
+    if inputs.is_empty() {
+        return vec![Check::info(
+            "Bedrock Runtime registry bindings",
+            format!("the fixed {network} registry v2 has no Runtime bindings; no account regions were checked"),
+        )];
     }
+
+    let mut checks = Vec::new();
+    for (region, input) in inputs {
+        checks
+            .extend(bedrock_region_checks(&verifier, &credentials, &bindings, region, input).await);
+    }
+    checks
 }
 
-fn bedrock_probe_allowed_by_current_state(audit: &BedrockAudit) -> bool {
-    audit.passed()
+async fn bedrock_region_checks(
+    verifier: &BedrockVerifier,
+    credentials: &BedrockCredentials,
+    bindings: &[RuntimeBinding],
+    region: String,
+    input: RegionVerificationInputs,
+) -> Vec<Check> {
+    if input.retention_modes.is_empty() {
+        return vec![Check::fail(
+            format!("Bedrock Runtime bindings {region}"),
+            "the registry bindings verifying this region have no shared account retention mode; update the binding mode sets before serving",
+        )];
+    }
+    let allowed_modes = input
+        .retention_modes
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let audit = match verifier
+        .audit_region_with_retention_modes(
+            credentials,
+            &region,
+            &input.selectors,
+            &allowed_modes,
+        )
+        .await
+    {
+        Ok(audit) => audit,
+        Err(error) => {
+            return vec![Check::fail(
+                format!("Bedrock runtime {region}"),
+                format!("couldn't run the Bedrock verification: {error:#}; check the two Bedrock runtime credential flags"),
+            )]
+        }
+    };
+    let histories = verifier
+        .audit_history(
+            credentials,
+            std::slice::from_ref(&audit.region),
+            &allowed_modes,
+        )
+        .await;
+    let probe_verifier = verifier;
+    let probe_credentials = credentials;
+    let probe_region = region.clone();
+    bedrock_checks_after_audit(
+        audit,
+        histories,
+        &input.retention_modes,
+        bindings,
+        |binding| {
+            let selector = binding.upstream_model.clone();
+            let region = probe_region.clone();
+            async move {
+                probe_verifier
+                    .chat_completion_model_echo(probe_credentials, &region, &selector)
+                    .await
+            }
+        },
+    )
+    .await
 }
 
 async fn bedrock_checks_after_audit<F, Fut>(
     audit: BedrockAudit,
     histories: Result<BedrockHistoryAuditReport>,
-    probe: F,
+    allowed_modes: &[String],
+    bindings: &[RuntimeBinding],
+    mut probe: F,
 ) -> Vec<Check>
 where
-    F: FnOnce() -> Fut,
+    F: FnMut(&RuntimeBinding) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
-    let mut checks = bedrock_audit_checks(&audit);
+    let mut checks = bedrock_audit_checks(&audit, allowed_modes);
     match histories {
         Ok(report) => checks.extend(bedrock_history_checks(&report)),
         Err(error) => checks.push(Check::fail(
@@ -402,19 +464,22 @@ where
             ),
         )),
     }
-    if bedrock_probe_allowed_by_current_state(&audit) {
-        let probe_result = probe().await;
-        if let Some(binding_check) = checks
-            .iter_mut()
-            .find(|check| check.label == "Bedrock binding amazon/ergo-1.0")
+    if audit.passed() {
+        for binding in bindings
+            .iter()
+            .filter(|binding| binding.verify_regions.contains(&audit.region))
         {
-            *binding_check = bedrock_model_probe_check(&audit.region, probe_result);
+            checks.push(bedrock_model_probe_check(
+                binding,
+                &audit.region,
+                probe(binding).await,
+            ));
         }
     }
     checks
 }
 
-fn bedrock_audit_checks(audit: &BedrockAudit) -> Vec<Check> {
+fn bedrock_audit_checks(audit: &BedrockAudit, allowed_modes: &[String]) -> Vec<Check> {
     let mut checks = Vec::new();
     let c0_finding = audit.findings.iter().find(|finding| finding.check == "C0");
     let c0_transient = audit
@@ -447,7 +512,10 @@ fn bedrock_audit_checks(audit: &BedrockAudit) -> Vec<Check> {
     if regional_findings.is_empty() && regional_transients.is_empty() {
         checks.push(Check::pass(
             format!("Bedrock runtime {}", audit.region),
-            "invocation logging off; retention mode none; no retention storage; no trusted access program enabled; no enforced guardrail (account, organization)",
+            format!(
+                "invocation logging off; account retention mode within the registry-allowed set ({}); no retention storage; no trusted access program enabled; no enforced guardrail (account, organization)",
+                allowed_modes.join(", ")
+            ),
         ));
     } else {
         let mut notes = Vec::new();
@@ -469,7 +537,6 @@ fn bedrock_audit_checks(audit: &BedrockAudit) -> Vec<Check> {
         ));
     }
 
-    let binding_label = "Bedrock binding amazon/ergo-1.0";
     let c8_findings = audit
         .findings
         .iter()
@@ -482,25 +549,32 @@ fn bedrock_audit_checks(audit: &BedrockAudit) -> Vec<Check> {
         .collect::<Vec<_>>();
     if c8_findings.is_empty() && c8_transients.is_empty() {
         checks.push(Check::info(
-            binding_label,
+            format!("Bedrock Runtime profiles {}", audit.region),
             if audit.passed() {
                 format!(
-                    "global.amazon.ergo-1.0 from {}; system-defined profile verified; Chat Completions probe follows the account checks",
+                    "registry-selected inference profiles in {} are active; Chat Completions probes follow the account checks",
                     audit.region
                 )
             } else {
                 format!(
-                    "global.amazon.ergo-1.0 from {}; system-defined profile verified; Chat Completions probe skipped until account checks pass",
+                    "registry-selected inference profiles in {} are active; Chat Completions probes are skipped until the account checks pass",
                     audit.region
                 )
             },
         ));
     } else {
         for finding in c8_findings {
-            checks.push(bedrock_finding_check(binding_label, finding));
+            let label = finding.selector.as_deref().map_or_else(
+                || format!("Bedrock Runtime profiles {}", audit.region),
+                |selector| format!("Bedrock Runtime profile {selector}"),
+            );
+            checks.push(bedrock_finding_check(&label, finding));
         }
         for error in c8_transients {
-            checks.push(bedrock_transient_check(binding_label, error));
+            checks.push(bedrock_transient_check(
+                &format!("Bedrock Runtime profiles {}", audit.region),
+                error,
+            ));
         }
     }
     checks
@@ -588,21 +662,29 @@ fn bedrock_regional_history_check(audit: &BedrockHistoryAudit) -> Check {
     }
 }
 
-fn bedrock_model_probe_check(region: &str, result: anyhow::Result<String>) -> Check {
-    let label = "Bedrock binding amazon/ergo-1.0";
+fn bedrock_model_probe_check(
+    binding: &RuntimeBinding,
+    region: &str,
+    result: anyhow::Result<String>,
+) -> Check {
+    let label = format!("Bedrock binding amazon/{}", binding.model);
     match result {
-        Ok(model) if model == BEDROCK_RUNTIME_RESPONSE_MODEL => Check::pass(
+        Ok(model) if model == binding.response_model => Check::pass(
             label,
             format!(
-                "global.amazon.ergo-1.0 from {region}; system-defined profile verified; echoed {}; expected response_model {BEDROCK_RUNTIME_RESPONSE_MODEL}",
-                model.escape_debug()
+                "{} from {region}; system-defined profile verified; echoed {}; expected response_model {}",
+                binding.upstream_model.escape_debug(),
+                model.escape_debug(),
+                binding.response_model.escape_debug()
             ),
         ),
         Ok(model) => Check::fail(
             label,
             format!(
-                "one-token Chat Completions probe echoed {}; expected response_model {BEDROCK_RUNTIME_RESPONSE_MODEL}; fix: check the selected profile and its raw response model",
-                model.escape_debug()
+                "one-token Chat Completions probe for {} echoed {}; expected response_model {}; fix: check the selected profile and its raw response model",
+                binding.upstream_model.escape_debug(),
+                model.escape_debug(),
+                binding.response_model.escape_debug()
             ),
         ),
         Err(error) => {
@@ -1048,13 +1130,21 @@ mod tests {
             transient_errors: Vec::new(),
             swept_completely: true,
         };
-        let mut clean_checks = super::bedrock_audit_checks(&clean);
-        let binding_check = clean_checks
-            .iter_mut()
-            .find(|check| check.label == "Bedrock binding amazon/ergo-1.0")
-            .expect("the clean profile renders its binding line");
-        *binding_check =
-            super::bedrock_model_probe_check("us-east-2", Ok("global.amazon.ergo-1.0".to_owned()));
+        let mut clean_checks =
+            super::bedrock_audit_checks(&clean, &["default".to_owned(), "none".to_owned()]);
+        let binding = super::RuntimeBinding {
+            model: "sample-model".to_owned(),
+            upstream_model: "global.amazon.sample-model".to_owned(),
+            response_model: "raw-bedrock-model".to_owned(),
+            region: "us-east-2".to_owned(),
+            verify_regions: vec!["us-east-2".to_owned()],
+            retention_modes: vec!["default".to_owned(), "none".to_owned()],
+        };
+        clean_checks.push(super::bedrock_model_probe_check(
+            &binding,
+            "us-east-2",
+            Ok("raw-bedrock-model".to_owned()),
+        ));
         let clean_rendered = clean_checks
             .iter()
             .map(super::Check::render_text)
@@ -1062,14 +1152,17 @@ mod tests {
         assert!(clean_rendered.contains("Bedrock runtime account"));
         assert!(clean_rendered.contains("account ...9012, user gm-miner-serve"));
         assert!(clean_rendered.contains("no enforced guardrail (account, organization)"));
-        assert!(clean_rendered.contains(
-            "echoed global.amazon.ergo-1.0; expected response_model global.amazon.ergo-1.0"
-        ));
+        assert!(clean_rendered.contains("expected response_model raw-bedrock-model"));
+        assert!(clean_rendered.contains("registry-allowed set (default, none)"));
         assert!(!clean_rendered.contains("pending L5"));
         assert!(!clean_rendered.contains("123456789012"));
         assert_eq!(
-            super::bedrock_model_probe_check("us-east-2", Ok("us.amazon.ergo-1.0".to_owned()))
-                .status,
+            super::bedrock_model_probe_check(
+                &binding,
+                "us-east-2",
+                Ok("different-response-model".to_owned())
+            )
+            .status,
             super::Status::Fail
         );
 
@@ -1097,7 +1190,7 @@ mod tests {
             transient_errors: Vec::new(),
             swept_completely: true,
         };
-        let dirty_checks = super::bedrock_audit_checks(&dirty);
+        let dirty_checks = super::bedrock_audit_checks(&dirty, &["none".to_owned()]);
         let dirty_rendered = dirty_checks
             .iter()
             .map(super::Check::render_text)
@@ -1237,28 +1330,46 @@ mod tests {
             lookup_count: 1,
         };
         let server = MockServer::start().await;
+        let binding = super::RuntimeBinding {
+            model: "sample-model".to_owned(),
+            upstream_model: "global.amazon.sample-model".to_owned(),
+            response_model: "raw-bedrock-model".to_owned(),
+            region: "us-east-2".to_owned(),
+            verify_regions: vec!["us-east-2".to_owned()],
+            retention_modes: vec!["none".to_owned()],
+        };
         Mock::given(method("POST"))
             .and(path("/openai/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "model":"global.amazon.ergo-1.0"
+                "model":"raw-bedrock-model"
             })))
             .expect(1)
             .mount(&server)
             .await;
         let client = reqwest::Client::new();
         let probe_url = format!("{}/openai/v1/chat/completions", server.uri());
-        let checks = super::bedrock_checks_after_audit(current, Ok(report), || async move {
-            let response = client
-                .post(probe_url)
-                .json(&json!({"model":"global.amazon.ergo-1.0"}))
-                .send()
-                .await?;
-            let body: serde_json::Value = response.json().await?;
-            Ok(body["model"]
-                .as_str()
-                .expect("probe response model")
-                .to_owned())
-        })
+        let checks = super::bedrock_checks_after_audit(
+            current,
+            Ok(report),
+            &["none".to_owned()],
+            &[binding],
+            |_| {
+                let client = client.clone();
+                let probe_url = probe_url.clone();
+                async move {
+                    let response = client
+                        .post(probe_url)
+                        .json(&json!({"model":"global.amazon.sample-model"}))
+                        .send()
+                        .await?;
+                    let body: serde_json::Value = response.json().await?;
+                    Ok(body["model"]
+                        .as_str()
+                        .expect("probe response model")
+                        .to_owned())
+                }
+            },
+        )
         .await;
 
         let requests = server
@@ -1273,7 +1384,7 @@ mod tests {
         assert_eq!(
             checks
                 .iter()
-                .find(|check| check.label == "Bedrock binding amazon/ergo-1.0")
+                .find(|check| check.label == "Bedrock binding amazon/sample-model")
                 .expect("probe result replaces the binding info line")
                 .status,
             Status::Pass

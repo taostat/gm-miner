@@ -28,14 +28,13 @@ const DOCTOR_SAFETY_MARGIN: Duration = Duration::from_hours(24);
 const DOCTOR_LOOKBACK: Duration = Duration::from_secs(
     CLOUDTRAIL_EVENT_HISTORY_RETENTION.as_secs() - DOCTOR_SAFETY_MARGIN.as_secs(),
 );
-const VERIFY_OVERLAP: Duration = Duration::from_mins(15);
+pub const VERIFY_OVERLAP: Duration = Duration::from_mins(15);
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
 const THROTTLE_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 const HISTORY_DEADLINE: Duration = Duration::from_secs(30);
 const HISTORY_REQUEST_BUDGET: usize = 256;
 const CLOUDTRAIL_TARGET: &str =
     "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.LookupEvents";
-const DEFAULT_RETENTION_MODES: &[&str] = &["none"];
 
 #[derive(Clone, Copy)]
 pub(super) struct HistoryBudgetLimits {
@@ -397,9 +396,15 @@ impl BedrockVerifier {
         &self,
         credentials: &BedrockCredentials,
         regions: &[String],
+        allowed_retention_modes: &[&str],
     ) -> anyhow::Result<BedrockHistoryAuditReport> {
-        self.audit_history_with_limits(credentials, regions, HISTORY_BUDGET)
-            .await
+        self.audit_history_with_limits(
+            credentials,
+            regions,
+            HISTORY_BUDGET,
+            allowed_retention_modes,
+        )
+        .await
     }
 
     #[expect(
@@ -411,6 +416,7 @@ impl BedrockVerifier {
         credentials: &BedrockCredentials,
         regions: &[String],
         limits: HistoryBudgetLimits,
+        allowed_retention_modes: &[&str],
     ) -> anyhow::Result<BedrockHistoryAuditReport> {
         let mut audits = Vec::new();
         for region in regions {
@@ -469,7 +475,7 @@ impl BedrockVerifier {
                         &budget,
                         false,
                         &mut report.lookup_count,
-                        DEFAULT_RETENTION_MODES,
+                        allowed_retention_modes,
                     )
                     .await;
                 append_read(&mut report.audits[audit_index], read);
@@ -523,7 +529,7 @@ impl BedrockVerifier {
                             &informational_budget,
                             false,
                             &mut lookup_count,
-                            DEFAULT_RETENTION_MODES,
+                            allowed_retention_modes,
                         )
                         .await;
                     report.lookup_count += lookup_count;
@@ -555,7 +561,7 @@ impl BedrockVerifier {
                         &informational_budget,
                         false,
                         &mut lookup_count,
-                        DEFAULT_RETENTION_MODES,
+                        &[],
                     )
                     .await;
                 report.lookup_count += lookup_count;
@@ -577,34 +583,6 @@ impl BedrockVerifier {
             );
         }
         Ok(report)
-    }
-
-    /// Verify regional Bedrock history associated with an anchor.
-    ///
-    /// C7 Organizations history is not part of this gate. The current effective
-    /// policy check remains the gate for C7.
-    ///
-    /// # Errors
-    /// Returns a definitive error for a finding, future anchor, or malformed
-    /// response, and a transient error when `CloudTrail` could not complete a read.
-    ///
-    /// `on_incomplete` reports each throttled retry and the first incomplete
-    /// lookup while the remaining lookups still run.
-    pub async fn verify_since(
-        &self,
-        credentials: &BedrockCredentials,
-        region: &str,
-        anchor: SystemTime,
-        on_incomplete: &OnIncomplete<'_>,
-    ) -> anyhow::Result<BedrockHistoryPoll> {
-        self.verify_since_with_retention_modes(
-            credentials,
-            region,
-            anchor,
-            DEFAULT_RETENTION_MODES,
-            on_incomplete,
-        )
-        .await
     }
 
     /// Verify regional Bedrock history using the retention modes shared by its Runtime bindings.
@@ -661,12 +639,25 @@ impl BedrockVerifier {
         region: &str,
         anchor: SystemTime,
         now: SystemTime,
+        allowed_retention_modes: &[&str],
     ) -> anyhow::Result<BedrockHistoryPoll> {
-        self.verify_since_at_with_limits(credentials, region, anchor, now, HISTORY_BUDGET, &|| {})
-            .await
+        self.verify_since_at_with_limits(
+            credentials,
+            region,
+            anchor,
+            now,
+            HISTORY_BUDGET,
+            allowed_retention_modes,
+            &|| {},
+        )
+        .await
     }
 
     #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the bounded history test helper names its clock, budget, modes, and callback"
+    )]
     pub(super) async fn verify_since_at_with_limits(
         &self,
         credentials: &BedrockCredentials,
@@ -674,6 +665,7 @@ impl BedrockVerifier {
         anchor: SystemTime,
         now: SystemTime,
         limits: HistoryBudgetLimits,
+        allowed_retention_modes: &[&str],
         on_incomplete: &OnIncomplete<'_>,
     ) -> anyhow::Result<BedrockHistoryPoll> {
         self.verify_since_at_with_limits_and_modes(
@@ -682,7 +674,7 @@ impl BedrockVerifier {
             anchor,
             now,
             limits,
-            DEFAULT_RETENTION_MODES,
+            allowed_retention_modes,
             on_incomplete,
         )
         .await

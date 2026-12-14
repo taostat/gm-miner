@@ -69,7 +69,14 @@ Each region's allowed account retention modes are the intersection of `retention
 | C5 | Read only the default project at `/projects/default`. Its response must identify `id: default`; its `dataRetention` is absent, `inherit`, or an allowed region mode. Requests do not select another project. | Keep account data-retention within the allowed region modes; `gmcli doctor` reports any project response that does not identify `default`. |
 | C6 | `guardrailsConfig` is empty. | `aws bedrock delete-enforced-guardrail-configuration --config-id <id> --region <region>` |
 | C7 | No effective `BEDROCK_POLICY` applies. `EffectivePolicyNotFoundException` and `AWSOrganizationsNotInUseException` mean absent only on HTTP 400 when named by the header, or by a JSON body type if the header is missing; the body must be a decodable JSON object and any body type must agree with the header. Access denied remains a finding. | Grant `organizations:DescribeEffectivePolicy` to the verification IAM user, or ask the Organizations administrator to remove the effective Bedrock policy. |
-| C8 | The bound inference profile is `global.amazon.ergo-1.0`, `SYSTEM_DEFINED`, and `ACTIVE`. | Use an active catalog-bound inference profile. |
+| C8 | Every inference profile selected by the Runtime bindings for the region is `SYSTEM_DEFINED` and `ACTIVE`. | Use active catalog-bound inference profiles. |
+
+`gmcli doctor` reads schema v2 bindings from the fixed registry origin for the
+selected `mainnet` or `testnet` network over verified HTTPS. It audits every
+`verify_regions` entry and supplies the same per-region intersection of
+`retention_modes` used by the adapter. If the registry cannot be read or the
+intersection is empty, doctor reports that condition and does not infer a
+region or retention mode.
 
 ## CloudTrail change history
 
@@ -179,18 +186,30 @@ only while both results are fresh.
   response body cannot be read, and a CloudTrail response that names a denial
   is not retried as throttling. The verification credential needs every action in the policy
   above for the region to serve.
-- A region that fails before admission stays refused; Bedrock Mantle and every
-  other route keep serving.
+- A definitive finding before a region's first admission keeps that region
+  closed and schedules another attempt after
+  `change_history_window() + VERIFY_OVERLAP`. The schedule is logged. Bedrock Mantle and every other
+  route keep serving while the attempt is pending.
 - After admission, a failed check stops the adapter, and `start.sh` stops the
   container with it.
+- A bindings snapshot that gives any verification region an empty retention
+  intersection is rejected before publication. The last accepted snapshot
+  remains active, `/healthz` returns 503 until a valid snapshot is accepted,
+  and the adapter stays running. If no snapshot has been accepted, inference
+  requests for those bindings return 503.
 
 ## Doctor inference probe
 
-Run `gmcli doctor` after configuring the access key and account settings. The
-probe sends one non-streaming, one-token Chat Completions request to
+Run `gmcli doctor` after configuring the access key and account settings. For
+each Runtime binding, the probe sends one non-streaming, one-token Chat
+Completions request to
 `https://bedrock-runtime.{region}.amazonaws.com/openai/v1/chat/completions`
-with model `global.amazon.ergo-1.0`. Doctor checks that the response model
-matches that exact profile identifier.
+with the binding's `upstream_model`. Doctor checks that the response model
+matches the binding's `response_model`.
+
+For inference responses, a unary HTTP 200 is released only when the JSON has a
+valid `usage` object with prompt and completion token counts. Missing or invalid
+usage produces the adapter's fixed HTTP 502 response.
 
 ## AWS API references
 

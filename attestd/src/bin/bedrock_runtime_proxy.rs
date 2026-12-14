@@ -67,7 +67,7 @@ async fn run() -> Result<ExitCode> {
 /// Whether a verification failure stops the adapter.
 ///
 /// A region that never passed its first sweep has served nothing: its gate
-/// stays closed, so its requests are refused while the rest of the miner keeps
+/// remains closed while a retry is pending, and the rest of the miner keeps
 /// serving. Any failure after a region passed stops the adapter, which stops
 /// the container.
 const fn stops_adapter(reason: FatalVerificationReason) -> bool {
@@ -91,7 +91,7 @@ where
                 if !stops_adapter(reason) {
                     tracing::error!(
                         reason = reason.message(),
-                        "Bedrock Runtime region failed admission; its requests stay refused"
+                        "Bedrock Runtime region failed admission; it remains closed while a retry is pending"
                     );
                     continue;
                 }
