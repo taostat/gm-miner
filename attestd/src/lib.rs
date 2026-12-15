@@ -16,6 +16,7 @@ pub mod eventlog;
 mod gateway_contract;
 pub mod identity;
 pub mod info;
+mod jcs;
 pub mod keypair;
 pub mod kubetee_verify;
 mod mantle_rejection;

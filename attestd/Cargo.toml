@@ -88,8 +88,7 @@ flate2 = { workspace = true }
 futures-util = { workspace = true }
 ml-kem = { workspace = true }
 ring = { workspace = true }
-k256 = { workspace = true }
-sha3 = { workspace = true }
+serde_norway = { workspace = true }
 webpki-roots = { workspace = true }
 
 [dev-dependencies]

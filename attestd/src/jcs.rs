@@ -1,15 +1,13 @@
-//! RFC 8785 canonical JSON for Phala's ACI documents.
+//! RFC 8785 canonical JSON.
 //!
-//! Phala digests the workload keyset, signs receipts and names sessions over
-//! the JCS form. Those documents hold strings, integers, booleans and null, so
-//! numbers are limited to integers JavaScript represents exactly; any other
-//! number is rejected rather than risk a serialization that differs from
+//! Phala's ACI documents and the `KubeTEE` keyset are hashed or signed over
+//! the JCS form. They hold strings, integers, booleans and null, so numbers
+//! are limited to integers JavaScript represents exactly; any other number
+//! is rejected rather than risk a serialization that differs from
 //! ECMAScript's.
 
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-
-use crate::kubetee_verify::binding::jcs_string;
 
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
@@ -71,6 +69,30 @@ fn write(value: &Value, out: &mut String) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The JCS form of a string.
+pub(crate) fn jcs_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c <= '\u{1f}' => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn integer(number: &serde_json::Number) -> Result<String, String> {

@@ -1,59 +1,62 @@
 //! The signed receipt: `GET /v1/aci/receipts/{id}`.
 //!
 //! The ed25519 signature covers the JCS of the receipt without its
-//! `signature` member, under the receipt key of the attested keyset. The
-//! receipt names that keyset, the request and response body hashes, and the
-//! one upstream session the gateway verified for the request.
+//! `signature` member, under a receipt key of the attested keyset. The
+//! receipt names the model, the request and response body hashes, and the
+//! upstream session the gateway verified for the request.
 
 use ed25519_dalek::Signature;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::phala_verify::cvm::hex_array;
-use crate::phala_verify::error::PhalaError;
+use crate::jcs;
 use crate::phala_verify::gateway::VerifiedGateway;
-use crate::phala_verify::{jcs, Target, CHAT_COMPLETIONS};
-use crate::strict_json::parse_unique_json;
+use crate::phala_verify::{
+    from_json, hex_array, malformed, parse_json, rejected, target, PhalaError, Target,
+};
 
-const DOCUMENT: &str = "receipt";
-const API_VERSION: &str = "aci/1";
-const METHOD: &str = "POST";
-const REQUEST_RECEIVED: &str = "request.received";
-const RESPONSE_RETURNED: &str = "response.returned";
-const UPSTREAM_VERIFIED: &str = "upstream.verified";
-const VERIFIED: &str = "verified";
-/// How far `served_at` may sit from the verifier's clock, in seconds.
-pub const SERVED_AT_SKEW: u64 = 300;
+/// How far the receipt's `served_at` may fall before `sent_at` or after `now`,
+/// in seconds: the clock skew allowed between the gateway and the verifier.
+pub const SERVED_AT_SKEW: u64 = 60;
 
-/// What a receipt must match: the target requested, the SHA-256 of the
-/// request bytes sent and the response bytes received, and the time.
+/// What a receipt must match: the model requested, the connection and time it
+/// was sent on, the SHA-256 of the request bytes sent and the response bytes
+/// received, and the time.
 pub struct ReceiptExpectation<'a> {
-    pub target: &'a Target,
+    /// Model requested from the gateway.
+    pub model: &'a str,
+    /// SHA-256 of the TLS SPKI of the connection the request was sent on.
+    pub connection_spki_sha256: [u8; 32],
+    /// When the request was sent, in Unix seconds.
+    pub sent_at: u64,
+    /// Digest of the request body as sent.
     pub request_sha256: [u8; 32],
+    /// Digest of the complete response body.
     pub response_sha256: [u8; 32],
+    /// Verification time in Unix seconds.
     pub now: u64,
 }
 
-/// A receipt signed by the attested gateway for this request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A receipt signed by the attested gateway for one request.
+#[derive(Clone, Debug)]
 pub struct VerifiedReceipt {
-    pub receipt_id: String,
+    pub(super) target: &'static Target,
+    pub(super) session_id: String,
+    pub(super) served_at: u64,
+}
+
+impl VerifiedReceipt {
     /// The upstream session the gateway verified; fetch and verify it next.
-    pub session_id: String,
-    pub served_at: u64,
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
 }
 
 #[derive(Deserialize)]
 struct Receipt {
-    api_version: String,
-    endpoint: String,
-    method: String,
     model: String,
-    key_id: String,
-    #[serde(rename = "receipt_id")]
-    id: String,
     served_at: u64,
-    workload_keyset_digest: String,
     event_log: Vec<ReceiptEvent>,
 }
 
@@ -63,7 +66,6 @@ struct ReceiptEvent {
     kind: String,
     body_hash: Option<String>,
     model_id: Option<String>,
-    required: Option<bool>,
     result: Option<String>,
     session_id: Option<String>,
 }
@@ -78,101 +80,87 @@ pub fn verify_receipt(
     gateway: &VerifiedGateway,
     expected: &ReceiptExpectation<'_>,
 ) -> Result<VerifiedReceipt, PhalaError> {
+    let target = target(expected.model)
+        .ok_or_else(|| rejected(format_args!("unknown model {}", expected.model)))?;
+    if expected.sent_at > expected.now {
+        return Err(rejected("request sent after the verification time"));
+    }
+    gateway.check_request(&expected.connection_spki_sha256, expected.sent_at)?;
     let receipt = check_signature(bytes, gateway)?;
-    check_fields(&receipt, gateway, expected.target)?;
-    check_body_hash(&receipt, REQUEST_RECEIVED, &expected.request_sha256)?;
-    check_body_hash(&receipt, RESPONSE_RETURNED, &expected.response_sha256)?;
-    let session_id = upstream_session(&receipt, expected.target)?;
-    if receipt.served_at.abs_diff(expected.now) > SERVED_AT_SKEW {
-        return Err(PhalaError::ServedAt);
+    if receipt.served_at >= gateway.keyset_not_after {
+        return Err(rejected("gateway keyset expired"));
+    }
+    let earliest = expected.sent_at.saturating_sub(SERVED_AT_SKEW);
+    let latest = expected.now.saturating_add(SERVED_AT_SKEW);
+    if !(earliest..=latest).contains(&receipt.served_at) {
+        return Err(rejected("receipt served_at outside the request window"));
+    }
+    if receipt.model != target.model {
+        return Err(rejected("receipt model"));
+    }
+    check_body_hash(&receipt, "request.received", &expected.request_sha256)?;
+    check_body_hash(&receipt, "response.returned", &expected.response_sha256)?;
+    let upstream = unique_event(&receipt, "upstream.verified")?;
+    if upstream.result.as_deref() != Some("verified") {
+        return Err(rejected("upstream check did not verify"));
+    }
+    if upstream.model_id != Some(target.canonical_model_id()) {
+        return Err(rejected("upstream model"));
+    }
+    let session_id = upstream
+        .session_id
+        .clone()
+        .ok_or_else(|| malformed("upstream.verified has no session_id"))?;
+    let digest = session_id.len() == 64
+        && session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !digest {
+        return Err(malformed(
+            "upstream.verified session_id is not a SHA-256 hex digest",
+        ));
     }
     Ok(VerifiedReceipt {
-        receipt_id: receipt.id,
+        target,
         session_id,
         served_at: receipt.served_at,
     })
 }
 
 fn check_signature(bytes: &[u8], gateway: &VerifiedGateway) -> Result<Receipt, PhalaError> {
-    let value = parse_unique_json(bytes).map_err(|error| PhalaError::malformed(DOCUMENT, error))?;
-    let Value::Object(mut fields) = value else {
-        return Err(PhalaError::malformed(DOCUMENT, "not an object"));
+    let Value::Object(mut fields) = parse_json("receipt", bytes)? else {
+        return Err(malformed("receipt is not an object"));
     };
     let signature = fields
         .remove("signature")
         .and_then(|value| value.as_str().map(str::to_owned))
-        .ok_or_else(|| PhalaError::malformed(DOCUMENT, "no signature"))?;
-    let signature: [u8; 64] = hex_array(DOCUMENT, "signature", &signature)?;
+        .ok_or_else(|| malformed("receipt has no signature"))?;
+    let signature: [u8; 64] = hex_array("receipt signature", &signature)?;
     let unsigned = Value::Object(fields);
-    let canonical =
-        jcs::canonical(&unsigned).map_err(|detail| PhalaError::malformed(DOCUMENT, detail))?;
-    gateway
-        .receipt_key
-        .verify_strict(canonical.as_bytes(), &Signature::from_bytes(&signature))
-        .map_err(|_| PhalaError::ReceiptSignature)?;
-    serde_json::from_value(unsigned).map_err(|error| PhalaError::malformed(DOCUMENT, error))
+    let canonical = jcs::canonical(&unsigned).map_err(malformed)?;
+    let signature = Signature::from_bytes(&signature);
+    let signed = gateway
+        .receipt_keys
+        .iter()
+        .any(|key| key.verify_strict(canonical.as_bytes(), &signature).is_ok());
+    if !signed {
+        return Err(rejected("receipt signature"));
+    }
+    from_json("receipt", unsigned)
 }
 
-fn check_fields(
-    receipt: &Receipt,
-    gateway: &VerifiedGateway,
-    target: &Target,
-) -> Result<(), PhalaError> {
-    let checks = [
-        ("api_version", receipt.api_version == API_VERSION),
-        ("key_id", receipt.key_id == gateway.receipt_key_id),
-        (
-            "workload_keyset_digest",
-            receipt.workload_keyset_digest == gateway.keyset_digest,
-        ),
-        ("model", receipt.model == target.model),
-        ("endpoint", receipt.endpoint == CHAT_COMPLETIONS),
-        ("method", receipt.method == METHOD),
-    ];
-    match checks.into_iter().find(|(_, matched)| !matched) {
-        Some((field, _)) => Err(PhalaError::ReceiptField(field)),
-        None => Ok(()),
+fn unique_event<'a>(receipt: &'a Receipt, kind: &str) -> Result<&'a ReceiptEvent, PhalaError> {
+    let mut events = receipt.event_log.iter().filter(|event| event.kind == kind);
+    match (events.next(), events.next()) {
+        (Some(event), None) => Ok(event),
+        _ => Err(rejected(format_args!("receipt must have one {kind} event"))),
     }
 }
 
-fn check_body_hash(
-    receipt: &Receipt,
-    kind: &'static str,
-    expected: &[u8; 32],
-) -> Result<(), PhalaError> {
+fn check_body_hash(receipt: &Receipt, kind: &str, expected: &[u8; 32]) -> Result<(), PhalaError> {
     let expected = format!("sha256:{}", hex::encode(expected));
-    let mut events = receipt.event_log.iter().filter(|event| event.kind == kind);
-    let (Some(event), None) = (events.next(), events.next()) else {
-        return Err(PhalaError::BodyHash(kind));
-    };
-    if event.body_hash.as_deref() != Some(expected.as_str()) {
-        return Err(PhalaError::BodyHash(kind));
+    if unique_event(receipt, kind)?.body_hash.as_deref() != Some(expected.as_str()) {
+        return Err(rejected(format_args!("receipt {kind} body hash")));
     }
     Ok(())
-}
-
-fn upstream_session(receipt: &Receipt, target: &Target) -> Result<String, PhalaError> {
-    let mut events = receipt
-        .event_log
-        .iter()
-        .filter(|event| event.kind == UPSTREAM_VERIFIED);
-    let (Some(event), None) = (events.next(), events.next()) else {
-        return Err(PhalaError::UpstreamVerified);
-    };
-    if event.required != Some(true) || event.result.as_deref() != Some(VERIFIED) {
-        return Err(PhalaError::UpstreamVerified);
-    }
-    let model_id = event.model_id.as_deref().unwrap_or_default();
-    if model_id != target.canonical_model_id {
-        return Err(PhalaError::ModelId(model_id.to_owned()));
-    }
-    let session_id = event.session_id.clone().unwrap_or_default();
-    let lower_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-    if session_id.len() != 64 || !session_id.bytes().all(lower_hex) {
-        return Err(PhalaError::malformed(
-            DOCUMENT,
-            "session_id is not 64 lowercase hex",
-        ));
-    }
-    Ok(session_id)
 }

@@ -313,6 +313,7 @@ pub fn nras_request(gpu_evidence: &[Value], nonce_hex: &str, arch: &str) -> Resu
             let field = |name| {
                 item.get(name)
                     .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
                     .context("GPU evidence item is incomplete")
             };
             ensure!(
@@ -582,5 +583,7 @@ pub(crate) mod tests {
         assert_eq!(request["nonce"], "ab");
         assert!(nras_request(&[item], "ab", "BLACKWELL").is_err());
         assert!(nras_request(&[serde_json::json!({"arch": "HOPPER"})], "ab", "HOPPER").is_err());
+        let empty = serde_json::json!({"arch": "HOPPER", "evidence": "", "certificate": ""});
+        assert!(nras_request(&[empty], "ab", "HOPPER").is_err());
     }
 }

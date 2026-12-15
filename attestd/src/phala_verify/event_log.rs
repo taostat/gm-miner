@@ -10,9 +10,8 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha384};
 
 use crate::eventlog::{self, Event, Register};
-use crate::phala_verify::error::PhalaError;
+use crate::phala_verify::{hex_array, malformed, rejected, PhalaError};
 
-const MAX_EVENTS: usize = 4096;
 const RUNTIME_RTMR: usize = 3;
 
 /// One entry of the JSON log as dstack serves it.
@@ -26,7 +25,6 @@ pub struct JsonEvent {
 }
 
 /// A JSON event log whose RTMR3 digests have been recomputed.
-#[derive(Clone, Debug)]
 pub struct MeasuredLog {
     events: Vec<Event>,
     runtime: Vec<(String, Vec<u8>)>,
@@ -37,40 +35,30 @@ impl MeasuredLog {
     ///
     /// # Errors
     ///
-    /// Returns [`PhalaError::EventDigest`] when an RTMR3 digest is not the hash
-    /// of its fields, and [`PhalaError::Malformed`] for any other bad entry.
+    /// Rejects an RTMR3 digest that is not the hash of its fields, and any
+    /// entry that does not decode.
     pub fn new(entries: &[JsonEvent]) -> Result<Self, PhalaError> {
-        if entries.len() > MAX_EVENTS {
-            return Err(malformed(format!("more than {MAX_EVENTS} events")));
-        }
         let mut events = Vec::with_capacity(entries.len());
         let mut runtime = Vec::new();
         for entry in entries {
-            let JsonEvent {
-                imr,
-                event_type,
-                digest,
-                event,
-                event_payload,
-            } = entry;
-            if *imr > RUNTIME_RTMR {
-                return Err(malformed(format!("event extends register {imr}")));
+            if entry.imr > RUNTIME_RTMR {
+                return Err(malformed(format_args!(
+                    "event extends register {}",
+                    entry.imr
+                )));
             }
-            let digest: Register = hex::decode(digest)
-                .ok()
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| malformed("an event digest is not 48 hex bytes"))?;
-            let data = hex::decode(event_payload)
-                .map_err(|_| malformed(format!("event {event} payload is not hex")))?;
-            if *imr == RUNTIME_RTMR {
-                if runtime_digest(*event_type, event, &data) != digest {
-                    return Err(PhalaError::EventDigest(event.clone()));
+            let digest: Register = hex_array("event digest", &entry.digest)?;
+            let data = hex::decode(&entry.event_payload)
+                .map_err(|_| malformed(format_args!("event {} payload is not hex", entry.event)))?;
+            if entry.imr == RUNTIME_RTMR {
+                if runtime_digest(entry.event_type, &entry.event, &data) != digest {
+                    return Err(rejected(format_args!("event {} digest", entry.event)));
                 }
-                runtime.push((event.clone(), data.clone()));
+                runtime.push((entry.event.clone(), data.clone()));
             }
             events.push(Event {
-                rtmr: *imr,
-                event_type: *event_type,
+                rtmr: entry.imr,
+                event_type: entry.event_type,
                 digest,
                 data,
             });
@@ -98,8 +86,7 @@ impl MeasuredLog {
             .map(|(_, payload)| payload.as_slice());
         match (found.next(), found.next()) {
             (Some(payload), None) => Ok(payload),
-            (None, None | Some(_)) => Err(malformed(format!("no {name} event"))),
-            (Some(_), Some(_)) => Err(malformed(format!("{name} is measured twice"))),
+            _ => Err(malformed(format_args!("{name} must be measured once"))),
         }
     }
 }
@@ -114,13 +101,9 @@ fn runtime_digest(event_type: u32, event: &str, payload: &[u8]) -> Register {
     hasher.finalize().into()
 }
 
-fn malformed(detail: impl std::fmt::Display) -> PhalaError {
-    PhalaError::malformed("event log", detail)
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test values fail the test")]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn runtime(event: &str, payload: &[u8]) -> JsonEvent {
@@ -131,6 +114,16 @@ mod tests {
             event: event.to_owned(),
             event_payload: hex::encode(payload),
         }
+    }
+
+    /// Replace the measured `name` events, keeping every other event.
+    pub(in crate::phala_verify) fn set_runtime_events(
+        events: &mut Vec<JsonEvent>,
+        name: &str,
+        payloads: &[&[u8]],
+    ) {
+        events.retain(|entry| entry.event != name);
+        events.extend(payloads.iter().map(|payload| runtime(name, payload)));
     }
 
     #[test]
@@ -149,8 +142,8 @@ mod tests {
         let mut entry = runtime("compose-hash", b"\xaa");
         entry.event_payload = "ab".to_owned();
         assert_eq!(
-            MeasuredLog::new(&[entry]).unwrap_err(),
-            PhalaError::EventDigest("compose-hash".to_owned())
+            MeasuredLog::new(&[entry]).err(),
+            Some(rejected("event compose-hash digest"))
         );
     }
 
@@ -159,6 +152,26 @@ mod tests {
         let log = MeasuredLog::new(&[runtime("a", b""), runtime("a", b"")]).unwrap();
         assert!(log.runtime_event("a").is_err());
         assert!(log.runtime_event("b").is_err());
+    }
+
+    #[test]
+    fn a_payload_that_is_not_hex_fails_closed() {
+        let mut entry = runtime("a", b"");
+        entry.event_payload = "zz".to_owned();
+        assert!(matches!(
+            MeasuredLog::new(&[entry]),
+            Err(PhalaError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_digest_of_47_bytes_fails_closed() {
+        let mut entry = runtime("a", b"");
+        entry.digest = "00".repeat(47);
+        assert_eq!(
+            MeasuredLog::new(&[entry]).err(),
+            Some(malformed("event digest is not 48 hex bytes"))
+        );
     }
 
     #[test]

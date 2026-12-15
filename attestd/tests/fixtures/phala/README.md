@@ -6,7 +6,7 @@ byte for byte; no credential appears in any file.
 ## Gateway
 
 - `gateway-attestation.json`: `GET /v1/aci/attestation?nonce=<nonce>`, the
-  canonical ACI report, fetched unauthenticated at 1797340276 (13:51:16Z).
+  canonical ACI report, fetched unauthenticated at 1797340276 (13:11:16Z).
   Its `report_data` binds the workload keyset digest and the nonce.
 - `gateway-nonce.txt`: the 32-byte random nonce sent, as lowercase hex.
 - `gateway-collateral.json`: the Intel `QuoteCollateralV3` for that quote,
@@ -17,16 +17,29 @@ The `api.redpill.ai` TLS SPKI SHA-256 seen that day was
 `08ef73dce9d18eeec450dc0e5dabe1a3da2b1d8f06be83e9f8329574fe507e59`, the key
 the report's keyset and downstream TLS binding name.
 
+The gateway compose hash, MRTD, RTMR0–2, Base KMS and TLS SPKI match
+Phala's [7 December release][gateway]. The model sessions measure the
+`fast-eth` KMS provider. On 2026-12-15 each app contract's
+`allowedComposeHashes` returned true for its fixture's compose hash.
+
+[gateway]: https://github.com/Dstack-TEE/private-ai-gateway/releases/tag/gateway-stable-2026-12-07
+
 ## Models
 
 Each of `glm`, `qwen`, `gemma` and `deepseek` is one chat completion:
 
-| Prefix | Model | Captured `served_at` |
-|---|---|---|
-| `glm` | `phala/glm-5.3-uncensored` | 1797336865 |
-| `qwen` | `phala/qwen4-35b-a3b-uncensored` | 1797340414 |
-| `gemma` | `phala/gemma-4-26b-a4b-uncensored` | 1797340458 |
-| `deepseek` | `phala/deepseek-v4.1-flash-1017-uncensored` | 1797340460 |
+| Prefix | Model | `served_at` | Session age (s) | HTTP Date lag (s) |
+|---|---|---|---|---|
+| `glm` | `phala/glm-5.3-uncensored` | 1797336865 | 3395 | 0 |
+| `qwen` | `phala/qwen4-35b-a3b-uncensored` | 1797340414 | 2214 | 1 |
+| `gemma` | `phala/gemma-4-26b-a4b-uncensored` | 1797340458 | 2412 | 0 |
+| `deepseek` | `phala/deepseek-v4.1-flash-1017-uncensored` | 1797340460 | 1589 | 2 |
+
+Each session expires 3,600 seconds after establishment. Session age is
+`served_at - established_at`. The HTTP Date lag measures the interval from
+`served_at` to the response header. Tests use that header as a fixed clock
+for receipt and session replay. The gateway capture has its own clock and
+shares a keyset with all four receipts. It was fetched after the GLM call.
 
 - `<prefix>-request.json`: the exact request body, sent with `POST
   /v1/chat/completions` and an API key. The prompt is
