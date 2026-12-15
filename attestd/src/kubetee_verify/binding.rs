@@ -61,7 +61,7 @@ fn jcs(value: &Json) -> String {
     }
 }
 
-fn jcs_string(text: &str) -> String {
+pub(crate) fn jcs_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {

@@ -20,6 +20,7 @@ pub mod keypair;
 pub mod kubetee_verify;
 mod mantle_rejection;
 pub mod near_verify;
+pub mod phala_verify;
 pub mod provider;
 pub mod ratls;
 pub mod report_data;

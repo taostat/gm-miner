@@ -46,6 +46,10 @@ flate2 = { version = "=1.1.10", default-features = false, features = ["rust_back
 futures-util = { version = "=0.3.32", default-features = false }
 ml-kem = { version = "=0.3.2", features = ["getrandom", "zeroize"] }
 ring = "=0.17.14"
+# Recover the secp256k1 keys of a dstack KMS signature chain. Both are already
+# in the lockfile through dstack-sdk's Alloy dependency.
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+sha3 = "0.11"
 # Mozilla's root set for the KubeTEE verifier's WebPKI TLS; already in the
 # lockfile through reqwest's rustls-tls feature.
 webpki-roots = "1.0.7"
