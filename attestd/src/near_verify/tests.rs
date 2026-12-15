@@ -36,6 +36,7 @@ enum EvidenceFault {
     TlsKey,
     Nonce,
     GatewayReportData,
+    NoReplicas,
     ReportData,
     ModelName,
     ComposeManager,
@@ -144,6 +145,12 @@ impl Default for LocalServerState {
     }
 }
 
+fn check_gateway_headers(headers: &HeaderMap) {
+    assert_eq!(headers[HOST], GATEWAY_HOST);
+    assert!(!headers.contains_key(SELECTOR_HEADER));
+    assert_eq!(headers["x-no-aliasing"], "true");
+}
+
 type Served = std::io::Result<Response<Body>>;
 
 impl LocalServerState {
@@ -164,12 +171,10 @@ impl LocalServerState {
         request: Request<hyper::body::Incoming>,
         attested: &AtomicBool,
     ) -> Served {
-        assert_eq!(request.headers()[HOST], GATEWAY_HOST);
-        assert!(!request.headers().contains_key(SELECTOR_HEADER));
+        check_gateway_headers(request.headers());
         let path = request.uri().path().to_owned();
         let query = request.uri().query().unwrap_or_default().to_owned();
         if path == "/v1/attestation/report" {
-            assert_eq!(request.headers()["x-no-aliasing"], "true");
             assert!(!request.headers().contains_key(AUTHORIZATION));
             return self.attest(&query, attested).await;
         }
@@ -178,7 +183,11 @@ impl LocalServerState {
         if path.starts_with("/v1/signature/") {
             return Ok(self.receipt(&query));
         }
-        let path = match path.as_str() {
+        self.serve_inference(request, &path).await
+    }
+
+    async fn serve_inference(&self, request: Request<hyper::body::Incoming>, path: &str) -> Served {
+        let path = match path {
             CHAT_COMPLETIONS => CHAT_COMPLETIONS,
             IMAGES_GENERATIONS => IMAGES_GENERATIONS,
             other => unreachable!("unexpected path {other}"),
@@ -242,7 +251,6 @@ impl LocalServerState {
         let headers = request.headers().clone();
         assert_eq!(headers["x-encryption-version"], "4");
         assert_eq!(headers["x-signing-algo"], "ed25519");
-        assert_eq!(headers["x-no-aliasing"], "true");
         assert_eq!(headers[ACCEPT_ENCODING], "identity");
         let sent_key = headers["x-model-pub-key"].to_str().unwrap().to_owned();
         self.sent_keys.lock().unwrap().push(sent_key);
@@ -286,7 +294,14 @@ impl LocalServerState {
             };
             complete_reply(&opened, &payload, reply)
         };
-        Ok(self.recorded(response))
+        let mut response = self.recorded(response);
+        response
+            .headers_mut()
+            .insert("inference-id", HeaderValue::from_static(BILLING_ID));
+        response
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static("transport-only"));
+        Ok(response)
     }
 
     fn recorded(&self, response: Response<Body>) -> Response<Body> {
@@ -434,28 +449,16 @@ fn evidence_body(state: &LocalServerState, query: &str) -> Vec<u8> {
         .unwrap();
     let fault = state.fault();
     let mut report: Value = serde_json::from_slice(REPORT).unwrap();
-    let spki = tee_evidence::spki_sha256(TEST_LEAF).unwrap();
-    let gateway = &mut report["gateway_attestation"];
-    gateway["request_nonce"] = Value::from(hex::encode(nonce));
-    if fault == EvidenceFault::Nonce {
-        gateway["request_nonce"] = Value::from(hex::encode([42; 32]));
-    }
-    let attested_spki = if fault == EvidenceFault::TlsKey {
-        [42; 32]
-    } else {
-        spki
-    };
-    gateway["tls_cert_fingerprint"] = Value::from(hex::encode(attested_spki));
-    let mut report_data = binding(gateway["signing_address"].as_str().unwrap(), &spki, &nonce);
-    if fault == EvidenceFault::GatewayReportData {
-        report_data[0] ^= 1;
-    }
-    gateway["intel_quote"] = requote(&gateway["intel_quote"], &report_data);
+    rebind_gateway(&mut report["gateway_attestation"], nonce, fault);
     let Some(model) = model else {
         state.gateway_only.fetch_add(1, Ordering::SeqCst);
         report.as_object_mut().unwrap().remove("model_attestations");
         return serde_json::to_vec(&report).unwrap();
     };
+    if fault == EvidenceFault::NoReplicas {
+        report["model_attestations"] = serde_json::json!([]);
+        return serde_json::to_vec(&report).unwrap();
+    }
     let key = state.model.key().hex();
     let other = ModelSide::new(8).key().hex();
     for (index, replica) in report["model_attestations"]
@@ -475,6 +478,25 @@ fn evidence_body(state: &LocalServerState, query: &str) -> Vec<u8> {
         rebind_replica(replica, model, (presented, bound, broken), &nonce, fault);
     }
     serde_json::to_vec(&report).unwrap()
+}
+
+fn rebind_gateway(gateway: &mut Value, nonce: [u8; 32], fault: EvidenceFault) {
+    let spki = tee_evidence::spki_sha256(TEST_LEAF).unwrap();
+    gateway["request_nonce"] = Value::from(hex::encode(nonce));
+    if fault == EvidenceFault::Nonce {
+        gateway["request_nonce"] = Value::from(hex::encode([42; 32]));
+    }
+    let attested_spki = if fault == EvidenceFault::TlsKey {
+        [42; 32]
+    } else {
+        spki
+    };
+    gateway["tls_cert_fingerprint"] = Value::from(hex::encode(attested_spki));
+    let mut report_data = binding(gateway["signing_address"].as_str().unwrap(), &spki, &nonce);
+    if fault == EvidenceFault::GatewayReportData {
+        report_data[0] ^= 1;
+    }
+    gateway["intel_quote"] = requote(&gateway["intel_quote"], &report_data);
 }
 
 fn rebind_replica(
@@ -525,6 +547,7 @@ fn rebind_replica(
 #[derive(Default)]
 pub(super) struct LocalConnectionFactory {
     state: Arc<LocalServerState>,
+    alternate: Option<Arc<LocalServerState>>,
 }
 
 // TLS, nonces, evidence fetching, every identity and measurement check, E2EE
@@ -547,7 +570,8 @@ impl LocalConnectionFactory {
         }
         let forgetting = self.state.forget_before_inference.lock().unwrap().take();
         if let Some(verifier) = forgetting {
-            verifier.forget_key(CHAT, self.state.model.key()).await;
+            let cached = verifier.current_key(CHAT).await.unwrap();
+            verifier.forget_key(CHAT, cached.generation);
         }
         let revoked = self.state.revoke_before_inference.lock().unwrap().take();
         if let Some(revoked) = revoked {
@@ -572,6 +596,7 @@ impl LocalConnectionFactory {
         &self,
         tls: &TlsConnector,
         ip: Option<IpAddr>,
+        attempt: usize,
     ) -> Result<UpstreamConnection> {
         use hyper::service::service_fn;
         use hyper_util::rt::TokioIo;
@@ -586,7 +611,11 @@ impl LocalConnectionFactory {
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
             )?;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        let state = Arc::clone(&self.state);
+        let state = if ip.is_none() && attempt % 2 == 1 {
+            self.alternate.as_ref().unwrap_or(&self.state).clone()
+        } else {
+            self.state.clone()
+        };
         let attested = Arc::new(AtomicBool::new(false));
         let (client, server) = tokio::io::duplex(64 * 1024);
         let service = service_fn(move |request: Request<hyper::body::Incoming>| {
@@ -657,8 +686,7 @@ impl LocalConnectionFactory {
     }
 }
 
-// The captured replicas also ran two privileged utilities that the compiled
-// allow-list leaves out; the test gateway serves their logs without them.
+// The local gateway uses a reduced history to exercise model deployment changes.
 const UNREVIEWED_FILES: [&str; 2] = [
     "prod/rotate-compose-manager-token.yaml",
     "prod/sage-pull.yaml",
@@ -707,7 +735,8 @@ fn verifier_trusting(roots: RootCertStore) -> (NearVerifier, Arc<LocalServerStat
     let state = Arc::clone(&factory.state);
     let mut verifier = NearVerifier::with_roots(roots).unwrap();
     verifier.test_factory = Some(factory);
-    verifier.deployments = &LOCAL_DEPLOYMENTS;
+    verifier.checkpoints =
+        Arc::new(checkpoint::Reader::with_fixture_policy(&LOCAL_DEPLOYMENTS).unwrap());
     verifier.model_keys = &LOCAL_MODEL_KEYS;
     verifier.receipt_delays = &[];
     (verifier, state)
@@ -740,9 +769,24 @@ fn inference_request(target: NearTarget) -> Request<Body> {
     request_with(target, &buyer_body(target, false))
 }
 
+const BILLING_ID: &str = "01a2743f-4e2c-701a-8b10-48ddc649b6d9";
+
+#[test]
+fn billing_correlation_requires_one_provider_uuid() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-request-id", HeaderValue::from_static(BILLING_ID));
+    assert!(billing_request_id(&headers).is_none());
+    headers.insert("inference-id", HeaderValue::from_static("not-a-uuid"));
+    assert!(billing_request_id(&headers).is_none());
+    headers.insert("inference-id", HeaderValue::from_static(BILLING_ID));
+    headers.append("inference-id", HeaderValue::from_static(BILLING_ID));
+    assert!(billing_request_id(&headers).is_none());
+}
+
 async fn complete_inference(verifier: &NearVerifier, target: NearTarget) {
     let response = verifier.forward(inference_request(target)).await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["request-id"], BILLING_ID);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let expected = if target.chat() { completion() } else { image() };
     assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
@@ -790,6 +834,7 @@ async fn a_streamed_chat_releases_decrypted_events_then_usage_and_done() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+    assert_eq!(response.headers()["request-id"], BILLING_ID);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(body.to_vec()).unwrap();
     assert!(
@@ -1167,13 +1212,14 @@ async fn request_limit_forces_a_new_attestation() {
     assert_eq!(LocalServerState::count(&state.attestations), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unsent_inference_is_resealed_once_on_a_fresh_attested_connection() {
     let (verifier, state) = local_verifier();
     complete_inference(&verifier, CHAT).await;
     *state.closes_before_inference.lock().unwrap() = 1;
     complete_inference(&verifier, CHAT).await;
     assert_eq!(LocalServerState::count(&state.attestations), 2);
+    assert_eq!(LocalServerState::count(&state.gateway_only), 1);
     assert_eq!(LocalServerState::count(&state.inferences), 2);
     assert_eq!(verifier.idle_connections(CHAT), 1);
 }
@@ -1458,6 +1504,19 @@ async fn a_key_is_reverified_when_its_gpu_verdict_expires() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn replica_refresh_uses_a_connection_checked_out_within_its_idle_limit() {
+    let (verifier, state) = local_verifier();
+    *state.gpu_verdict_lifetime.lock().unwrap() = Duration::from_secs(60);
+    complete_inference(&verifier, CHAT).await;
+    tokio::time::advance(MAX_IDLE_AGE.checked_sub(Duration::from_secs(5)).unwrap()).await;
+    *state.attestation_delay.lock().unwrap() = Duration::from_secs(10);
+    complete_inference(&verifier, CHAT).await;
+    assert_eq!(LocalServerState::count(&state.gpu_checks), 2 * REPLICAS);
+    assert_eq!(LocalServerState::count(&state.gateway_only), 0);
+    assert_eq!(state.drivers.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_connection_that_expires_while_sealing_never_carries_the_request() {
     let (verifier, state) = local_verifier();
     complete_inference(&verifier, CHAT).await;
@@ -1482,17 +1541,36 @@ async fn a_key_revoked_while_sealing_is_not_used() {
     assert_eq!(LocalServerState::count(&state.inferences), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn connections_that_need_no_replica_evidence_ask_only_for_the_gateway() {
     let (mut verifier, state) = local_verifier();
-    verifier.receipt_delays = &[Duration::ZERO];
+    // The explicit receipt lookup owns the only audit in this test.
+    verifier.audits.close();
+    // Each exchange needs a fresh connection while the same model key stays current.
+    Arc::get_mut(&mut verifier.targets).unwrap()[CHAT.slot].pool =
+        Arc::new(Pool::new(crate::attested_pool::PoolLimits {
+            idle: 0,
+            ..Default::default()
+        }));
     complete_inference(&verifier, CHAT).await;
+    let generation = verifier.current_key(CHAT).await.unwrap().generation;
     assert_eq!(LocalServerState::count(&state.gateway_only), 0);
-    *state.closes_before_inference.lock().unwrap() = 1;
+    let authorization = HeaderValue::from_static(BEARER);
+    let receipt = verifier
+        .fetch_receipt(CHAT, "chatcmpl-2", &authorization)
+        .await
+        .unwrap();
+    assert!(receipt.is_some());
+    assert_eq!(LocalServerState::count(&state.gateway_only), 1);
     complete_inference(&verifier, CHAT).await;
-    audits_settled(&verifier, &state).await;
+    assert_eq!(
+        verifier.current_key(CHAT).await.unwrap().generation,
+        generation
+    );
+    assert_eq!(LocalServerState::count(&state.receipts), 1);
+    assert_eq!(LocalServerState::count(&state.attestations), 3);
     assert_eq!(LocalServerState::count(&state.gpu_checks), REPLICAS);
-    assert!(LocalServerState::count(&state.gateway_only) >= 2);
+    assert_eq!(LocalServerState::count(&state.gateway_only), 2);
 }
 
 #[tokio::test]
@@ -1906,8 +1984,6 @@ async fn a_model_the_near_account_may_not_use_is_rerouted() {
     assert!(text.contains("gm_near_model_not_permitted"), "{text}");
 }
 
-// A key presented for a model it is not pinned to, such as another model's
-// proxy relabelled by the gateway, is never sealed to.
 #[tokio::test]
 async fn a_key_not_pinned_to_the_model_fails_closed_before_sealing() {
     static ANOTHER_KEY: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
@@ -1967,11 +2043,29 @@ async fn a_request_too_large_to_seal_under_the_gateway_limit_is_refused_locally(
 #[tokio::test(start_paused = true)]
 async fn a_key_is_reverified_once_its_evidence_expires_by_the_wall_clock() {
     let (verifier, state) = local_verifier();
-    *state.gpu_verdict_lifetime.lock().unwrap() = Duration::from_secs(1);
     complete_inference(&verifier, CHAT).await;
-    std::thread::sleep(Duration::from_millis(1_100));
+    {
+        let mut slot = verifier.state(CHAT).key.lock().await;
+        let key = slot.as_mut().unwrap();
+        key.evidence_expires_at = tee_evidence::unix_now().unwrap();
+        assert!(Instant::now() < key.usable_until);
+    }
     complete_inference(&verifier, CHAT).await;
     assert_eq!(LocalServerState::count(&state.gpu_checks), 2 * REPLICAS);
+}
+
+#[tokio::test]
+async fn dispatch_requires_the_checkpoint_interval_even_after_a_clock_step() {
+    let (verifier, state) = local_verifier();
+    let prepared = request::prepare(inference_request(CHAT), &verifier.budget)
+        .await
+        .unwrap();
+    let (connection, mut key) = verifier.checkout(CHAT, "first connection").await.unwrap();
+    assert!(verifier.usable_key(CHAT, &key));
+    key.checkpoint_issued_at = tee_evidence::unix_now().unwrap() + 60;
+    let sent = verifier.attempt(&prepared, connection, key).await.unwrap();
+    assert!(matches!(sent, Err(InferenceSendError::Unsent(_))));
+    assert_eq!(LocalServerState::count(&state.inferences), 0);
 }
 
 #[tokio::test]
@@ -2097,4 +2191,167 @@ async fn preflight_reports_partial_approval() {
             verified: REPLICAS - 1
         }
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_model_can_recover_on_another_gateway_after_backoff() {
+    let (mut verifier, first) = local_verifier();
+    *first.fault.lock().unwrap() = EvidenceFault::NoReplicas;
+    let second = Arc::new(LocalServerState::default());
+    verifier.test_factory = Some(Arc::new(LocalConnectionFactory {
+        state: first.clone(),
+        alternate: Some(second.clone()),
+    }));
+    for _ in 0..2 {
+        let (status, _) = failure(&verifier, inference_request(CHAT)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+    assert_eq!(LocalServerState::count(&first.attestations), 1);
+    assert_eq!(LocalServerState::count(&second.attestations), 0);
+    tokio::time::advance(REFRESH_BACKOFF).await;
+    complete_inference(&verifier, CHAT).await;
+    assert_eq!(LocalServerState::count(&first.inferences), 0);
+    assert_eq!(LocalServerState::count(&second.inferences), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_response_bodies_share_the_inference_deadline() {
+    for stream in [false, true] {
+        let (verifier, state) = local_verifier();
+        state.reply_next(Reply::Incomplete);
+        let started = Instant::now();
+        let failed = timeout(INFERENCE_TIMEOUT + Duration::from_secs(1), async {
+            let response = verifier
+                .forward(request_with(CHAT, &buyer_body(CHAT, stream)))
+                .await;
+            if stream {
+                let mut body = response.into_body().into_data_stream();
+                let first = body.next().await.unwrap().unwrap();
+                assert!(!String::from_utf8_lossy(&first).contains("usage"));
+                body.next().await.unwrap().is_err()
+            } else {
+                response.status() == StatusCode::BAD_GATEWAY
+            }
+        })
+        .await;
+        assert!(matches!(failed, Ok(true)));
+        assert_eq!(started.elapsed(), INFERENCE_TIMEOUT);
+        assert_eq!(verifier.idle_connections(CHAT), 0);
+        assert_eq!(verifier.budget.available_permits(), BUDGET_MIB);
+        first_driver_stopped(&state).await;
+    }
+}
+
+#[tokio::test]
+async fn preflight_is_independent_of_serving_state() {
+    let (verifier, _) = local_verifier();
+    verifier.preflight(CHAT, None).await.unwrap();
+    assert!(verifier.current_key(CHAT).await.is_none());
+    complete_inference(&verifier, CHAT).await;
+    let key = verifier.current_key(CHAT).await.unwrap();
+    verifier.preflight(CHAT, None).await.unwrap();
+    assert!(verifier.usable_key(CHAT, &key));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_421_does_not_discard_a_newer_verification() {
+    let (verifier, _) = local_verifier();
+    complete_inference(&verifier, CHAT).await;
+    let first = verifier.current_key(CHAT).await.unwrap();
+    tokio::time::advance(MAX_AGE).await;
+    complete_inference(&verifier, CHAT).await;
+    verifier.forget_key(CHAT, first.generation);
+    assert!(verifier.current_key(CHAT).await.is_some());
+}
+
+#[tokio::test]
+async fn a_missing_checkpoint_pauses_inference_before_connecting() {
+    let (mut verifier, state) = local_verifier();
+    let missing = std::env::temp_dir().join(format!(
+        "absent-{}",
+        hex::encode(tee_evidence::random_bytes::<16>())
+    ));
+    verifier.checkpoints = Arc::new(checkpoint::Reader::new(Some(missing)).unwrap());
+    let (status, _) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(state.drivers.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_early_stream_abort_preserves_the_supplier_id() {
+    let (verifier, state) = local_verifier();
+    state.reply_next(Reply::AbortFirst(Some(503)));
+    let response = verifier
+        .forward(request_with(CHAT, &buyer_body(CHAT, true)))
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers().get("request-id").unwrap(), BILLING_ID);
+}
+
+#[tokio::test(start_paused = true)]
+async fn authenticated_stream_end_completes_even_when_the_gateway_holds_the_socket() {
+    let (verifier, state) = local_verifier();
+    state.reply_next(Reply::HeldOpen);
+    let response = verifier
+        .forward(request_with(CHAT, &buyer_body(CHAT, true)))
+        .await;
+    let bytes = timeout(READY_TIMEOUT * 2, response.into_body().collect())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes();
+    assert!(bytes.ends_with(b"data: [DONE]\n\n"));
+    assert_eq!(verifier.idle_connections(CHAT), 0);
+}
+
+#[tokio::test]
+async fn a_disconnect_after_authenticated_completion_preserves_the_stream() {
+    let (verifier, state) = local_verifier();
+    state.reply_next(Reply::HeldOpen);
+    let response = verifier
+        .forward(request_with(CHAT, &buyer_body(CHAT, true)))
+        .await;
+    let mut body = response.into_body().into_data_stream();
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"data: [DONE]\n\n") {
+        seen.extend_from_slice(&body.next().await.unwrap().unwrap());
+    }
+    state.servers.lock().unwrap().last().unwrap().abort();
+    let tail = body.next().await;
+    assert!(tail.is_none(), "{tail:?}");
+    assert_eq!(verifier.idle_connections(CHAT), 0);
+    assert_eq!(
+        String::from_utf8(seen)
+            .unwrap()
+            .matches("\"usage\"")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn the_response_budget_follows_bytes_queued_for_delivery() {
+    let (verifier, _) = local_verifier();
+    let response = verifier.forward(inference_request(IMAGES)).await;
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(verifier.budget.available_permits(), BUDGET_MIB - 1);
+    drop(bytes);
+    assert_eq!(verifier.budget.available_permits(), BUDGET_MIB);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_route_deadline_releases_a_stalled_request_reservation() {
+    let (verifier, state) = local_verifier();
+    let mut request = inference_request(CHAT);
+    *request.body_mut() =
+        Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+    let response = timeout(
+        INFERENCE_TIMEOUT + Duration::from_secs(1),
+        verifier.forward(request),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(verifier.budget.available_permits(), BUDGET_MIB);
+    assert!(state.drivers.lock().unwrap().is_empty());
 }

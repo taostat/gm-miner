@@ -16,12 +16,6 @@ use rand::Rng as _;
 use sha2::{Digest as _, Sha256};
 use x509_parser::parse_x509_certificate;
 
-/// A fresh 32-byte attestation nonce from the thread-local CSPRNG.
-#[must_use]
-pub fn random_nonce() -> [u8; 32] {
-    random_bytes()
-}
-
 /// `N` fresh bytes from the thread-local CSPRNG.
 #[must_use]
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -29,6 +23,12 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     rand::rng().fill_bytes(&mut bytes);
     bytes
 }
+
+#[expect(
+    non_upper_case_globals,
+    reason = "preserve the shared nonce provider name"
+)]
+pub const random_nonce: fn() -> [u8; 32] = random_bytes::<32>;
 
 /// Decode exactly `N` bytes of hex, with or without a `0x` prefix.
 ///
@@ -86,10 +86,14 @@ pub fn td_report(report: &Report) -> Result<&TDReport10> {
 /// chain fails, or the appraisal rejects the claims.
 pub async fn verify_quote(collateral: &CollateralClient, quote: &[u8]) -> Result<QuoteClaims> {
     let bundle = fetch_collateral(collateral, quote).await?;
-    let now = unix_now()?;
-    let claims = verify_signature_chain(quote, bundle, now)?;
-    appraise(&claims, now)?;
-    Ok(claims)
+    let quote = quote.to_owned();
+    crate::upstream_proxy::blocking(move || {
+        let now = unix_now()?;
+        let claims = verify_signature_chain(&quote, bundle, now)?;
+        appraise(&claims, now)?;
+        Ok(claims)
+    })
+    .await
 }
 
 /// Fetch the Intel collateral that appraises `quote`.
@@ -274,6 +278,6 @@ mod tests {
 
     #[test]
     fn nonces_are_fresh() {
-        assert_ne!(random_nonce(), random_nonce());
+        assert_ne!(random_bytes::<32>(), random_bytes::<32>());
     }
 }

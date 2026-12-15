@@ -122,7 +122,7 @@ their presence here does not establish registry admission.
 | `Gemini 3.5 Flash Lite` | Google: `gemini/gemini-3.5-flash-lite` (`--google`) |
 | `Gemini 3.6 Flash` | Google: `gemini/gemini-3.6-flash` (`--google`) |
 | `Gemini 3.8 Flash` | Google: `gemini/gemini-3.8-flash` (`--google`) |
-| `Gemini 4 Argon` | Google: `gemini/gemini-4-argon` (`--google`) |
+| `Gemini 4 Carbon` | Google: `gemini/gemini-4-carbon` (`--google`) |
 | `Gemma 4 31B Turbo TEE` | Chutes: `chutes/google/gemma-4-31B-turbo-TEE` (`--chutes`) |
 | `GLM-5.1 TEE` | Chutes: `chutes/zai-org/GLM-5.1-TEE` (`--chutes`) |
 | `GLM-5.2` | Z.ai API: `zai/glm-5.2` (`--zai`); DeepInfra: `deepinfra/zai-org/GLM-5.2` (`--deepinfra`); Engy: `engy/glm-5.2` (`--engy`); Moonmath ZRO: `moonmath/glm-5.2` (`--moonmath`); Chutes (TEE sibling): `chutes/zai-org/GLM-5.2-TEE` (`--chutes`); KubeTEE (TEE sibling): `kubetee/z-ai/glm-5.2` (`--kubetee`) |
@@ -188,6 +188,9 @@ These definitions, publication, discovery, and declaration are supported on
 both networks. Pass `--network` explicitly when changing an image offer so the
 intended registry is unambiguous.
 
-`gmcli check-streaming` skips every offered product whose registry catalog
-entry publishes image generation because its streaming check targets the
-OpenAI-compatible SSE surface; it never sends an image-generation probe.
+`gmcli check-streaming` prints each worker's status and image, last successful
+attestation, any attestation error, recovery details and unverified key slots.
+For every offered product it prints whether that worker serves it and whether
+it is eligible, with ineligibility reasons and hints beneath. It also prints
+the gateway traffic measurements recorded for each worker by provider/model:
+TTFT, TPS, success percentage and requests. It sends no requests to workers.

@@ -6,8 +6,7 @@
 //! nonce, replay RTMR3 to a pinned app identity, launcher compose and OS image,
 //! and carry a compose-manager action log quoted by the same TD. A model key is
 //! used only when every listed replica that presents it passes, including its
-//! GPUs. The list itself comes from the attested gateway and is NEAR's to
-//! complete.
+//! GPUs. The attested gateway supplies the replica list.
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
@@ -16,6 +15,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256, Sha384};
 
 use crate::eventlog::{extend, Register};
+#[cfg(test)]
 use crate::near_verify::deployment::Allowlist;
 use crate::near_verify::e2ee::ModelKey;
 use crate::tee_evidence::decode_hex;
@@ -72,44 +72,10 @@ const IDENTITY_EVENTS: [&str; 5] = [
     "key-provider",
 ];
 /// NEAR's dstack KMS root public key (DER SPKI). The KMS derives each app's
-/// keys, including the model key, so a TD under another root could hold it.
+/// keys, including the model key.
 const NEAR_KMS_ROOT: &str = "3059301306072a8648ce3d020106082a8648ce3d03010703420004394aaed2c745e6\
                              a457cb835f7f47423f57ff3ead71b92abff6bdc14d905b319f2e13961b42c50740da\
                              e4498d9c51dd7a2e227660c9e5c504083cda06b6c11682";
-
-/// Each target's persistent ed25519 model key. The quote binds a key but not
-/// its model; NEAR's KMS derives the key from the pinned KMS root, the pinned
-/// launcher app id and the path `{model}/ed25519-signing-key`, so every
-/// replica of a model presents this one key and no other model's proxy can.
-pub const MODEL_KEYS: [(&str, &str); 3] = [
-    (
-        "Qwen/Qwen3.8-27B",
-        "89154a43a47684742c3d1753252bb6f49f61da9d8c84fc9b1def2df130cb2d93",
-    ),
-    (
-        "z-ai/glm-5.3-flash",
-        "5a0210f2442c79355784f9de021985429561da5bacc3a4424b01ac52b7e0caff",
-    ),
-    (
-        "black-forest-labs/FLUX.2-klein-4B",
-        "aa9e67d1a913f386ccdb4d1de0d4a64f29da3fc99cd1e0982025033a1081c424",
-    ),
-];
-
-/// Pinned model keys as `(model, hex key)` pairs, one per model.
-pub type ModelKeys = [(&'static str, &'static str)];
-
-/// The key pinned for `model`.
-///
-/// # Errors
-///
-/// Returns an error when `model` has no pinned key.
-pub fn pinned_key<'a>(keys: &'a ModelKeys, model: &str) -> Result<&'a str> {
-    keys.iter()
-        .find(|(pinned, _)| *pinned == model)
-        .map(|(_, hex)| *hex)
-        .with_context(|| format!("no NEAR model key is pinned for {model}"))
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -298,6 +264,8 @@ pub fn verify_gateway(
         info: &gateway.info,
         event_log: &gateway.event_log,
     };
+    // NEAR re-registers the gateway compose often and E2EE v4 keeps content out of its reach, so
+    // only the model key holder is checked against the reviewed allow-list.
     let (events, _compose_hash) = verify_td(&td, nonce).context("NEAR gateway")?;
     ensure!(
         events.app_id.as_deref() == Some(GATEWAY_APP_ID),
@@ -306,18 +274,7 @@ pub fn verify_gateway(
     Ok(())
 }
 
-/// Check one model replica, except its GPU evidence.
-///
-/// # Errors
-///
-/// Returns an error naming the first failing check.
-pub fn verify_replica(
-    replica: &ModelAttestation,
-    (model, deployments, keys): (&str, &Allowlist, &[(&str, &str)]),
-    nonce: &[u8; 32],
-    quote: &QuoteFields,
-    manager_quote: &QuoteFields,
-) -> Result<VerifiedReplica> {
+fn replica_key(replica: &ModelAttestation, model: &str, pinned_key: &str) -> Result<ModelKey> {
     ensure!(
         replica.model_name == model,
         "replica attests model {:?}, not {model}",
@@ -333,11 +290,23 @@ pub fn verify_replica(
     let key_bytes = decode_hex(&replica.signing_public_key, "model signing key")?;
     let key = ModelKey::from_bytes(key_bytes)?;
     ensure!(
-        keys.iter()
-            .any(|(pinned, hex)| *pinned == model && *hex == key.hex()),
+        key.hex() == pinned_key,
         "replica key {} is not NEAR's key for {model}",
         key.hex()
     );
+    Ok(key)
+}
+
+pub(super) fn verify_identity(
+    replica: &ModelAttestation,
+    model: &str,
+    pinned_key: &str,
+    nonce: &[u8; 32],
+    quote: &QuoteFields,
+    manager_quote: &QuoteFields,
+) -> Result<VerifiedReplica> {
+    let key = replica_key(replica, model, pinned_key)?;
+    let key_bytes = key.ed25519();
     require_nonce(&replica.request_nonce, nonce, "replica attestation")?;
     let tls = decode_hex(&replica.tls_cert_fingerprint, "replica TLS fingerprint")?;
     let td = Td {
@@ -359,24 +328,25 @@ pub fn verify_replica(
     require_image(&events, quote)?;
     let instance_id = events
         .instance_id
+        .as_deref()
         .context("replica RTMR3 records no instance id")?;
     ensure!(
-        replica.info.instance_id.eq_ignore_ascii_case(&instance_id),
+        replica.info.instance_id.eq_ignore_ascii_case(instance_id),
         "replica reports instance {}, but RTMR3 records {instance_id}",
         replica.info.instance_id
     );
-    let deployed = verify_compose_manager(
+    verify_compose_manager(
         &replica.compose_manager_attestation,
-        (model, deployments, nonce),
-        (quote, &instance_id),
+        nonce,
+        (quote, &events),
         manager_quote,
     )
     .context("replica compose-manager attestation")?;
     Ok(VerifiedReplica {
         key,
-        instance_id,
+        instance_id: instance_id.to_owned(),
         compose_hash,
-        deployed,
+        deployed: String::new(),
         expires_at: u64::MAX,
     })
 }
@@ -452,12 +422,11 @@ pub fn select_key(
     }
 }
 
-fn verify_compose_manager(
+fn verify_manager_actions(
     manager: &ComposeManagerAttestation,
-    (model, deployments, nonce): (&str, &Allowlist, &[u8; 32]),
-    (replica_quote, instance_id): (&QuoteFields, &str),
+    nonce: &[u8; 32],
     manager_quote: &QuoteFields,
-) -> Result<String> {
+) -> Result<()> {
     require_nonce(&manager.nonce, nonce, "compose-manager attestation")?;
     let actions_hash: [u8; 32] = Sha256::digest(canonical_json(&manager.actions)?).into();
     ensure!(
@@ -475,6 +444,16 @@ fn verify_compose_manager(
             "compose-manager report_data differs from its quote"
         );
     }
+    Ok(())
+}
+
+fn verify_compose_manager(
+    manager: &ComposeManagerAttestation,
+    nonce: &[u8; 32],
+    (replica_quote, replica_events): (&QuoteFields, &RuntimeEvents),
+    manager_quote: &QuoteFields,
+) -> Result<()> {
+    verify_manager_actions(manager, nonce, manager_quote)?;
     ensure!(
         manager_quote.mr_config_id == replica_quote.mr_config_id
             && manager_quote.mr_td == replica_quote.mr_td
@@ -484,14 +463,14 @@ fn verify_compose_manager(
     let events = replay_rtmr3(&manager.event_log, &manager_quote.rt_mr[3])
         .context("compose-manager RTMR3")?;
     ensure!(
-        events.instance_id.as_deref() == Some(instance_id),
-        "compose-manager RTMR3 records another instance than the replica's {instance_id}"
+        events.instance_id == replica_events.instance_id,
+        "compose-manager RTMR3 records another instance than the replica"
     );
-    let deployed = deployments.check(&manager.actions, model)?;
-    Ok(format!(
-        "{deployed} (allow-list revision {})",
-        deployments.revision()
-    ))
+    ensure!(
+        &events == replica_events,
+        "compose-manager and replica runtime identities differ"
+    );
+    Ok(())
 }
 
 fn require_nonce(reported: &str, nonce: &[u8; 32], what: &str) -> Result<()> {
@@ -620,17 +599,7 @@ fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
             entry.event
         );
         identities += 1;
-        let slot = match position {
-            0 => &mut events.app_id,
-            1 => &mut events.compose_hash,
-            2 => &mut events.instance_id,
-            3 => &mut events.os_image_hash,
-            _ => {
-                require_near_kms(&entry.event_payload)?;
-                continue;
-            }
-        };
-        *slot = Some(entry.event_payload.to_ascii_lowercase());
+        events.record(position, entry)?;
     }
     ensure!(count > 0, "event log has no RTMR3 events");
     if let Some(missing) = IDENTITY_EVENTS.get(identities) {
@@ -641,6 +610,23 @@ fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
         "event log does not replay to the quoted RTMR3"
     );
     Ok(events)
+}
+
+impl RuntimeEvents {
+    fn record(&mut self, position: usize, entry: &EventEntry) -> Result<()> {
+        let slot = match position {
+            0 => &mut self.app_id,
+            1 => &mut self.compose_hash,
+            2 => &mut self.instance_id,
+            3 => &mut self.os_image_hash,
+            _ => {
+                require_near_kms(&entry.event_payload)?;
+                return Ok(());
+            }
+        };
+        *slot = Some(entry.event_payload.to_ascii_lowercase());
+        Ok(())
+    }
 }
 
 fn require_near_kms(payload: &str) -> Result<()> {
@@ -656,8 +642,7 @@ fn require_near_kms(payload: &str) -> Result<()> {
     Ok(())
 }
 
-// Every RTMR3 event must be a dstack runtime event, whose digest is
-// recomputed from its name and payload; no stated digest is trusted.
+// The dstack runtime event format binds each name and payload to RTMR3.
 fn event_digest(entry: &EventEntry) -> Result<Register> {
     ensure!(
         entry.event_type == DSTACK_RUNTIME_EVENT,

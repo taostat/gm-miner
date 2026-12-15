@@ -29,6 +29,19 @@ pub(crate) struct OpenedRequest {
     pub(crate) salt: [u8; SALT_LEN],
 }
 
+fn outer_fields(outer: &[u8]) -> Result<serde_json::Map<String, Value>> {
+    let Value::Object(fields) = serde_json::from_slice(outer)? else {
+        anyhow::bail!("outer body is not an object");
+    };
+    for key in fields.keys() {
+        ensure!(
+            matches!(key.as_str(), "model" | "encrypted_request" | "stream"),
+            "unexpected outer field {key}"
+        );
+    }
+    Ok(fields)
+}
+
 impl ModelSide {
     pub(crate) fn new(seed: u8) -> Self {
         Self {
@@ -52,15 +65,7 @@ impl ModelSide {
         reply_key_hex: &str,
         now: u64,
     ) -> Result<OpenedRequest> {
-        let Value::Object(fields) = serde_json::from_slice(outer)? else {
-            bail!("outer body is not an object");
-        };
-        for key in fields.keys() {
-            ensure!(
-                matches!(key.as_str(), "model" | "encrypted_request" | "stream"),
-                "unexpected outer field {key}"
-            );
-        }
+        let fields = outer_fields(outer)?;
         let model = fields["model"].as_str().context("outer model")?;
         let stream = fields
             .get("stream")
@@ -69,20 +74,7 @@ impl ModelSide {
         let blob = hex::decode(fields["encrypted_request"].as_str().context("ciphertext")?)?;
         let reply_key: [u8; 32] = hex::decode(reply_key_hex)?.try_into().unwrap();
         let aad = request_aad(&reply_key, path, model, stream);
-        let ephemeral: [u8; 32] = blob[..32].try_into().unwrap();
-        let shared_secret = MontgomeryPoint(ephemeral)
-            .mul_clamped(self.signing.to_scalar_bytes())
-            .to_bytes();
-        let key = hkdf(&[], &shared_secret, &[REQUEST_KEY_INFO])?;
-        let cipher = XChaCha20Poly1305::new(&key.into());
-        let xnonce = XNonce::try_from(&blob[32..56])?;
-        let payload = Payload {
-            msg: &blob[56..],
-            aad: &aad,
-        };
-        let frame = cipher
-            .decrypt(&xnonce, payload)
-            .map_err(|_| anyhow::anyhow!("request does not authenticate"))?;
+        let (shared_secret, frame) = self.decrypt(&blob, &aad)?;
         ensure!(frame[0] == REQUEST_FRAME_VERSION, "frame version");
         let sent = u64::from_be_bytes(frame[1..9].try_into().unwrap());
         ensure!(now.abs_diff(sent) <= 300, "stale request");
@@ -108,6 +100,24 @@ impl ModelSide {
             stream,
             salt: random_bytes(),
         })
+    }
+
+    fn decrypt(&self, blob: &[u8], aad: &[u8]) -> Result<([u8; 32], Vec<u8>)> {
+        let ephemeral: [u8; 32] = blob[..32].try_into().unwrap();
+        let shared_secret = MontgomeryPoint(ephemeral)
+            .mul_clamped(self.signing.to_scalar_bytes())
+            .to_bytes();
+        let key = hkdf(&[], &shared_secret, &[REQUEST_KEY_INFO])?;
+        let cipher = XChaCha20Poly1305::new(&key.into());
+        let xnonce = XNonce::try_from(&blob[32..56])?;
+        let payload = Payload {
+            msg: &blob[56..],
+            aad,
+        };
+        let frame = cipher
+            .decrypt(&xnonce, payload)
+            .map_err(|_| anyhow::anyhow!("request does not authenticate"))?;
+        Ok((shared_secret, frame))
     }
 
     pub(crate) fn sign(&self, text: &str) -> String {
@@ -194,11 +204,11 @@ fn model_opens_the_exact_inner_body_and_its_response_opens() {
     let payload = serde_json::json!({"model": MODEL, "choices": []});
     let frame = opened.seal(&payload, FrameKind::StreamEvent, 0, false);
     let mut opener = sealed.opener;
-    let (json, salt) = opener
+    let json = opener
         .open(&frame, FrameKind::StreamEvent, 0, false)
         .unwrap();
     assert_eq!(serde_json::from_slice::<Value>(json).unwrap(), payload);
-    assert_eq!(salt, opened.salt);
+    assert_eq!(opener.salt, Some(opened.salt));
 }
 
 #[test]
@@ -365,7 +375,7 @@ fn the_model_x25519_key_is_the_birational_map_of_its_signing_key() {
 }
 
 #[test]
-fn frames_under_different_salts_each_open() {
+fn stream_frames_cannot_switch_salts() {
     let model = ModelSide::new(7);
     let sealed = seal(&chat_body(), &model.key(), envelope(true), NOW).unwrap();
     let mut opened = model
@@ -378,7 +388,7 @@ fn frames_under_different_salts_each_open() {
         0,
         false,
     );
-    let (_, first_salt) = opener
+    opener
         .open(&first, FrameKind::StreamEvent, 0, false)
         .unwrap();
     opened.salt = [3; 16];
@@ -388,11 +398,9 @@ fn frames_under_different_salts_each_open() {
         1,
         false,
     );
-    let (json, second_salt) = opener
+    assert!(opener
         .open(&second, FrameKind::StreamEvent, 1, false)
-        .unwrap();
-    assert_eq!(json, br#"{"n":1}"#);
-    assert_ne!(first_salt, second_salt);
+        .is_err());
 }
 
 #[test]

@@ -325,19 +325,9 @@ impl NrasClient {
     /// Returns an error when the request fails or the JWKS is malformed.
     pub async fn jwks(&self) -> Result<Jwks> {
         let body = self.get_bounded(self.http.get(NRAS_JWKS)).await?;
-        Jwks::parse(&body)
-    }
-
-    /// Submit GPU evidence to NRAS v4 and return its raw response.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the request fails or NRAS answers non-2xx.
-    pub async fn attest_v4(&self, request: &Value) -> Result<Value> {
-        let body = self
-            .get_bounded(self.http.post(NRAS_V4_ATTEST).json(request))
-            .await?;
-        serde_json::from_slice(&body).context("decode NVIDIA NRAS response")
+        tokio::task::spawn_blocking(move || Jwks::parse(&body))
+            .await
+            .context("join NRAS key parsing")?
     }
 
     /// Submit GPU evidence and appraise the verdict with [`appraise_v4`] at
@@ -348,32 +338,37 @@ impl NrasClient {
     /// Returns an error when NRAS cannot be reached or the verdict fails.
     pub async fn appraise(
         &self,
-        request: &Value,
+        request: Value,
         jwks: &Jwks,
         nonce_hex: &str,
         gpu_count: usize,
     ) -> Result<u64> {
-        let response = self.attest_v4(request).await?;
-        appraise_v4(&response, jwks, nonce_hex, gpu_count, super::unix_now()?)
+        let builder = self.http.post(NRAS_V4_ATTEST);
+        let post = tokio::task::spawn_blocking(move || builder.json(&request))
+            .await
+            .context("join NRAS request encoding")?;
+        let body = self.get_bounded(post).await?;
+        let jwks = jwks.clone();
+        let nonce = nonce_hex.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let response = serde_json::from_slice(&body).context("decode NVIDIA NRAS response")?;
+            appraise_v4(&response, &jwks, &nonce, gpu_count, super::unix_now()?)
+        })
+        .await
+        .context("join NRAS verification")?
     }
 
     async fn get_bounded(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>> {
-        let mut response = request.send().await.context("reach NVIDIA NRAS")?;
+        let response = request.send().await.context("reach NVIDIA NRAS")?;
         let status = response.status();
         ensure!(status.is_success(), "NVIDIA NRAS answered {status}");
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .context("read NVIDIA NRAS response")?
-        {
-            ensure!(
-                body.len() + chunk.len() <= MAX_NRAS_BYTES,
-                "NVIDIA NRAS response exceeds {MAX_NRAS_BYTES} bytes"
-            );
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+        crate::upstream_proxy::read_bounded(
+            response,
+            MAX_NRAS_BYTES,
+            "NVIDIA NRAS response",
+            Some("read NVIDIA NRAS response"),
+        )
+        .await
     }
 }
 

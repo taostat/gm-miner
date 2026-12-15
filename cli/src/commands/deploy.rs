@@ -33,7 +33,10 @@ use crate::commands::persist::{
     persist_accepted_terms, persist_worker_record, remove_provisional_worker,
 };
 use crate::commands::status_error;
-use crate::commands::streaming_check::deploy_streaming_advisory;
+use crate::commands::streaming_check::{
+    admission_baseline_for_registered_worker, deploy_registry_advisory,
+    worker_attestation_snapshot, AdmissionBaseline,
+};
 use crate::{DeployFlags, PublishImageVersionFlags};
 
 /// Parsed `gmcli deploy` arguments, grouped so the dispatch match arm
@@ -661,8 +664,7 @@ async fn cmd_deploy_with_kms(
              feature; select an image with cloud model binding or wait for this image to be admitted"
         );
     }
-    let bedrock_policy_image_capable =
-        require_bedrock_policy_image(&worker_backends, args, root_approved)?;
+    require_bedrock_policy_image(&worker_backends, args, root_approved)?;
     verify_hashes(&expected, root_approved)
         .context("bundled deployment template does not match the selected KMS root approval; no CVM was created. Use the matching gmcli release")?;
     let mut record = prepare_worker_record(
@@ -697,7 +699,9 @@ async fn cmd_deploy_with_kms(
     println!("  compose_hash  : OK ({})", verified.compose_sha256);
     println!("  os_image_hash : OK ({})", verified.os_image_hash);
     println!("Registering worker with the registry ...");
-    record.worker_id = register_worker(
+    let (hotkey, baseline_snapshot) =
+        resolve_worker_admission_context(cfg, client, registration).await;
+    let baseline = register_worker_and_resolve_admission_baseline(
         client,
         registration,
         &WorkerImageArgs {
@@ -709,26 +713,45 @@ async fn cmd_deploy_with_kms(
             provider_slots: record.provider_slots.as_ref(),
             accepted_terms_version: Some(terms::CURRENT_TERMS_VERSION),
         },
+        &mut record.worker_id,
+        baseline_snapshot.as_ref(),
     )
     .await?;
     record.provisional_secondary = false;
     persist_worker_record(cfg.active_network(), record.clone())?;
     print_deploy_summary(&record.worker_id, &actual.app_id, registration);
-    deploy_streaming_advisory(
-        cfg,
-        &actual.endpoint,
-        &record.node_secret,
-        bedrock_policy_image_capable,
-    )
-    .await;
+    deploy_registry_advisory(client, cfg, hotkey.as_deref(), &record.worker_id, baseline).await;
     Ok(())
+}
+
+async fn resolve_worker_admission_context(
+    cfg: &Config,
+    client: &mut RegistryClient,
+    registration: &WorkerRegistration,
+) -> (
+    Option<String>,
+    Option<std::collections::HashMap<String, Option<String>>>,
+) {
+    let hotkey = match registration {
+        WorkerRegistration::Add { hotkey } => Some(hotkey.clone()),
+        WorkerRegistration::First => match cfg.token_hotkey() {
+            Some(hotkey) => Some(hotkey),
+            None => fetch_hotkey(client).await.ok(),
+        },
+    };
+    let snapshot = if let Some(hotkey) = hotkey.as_deref() {
+        worker_attestation_snapshot(client, hotkey).await
+    } else {
+        None
+    };
+    (hotkey, snapshot)
 }
 
 fn require_bedrock_policy_image(
     worker_backends: &std::collections::BTreeMap<String, String>,
     args: &DeployArgs,
     approved: &gm_miner_cli::deploy::ImageVersion,
-) -> Result<bool> {
+) -> Result<()> {
     let capable = image_is_bedrock_mantle_capable(args, approved);
     if worker_backends
         .get("anthropic")
@@ -740,7 +763,7 @@ fn require_bedrock_policy_image(
              feature; old or locally built images cannot serve this route"
         );
     }
-    Ok(capable)
+    Ok(())
 }
 
 /// Find the supported release row whose measured pair was computed for the
@@ -877,12 +900,23 @@ async fn register_worker(
     }
 }
 
+async fn register_worker_and_resolve_admission_baseline(
+    client: &mut RegistryClient,
+    registration: &WorkerRegistration,
+    args: &WorkerImageArgs<'_>,
+    worker_id: &mut String,
+    pre_registration_snapshot: Option<&std::collections::HashMap<String, Option<String>>>,
+) -> Result<AdmissionBaseline> {
+    *worker_id = register_worker(client, registration, args).await?;
+    Ok(admission_baseline_for_registered_worker(
+        pre_registration_snapshot,
+        worker_id,
+    ))
+}
+
 /// Fetch the calling miner's hotkey from `GET /miners/me`.
 pub(crate) async fn fetch_hotkey(client: &mut RegistryClient) -> Result<String> {
-    let resp = client
-        .get(gm_miner_cli::client::ME_PATH)
-        .await
-        .context("GET /miners/me")?;
+    let resp = client.get(gm_miner_cli::client::ME_PATH).await?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -1642,6 +1676,61 @@ mod tests {
             )]),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn registration_baseline_uses_registry_returned_id_not_local_record_id() {
+        let server = MockServer::start().await;
+        let registered_id = "existing-registry-worker";
+        Mock::given(method("POST"))
+            .and(path("/miners/register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "worker_id": registered_id,
+                "status": "active"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let local_record_id = "local-record-worker";
+        let mut worker_id = local_record_id.to_owned();
+        let snapshot = HashMap::from([
+            (
+                registered_id.to_owned(),
+                Some("2026-12-11T11:00:00Z".to_owned()),
+            ),
+            (
+                local_record_id.to_owned(),
+                Some("2026-12-11T10:00:00Z".to_owned()),
+            ),
+        ]);
+        let mut client = RegistryClient::new(registry_cfg(&server));
+        let backends = std::collections::BTreeMap::new();
+        let provider_slots = std::collections::BTreeMap::new();
+        let baseline = register_worker_and_resolve_admission_baseline(
+            &mut client,
+            &WorkerRegistration::First,
+            &WorkerImageArgs {
+                compose_hash: "compose",
+                os_image_hash: "os-image",
+                endpoint: "https://worker.example",
+                node_secret: None,
+                backends: Some(&backends),
+                provider_slots: Some(&provider_slots),
+                accepted_terms_version: Some(terms::CURRENT_TERMS_VERSION),
+            },
+            &mut worker_id,
+            Some(&snapshot),
+        )
+        .await
+        .expect("registration and baseline resolution succeed");
+
+        assert_ne!(local_record_id, registered_id);
+        assert_eq!(worker_id, registered_id);
+        assert_eq!(
+            baseline,
+            AdmissionBaseline::Known(Some("2026-12-11T11:00:00Z".to_owned()))
+        );
     }
 
     fn deploy_args() -> DeployArgs {

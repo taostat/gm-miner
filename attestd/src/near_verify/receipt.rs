@@ -3,10 +3,8 @@
 //! A `provider_tee` receipt is `<model>:<sha256(request)>:<sha256(response)>`
 //! signed by the model key, where the request hash covers the exact envelope
 //! bytes the model proxy received and the response hash the bytes it sent.
-//! The text names no completion, so a receipt speaks about this completion
-//! only when one of its hashes matches what attestd sent or received. Only
-//! such a receipt, verified under the key attestd encrypted to, can
-//! contradict the request; anything else proves nothing either way.
+//! The verifier links a model-signed receipt to the completion by matching
+//! the request or response hash to the bytes of this exchange.
 
 use anyhow::{bail, ensure, Context, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -28,9 +26,7 @@ impl Pending {
     #[must_use]
     pub fn answered(self, response_hash: [u8; 32]) -> Expected {
         Expected {
-            target: self.target,
-            key: self.key,
-            request_hash: self.request_hash,
+            pending: self,
             response_hash,
         }
     }
@@ -39,9 +35,7 @@ impl Pending {
 /// What attestd knows about a request whose receipt it checks.
 #[derive(Clone, Debug)]
 pub struct Expected {
-    pub target: NearTarget,
-    pub key: ModelKey,
-    pub request_hash: [u8; 32],
+    pub pending: Pending,
     /// SHA-256 of the response bytes as they arrived from the gateway.
     pub response_hash: [u8; 32],
 }
@@ -50,7 +44,7 @@ pub struct Expected {
 pub enum Outcome {
     /// The model key signed this exact request.
     Verified,
-    /// The receipt was not signed in the model TEE, so it proves nothing.
+    /// A receipt issued by another component of the service.
     NotModelSigned(String),
     /// The model key signed this completion for another model or for other
     /// request bytes.
@@ -81,23 +75,28 @@ pub fn check(body: &[u8], expected: &Expected) -> Result<Outcome> {
     }
     ensure!(receipt.signing_algo == "ed25519", "receipt is not ed25519");
     ensure!(
-        decode_hex::<32>(&receipt.signing_address, "receipt signer")? == expected.key.ed25519(),
+        decode_hex::<32>(&receipt.signing_address, "receipt signer")?
+            == expected.pending.key.ed25519(),
         "receipt is signed by {}, not the attested key",
         receipt.signing_address
     );
     let signature: [u8; 64] = decode_hex(&receipt.signature, "receipt signature")?;
-    VerifyingKey::from_bytes(&expected.key.ed25519())
+    VerifyingKey::from_bytes(&expected.pending.key.ed25519())
         .context("attested key")?
         .verify_strict(receipt.text.as_bytes(), &Signature::from_bytes(&signature))
         .context("receipt signature does not verify under the attested key")?;
-    let mut parts = receipt.text.rsplitn(3, ':');
+    check_exchange(&receipt.text, expected)
+}
+
+fn check_exchange(text: &str, expected: &Expected) -> Result<Outcome> {
+    let mut parts = text.rsplitn(3, ':');
     let (Some(response_hash), Some(request_hash), Some(model)) =
         (parts.next(), parts.next(), parts.next())
     else {
         bail!("signed receipt text is not model:request:response");
     };
     let same_request =
-        decode_hex::<32>(request_hash, "receipt request hash")? == expected.request_hash;
+        decode_hex::<32>(request_hash, "receipt request hash")? == expected.pending.request_hash;
     let same_response =
         decode_hex::<32>(response_hash, "receipt response hash")? == expected.response_hash;
     ensure!(
@@ -105,7 +104,7 @@ pub fn check(body: &[u8], expected: &Expected) -> Result<Outcome> {
         "receipt hashes match neither the request sent nor the response received; \
          it may belong to another completion"
     );
-    let target = expected.target.model;
+    let target = expected.pending.target.model;
     if model != target {
         return Ok(Outcome::Contradicted(format!(
             "receipt names model {model:?}, not {target}"
@@ -128,9 +127,11 @@ mod tests {
 
     fn expected(model: &ModelSide) -> Expected {
         Expected {
-            target: target_for_model(MODEL).unwrap(),
-            key: model.key(),
-            request_hash: [4; 32],
+            pending: Pending {
+                target: target_for_model(MODEL).unwrap(),
+                key: model.key(),
+                request_hash: [4; 32],
+            },
             response_hash: [5; 32],
         }
     }

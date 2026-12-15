@@ -31,6 +31,12 @@ fn deployments() -> &'static Allowlist {
     crate::near_verify::deployment::compiled().unwrap()
 }
 
+fn pinned_key(model: &str) -> &'static str {
+    crate::near_verify::target_for_model(model)
+        .unwrap()
+        .pinned_key
+}
+
 fn nonce() -> [u8; 32] {
     hex::decode(NONCE).unwrap().try_into().unwrap()
 }
@@ -39,10 +45,22 @@ fn gateway_spki(report: &Report) -> [u8; 32] {
     decode_hex(&report.gateway_attestation.tls_cert_fingerprint, "spki").unwrap()
 }
 
+fn verify_replica(
+    replica: &ModelAttestation,
+    (model, deployments, pinned): (&str, &Allowlist, &str),
+    nonce: &[u8; 32],
+    quote: &QuoteFields,
+    manager_quote: &QuoteFields,
+) -> Result<VerifiedReplica> {
+    let mut verified = verify_identity(replica, model, pinned, nonce, quote, manager_quote)?;
+    verified.deployed = deployments.check(&replica.compose_manager_attestation.actions, model)?;
+    Ok(verified)
+}
+
 fn verify(replica: &ModelAttestation) -> Result<VerifiedReplica> {
     verify_replica(
         replica,
-        (MODEL, deployments(), &MODEL_KEYS),
+        (MODEL, deployments(), pinned_key(MODEL)),
         &nonce(),
         &quote_fields(&replica.intel_quote),
         &quote_fields(&replica.compose_manager_attestation.quote),
@@ -111,7 +129,7 @@ fn a_replica_that_ran_an_unapproved_privileged_utility_fails() {
     let replica = &replicas()[0];
     let error = verify_replica(
         replica,
-        (MODEL, &deployments, &MODEL_KEYS),
+        (MODEL, &deployments, pinned_key(MODEL)),
         &nonce(),
         &quote_fields(&replica.intel_quote),
         &quote_fields(&replica.compose_manager_attestation.quote),
@@ -131,7 +149,11 @@ fn a_replica_for_another_model_fails() {
     let manager = quote_fields(&replica.compose_manager_attestation.quote);
     let error = verify_replica(
         replica,
-        ("z-ai/glm-5.3-flash", deployments(), &MODEL_KEYS),
+        (
+            "z-ai/glm-5.3-flash",
+            deployments(),
+            pinned_key("z-ai/glm-5.3-flash"),
+        ),
         &nonce(),
         &quote,
         &manager,
@@ -148,7 +170,7 @@ fn a_replica_bound_to_another_nonce_or_key_fails() {
     let manager = quote_fields(&replica.compose_manager_attestation.quote);
     assert!(verify_replica(
         replica,
-        (MODEL, deployments(), &MODEL_KEYS),
+        (MODEL, deployments(), pinned_key(MODEL)),
         &[3; 32],
         &quote,
         &manager
@@ -164,7 +186,7 @@ fn a_replica_bound_to_another_nonce_or_key_fails() {
     swapped.signing_address.clone_from(&other);
     let error = verify_replica(
         &swapped,
-        (MODEL, deployments(), &[(MODEL, other.as_str())]),
+        (MODEL, deployments(), other.as_str()),
         &nonce(),
         &quote,
         &manager,
@@ -183,7 +205,7 @@ fn an_unreviewed_os_image_or_boot_chain_fails() {
         quote.rt_mr[register][0] ^= 1;
         let error = verify_replica(
             replica,
-            (MODEL, deployments(), &MODEL_KEYS),
+            (MODEL, deployments(), pinned_key(MODEL)),
             &nonce(),
             &quote,
             &manager,
@@ -198,7 +220,7 @@ fn an_unreviewed_os_image_or_boot_chain_fails() {
     quote.mr_td[0] ^= 1;
     assert!(verify_replica(
         replica,
-        (MODEL, deployments(), &MODEL_KEYS),
+        (MODEL, deployments(), pinned_key(MODEL)),
         &nonce(),
         &quote,
         &manager
@@ -215,7 +237,7 @@ fn an_unreviewed_launcher_compose_fails() {
     let manager = quote_fields(&replica.compose_manager_attestation.quote);
     let error = verify_replica(
         replica,
-        (MODEL, deployments(), &MODEL_KEYS),
+        (MODEL, deployments(), pinned_key(MODEL)),
         &nonce(),
         &quote,
         &manager,
@@ -241,7 +263,7 @@ fn a_compose_manager_quote_from_another_td_fails() {
     manager.rt_mr[0][0] ^= 1;
     let error = verify_replica(
         replica,
-        (MODEL, deployments(), &MODEL_KEYS),
+        (MODEL, deployments(), pinned_key(MODEL)),
         &nonce(),
         &quote,
         &manager,
@@ -285,7 +307,7 @@ fn a_compose_manager_from_another_instance_fails() {
     );
     let error = verify_replica(
         &replica,
-        (MODEL, deployments(), &MODEL_KEYS),
+        (MODEL, deployments(), pinned_key(MODEL)),
         &nonce(),
         &quote,
         &manager,
@@ -295,6 +317,79 @@ fn a_compose_manager_from_another_instance_fails() {
         format!("{error:#}").contains("another instance"),
         "{error:#}"
     );
+}
+
+#[test]
+fn manager_and_replica_share_the_measured_runtime_identity() {
+    for name in ["app-id", "compose-hash", "os-image-hash"] {
+        let mut replica = replicas().remove(0);
+        let quote = quote_fields(&replica.intel_quote);
+        let mut manager = quote_fields(&replica.compose_manager_attestation.quote);
+        let size = if name == "app-id" { 20 } else { 32 };
+        manager.rt_mr[3] = rewrite_event(
+            &mut replica.compose_manager_attestation.event_log,
+            name,
+            &"ab".repeat(size),
+        );
+        let result = verify_replica(
+            &replica,
+            (MODEL, deployments(), pinned_key(MODEL)),
+            &nonce(),
+            &quote,
+            &manager,
+        );
+        assert!(result.is_err(), "{name}");
+    }
+}
+
+#[test]
+fn serving_preserves_the_checkpoint_order_within_one_manager_lifetime() {
+    use crate::near_verify::{checkpoint, NearVerifier, TARGETS};
+
+    let replica = &replicas()[1];
+    let verified = verify(replica).unwrap();
+    let target = TARGETS[0];
+    let observed = 1_796_910_827;
+    let mut actions = replica.compose_manager_attestation.actions.clone();
+    let mut redeploy = actions.last().unwrap().clone();
+    redeploy["timestamp"] = Value::from("2026-12-10T13:53:40Z");
+    actions.push(redeploy);
+    let approval = checkpoint::Approval {
+        deployments: deployments().clone(),
+        doc: checkpoint::Document {
+            format: checkpoint::SCOPED_FORMAT.into(),
+            policy: checkpoint::policy(),
+            allowlist: Some(super::super::deployment::ALLOWLIST.into()),
+            model: Some(MODEL.into()),
+            issued: observed,
+            expires: observed + checkpoint::TTL,
+            views: vec![checkpoint::View {
+                model: MODEL.into(),
+                instance: verified.instance_id.clone(),
+                key: verified.key.hex(),
+                boot: "boot".into(),
+                observed,
+                visible: (0..actions.len()).collect(),
+                history: checkpoint::project(&actions).unwrap(),
+            }],
+        },
+    };
+    let check = |live: &[Value]| {
+        NearVerifier::verify_checkpoint(&approval, target, &verified, "boot", live, observed + 60)
+    };
+    check(&actions).unwrap();
+    let earlier = &actions[..actions.len() - 1];
+    deployments().check_live(earlier, MODEL).unwrap();
+    assert!(check(earlier).is_err());
+
+    let mut restart = actions[0].clone();
+    restart["timestamp"] = Value::from("2026-12-10T13:54:00Z");
+    actions.push(restart);
+    assert!(check(&actions).is_err());
+    let mut fresh = actions[1].clone();
+    fresh["timestamp"] = Value::from("2026-12-10T13:54:10Z");
+    actions.push(fresh);
+    check(&actions).unwrap();
 }
 
 #[test]
@@ -321,7 +416,7 @@ fn a_replica_without_a_reviewed_deployment_of_the_model_fails() {
     replica.model_name = FLUX.to_owned();
     let error = verify_replica(
         &replica,
-        (FLUX, deployments(), &[(FLUX, MODEL_KEYS[0].1)]),
+        (FLUX, deployments(), pinned_key(MODEL)),
         &nonce(),
         &quote_fields(&replica.intel_quote),
         &quote_fields(&replica.compose_manager_attestation.quote),
@@ -349,7 +444,7 @@ fn an_unreviewed_deployment_after_the_serving_one_fails() {
     manager_quote.report_data[..32].copy_from_slice(&actions_hash);
     let error = verify_replica(
         &replica,
-        (MODEL, deployments(), &MODEL_KEYS),
+        (MODEL, deployments(), pinned_key(MODEL)),
         &nonce(),
         &quote,
         &manager_quote,
@@ -547,8 +642,8 @@ fn the_captured_qwen_report_yields_the_pinned_key() {
         .iter()
         .map(|replica| (replica.signing_public_key.clone(), verify(replica)))
         .collect();
-    let (key, _) = select_key(&outcomes, MODEL_KEYS[0].1).unwrap();
-    assert_eq!(key.hex(), MODEL_KEYS[0].1);
+    let (key, _) = select_key(&outcomes, pinned_key(MODEL)).unwrap();
+    assert_eq!(key.hex(), pinned_key(MODEL));
 }
 
 fn runtime_event(name: &str, payload: &str) -> EventEntry {
@@ -643,8 +738,6 @@ fn identity_events_must_each_appear_once_in_order() {
     }
 }
 
-// The quote binds the key, not the model: a gateway relabelling one model's
-// genuine evidence as another's is caught by the per-model key pin.
 #[test]
 fn genuine_evidence_relabelled_as_another_model_fails_on_its_key() {
     let mut replica = replicas().remove(1);
@@ -654,7 +747,11 @@ fn genuine_evidence_relabelled_as_another_model_fails_on_its_key() {
     replica.model_name = "z-ai/glm-5.3-flash".to_owned();
     let error = verify_replica(
         &replica,
-        ("z-ai/glm-5.3-flash", deployments(), &MODEL_KEYS),
+        (
+            "z-ai/glm-5.3-flash",
+            deployments(),
+            pinned_key("z-ai/glm-5.3-flash"),
+        ),
         &nonce(),
         &quote,
         &manager,

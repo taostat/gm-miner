@@ -16,7 +16,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::near_verify::e2ee::{self, Envelope, ModelKey, ResponseOpener};
 use crate::near_verify::{
-    offload, reserve, target_for_model, NearError, NearTarget, GATEWAY_HOST, SELECTOR_HEADER,
+    blocking, reserve, target_for_model, NearError, NearTarget, GATEWAY_HOST, SELECTOR_HEADER,
 };
 use crate::tee_evidence;
 
@@ -27,7 +27,7 @@ pub(super) struct Prepared {
     pub(super) body: Bytes,
     pub(super) stream: bool,
     /// Budget held for the body and its sealing until the request is sent.
-    pub(super) reservation: OwnedSemaphorePermit,
+    pub(super) reservation: Arc<OwnedSemaphorePermit>,
 }
 
 /// The body fields checked on admission; the body itself is sealed unchanged.
@@ -38,10 +38,6 @@ struct Admission<'a> {
     stream: Option<Value>,
 }
 
-fn bad(message: String) -> NearError {
-    NearError::BadRequest(message)
-}
-
 /// Admit a request for exactly one target and read its body. Runs before any
 /// connection is used or opened.
 pub(super) async fn prepare(
@@ -50,11 +46,40 @@ pub(super) async fn prepare(
 ) -> Result<Prepared, NearError> {
     let target = select_target(&request)?;
     let authorization = bearer(&request)?;
+    let (body, reservation) = read_body(request.into_body(), budget).await?;
+    // The reservation follows any blocking work through cancellation.
+    let admitted = body.clone();
+    let (stream, reservation) = blocking(move || Ok((admit(&admitted, target)?, reservation)))
+        .await
+        .map_err(|error| NearError::BadRequest(format!("{error:#}")))?;
+    let size = e2ee::sealed_len(body.len(), envelope(target, stream));
+    if size > e2ee::MAX_OUTER_BYTES {
+        return Err(NearError::PayloadTooLarge { size });
+    }
+    // The padded frame occupies half the hex envelope during sealing.
+    let reservation = Arc::new(reserve(
+        budget,
+        Some(reservation),
+        body.len() + size + size / 2,
+    )?);
+    Ok(Prepared {
+        target,
+        authorization,
+        body,
+        stream,
+        reservation,
+    })
+}
+
+async fn read_body(
+    mut incoming: Body,
+    budget: &Arc<Semaphore>,
+) -> Result<(Bytes, OwnedSemaphorePermit), NearError> {
     let mut reservation = reserve(budget, None, 0)?;
-    let mut incoming = request.into_body();
     let mut buffered = Vec::new();
     while let Some(frame) = incoming.frame().await {
-        let frame = frame.map_err(|error| bad(format!("read NEAR request body: {error}")))?;
+        let frame = frame
+            .map_err(|error| NearError::BadRequest(format!("read NEAR request body: {error}")))?;
         let Ok(data) = frame.into_data() else {
             continue;
         };
@@ -64,27 +89,10 @@ pub(super) async fn prepare(
             return Err(NearError::PayloadTooLarge { size });
         }
         reservation = reserve(budget, Some(reservation), size)?;
-        buffered.extend_from_slice(&data);
+        (buffered, reservation) = super::append(buffered, data, reservation).await?;
     }
     let body = Bytes::from(buffered);
-    let admitted = body.clone();
-    let stream = offload(body.len(), move || admit(&admitted, target))
-        .await
-        .map_err(|error| bad(format!("{error:#}")))?;
-    let size = e2ee::sealed_len(body.len(), envelope(target, stream));
-    if size > e2ee::MAX_OUTER_BYTES {
-        return Err(NearError::PayloadTooLarge { size });
-    }
-    // The body, its padded frame and the hex envelope live together while
-    // sealing; the frame is about half the envelope.
-    let reservation = reserve(budget, Some(reservation), body.len() + size + size / 2)?;
-    Ok(Prepared {
-        target,
-        authorization,
-        body,
-        stream,
-        reservation,
-    })
+    Ok((body, reservation))
 }
 
 fn envelope(target: NearTarget, stream: bool) -> Envelope<'static> {
@@ -98,17 +106,17 @@ fn envelope(target: NearTarget, stream: bool) -> Envelope<'static> {
 fn select_target(request: &Request<Body>) -> Result<NearTarget, NearError> {
     let mut selectors = request.headers().get_all(SELECTOR_HEADER).iter();
     let (Some(selector), None) = (selectors.next(), selectors.next()) else {
-        return Err(bad(format!(
+        return Err(NearError::BadRequest(format!(
             "NEAR requests need exactly one {SELECTOR_HEADER}"
         )));
     };
     let selector = selector
         .to_str()
-        .map_err(|_| bad(format!("{SELECTOR_HEADER} is not ASCII")))?;
+        .map_err(|_| NearError::BadRequest(format!("{SELECTOR_HEADER} is not ASCII")))?;
     let target = target_for_model(selector)
-        .ok_or_else(|| bad(format!("{selector} is not a verified NEAR model")))?;
+        .ok_or_else(|| NearError::BadRequest(format!("{selector} is not a verified NEAR model")))?;
     if request.method() != Method::POST || request.uri().path() != target.path {
-        return Err(bad(format!(
+        return Err(NearError::BadRequest(format!(
             "{} is served only at POST {}, not {} {}",
             target.model,
             target.path,
@@ -160,8 +168,6 @@ fn stream_flag(target: NearTarget, stream: Option<&Value>) -> Result<bool> {
     }
 }
 
-/// Seal the exact buyer bytes to `key` and build the only inference request
-/// shape ever sent to the gateway.
 /// The sealed request ready to send, with what opens and audits its answer.
 pub(super) struct Sealed {
     pub request: Request<Body>,
@@ -170,6 +176,8 @@ pub(super) struct Sealed {
     pub request_hash: Option<[u8; 32]>,
 }
 
+/// Seal the exact buyer bytes to `key` and build the only inference request
+/// shape ever sent to the gateway.
 pub(super) async fn sealed_request(
     prepared: &Prepared,
     key: ModelKey,
@@ -178,13 +186,15 @@ pub(super) async fn sealed_request(
     let envelope = envelope(target, prepared.stream);
     let now = tee_evidence::unix_now().map_err(NearError::Attestation)?;
     let body = prepared.body.clone();
-    let (sealed, request_hash) = offload(body.len(), move || {
+    let reservation = prepared.reservation.clone();
+    let (sealed, request_hash) = blocking(move || {
+        let _reservation = reservation;
         let sealed = e2ee::seal(&body, &key, envelope, now)?;
         let hash = target.chat().then(|| Sha256::digest(&sealed.body).into());
         Ok((sealed, hash))
     })
     .await
-    .map_err(|error| bad(format!("{error:#}")))?;
+    .map_err(|error| NearError::BadRequest(format!("{error:#}")))?;
     let request = Request::builder()
         .method(Method::POST)
         .uri(target.path)
@@ -197,7 +207,10 @@ pub(super) async fn sealed_request(
         .header("x-encryption-version", "4")
         .header("x-model-pub-key", key.hex())
         .header("x-no-aliasing", "true")
-        .body(Body::from(sealed.body))
+        .body(super::reserved_body(
+            sealed.body,
+            prepared.reservation.clone(),
+        ))
         .map_err(|error| {
             NearError::Transport(anyhow::Error::new(error).context("build NEAR request"))
         })?;
@@ -252,6 +265,7 @@ pub(super) fn receipt_request(
         .method(Method::GET)
         .uri(uri)
         .header(HOST, GATEWAY_HOST)
+        .header("x-no-aliasing", "true")
         .header(AUTHORIZATION, authorization.clone())
         .body(Body::empty())
         .context("build NEAR receipt request")

@@ -4,8 +4,7 @@ use tracing::warn;
 
 use crate::gateway_contract::signals_context_window;
 
-/// Why a NEAR request did not complete. Every variant fails closed: nothing
-/// is sent to NEAR unencrypted and no unauthenticated byte reaches the caller.
+/// Failures returned by the verified E2EE v4 path.
 #[derive(Debug, thiserror::Error)]
 pub enum NearError {
     /// The caller's request is not one this proxy serves.
@@ -59,43 +58,50 @@ pub enum NearError {
 impl NearError {
     #[must_use]
     pub fn status(&self) -> StatusCode {
+        self.classification().0
+    }
+
+    fn classification(&self) -> (StatusCode, &'static str) {
         match self {
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::ModelNotPermitted => StatusCode::NOT_FOUND,
-            Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "gm_near_bad_request"),
+            Self::PayloadTooLarge { .. } => {
+                (StatusCode::PAYLOAD_TOO_LARGE, "gm_near_payload_too_large")
+            }
+            Self::MissingCredential => (StatusCode::UNAUTHORIZED, "gm_near_missing_credential"),
+            Self::Attestation(_) => (StatusCode::BAD_GATEWAY, "gm_near_attestation_failed"),
+            Self::Transport(_) => (StatusCode::BAD_GATEWAY, "gm_near_transport_failed"),
+            Self::BadResponse(_) => (StatusCode::BAD_GATEWAY, "gm_near_response_rejected"),
             Self::StaleModelKey
-            | Self::Busy
             | Self::RequestOverCredit
-            | Self::StaleRequestClock => StatusCode::SERVICE_UNAVAILABLE,
-            Self::MissingCredential => StatusCode::UNAUTHORIZED,
-            Self::ContextWindowExceeded { status } => *status,
+            | Self::StaleRequestClock
+            | Self::Busy
+            | Self::ModelNotPermitted
+            | Self::ContextWindowExceeded { .. }
+            | Self::Upstream { .. } => self.refusal(),
+        }
+    }
+
+    fn refusal(&self) -> (StatusCode, &'static str) {
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        match self {
+            Self::StaleModelKey => (unavailable, "gm_near_stale_model_key"),
+            Self::RequestOverCredit => (unavailable, "gm_near_request_over_credit"),
+            Self::StaleRequestClock => (unavailable, "gm_near_request_clock_skew"),
+            Self::Busy => (unavailable, "gm_near_busy"),
+            Self::ModelNotPermitted => (StatusCode::NOT_FOUND, "gm_near_model_not_permitted"),
+            Self::ContextWindowExceeded { status } => (*status, "gm_near_context_window_exceeded"),
+            _ => (self.upstream_status(), "gm_near_upstream_status"),
+        }
+    }
+
+    fn upstream_status(&self) -> StatusCode {
+        match self {
             Self::Upstream { status, .. }
                 if status.is_client_error() || status.is_server_error() =>
             {
                 *status
             }
-            Self::Upstream { .. }
-            | Self::Attestation(_)
-            | Self::Transport(_)
-            | Self::BadResponse(_) => StatusCode::BAD_GATEWAY,
-        }
-    }
-
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::BadRequest(_) => "gm_near_bad_request",
-            Self::PayloadTooLarge { .. } => "gm_near_payload_too_large",
-            Self::StaleModelKey => "gm_near_stale_model_key",
-            Self::Busy => "gm_near_busy",
-            Self::RequestOverCredit => "gm_near_request_over_credit",
-            Self::ModelNotPermitted => "gm_near_model_not_permitted",
-            Self::StaleRequestClock => "gm_near_request_clock_skew",
-            Self::MissingCredential => "gm_near_missing_credential",
-            Self::Upstream { .. } => "gm_near_upstream_status",
-            Self::ContextWindowExceeded { .. } => "gm_near_context_window_exceeded",
-            Self::Attestation(_) => "gm_near_attestation_failed",
-            Self::Transport(_) => "gm_near_transport_failed",
-            Self::BadResponse(_) => "gm_near_response_rejected",
+            _ => StatusCode::BAD_GATEWAY,
         }
     }
 
@@ -115,13 +121,17 @@ impl NearError {
         }
     }
 
+    fn log_failure(status: StatusCode, kind: &str, message: &str) {
+        warn!(%status, kind, cause = %message, "NEAR request failed closed");
+    }
+
     /// The JSON error response carrying the status and the cause.
     #[must_use]
     pub fn into_response(self) -> Response<Body> {
-        let status = self.status();
+        let (status, kind) = self.classification();
         let message = self.to_string();
-        warn!(%status, kind = self.kind(), cause = %message, "NEAR request failed closed");
-        let mut error = serde_json::json!({"type": self.kind(), "message": message});
+        Self::log_failure(status, kind, &message);
+        let mut error = serde_json::json!({"type": kind, "message": message});
         if let Some(code) = self.code() {
             error["code"] = serde_json::Value::from(code);
         }
@@ -152,60 +162,65 @@ impl NearError {
 /// 400 (inference-proxy e5fc15a `encryption_v4.rs`), caused by clock skew.
 const STALE_TIMESTAMP: &str = "timestamp outside allowed freshness window";
 
-/// The refusals in NEAR's error body that the gm gateway must tell apart.
-///
-/// A request too long for the model: NEAR's own limit carries `error.code`, an
-/// engine's only the engine's message. A request whose hold exceeds what the
-/// account or key has left, which a smaller request could still pass: cloud-api
-/// types the account case `insufficient_credits`, and a key's per-request
-/// shortfall is the `api_key_limit_exceeded` whose message its per-attempt
-/// admission prefixes `Limit exceeded:`; a key at its limit carries no prefix.
-/// A model the account may not use, or one NEAR now resolves as an alias: chat
-/// refuses either as a 400, on `param: model` or typed `model_alias_rejected`,
-/// and the verifier always names the attested model, so the buyer did not cause it.
-/// A sealed request timestamp outside NEAR's window is clock skew, not the buyer's.
+#[derive(serde::Deserialize)]
+struct Refusal {
+    error: Detail,
+}
+
+#[derive(serde::Deserialize)]
+struct Detail {
+    code: Option<serde_json::Value>,
+    #[serde(rename = "type")]
+    kind: Option<serde_json::Value>,
+    param: Option<serde_json::Value>,
+    message: Option<String>,
+}
+
+impl Detail {
+    // A smaller request may fit the remaining balance.
+    fn over_credit(&self, message: &str) -> bool {
+        match self.kind.as_ref().and_then(serde_json::Value::as_str) {
+            Some("insufficient_credits") => true,
+            Some("api_key_limit_exceeded") => message.starts_with("Limit exceeded:"),
+            _ => false,
+        }
+    }
+
+    fn model_refused(&self) -> bool {
+        self.param.as_ref().and_then(serde_json::Value::as_str) == Some("model")
+            || self.kind.as_ref().and_then(serde_json::Value::as_str)
+                == Some("model_alias_rejected")
+    }
+
+    fn context_error(&self, status: StatusCode, message: &str) -> Option<NearError> {
+        let request_error = matches!(
+            status,
+            StatusCode::BAD_REQUEST
+                | StatusCode::PAYLOAD_TOO_LARGE
+                | StatusCode::UNPROCESSABLE_ENTITY
+        );
+        (request_error && self.context_exceeded(message))
+            .then_some(NearError::ContextWindowExceeded { status })
+    }
+
+    fn context_exceeded(&self, message: &str) -> bool {
+        self.code.as_ref().and_then(serde_json::Value::as_str) == Some("context_length_exceeded")
+            || signals_context_window(message)
+    }
+}
+
 pub(super) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<NearError> {
-    #[derive(serde::Deserialize)]
-    struct Body {
-        error: Detail,
-    }
-    #[derive(serde::Deserialize)]
-    struct Detail {
-        code: Option<serde_json::Value>,
-        #[serde(rename = "type")]
-        kind: Option<serde_json::Value>,
-        param: Option<serde_json::Value>,
-        message: Option<String>,
-    }
-    let Body { error } = serde_json::from_slice::<Body>(body).ok()?;
-    let text = |field: &Option<serde_json::Value>| field.as_ref()?.as_str().map(str::to_owned);
+    let Refusal { error } = serde_json::from_slice(body).ok()?;
     let message = error.message.as_deref().unwrap_or_default();
-    let kind = text(&error.kind);
-    let over_credit = match kind.as_deref() {
-        Some("insufficient_credits") => true,
-        Some("api_key_limit_exceeded") => message.starts_with("Limit exceeded:"),
-        _ => false,
-    };
     match status {
         StatusCode::BAD_REQUEST if message.contains(STALE_TIMESTAMP) => {
             Some(NearError::StaleRequestClock)
         }
-        StatusCode::PAYMENT_REQUIRED if over_credit => Some(NearError::RequestOverCredit),
-        StatusCode::BAD_REQUEST
-            if text(&error.param).as_deref() == Some("model")
-                || kind.as_deref() == Some("model_alias_rejected") =>
-        {
-            Some(NearError::ModelNotPermitted)
+        StatusCode::PAYMENT_REQUIRED if error.over_credit(message) => {
+            Some(NearError::RequestOverCredit)
         }
-        StatusCode::BAD_REQUEST
-        | StatusCode::PAYLOAD_TOO_LARGE
-        | StatusCode::UNPROCESSABLE_ENTITY
-            if text(&error.code).as_deref() == Some("context_length_exceeded")
-                || signals_context_window(message) =>
-        {
-            Some(NearError::ContextWindowExceeded { status })
-        }
-        _ => None,
+        StatusCode::BAD_REQUEST if error.model_refused() => Some(NearError::ModelNotPermitted),
+        _ => error.context_error(status, message),
     }
 }
 

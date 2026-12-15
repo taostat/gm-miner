@@ -3,10 +3,16 @@
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Counts {
+    pub prompt: u64,
+    pub completion: u64,
+}
+
 /// The terminal usage frame is what the request is billed on: it must carry
 /// non-negative integer prompt and completion counts, and a total, if given,
 /// equal to their sum.
-pub(crate) fn require_billable(usage: &Value) -> Result<()> {
+pub(crate) fn require_billable(usage: &Value) -> Result<Counts> {
     let count = |name: &str| {
         usage
             .get(name)
@@ -15,13 +21,16 @@ pub(crate) fn require_billable(usage: &Value) -> Result<()> {
     };
     let prompt = count("prompt_tokens")?;
     let completion = count("completion_tokens")?;
+    let total = prompt
+        .checked_add(completion)
+        .context("usage token sum overflow")?;
     if usage.get("total_tokens").is_some() {
         ensure!(
-            Some(count("total_tokens")?) == prompt.checked_add(completion),
+            count("total_tokens")? == total,
             "terminal usage total_tokens is not prompt_tokens + completion_tokens"
         );
     }
-    Ok(())
+    Ok(Counts { prompt, completion })
 }
 
 pub(crate) fn usage_total(usage: &Value) -> u64 {

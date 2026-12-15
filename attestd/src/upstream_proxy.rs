@@ -6,7 +6,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use axum::body::{Body, Bytes};
 use axum::http::header::{CONNECTION, RETRY_AFTER, TRANSFER_ENCODING, UPGRADE};
 use axum::http::{HeaderMap, HeaderName, Response, StatusCode};
@@ -30,6 +30,39 @@ const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
 const TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Run CPU-bound verification off the async workers.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .context("join upstream verification task")?
+}
+
+pub(crate) async fn read_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+    label: &str,
+    read_context: Option<&'static str>,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let chunk = match read_context {
+            Some(context) => response.chunk().await.context(context)?,
+            None => response.chunk().await?,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        ensure!(
+            body.len() + chunk.len() <= limit,
+            "{label} exceeds {limit} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 struct PendingHandshake<'a> {
     provider: &'a str,

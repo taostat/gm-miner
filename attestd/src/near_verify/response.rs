@@ -4,9 +4,7 @@
 //! be `encrypted_event` frames numbered from zero, all under one salt, then an
 //! `encrypted_end` committing to their count. Running usage is stripped from
 //! content chunks, and the latest final usage is held until the authenticated
-//! end, so a cut stream never reports billable usage. Outer
-//! plaintext (ids, model, usage) is never forwarded; a plaintext payload,
-//! an unknown event or an authenticated abort ends the response.
+//! end. A model abort terminates the stream.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -17,7 +15,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::near_verify::e2ee::{FrameKind, ResponseOpener};
-use crate::usage::{require_billable, usage_total};
+use crate::usage::{require_billable, Counts};
 
 const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -29,6 +27,8 @@ struct Checked {
     model: Option<Value>,
     id: Option<String>,
     usage: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    error: Option<Value>,
     choices: Option<Vec<Choice>>,
 }
 
@@ -36,15 +36,45 @@ struct Checked {
 struct Choice {
     #[serde(default)]
     index: u64,
+    finish_reason: Option<String>,
     #[serde(default)]
     delta: serde_json::Map<String, Value>,
+}
+
+impl Checked {
+    fn parse(payload: &[u8], what: &str, model: &str) -> Result<Self> {
+        let chunk: Self = object(payload, what)?;
+        require_model(chunk.model.as_ref(), model)?;
+        let failed = chunk
+            .choices
+            .iter()
+            .flatten()
+            .any(|choice| matches!(choice.finish_reason.as_deref(), Some("error" | "abort")));
+        ensure!(
+            chunk.error.as_ref().is_none_or(Value::is_null) && !failed,
+            "model returned an error"
+        );
+        Ok(chunk)
+    }
+
+    fn multiple_choices(&self) -> bool {
+        self.choices
+            .as_deref()
+            .is_some_and(|rows| rows.len() > 1 || rows.iter().any(|c| c.index != 0))
+    }
 }
 
 impl Choice {
     // The agent loop reports a web-search result, or ends at its iteration
     // limit, after the final usage chunk without generating tokens.
     fn generates(&self) -> bool {
-        self.delta.keys().any(|key| key != "nearai_tool_result")
+        self.delta.iter().any(|(key, value)| match key.as_str() {
+            "nearai_tool_result" => false,
+            "content" if self.finish_reason.as_deref() == Some("stop") => {
+                !value.is_null() && value.as_str() != Some("")
+            }
+            _ => true,
+        })
     }
 }
 
@@ -64,7 +94,7 @@ struct OuterEvent<'a> {
     abort: Option<&'a str>,
 }
 
-// A present `"model": null` must fail the model check, not read as absent.
+// Keep an explicit null distinct from an omitted field.
 fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
@@ -76,6 +106,20 @@ fn object<'a, T: Deserialize<'a>>(bytes: &'a [u8], what: &str) -> Result<T> {
         "{what} is not a JSON object"
     );
     serde_json::from_slice(bytes).with_context(|| format!("{what} is not a valid JSON object"))
+}
+
+fn chat_usage(usage: &Value) -> Result<Counts> {
+    let counts = require_billable(usage)?;
+    if let Some(cached) = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .filter(|v| !v.is_null())
+    {
+        ensure!(
+            cached.as_u64().is_some_and(|n| n <= counts.prompt),
+            "cached_tokens must be an integer within prompt_tokens"
+        );
+    }
+    Ok(counts)
 }
 
 /// Open a complete response body. Returns the decrypted JSON and its `id`.
@@ -95,10 +139,9 @@ pub fn open_complete(
         .encrypted_response
         .context("NEAR response carries no encrypted_response")?;
     let json = opener.open_once(frame, FrameKind::Response)?;
-    let inner: Checked = object(&json, "decrypted response")?;
-    require_model(inner.model.as_ref(), model)?;
+    let inner = Checked::parse(&json, "decrypted response", model)?;
     if chat {
-        require_billable(
+        chat_usage(
             inner
                 .usage
                 .as_ref()
@@ -113,7 +156,6 @@ pub struct StreamDecryptor {
     pending: Vec<u8>,
     scanned: usize,
     next_seq: u64,
-    salt: Option<[u8; 16]>,
     relay: Relay,
     ended: bool,
 }
@@ -121,11 +163,21 @@ pub struct StreamDecryptor {
 /// What the decrypted chunks have shown so far.
 struct Relay {
     model: &'static str,
-    /// Running usage per choice index; `None` is the aggregate over choices.
-    usage_totals: HashMap<Option<u64>, u64>,
+    counts: HashMap<u64, Counts>,
+    aggregate: Option<Counts>,
     several_choices: bool,
     held_usage: Option<Vec<u8>>,
     id: Option<String>,
+}
+
+impl Counts {
+    fn covers(self, earlier: Self) -> Result<()> {
+        ensure!(
+            self.prompt >= earlier.prompt && self.completion >= earlier.completion,
+            "cumulative usage fell"
+        );
+        Ok(())
+    }
 }
 
 impl StreamDecryptor {
@@ -136,10 +188,10 @@ impl StreamDecryptor {
             pending: Vec::new(),
             scanned: 0,
             next_seq: 0,
-            salt: None,
             relay: Relay {
                 model,
-                usage_totals: HashMap::new(),
+                counts: HashMap::new(),
+                aggregate: None,
                 several_choices: false,
                 held_usage: None,
                 id: None,
@@ -215,22 +267,12 @@ impl StreamDecryptor {
             return Ok(());
         }
         ensure!(!self.ended, "upstream event after the authenticated end");
-        let event: OuterEvent<'_> = object(data.as_bytes(), "upstream event")?;
-        let (frame, kind, is_final) = match (event.event, event.end, event.abort) {
-            (Some(frame), None, None) => (frame, FrameKind::StreamEvent, false),
-            (None, Some(frame), None) => (frame, FrameKind::StreamEnd, true),
-            (None, None, Some(frame)) => (frame, FrameKind::StreamAbort, true),
-            _ => bail!("upstream event is not exactly one encrypted frame"),
-        };
+        let (frame, kind, is_final) = encrypted_frame(data)?;
         let count = self.next_seq;
-        let (payload, salt) = self
+        let payload = self
             .opener
             .open(frame, kind, count, is_final)
             .with_context(|| format!("stream frame {count}"))?;
-        ensure!(
-            *self.salt.get_or_insert(salt) == salt,
-            "stream frame {count} is from another response"
-        );
         self.next_seq += 1;
         match kind {
             FrameKind::StreamEvent => self.relay.release(payload, output),
@@ -242,6 +284,16 @@ impl StreamDecryptor {
             FrameKind::StreamAbort | FrameKind::Response => Err(ModelAbort::read(payload).into()),
         }
     }
+}
+
+fn encrypted_frame(data: &str) -> Result<(&str, FrameKind, bool)> {
+    let event: OuterEvent<'_> = object(data.as_bytes(), "upstream event")?;
+    Ok(match (event.event, event.end, event.abort) {
+        (Some(frame), None, None) => (frame, FrameKind::StreamEvent, false),
+        (None, Some(frame), None) => (frame, FrameKind::StreamEnd, true),
+        (None, None, Some(frame)) => (frame, FrameKind::StreamAbort, true),
+        _ => bail!("upstream event is not exactly one encrypted frame"),
+    })
 }
 
 impl Relay {
@@ -260,43 +312,76 @@ impl Relay {
     }
 
     fn release(&mut self, payload: &[u8], output: &mut Vec<u8>) -> Result<()> {
-        let chunk: Checked = object(payload, "decrypted chunk")?;
-        require_model(chunk.model.as_ref(), self.model)?;
+        let chunk = Checked::parse(payload, "decrypted chunk", self.model)?;
+        // GM reserves the SSE error field for terminal failures.
+        let cleaned;
+        let payload = if chunk.error.is_some() {
+            let mut fields: Map<String, Value> = serde_json::from_slice(payload)?;
+            fields.remove("error");
+            cleaned = serde_json::to_vec(&fields)?;
+            cleaned.as_slice()
+        } else {
+            payload
+        };
+        if chunk.multiple_choices() && !self.several_choices {
+            self.several_choices = true;
+            self.held_usage = None;
+        }
         if self.id.is_none() {
             self.id = chunk.id;
         }
         let choices = chunk.choices.as_deref();
-        self.several_choices |= choices.is_some_and(|choices| choices.iter().any(|c| c.index != 0));
-        if let Some(usage) = &chunk.usage {
-            // vLLM and SGLang report continuous usage per choice index.
-            let lane = match choices {
-                Some([choice]) => Some(choice.index),
-                _ => None,
-            };
-            self.require_rising(lane, usage)?;
+        match chunk.usage {
+            Some(usage) => self.release_counted(payload, choices, usage, output),
+            None => self.release_uncounted(payload, choices, output),
         }
-        let content_free = choices.is_some_and(<[Choice]>::is_empty);
-        if let (Some(usage), true) = (&chunk.usage, content_free) {
-            require_billable(usage)?;
+    }
+
+    fn release_uncounted(
+        &mut self,
+        payload: &[u8],
+        choices: Option<&[Choice]>,
+        output: &mut Vec<u8>,
+    ) -> Result<()> {
+        if choices.is_none_or(|rows| rows.iter().any(Choice::generates)) {
+            self.held_usage = None;
+        }
+        emit(output, payload)
+    }
+
+    fn release_counted(
+        &mut self,
+        payload: &[u8],
+        choices: Option<&[Choice]>,
+        usage: Value,
+        output: &mut Vec<u8>,
+    ) -> Result<()> {
+        let counts = chat_usage(&usage)?;
+        if let Some([]) = choices {
+            self.aggregate_usage(counts)?;
             self.held_usage = Some(payload.to_vec());
             return Ok(());
         }
-        let generates = choices.is_none_or(|choices| choices.iter().any(Choice::generates));
-        if generates || chunk.usage.is_some() {
-            self.held_usage = None;
-        }
-        if chunk.usage.is_none() {
-            return emit(output, payload);
-        }
-        let Value::Object(mut fields) = serde_json::from_slice(payload)? else {
-            bail!("decrypted chunk is not a JSON object");
-        };
-        let usage = fields.remove("usage").unwrap_or_default();
+        self.held_usage = None;
+        let finished = self.record_running(choices, counts)?;
+        self.emit_delta(
+            payload,
+            output,
+            (finished && !self.several_choices).then_some((counts, usage)),
+        )
+    }
+
+    fn emit_delta(
+        &mut self,
+        payload: &[u8],
+        output: &mut Vec<u8>,
+        terminal: Option<(Counts, Value)>,
+    ) -> Result<()> {
+        let mut fields: Map<String, Value> = serde_json::from_slice(payload)?;
+        fields.remove("usage");
         emit(output, &serde_json::to_vec(&fields)?)?;
-        // One choice's usage is the whole answer's; with several, only the
-        // aggregate usage chunk is.
-        if !self.several_choices {
-            require_billable(&usage)?;
+        if let Some((counts, usage)) = terminal {
+            self.aggregate_usage(counts)?;
             fields.insert("choices".to_owned(), Value::Array(Vec::new()));
             fields.insert("usage".to_owned(), usage);
             self.held_usage = Some(serde_json::to_vec(&fields)?);
@@ -304,14 +389,33 @@ impl Relay {
         Ok(())
     }
 
-    fn require_rising(&mut self, lane: Option<u64>, usage: &Value) -> Result<()> {
-        let total = usage_total(usage);
-        let previous = self.usage_totals.entry(lane).or_default();
-        ensure!(
-            total >= *previous,
-            "cumulative usage fell from {previous} to {total}"
-        );
-        *previous = total;
+    fn record_running(&mut self, choices: Option<&[Choice]>, counts: Counts) -> Result<bool> {
+        let Some([choice]) = choices else {
+            self.aggregate_usage(counts)?;
+            return Ok(false);
+        };
+        let previous = self.counts.entry(choice.index).or_default();
+        counts.covers(*previous)?;
+        *previous = counts;
+        Ok(choice
+            .finish_reason
+            .as_deref()
+            .is_some_and(|reason| !reason.is_empty()))
+    }
+
+    fn aggregate_usage(&mut self, counts: Counts) -> Result<()> {
+        // Choices share the prompt and generate disjoint completion tokens.
+        let mut minimum = Counts::default();
+        for lane in self.counts.values() {
+            minimum.prompt = minimum.prompt.max(lane.prompt);
+            minimum.completion = minimum
+                .completion
+                .checked_add(lane.completion)
+                .context("choice token sum overflow")?;
+        }
+        counts.covers(minimum)?;
+        counts.covers(self.aggregate.unwrap_or_default())?;
+        self.aggregate = Some(counts);
         Ok(())
     }
 }

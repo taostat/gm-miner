@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use axum::body::Bytes;
 use chacha20poly1305::aead::{AeadInOut as _, KeyInit as _};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
@@ -35,6 +35,12 @@ const SALT_LEN: usize = 16;
 const XNONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 const EPHEMERAL_LEN: usize = 32;
+const OUTER_MODEL_PREFIX: &[u8] = b"{\"model\":";
+const OUTER_ENCRYPTED_PREFIX: &[u8] = b",\"encrypted_request\":\"";
+const OUTER_ENCRYPTED_END: &[u8] = b"\"";
+const OUTER_STREAM_TRUE: &[u8] = b",\"stream\":true";
+const OUTER_STREAM_FALSE: &[u8] = b",\"stream\":false";
+const OUTER_END: &[u8] = b"}";
 /// The largest inner body the model proxy decrypts.
 pub const MAX_INNER_BYTES: usize = 32 * 1024 * 1024;
 /// The gateway's body limit for chat and image generation routes.
@@ -98,7 +104,8 @@ pub struct ResponseOpener {
     aad_prefix: usize,
     path: &'static str,
     stream: bool,
-    cipher: Option<([u8; SALT_LEN], XChaCha20Poly1305)>,
+    cipher: CachedCipher,
+    salt: Option<[u8; SALT_LEN]>,
     buffer: Vec<u8>,
 }
 
@@ -185,8 +192,6 @@ fn agree(model_key: &ModelKey) -> Result<([u8; EPHEMERAL_LEN], [u8; 32])> {
     Ok((ephemeral_public, shared_secret))
 }
 
-/// `{"model":…,"encrypted_request":"<hex blob>"[,"stream":…]}`, written into one
-/// buffer sized up front.
 /// The exact size of the outer body [`seal`] builds for `inner_len` bytes.
 #[must_use]
 pub fn sealed_len(inner_len: usize, envelope: Envelope<'_>) -> usize {
@@ -198,35 +203,41 @@ pub fn sealed_len(inner_len: usize, envelope: Envelope<'_>) -> usize {
     let model = serde_json::to_string(envelope.model).map_or(usize::MAX, |model| model.len());
     let stream = match envelope.stream {
         None => 0,
-        Some(true) => b",\"stream\":true".len(),
-        Some(false) => b",\"stream\":false".len(),
+        Some(true) => OUTER_STREAM_TRUE.len(),
+        Some(false) => OUTER_STREAM_FALSE.len(),
     };
-    let fixed = b"{\"model\":".len() + b",\"encrypted_request\":\"".len() + b"\"}".len() + stream;
+    let fixed = OUTER_MODEL_PREFIX.len()
+        + OUTER_ENCRYPTED_PREFIX.len()
+        + OUTER_ENCRYPTED_END.len()
+        + OUTER_END.len()
+        + stream;
     blob.saturating_mul(2)
         .saturating_add(model)
         .saturating_add(fixed)
 }
 
+/// `{"model":…,"encrypted_request":"<hex blob>"[,"stream":…]}`, written into one
+/// buffer sized up front.
 fn outer_envelope(envelope: Envelope<'_>, blob: &[&[u8]]) -> Result<Bytes> {
     let blob_len: usize = blob.iter().map(|part| part.len()).sum();
     let mut body = Vec::with_capacity(2 * blob_len + envelope.model.len() + 64);
-    body.extend_from_slice(b"{\"model\":");
+    body.extend_from_slice(OUTER_MODEL_PREFIX);
     serde_json::to_writer(&mut body, envelope.model).context("encode outer model")?;
-    body.extend_from_slice(b",\"encrypted_request\":\"");
+    body.extend_from_slice(OUTER_ENCRYPTED_PREFIX);
     for part in blob {
         let start = body.len();
         body.resize(start + 2 * part.len(), 0);
         hex::encode_to_slice(part, &mut body[start..]).context("hex-encode request")?;
     }
-    body.push(b'"');
+    body.extend_from_slice(OUTER_ENCRYPTED_END);
     if let Some(stream) = envelope.stream {
         body.extend_from_slice(if stream {
-            b",\"stream\":true"
+            OUTER_STREAM_TRUE
         } else {
-            b",\"stream\":false"
+            OUTER_STREAM_FALSE
         });
     }
-    body.push(b'}');
+    body.extend_from_slice(OUTER_END);
     Ok(Bytes::from(body))
 }
 
@@ -260,12 +271,12 @@ impl ResponseOpener {
             path,
             stream,
             cipher: None,
+            salt: None,
             buffer: Vec::new(),
         }
     }
 
-    /// Open one hex response frame expected at `seq` with `kind`, returning
-    /// the inner JSON bytes and the salt it was sealed under.
+    /// Open one hex response frame expected at `seq` with `kind`.
     ///
     /// # Errors
     ///
@@ -277,9 +288,9 @@ impl ResponseOpener {
         kind: FrameKind,
         seq: u64,
         is_final: bool,
-    ) -> Result<(&[u8], [u8; SALT_LEN])> {
-        let (payload, salt) = self.open_range(hex_frame, kind, seq, is_final)?;
-        Ok((&self.buffer[payload], salt))
+    ) -> Result<&[u8]> {
+        let payload = self.open_range(hex_frame, kind, seq, is_final)?;
+        Ok(&self.buffer[payload])
     }
 
     /// [`Self::open`] for a single-frame response, keeping the decrypted
@@ -289,8 +300,19 @@ impl ResponseOpener {
     ///
     /// As [`Self::open`].
     pub fn open_once(mut self, hex_frame: &str, kind: FrameKind) -> Result<Bytes> {
-        let (payload, _salt) = self.open_range(hex_frame, kind, 0, true)?;
+        let payload = self.open_range(hex_frame, kind, 0, true)?;
         Ok(Bytes::from(self.buffer).slice(payload))
+    }
+
+    fn decode_frame(&mut self, hex_frame: &str) -> Result<()> {
+        ensure!(
+            hex_frame.len().is_multiple_of(2)
+                && hex_frame.len() / 2 >= SALT_LEN + XNONCE_LEN + TAG_LEN,
+            "response frame is too short or not whole bytes"
+        );
+        self.buffer.resize(hex_frame.len() / 2, 0);
+        hex::decode_to_slice(hex_frame, &mut self.buffer).context("response frame is not hex")?;
+        Ok(())
     }
 
     fn open_range(
@@ -299,16 +321,14 @@ impl ResponseOpener {
         kind: FrameKind,
         seq: u64,
         is_final: bool,
-    ) -> Result<(Range<usize>, [u8; SALT_LEN])> {
-        ensure!(
-            hex_frame.len().is_multiple_of(2)
-                && hex_frame.len() / 2 >= SALT_LEN + XNONCE_LEN + TAG_LEN,
-            "response frame is too short or not whole bytes"
-        );
-        self.buffer.resize(hex_frame.len() / 2, 0);
-        hex::decode_to_slice(hex_frame, &mut self.buffer).context("response frame is not hex")?;
+    ) -> Result<Range<usize>> {
+        self.decode_frame(hex_frame)?;
         let (salt, rest) = self.buffer.split_at_mut(SALT_LEN);
         let salt: [u8; SALT_LEN] = (&*salt).try_into().context("response salt")?;
+        ensure!(
+            self.salt.is_none_or(|expected| expected == salt),
+            "response frame is from another response"
+        );
         let (xnonce, rest) = rest.split_at_mut(XNONCE_LEN);
         let xnonce = XNonce::try_from(&*xnonce).context("response frame nonce")?;
         let (ciphertext, tag) = rest.split_at_mut(rest.len() - TAG_LEN);
@@ -324,26 +344,36 @@ impl ResponseOpener {
         self.aad.push(0);
         self.aad.extend_from_slice(&seq.to_be_bytes());
         self.aad.push(u8::from(is_final));
-        let cipher = match &self.cipher {
-            Some((cached, cipher)) if *cached == salt => cipher,
-            _ => {
-                let key = hkdf(&salt, &self.shared_secret, &[&self.key_info])?;
-                &self
-                    .cipher
-                    .insert((salt, XChaCha20Poly1305::new(&key.into())))
-                    .1
-            }
-        };
-        if cipher
+        let cipher = response_cipher(&mut self.cipher, salt, &self.shared_secret, &self.key_info)?;
+        cipher
             .decrypt_inout_detached(&xnonce, &self.aad, ciphertext.into(), &tag)
-            .is_err()
-        {
-            bail!("response frame does not authenticate");
-        }
+            .map_err(|_| anyhow::anyhow!("response frame does not authenticate"))?;
         let start = SALT_LEN + XNONCE_LEN;
         let payload = unpad_response_frame(&self.buffer[start..self.buffer.len() - TAG_LEN])?;
-        Ok((start + payload.start..start + payload.end, salt))
+        self.salt.get_or_insert(salt);
+        Ok(start + payload.start..start + payload.end)
     }
+}
+
+type CachedCipher = Option<([u8; SALT_LEN], XChaCha20Poly1305)>;
+
+fn response_cipher<'a>(
+    cached_cipher: &'a mut CachedCipher,
+    salt: [u8; SALT_LEN],
+    secret: &[u8; 32],
+    key_info: &[u8],
+) -> Result<&'a XChaCha20Poly1305> {
+    if cached_cipher
+        .as_ref()
+        .is_none_or(|(cached, _)| *cached != salt)
+    {
+        let key = hkdf(&salt, secret, &[key_info])?;
+        *cached_cipher = Some((salt, XChaCha20Poly1305::new(&key.into())));
+    }
+    cached_cipher
+        .as_ref()
+        .map(|(_, cipher)| cipher)
+        .context("missing response cipher")
 }
 
 fn request_frame(inner: &[u8], unix_secs: u64, request_nonce: &[u8; 16]) -> Result<Vec<u8>> {

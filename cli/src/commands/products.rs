@@ -1125,7 +1125,6 @@ mod tests {
             .await
             .expect("video catalog");
         assert_eq!(catalog.products.len(), 1);
-        assert!(catalog.products[0].has_no_chat_surface());
         assert_eq!(
             catalog.products[0]
                 .retail_price
@@ -1167,7 +1166,6 @@ mod tests {
             .expect("audio-only catalog");
         assert_eq!(catalog.products.len(), 1);
         let product = &catalog.products[0];
-        assert!(product.has_no_chat_surface());
         assert_eq!(product.retail_price.dimensions.output_per_mtok_ndollars, 0);
 
         let retail_by_key = [(
@@ -1694,7 +1692,6 @@ mod tests {
             status: "active".to_owned(),
             retail_price: serde_json::from_value(retail(500_000_000, 3_000_000_000))
                 .expect("decode image retail"),
-            capabilities: None,
         };
         let products = [image];
         let targets = filter_catalog(&products, Some(&Provider::Gemini));

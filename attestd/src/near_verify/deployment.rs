@@ -1,13 +1,7 @@
 //! The reviewed compose version behind a replica's key-holding proxy.
 //!
-//! The launcher compose only starts NEAR's compose-manager; the services that
-//! hold the model key and run the model are deployed after boot by NEAR's
-//! signed pipeline and recorded in the manager's quoted action log. That log is
-//! not measured into RTMR3, and any container with `dstack.sock` can request a
-//! quote, so this check monitors NEAR's deployments for drift from an
-//! allow-list that gm-provider-audit emits offline from the reviewed compose
-//! files. Each key-holding proxy the log touches must come from a version
-//! reviewed to serve the model.
+//! NEAR deploys the services after launcher boot. The manager's quoted log
+//! ties those changes to reviewed compose files and the proxy serving the model.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -18,6 +12,13 @@ use serde_json::Value;
 
 pub(super) const ALLOWLIST: &str = include_str!("../../references/near/compose-allowlist.json");
 const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PolicyUse {
+    Current,
+    /// A survey evaluates the signed history under its current reviewed policy.
+    Predecessor,
+}
 
 /// Action kinds that neither run a compose version nor touch a container.
 const INERT_ACTIONS: [&str; 7] = [
@@ -33,19 +34,18 @@ const INERT_ACTIONS: [&str; 7] = [
 /// path -> file sha256 -> what that reviewed version runs.
 type Versions = BTreeMap<String, BTreeMap<String, Version>>;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Allowlist {
     schema_version: u32,
     network: String,
     revision: u64,
-    #[serde(rename = "compose_repo")]
-    _compose_repo: String,
+    compose_repo: String,
     versions: Versions,
     targets: BTreeMap<String, Target>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     /// Runs services in at least one model's serving chain.
@@ -54,7 +54,7 @@ enum Kind {
     Utility,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Version {
     kind: Kind,
@@ -66,7 +66,7 @@ struct Version {
     serving: BTreeMap<String, BTreeSet<String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Target {
     key_holders: BTreeSet<String>,
@@ -121,6 +121,22 @@ impl<'a> Action<'a> {
     }
 }
 
+pub(super) fn lifetime_start(actions: &[Value]) -> Option<(usize, &Value)> {
+    actions
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, action)| action["action"] == "compose_manager_started")
+}
+
+fn parse_actions(actions: &[Value]) -> Result<Vec<Action<'_>>> {
+    actions.iter().map(Action::parse).collect()
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("no retained action deployed a {0} key holder")]
+pub(super) struct MissingDeployment(String);
+
 impl Allowlist {
     /// Parse and check an allow-list file.
     ///
@@ -158,34 +174,37 @@ impl Allowlist {
         Ok(list)
     }
 
+    pub(super) fn reviewed(raw: &str, purpose: PolicyUse) -> Result<Self> {
+        let candidate = Self::parse(raw)?;
+        let base = compiled()?;
+        let earlier = purpose == PolicyUse::Predecessor && candidate.revision < base.revision;
+        ensure!(
+            candidate.targets == base.targets
+                && candidate.network == base.network
+                && candidate.compose_repo == base.compose_repo
+                && (candidate.revision > base.revision || raw == ALLOWLIST || earlier),
+            "signed deployment policy changed the pinned targets, network, repository or revision"
+        );
+        Ok(candidate)
+    }
+
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Check a replica's action log for `model`, and return the reviewed
-    /// version that last deployed its key-holding proxy.
-    ///
-    /// Every recorded action must be known and every deployed or staged
-    /// version reviewed. The newest action touching a key holder must bring
-    /// up a version that serves `model` through that key holder. The rest of
-    /// the serving chain is NEAR's deployment, not checked here.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming the first action that fails.
+    #[cfg(test)]
     pub fn check(&self, actions: &[Value], model: &str) -> Result<String> {
+        let actions = parse_actions(actions)?;
+        self.check_actions(&actions)?;
+        self.check_parsed(&actions, model)
+    }
+
+    fn check_parsed(&self, actions: &[Action<'_>], model: &str) -> Result<String> {
         let target = self
             .targets
             .get(model)
             .with_context(|| format!("no reviewed NEAR deployment serves {model}"))?;
-        let actions = actions
-            .iter()
-            .map(Action::parse)
-            .collect::<Result<Vec<_>>>()?;
-        for action in &actions {
-            self.check_action(action)?;
-        }
         let mut deployed = BTreeSet::new();
         for holder in &target.key_holders {
             let Some(latest) = actions
@@ -202,11 +221,58 @@ impl Allowlist {
             );
             deployed.insert(format!("{path}@{sha}"));
         }
-        ensure!(
-            !deployed.is_empty(),
-            "no retained action deployed a {model} key holder"
-        );
+        if deployed.is_empty() {
+            return Err(MissingDeployment(model.to_owned()).into());
+        }
         Ok(deployed.into_iter().collect::<Vec<_>>().join(", "))
+    }
+
+    pub(super) fn check_live(&self, actions: &[Value], model: &str) -> Result<String> {
+        let parsed = parse_actions(actions)?;
+        self.check_actions(&parsed)?;
+        let (start, _) = lifetime_start(actions).context("no deployment manager start")?;
+        self.check_parsed(&parsed[start..], model)
+    }
+
+    pub(super) fn check_lifetime_and_witnesses(
+        &self,
+        actions: &[Value],
+        model: &str,
+    ) -> Result<(String, BTreeSet<usize>)> {
+        let parsed = parse_actions(actions)?;
+        self.check_actions(&parsed)?;
+        let (start, _) = lifetime_start(actions).context("no deployment manager start")?;
+        let current = &parsed[start..];
+        let deployed = self.check_parsed(current, model)?;
+        let witnesses = self.holder_witnesses_parsed(current, model)?;
+        Ok((
+            deployed,
+            witnesses.into_iter().map(|index| index + start).collect(),
+        ))
+    }
+
+    fn check_actions(&self, actions: &[Action<'_>]) -> Result<()> {
+        for action in actions {
+            self.check_action(action)?;
+        }
+        Ok(())
+    }
+
+    fn holder_witnesses_parsed(
+        &self,
+        actions: &[Action<'_>],
+        model: &str,
+    ) -> Result<BTreeSet<usize>> {
+        let target = self.targets.get(model).context("unknown NEAR model")?;
+        Ok(target
+            .key_holders
+            .iter()
+            .filter_map(|holder| {
+                actions
+                    .iter()
+                    .rposition(|action| self.touches(action, holder))
+            })
+            .collect())
     }
 
     fn all_versions(&self) -> impl Iterator<Item = (&str, &str, &Version)> {
@@ -387,6 +453,23 @@ mod tests {
     }
 
     #[test]
+    fn witnesses_use_current_manager_indices() {
+        let actions = [
+            up(PACK, "a1", None),
+            json!({"action": "compose_manager_started"}),
+            up(PACK, "b2", None),
+        ];
+        let list = list();
+        assert!(list
+            .check_live(&actions[..2], MODEL)
+            .unwrap_err()
+            .is::<MissingDeployment>());
+        let (deployed, witnesses) = list.check_lifetime_and_witnesses(&actions, MODEL).unwrap();
+        assert_eq!(witnesses, BTreeSet::from([2]));
+        assert_eq!(deployed, "prod/pack.yaml@b2");
+    }
+
+    #[test]
     fn the_newest_deployment_of_the_key_holder_decides() {
         let actions = [
             up(PACK, "d4", None),
@@ -520,7 +603,11 @@ mod tests {
             ("/network", json!("devnet")),
             (
                 "/versions/prod~1util.yaml/u1",
-                json!({"kind": "utility", "services": ["certbot"], "serving": {MODEL: ["certbot"]}}),
+                json!({
+                    "kind": "utility",
+                    "services": ["certbot"],
+                    "serving": {MODEL: ["certbot"]}
+                }),
             ),
             (
                 "/versions/prod~1pack.yaml/a1/serving",

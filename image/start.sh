@@ -540,11 +540,8 @@ wait_for_loopback_port() {
 
 # ── Launch the NEAR attestation proxy ─────────────────────────────────
 # NEAR routes exist only when a key is configured. The long-running proxy
-# encrypts each inference to a model key it attested itself and fails that
-# request closed when it cannot. Do not make every closed-list origin a global
-# startup dependency: one unavailable model must not take unrelated models
-# or providers out of service. Process supervision below remains the proxy
-# readiness gate; if the proxy itself exits, the whole container exits.
+# encrypts each inference to a model key it attested itself. Per-model
+# checks run on demand so unrelated models and providers remain available.
 if [[ -n "${NEAR_API_KEY:-}" ]]; then
   log "starting NEAR verification proxy on 127.0.0.1:8082"
   gm-near-verify-proxy &

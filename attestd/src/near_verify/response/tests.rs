@@ -348,6 +348,41 @@ fn a_complete_response_for_another_model_or_without_usage_fails() {
 }
 
 #[test]
+fn complete_chat_cached_tokens_are_part_of_the_prompt() {
+    for (cached, valid) in [
+        (Value::Null, true),
+        (3.into(), true),
+        (4.into(), false),
+        ((-1).into(), false),
+    ] {
+        let (opener, opened) = sealed_request(false);
+        let mut answer = completion();
+        answer["usage"]["prompt_tokens_details"] = serde_json::json!({"cached_tokens":cached});
+        let body = sealed_completion(&opened, &answer);
+        assert_eq!(
+            open_complete(opener, &body, MODEL, true).is_ok(),
+            valid,
+            "{cached}"
+        );
+    }
+}
+
+#[test]
+fn streamed_chat_cached_tokens_are_part_of_the_prompt() {
+    for cached in [10, 11] {
+        let (opener, mut upstream) = streamed();
+        let mut final_usage = usage_chunk(11);
+        final_usage["usage"]["prompt_tokens_details"] = serde_json::json!({"cached_tokens":cached});
+        let events = [
+            upstream.event(&content("x", 11)),
+            upstream.event(&final_usage),
+            upstream.end(),
+        ];
+        assert_eq!(run(&events, opener).is_ok(), cached == 10);
+    }
+}
+
+#[test]
 fn an_image_response_needs_no_usage() {
     let (opener, opened) = sealed_request(false);
     let image = serde_json::json!({"created": 1, "data": [{"b64_json": "aGk="}]});
@@ -471,14 +506,43 @@ fn usage_survives_a_tool_result_and_an_iteration_limit_finish() {
 }
 
 #[test]
+fn a_content_free_stop_preserves_final_usage() {
+    for empty in [Value::Null, Value::from("")] {
+        let (opener, mut upstream) = streamed();
+        let stop = agent_chunk(&serde_json::json!({"content": empty}), Some("stop"));
+        let events = [
+            upstream.event(&content("hi", 11)),
+            upstream.event(&usage_chunk(11)),
+            upstream.event(&stop),
+            upstream.end(),
+        ];
+        let output = run(&events, opener).unwrap();
+        assert_eq!(output.matches("\"usage\"").count(), 1);
+        assert!(output.ends_with(&format!("data: {}\n\ndata: [DONE]\n\n", usage_chunk(11))));
+    }
+}
+
+#[test]
 fn generated_content_after_the_usage_chunk_withholds_it() {
-    let (opener, mut upstream) = streamed();
-    let events = vec![
-        upstream.event(&usage_chunk(11)),
-        upstream.event(&agent_chunk(&serde_json::json!({"content": "more"}), None)),
-        upstream.end(),
-    ];
-    assert!(run(&events, opener).is_err());
+    for (delta, finish) in [
+        (serde_json::json!({"content": "more"}), None),
+        (serde_json::json!({"content": "more"}), Some("stop")),
+        (
+            serde_json::json!({"content": null, "reasoning_content": "more"}),
+            Some("stop"),
+        ),
+    ] {
+        let (opener, mut upstream) = streamed();
+        let events = [
+            upstream.event(&usage_chunk(11)),
+            upstream.event(&agent_chunk(&delta, finish)),
+            upstream.end(),
+        ];
+        assert!(run(&events, opener)
+            .unwrap_err()
+            .to_string()
+            .contains("without final usage"));
+    }
 }
 
 // The shape of inference-proxy's own v4 stream test (tests/e2ee_v4.rs @ e5fc15a).
@@ -546,4 +610,92 @@ fn several_choices_need_the_aggregate_usage_chunk() {
         format!("{error:#}").contains("without final usage"),
         "{error:#}"
     );
+}
+
+#[test]
+fn running_usage_needs_a_terminal_chunk() {
+    let (opener, mut upstream) = streamed();
+    let events = [upstream.event(&content("partial", 12)), upstream.end()];
+    assert!(run(&events, opener)
+        .unwrap_err()
+        .to_string()
+        .contains("without final usage"));
+}
+
+#[test]
+fn final_usage_covers_every_reported_choice() {
+    for counts in [vec![9], vec![5, 4]] {
+        let (opener, mut upstream) = streamed();
+        let mut events = counts
+            .into_iter()
+            .enumerate()
+            .map(|(index, count)| upstream.event(&choice_content(index.try_into().unwrap(), count)))
+            .collect::<Vec<_>>();
+        events.push(upstream.event(&usage_chunk(18)));
+        events.push(upstream.end());
+        assert!(run(&events, opener).is_err());
+    }
+}
+
+#[test]
+fn a_second_choice_finish_needs_aggregate_usage() {
+    let (opener, mut upstream) = streamed();
+    let mut last = content("last", 11);
+    last["choices"][0]["finish_reason"] = "stop".into();
+    let mut second = agent_chunk(&serde_json::json!({}), Some("stop"));
+    second["choices"][0]["index"] = 1.into();
+    let events = [
+        upstream.event(&last),
+        upstream.event(&second),
+        upstream.end(),
+    ];
+    assert!(run(&events, opener).is_err());
+}
+
+#[test]
+fn usage_counts_must_have_a_representable_sum() {
+    let usage = serde_json::json!({"prompt_tokens":u64::MAX, "completion_tokens":1});
+    assert!(require_billable(&usage).is_err());
+}
+
+#[test]
+fn null_error_fields_preserve_stream_content_and_final_usage() {
+    let (opener, mut upstream) = streamed();
+    let mut first = content("hi", 11);
+    first.as_object_mut().unwrap().remove("usage");
+    let mut last = content("!", 12);
+    last["choices"][0]["finish_reason"] = "stop".into();
+    let mut usage = usage_chunk(12);
+    for chunk in [&mut first, &mut last, &mut usage] {
+        chunk["error"] = Value::Null;
+    }
+    let events = [
+        upstream.event(&first),
+        upstream.event(&last),
+        upstream.event(&usage),
+        upstream.end(),
+    ];
+    let output = run(&events, opener).unwrap();
+    assert!(!output.contains("\"error\""), "{output}");
+    assert!(output.contains("\"content\":\"hi\""), "{output}");
+    assert!(output.contains("\"content\":\"!\""), "{output}");
+    assert_eq!(output.matches("\"usage\"").count(), 1);
+    assert!(output.ends_with(&format!("data: {}\n\ndata: [DONE]\n\n", usage_chunk(12))));
+}
+
+#[test]
+fn a_decrypted_error_is_never_a_billable_finish() {
+    let mut failed = content("partial", 11);
+    failed["choices"][0]["finish_reason"] = "error".into();
+    let mut aborted = content("partial", 11);
+    aborted["choices"][0]["finish_reason"] = "abort".into();
+    let mut with_error = usage_chunk(11);
+    with_error["error"] = serde_json::json!({"message": "generation failed"});
+    for payload in [failed, aborted, with_error] {
+        let (opener, mut upstream) = streamed();
+        assert!(run(&[upstream.event(&payload), upstream.end()], opener).is_err());
+        let (opener, opened) = sealed_request(false);
+        let body = sealed_completion(&opened, &payload);
+        assert!(open_complete(opener, &body, MODEL, true).is_err());
+    }
 }
