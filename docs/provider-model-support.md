@@ -123,6 +123,7 @@ their presence here does not establish registry admission.
 | `Gemini 3.6 Flash` | Google: `gemini/gemini-3.6-flash` (`--google`) |
 | `Gemini 3.8 Flash` | Google: `gemini/gemini-3.8-flash` (`--google`) |
 | `Gemini 4 Argon` | Google: `gemini/gemini-4-argon` (`--google`) |
+| `Gemini Transcribe 1` | Google native `generateContent`: `gemini/gemini-transcribe-1` (`--google`); audio input, text output |
 | `Gemma 4 31B Turbo TEE` | Chutes: `chutes/google/gemma-4-31B-turbo-TEE` (`--chutes`) |
 | `GLM-5.1 TEE` | Chutes: `chutes/zai-org/GLM-5.1-TEE` (`--chutes`) |
 | `GLM-5.2` | Z.ai API: `zai/glm-5.2` (`--zai`); DeepInfra: `deepinfra/zai-org/GLM-5.2` (`--deepinfra`); Engy: `engy/glm-5.2` (`--engy`); Moonmath ZRO: `moonmath/glm-5.2` (`--moonmath`); Chutes (TEE sibling): `chutes/zai-org/GLM-5.2-TEE` (`--chutes`); KubeTEE (TEE sibling): `kubetee/z-ai/glm-5.2` (`--kubetee`) |
