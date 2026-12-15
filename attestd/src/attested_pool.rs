@@ -66,6 +66,27 @@ impl Attested {
     pub fn retire(self) {
         drop(self);
     }
+
+    /// Ask the peer to close gracefully, waiting up to two seconds. The
+    /// transport is aborted afterwards, or as soon as this is cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the connection task ended with an error.
+    pub async fn close(mut self, provider: &str) -> anyhow::Result<()> {
+        let driver = std::mem::replace(&mut self.driver, tokio::spawn(async { Ok(()) }));
+        let _abort = AbortOnDrop(driver.abort_handle());
+        drop(self);
+        crate::upstream_proxy::finish_connection(provider, driver).await
+    }
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Drop for Attested {

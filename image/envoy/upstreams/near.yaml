@@ -4,12 +4,8 @@ slots:
   auth_prefix: "Bearer "
 
 routes:
-  ##  This route terminates only at the co-located
-  ##  measured near-verify-proxy. The proxy owns the
-  ##  closed selector-to-host allowlist and attests the
-  ##  exact upstream TLS connection before forwarding.
-  ##  If the proxy is absent or rejects evidence, Envoy
-  ##  returns 502 and never falls back to cloud-api.
+  ## The measured verifier attests the gateway and replicas, then seals
+  ## each request to the verified model key using E2EE v4.
   - match:
       path: "/v1/models"
       headers:
@@ -32,8 +28,6 @@ routes:
       timeout: 1800s
 
 clusters:
-  ##  Loopback is deliberate: direct NEAR origins are never configured in
-  ##  Envoy, so there is no bypass around attestation policy.
   - name: near_verify_proxy
     type: STATIC
     connect_timeout: 5s

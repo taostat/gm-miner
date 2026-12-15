@@ -62,11 +62,12 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
+uuid = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -88,7 +89,9 @@ flate2 = { workspace = true }
 futures-util = { workspace = true }
 ml-kem = { workspace = true }
 ring = { workspace = true }
+chacha20poly1305 = { workspace = true }
 webpki-roots = { workspace = true }
 
 [dev-dependencies]
+curve25519-dalek = "=5.1.0"
 tokio = { workspace = true, features = ["test-util"] }
