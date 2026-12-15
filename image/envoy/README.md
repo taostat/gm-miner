@@ -54,6 +54,9 @@ Docker after changing anything here.
    The Lua filter refuses, with 400, a path that does not start with `/` or
    that holds a `.` or `..` segment, an empty segment, a backslash, or an
    encoded `.`, `/` or `\`.
+
+   On the way back, Lua removes every `x-litellm-*` and `x-kubetee-*`
+   response header from KubeTEE responses on every KubeTEE route.
 4. **Slot config.** The Lua filter's `slot_config` table is generated from
    each upstream's `slots` block plus the `GM_<PROVIDER>_SLOT_IDS` variable
    that `gmcli slot-env` exported.
