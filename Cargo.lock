@@ -3118,6 +3118,7 @@ dependencies = [
  "gm-miner-attestd",
  "hex",
  "hmac 0.13.0",
+ "http",
  "mlua",
  "nix",
  "open",
