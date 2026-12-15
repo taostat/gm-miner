@@ -23,12 +23,15 @@ explains the table and how to set each upstream up.
 | `nvidia/nemotron-3-nano-omni-30b-tee` | `chutes/Nemotron-3-Nano-Omni-30B-TEE` | retired by Chutes (2026-10-28) | `--chutes` |
 | `qwen/qwen3-235b-a22b-thinking-2507-tee` | `chutes/Qwen/Qwen3-235B-A22B-Thinking-2507-TEE` | retired by Chutes (2026-10-28) | `--chutes` |
 | `qwen/qwen3-32b-tee` | `chutes/Qwen/Qwen3-32B-TEE` | retired by Chutes (2026-10-28) | `--chutes` |
-| `qwen/qwen3.5-397b-a17b-tee` | `chutes/Qwen/Qwen3.5-397B-A17B-TEE` | `llm.chutes.ai` | `--chutes` |
+| `qwen/qwen3.5-397b-a17b-tee` | `chutes/Qwen/Qwen3.5-397B-A17B-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
+| `qwen/qwen3.5-27b-tee` | `chutes/Qwen/Qwen3.5-27B-TEE` | `llm.chutes.ai` | `--chutes` |
 | `qwen/qwen3.6-27b-tee` | `chutes/Qwen/Qwen3.6-27B-TEE` | `llm.chutes.ai` | `--chutes` |
-| `deepseek/deepseek-v3.2-tee` | `chutes/deepseek-ai/DeepSeek-V3.2-TEE` | `llm.chutes.ai` | `--chutes` |
-| `deepseek/deepseek-v4-flash-0731-tee` | `chutes/deepseek-ai/DeepSeek-V4-Flash-0731-TEE` | `llm.chutes.ai` | `--chutes` |
+| `deepseek/deepseek-v3.2-tee` | `chutes/deepseek-ai/DeepSeek-V3.2-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
+| `deepseek/deepseek-v4-flash-0731-tee` | `chutes/deepseek-ai/DeepSeek-V4-Flash-0731-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
+| `deepseek/deepseek-v4.1-flash-1214-tee` | `chutes/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE` | `llm.chutes.ai` | `--chutes` |
+| `google/gemma-4-26b-a4b-it-tee` | `chutes/google/gemma-4-26B-A4B-it-TEE` | `llm.chutes.ai` | `--chutes` |
 | `google/gemma-4-31b-turbo-tee` | `chutes/google/gemma-4-31B-turbo-TEE` | `llm.chutes.ai` | `--chutes` |
-| `moonshot/kimi-k2.6-tee` | `chutes/moonshotai/Kimi-K2.6-TEE` | `llm.chutes.ai` | `--chutes` |
+| `moonshot/kimi-k2.6-tee` | `chutes/moonshotai/Kimi-K2.6-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
 | `moonshot/kimi-k3-tee` | `chutes/moonshotai/Kimi-K3-TEE` | `llm.chutes.ai` | `--chutes` |
 | `amazon/ergo-1.0-tee` | `chutes/Amazon-FMR/Ergo-TEE` | `llm.chutes.ai` | `--chutes` |
 | `mistral/mistral-nemo-instruct-2407-tee` | `chutes/unsloth/Mistral-Nemo-Instruct-2407-TEE` | retired by Chutes (2026-10-28) | `--chutes` |
