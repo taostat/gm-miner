@@ -86,9 +86,10 @@ terminal_size = "0.4"
 
 [dev-dependencies]
 gm-miner-attestd = { path = "../attestd" }
+http          = "1"
 regex         = "1.12"
 wiremock     = "0.6"
-tokio        = { workspace = true }
+tokio        = { workspace = true, features = ["test-util"] }
 mlua         = { version = "0.12", features = ["lua51", "vendored"] }
 chrono       = { version = "0.4", features = ["serde"] }
 
