@@ -212,7 +212,9 @@ impl<'a, U: Upstream + ?Sized> Link<'a, U> {
 
     /// Re-attest the connection if its attestation no longer covers now.
     /// A connection that closed after its evidence was read whole needs no
-    /// further check: that evidence stands.
+    /// further check while its attestation still covers now; once it has
+    /// lapsed, the re-attestation fails on the closed connection, so the
+    /// verdict is unavailable.
     ///
     /// # Errors
     ///

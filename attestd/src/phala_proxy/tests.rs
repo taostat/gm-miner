@@ -1324,3 +1324,42 @@ async fn a_connection_cancelled_while_it_attests_has_its_task_aborted() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+#[tokio::test]
+async fn a_close_after_complete_evidence_then_a_lapse_is_unavailable() {
+    for stream in [false, true] {
+        let reply = if stream { streamed().1 } else { completed() };
+        let proxy = proxy(Verdict::Verified, reply).await;
+        Mock::given(path(SESSION_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("connection", "close")
+                    .set_body_string("{}"),
+            )
+            .with_priority(1)
+            .mount(&proxy.upstream().server)
+            .await;
+        proxy.upstream().after_session.store(TTL, Ordering::SeqCst);
+        let response = proxy.forward(request(&chat(stream))).await;
+        let case = format!("stream={stream}");
+        if stream {
+            assert_eq!(response.status(), StatusCode::OK, "{case}");
+            let (delivered, abort) = delivered_until(response).await;
+            assert_eq!(
+                abort,
+                Some(("gm_redpill_attestation_unavailable", Outcome::Unavailable)),
+                "{case}"
+            );
+            assert!(!delivered.contains("[DONE]"), "{case}");
+        } else {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            assert!(!text(response).await.contains("secret answer"), "{case}");
+        }
+        assert_eq!(
+            proxy.upstream().received(SESSION_PATH).await.len(),
+            1,
+            "{case}"
+        );
+        assert_eq!(proxy.upstream().opened(), 1, "no reconnect: {case}");
+    }
+}

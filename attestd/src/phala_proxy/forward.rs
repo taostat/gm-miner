@@ -16,8 +16,10 @@
 //! Evidence is complete once the receipt, and the session when one is
 //! fetched, have been read whole. A gateway connection that closes before
 //! then makes the evidence unavailable; one that closes after it does not
-//! undo a verdict reached on complete evidence, and a verified response is
-//! released.
+//! undo a verdict reached on complete evidence while the connection's
+//! attestation still covers that verdict. Once the attestation has lapsed,
+//! the verdict needs a re-attestation the closed connection cannot give, so
+//! the response is unavailable and nothing billable is released.
 
 use std::sync::Arc;
 use std::time::Duration;

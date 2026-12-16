@@ -192,7 +192,8 @@ impl Upstream for LiveGateway {
     }
 
     /// Verify the receipt and its session from evidence read whole over
-    /// the link; a close after that does not change the verdict.
+    /// the link; a close after that does not change the verdict. Whether
+    /// the attestation still covers it is the caller's check.
     async fn verify(
         &self,
         link: &mut Link<'_, Self>,
