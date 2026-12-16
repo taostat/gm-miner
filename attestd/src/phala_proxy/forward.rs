@@ -38,8 +38,8 @@ use tracing::warn;
 use crate::attested_pool::{AbortOnDrop, Attested, Pool, PoolLimits};
 use crate::phala_proxy::error::UpstreamSignal;
 use crate::phala_proxy::link::{
-    bearer, Bound, Clock, Exchange, Grant as _, Link, OnLapse, Pooled, Upstream, MIN_REMAINING,
-    READY_TIMEOUT, REATTEST_BUDGET, RECEIPT_WAIT, SESSION_BUDGET,
+    bearer, Clock, Exchange, Grant as _, Link, OnLapse, Upstream, MIN_REMAINING, READY_TIMEOUT,
+    REATTEST_BUDGET, RECEIPT_WAIT, SESSION_BUDGET,
 };
 use crate::phala_proxy::tail::Tail;
 use crate::phala_proxy::{ProxyError, CHAT_COMPLETIONS, SELECTOR_HEADER};
@@ -78,7 +78,7 @@ pub const COLD_OPENS: usize = 4;
 
 pub struct PhalaProxy<U: Upstream> {
     upstream: Arc<U>,
-    pool: Arc<Pool<Bound<U::Grant>>>,
+    pool: Arc<Pool<U::Grant>>,
     clock: Arc<dyn Clock>,
     cold_opens: Semaphore,
     open_deadline: Duration,
@@ -96,9 +96,9 @@ struct Prepared {
 /// A request in flight on its connection.
 struct InFlight<U: Upstream> {
     upstream: Arc<U>,
-    pool: Arc<Pool<Bound<U::Grant>>>,
+    pool: Arc<Pool<U::Grant>>,
     clock: Arc<dyn Clock>,
-    connection: Pooled<U::Grant>,
+    connection: Attested<U::Grant>,
     exchange: Exchange,
 }
 
@@ -241,7 +241,7 @@ impl<U: Upstream> PhalaProxy<U> {
     /// A pooled connection with at least [`MIN_REMAINING`] of attestation
     /// left that can take a request, else a newly attested one. Only this
     /// check, on the proxy's clock, decides how long attestation lasts.
-    pub(crate) async fn checkout(&self) -> Result<Pooled<U::Grant>, ProxyError> {
+    pub(crate) async fn checkout(&self) -> Result<Attested<U::Grant>, ProxyError> {
         match self.pooled().await? {
             Some(connection) => Ok(connection),
             None => self.open().await,
@@ -250,11 +250,11 @@ impl<U: Upstream> PhalaProxy<U> {
 
     /// A pooled connection that can take a request now and has at least
     /// [`MIN_REMAINING`] of attestation left; others are retired.
-    async fn pooled(&self) -> Result<Option<Pooled<U::Grant>>, ProxyError> {
+    async fn pooled(&self) -> Result<Option<Attested<U::Grant>>, ProxyError> {
         while let Some(mut connection) = self.pool.take() {
             if let Ok(Ok(())) = timeout(READY_TIMEOUT, connection.sender.ready()).await {
                 let now = self.clock.now()?;
-                let left = connection.grant.grant.valid_until();
+                let left = connection.grant.valid_until();
                 if left >= now.saturating_add(MIN_REMAINING) {
                     return Ok(Some(connection));
                 }
@@ -267,7 +267,7 @@ impl<U: Upstream> PhalaProxy<U> {
     /// Open and attest a connection within the open deadline, retrying only
     /// what could not run; rejected evidence fails at once. A connection
     /// returned to the pool while this waited for its turn is used instead.
-    async fn open(&self) -> Result<Pooled<U::Grant>, ProxyError> {
+    async fn open(&self) -> Result<Attested<U::Grant>, ProxyError> {
         let attempts = async {
             let _permit = self
                 .cold_opens
@@ -299,7 +299,7 @@ impl<U: Upstream> PhalaProxy<U> {
             })
     }
 
-    async fn open_once(&self, attempt: usize) -> Result<Pooled<U::Grant>, ProxyError> {
+    async fn open_once(&self, attempt: usize) -> Result<Attested<U::Grant>, ProxyError> {
         let mut opened = self.upstream.connect(attempt).await?;
         // Until the driver moves into `Attested`, whose drop aborts it, a
         // failed or cancelled attestation must not leave it running.
@@ -315,10 +315,7 @@ impl<U: Upstream> PhalaProxy<U> {
             idle_since: None,
             expires_at: None,
             requests: 0,
-            grant: Bound {
-                grant,
-                spki_sha256: opened.spki_sha256,
-            },
+            grant,
         };
         unattested.disarm();
         let Ok(Ok(())) = timeout(READY_TIMEOUT, connection.sender.ready()).await else {
@@ -327,7 +324,7 @@ impl<U: Upstream> PhalaProxy<U> {
             ));
         };
         let now = self.clock.now()?;
-        if connection.grant.grant.valid_until() < now.saturating_add(MIN_REMAINING) {
+        if connection.grant.valid_until() < now.saturating_add(MIN_REMAINING) {
             return Err(ProxyError::unavailable(
                 "a new gateway attestation is already too close to its end",
             ));

@@ -51,6 +51,10 @@ impl LinkGrant for Grant {
     fn renews(&self, previous: &Self) -> bool {
         self.spki_sha256 == previous.spki_sha256 && self.gateway.same_keyset(&previous.gateway)
     }
+
+    fn spki_sha256(&self) -> [u8; 32] {
+        self.spki_sha256
+    }
 }
 
 pub struct LiveGateway {

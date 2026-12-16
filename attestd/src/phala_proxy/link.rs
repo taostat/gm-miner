@@ -72,6 +72,9 @@ pub trait Grant: Send + Sync + 'static {
 
     /// Whether this result may replace `previous` on the same connection.
     fn renews(&self, previous: &Self) -> bool;
+
+    /// The SHA-256 of the TLS key of the connection this was attested on.
+    fn spki_sha256(&self) -> [u8; 32];
 }
 
 /// A connection to the gateway with nothing sent on it yet.
@@ -80,15 +83,6 @@ pub struct Connection {
     pub driver: JoinHandle<Result<(), hyper::Error>>,
     pub spki_sha256: [u8; 32],
 }
-
-/// A grant and the TLS key of the connection it was attested on.
-pub struct Bound<G> {
-    pub grant: G,
-    pub spki_sha256: [u8; 32],
-}
-
-/// An attested connection as the pool holds it.
-pub type Pooled<G> = Attested<Bound<G>>;
 
 /// A request sent, to verify against its receipt with the response digest.
 pub struct Exchange {
@@ -140,14 +134,14 @@ pub enum OnLapse {
 pub struct Link<'a, U: Upstream + ?Sized> {
     upstream: &'a U,
     clock: &'a dyn Clock,
-    connection: &'a mut Pooled<U::Grant>,
+    connection: &'a mut Attested<U::Grant>,
 }
 
 impl<'a, U: Upstream + ?Sized> Link<'a, U> {
     pub(crate) fn new(
         upstream: &'a U,
         clock: &'a dyn Clock,
-        connection: &'a mut Pooled<U::Grant>,
+        connection: &'a mut Attested<U::Grant>,
     ) -> Self {
         Self {
             upstream,
@@ -159,13 +153,13 @@ impl<'a, U: Upstream + ?Sized> Link<'a, U> {
     /// The connection's current grant.
     #[must_use]
     pub fn grant(&self) -> &U::Grant {
-        &self.connection.grant.grant
+        &self.connection.grant
     }
 
     /// The TLS key of the connection.
     #[must_use]
     pub fn spki_sha256(&self) -> [u8; 32] {
-        self.connection.grant.spki_sha256
+        self.grant().spki_sha256()
     }
 
     /// The clock requests are checked against.
@@ -269,7 +263,7 @@ impl<'a, U: Upstream + ?Sized> Link<'a, U> {
             valid_until = renewed.valid_until(),
             "Redpill gateway re-attested on the same connection"
         );
-        self.connection.grant.grant = renewed;
+        self.connection.grant = renewed;
         Ok(())
     }
 

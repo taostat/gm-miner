@@ -70,6 +70,7 @@ struct FakeGrant {
     attested_at: u64,
     valid_until: u64,
     keyset: u64,
+    spki_sha256: [u8; 32],
 }
 
 impl Grant for FakeGrant {
@@ -83,6 +84,10 @@ impl Grant for FakeGrant {
 
     fn renews(&self, previous: &Self) -> bool {
         self.keyset == previous.keyset
+    }
+
+    fn spki_sha256(&self) -> [u8; 32] {
+        self.spki_sha256
     }
 }
 
@@ -163,7 +168,7 @@ impl Upstream for Fake {
     async fn attest(
         &self,
         sender: &mut SendRequest<Body>,
-        _: [u8; 32],
+        spki_sha256: [u8; 32],
     ) -> Result<FakeGrant, ProxyError> {
         let attesting = self.attesting.fetch_add(1, Ordering::SeqCst) + 1;
         self.most_attesting.fetch_max(attesting, Ordering::SeqCst);
@@ -176,6 +181,7 @@ impl Upstream for Fake {
             attested_at: now,
             valid_until: now + self.ttl,
             keyset: self.keysets.lock().unwrap().pop().unwrap_or(1),
+            spki_sha256,
         })
     }
 
