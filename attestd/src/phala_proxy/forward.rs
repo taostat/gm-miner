@@ -355,7 +355,7 @@ async fn prepare(request: Request<Body>) -> Result<Prepared, ProxyError> {
     let model = models()
         .into_iter()
         .find(|model| selector.as_bytes() == model.as_bytes())
-        .ok_or_else(|| bad("unsupported Redpill model selector".to_owned()))?;
+        .ok_or(ProxyError::UnsupportedModel)?;
     let api_key = request
         .headers()
         .get(AUTHORIZATION)
@@ -558,6 +558,7 @@ impl StreamAbort {
                 ProxyError::Unavailable(_)
                 | ProxyError::Upstream { .. }
                 | ProxyError::BadRequest(_)
+                | ProxyError::UnsupportedModel
                 | ProxyError::MissingCredential,
             ) => Outcome::Unavailable,
         }

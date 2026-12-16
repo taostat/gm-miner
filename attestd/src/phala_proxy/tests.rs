@@ -16,7 +16,7 @@ use sha2::{Digest as _, Sha256};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::gateway_contract::signals_drain;
+use crate::gateway_contract::{gateway_status_verdict, signals_drain, GatewayStatusVerdict};
 use crate::phala_proxy::forward::{
     Outcome, PhalaProxy, StreamAbort, COLD_OPENS, INFERENCE_BUDGET, OPEN_DEADLINE,
 };
@@ -579,10 +579,6 @@ async fn requests_off_the_contract_are_refused_before_any_connection() {
     *wrong_method.method_mut() = axum::http::Method::GET;
     let mut no_selector = request(&chat(false));
     no_selector.headers_mut().remove(SELECTOR_HEADER);
-    let mut off_list = request(&chat(false));
-    off_list
-        .headers_mut()
-        .insert(SELECTOR_HEADER, "phala/glm-5.3".parse().unwrap());
     let mut two_selectors = request(&chat(false));
     two_selectors
         .headers_mut()
@@ -609,7 +605,6 @@ async fn requests_off_the_contract_are_refused_before_any_connection() {
         wrong_path,
         wrong_method,
         no_selector,
-        off_list,
         two_selectors,
         request(&other_model),
         request(&bad_stream),
@@ -619,7 +614,27 @@ async fn requests_off_the_contract_are_refused_before_any_connection() {
     ] {
         let response = proxy.forward(refused).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            gateway_status_verdict(response.status()),
+            GatewayStatusVerdict::BuyerError
+        );
     }
+    assert_eq!(proxy.upstream().opened(), 0);
+}
+
+#[tokio::test]
+async fn a_model_this_worker_does_not_serve_is_rerouted_not_a_buyer_error() {
+    let proxy = proxy(Verdict::Verified, completed()).await;
+    let mut off_list = request(&chat(false));
+    off_list
+        .headers_mut()
+        .insert(SELECTOR_HEADER, "phala/glm-5.3".parse().unwrap());
+    let response = proxy.forward(off_list).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        gateway_status_verdict(response.status()),
+        GatewayStatusVerdict::RerouteModel
+    );
     assert_eq!(proxy.upstream().opened(), 0);
 }
 

@@ -59,6 +59,10 @@ pub enum ProxyError {
     /// The caller's request is not one this proxy serves.
     #[error("{0}")]
     BadRequest(String),
+    /// The selector names a model this worker's verifier does not know, as
+    /// when the registry is ahead of it; the gm gateway reroutes on 404.
+    #[error("this worker does not serve the selected Redpill model")]
+    UnsupportedModel,
     /// Envoy did not inject a Redpill credential.
     #[error("the request carries no Redpill bearer credential")]
     MissingCredential,
@@ -98,6 +102,7 @@ impl ProxyError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::UnsupportedModel => StatusCode::NOT_FOUND,
             Self::MissingCredential => StatusCode::UNAUTHORIZED,
             // 421 is reserved for the miner's own key-slot mismatch.
             Self::Rejected(_)
@@ -113,6 +118,7 @@ impl ProxyError {
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::BadRequest(_) => "gm_redpill_bad_request",
+            Self::UnsupportedModel => "gm_redpill_unsupported_model",
             Self::MissingCredential => "gm_redpill_missing_credential",
             Self::Upstream { .. } => "gm_redpill_upstream_status",
             Self::Unavailable(_) => "gm_redpill_attestation_unavailable",
