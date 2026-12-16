@@ -22,7 +22,7 @@ const GATEWAY_NOW: u64 = 1_797_340_276;
 /// The SHA-256 of `api.redpill.ai`'s TLS SPKI at that time.
 const LIVE_SPKI: &str = "08ef73dce9d18eeec450dc0e5dabe1a3da2b1d8f06be83e9f8329574fe507e59";
 const GATEWAY_COMPOSE: &str = "86024c7ab23ad594a0dd03dbb89868e028b048f6819f6863c03c7f15acefacc1";
-const GLM_SERVED_AT: u64 = 1_797_336_865;
+pub(crate) const GLM_SERVED_AT: u64 = 1_797_336_865;
 const GLM_ESTABLISHED: u64 = 1_797_333_470;
 const GLM_EXPIRES: u64 = 1_797_337_070;
 const MEASUREMENTS_SHA256: &str =
@@ -31,24 +31,24 @@ const KMS_LIST: &[u8] = include_bytes!("../../references/phala/kms-2026-12-15.js
 const KMS_LIST_SHA256: &str = "ba2b270ac99f6e711bc972943353243718a0221d46a5c2a1295859a37568cdf2";
 
 /// A stand-in for the on-chain lookup that records what it was asked.
-struct OnChain {
+pub(crate) struct OnChain {
     answer: Result<bool, &'static str>,
     queries: Mutex<Vec<ComposeQuery>>,
 }
 
 impl OnChain {
-    fn answering(answer: Result<bool, &'static str>) -> Self {
+    pub(crate) fn answering(answer: Result<bool, &'static str>) -> Self {
         Self {
             answer,
             queries: Mutex::new(Vec::new()),
         }
     }
 
-    fn allowing() -> Self {
+    pub(crate) fn allowing() -> Self {
         Self::answering(Ok(true))
     }
 
-    fn queries(&self) -> Vec<ComposeQuery> {
+    pub(crate) fn queries(&self) -> Vec<ComposeQuery> {
         self.queries.lock().unwrap().clone()
     }
 }
@@ -74,7 +74,7 @@ fn collateral(name: &str) -> QuoteCollateralV3 {
     serde_json::from_slice(&fixture(&format!("{name}-collateral.json"))).unwrap()
 }
 
-fn live_spki() -> [u8; 32] {
+pub(crate) fn live_spki() -> [u8; 32] {
     bytes(LIVE_SPKI)
 }
 
@@ -113,7 +113,7 @@ async fn verify_gateway_with(
         .await
 }
 
-async fn gateway_at(now: u64) -> VerifiedGateway {
+pub(crate) async fn gateway_at(now: u64) -> VerifiedGateway {
     let report = fixture("gateway-attestation.json");
     verify_gateway_with(&report, now, &OnChain::allowing())
         .await
@@ -199,8 +199,18 @@ fn resealed(edit: impl FnOnce(&mut Value, &mut Value)) -> (Vec<u8>, String) {
     (canonical.into_bytes(), id)
 }
 
+/// A receipt for `model` as verified, naming `session_id` and served at
+/// `served_at`.
+pub(crate) fn receipt_for(model: &str, session_id: &str, served_at: u64) -> VerifiedReceipt {
+    VerifiedReceipt {
+        target: target(model).unwrap(),
+        session_id: session_id.to_owned(),
+        served_at,
+    }
+}
+
 /// A GLM receipt as verified, naming `session_id` and served at `served_at`.
-fn glm_receipt_for(session_id: &str, served_at: u64) -> VerifiedReceipt {
+pub(crate) fn glm_receipt_for(session_id: &str, served_at: u64) -> VerifiedReceipt {
     VerifiedReceipt {
         target: glm(),
         session_id: session_id.to_owned(),
@@ -208,15 +218,15 @@ fn glm_receipt_for(session_id: &str, served_at: u64) -> VerifiedReceipt {
     }
 }
 
-struct SessionRun<'a> {
-    receipt: VerifiedReceipt,
-    now: u64,
-    gpus: usize,
-    nras_nonce: Option<String>,
+pub(crate) struct SessionRun<'a> {
+    pub(crate) receipt: VerifiedReceipt,
+    pub(crate) now: u64,
+    pub(crate) gpus: usize,
+    pub(crate) nras_nonce: Option<String>,
     /// Overrides the stand-in GPU verdicts' expiry.
-    gpus_expire: Option<u64>,
-    allow_list: &'a OnChain,
-    cached: Option<&'a VerifiedSession>,
+    pub(crate) gpus_expire: Option<u64>,
+    pub(crate) allow_list: &'a OnChain,
+    pub(crate) cached: Option<&'a VerifiedSession>,
 }
 
 async fn verify_session(
@@ -247,7 +257,7 @@ async fn verify_session(
     session.verify(inputs, run.allow_list).await
 }
 
-fn glm_run(allow_list: &OnChain, served_at: u64, now: u64) -> SessionRun<'_> {
+pub(crate) fn glm_run(allow_list: &OnChain, served_at: u64, now: u64) -> SessionRun<'_> {
     SessionRun {
         receipt: glm_receipt_for(&glm_session_id(), served_at),
         now,
@@ -259,7 +269,7 @@ fn glm_run(allow_list: &OnChain, served_at: u64, now: u64) -> SessionRun<'_> {
     }
 }
 
-async fn glm_session_with(run: &SessionRun<'_>) -> Result<VerifiedSession, PhalaError> {
+pub(crate) async fn glm_session_with(run: &SessionRun<'_>) -> Result<VerifiedSession, PhalaError> {
     verify_session("glm", &fixture("glm-session.json"), run).await
 }
 
@@ -275,7 +285,7 @@ async fn glm_session(
     verify_session("glm", &bytes, &run).await
 }
 
-fn glm_session_id() -> String {
+pub(crate) fn glm_session_id() -> String {
     hex::encode(sha256(&fixture("glm-session.json")))
 }
 
@@ -327,6 +337,14 @@ fn rejected_with<T: std::fmt::Debug>(result: Result<T, PhalaError>, prefix: &str
     assert!(detail.starts_with(prefix), "{detail}");
 }
 
+fn unavailable_with<T: std::fmt::Debug>(result: Result<T, PhalaError>, prefix: &str) {
+    let error = result.unwrap_err();
+    let PhalaError::Unavailable(detail) = &error else {
+        unreachable!("{error}")
+    };
+    assert!(detail.starts_with(prefix), "{detail}");
+}
+
 fn malformed_result<T: std::fmt::Debug>(result: Result<T, PhalaError>) {
     let error = result.unwrap_err();
     assert!(matches!(error, PhalaError::Malformed(_)), "{error}");
@@ -335,7 +353,14 @@ fn malformed_result<T: std::fmt::Debug>(result: Result<T, PhalaError>) {
 #[tokio::test]
 async fn every_target_verifies_end_to_end_with_simulated_nvidia_verdicts() {
     let mut models = Vec::new();
-    for (name, gpus) in [("glm", 4), ("qwen", 1), ("gemma", 1), ("deepseek", 2)] {
+    let captures = [
+        ("glm", 4),
+        ("qwen-12af0aa4", 1),
+        ("qwen-bb3828dd", 1),
+        ("gemma", 1),
+        ("deepseek", 2),
+    ];
+    for (name, gpus) in captures {
         let headers = String::from_utf8(fixture(&format!("{name}-response-headers.txt"))).unwrap();
         let now = response_time(&headers);
         let receipt_json = json(&format!("{name}-receipt.json"));
@@ -371,8 +396,12 @@ async fn every_target_verifies_end_to_end_with_simulated_nvidia_verdicts() {
             compose_hash: bytes(extra["compose_hash"].as_str().unwrap()),
         };
         assert_eq!(allow_list.queries(), [expected], "{name}");
+        if let Some(app) = name.strip_prefix("qwen-") {
+            assert!(extra["app_id"].as_str().unwrap().starts_with(app), "{name}");
+        }
     }
     models.sort_unstable();
+    models.dedup();
     let mut targets = TARGETS.map(|target| target.model);
     targets.sort_unstable();
     assert_eq!(models, targets);
@@ -414,9 +443,14 @@ async fn a_compose_the_app_does_not_allow_fails_closed() {
 async fn an_unreachable_allow_list_fails_closed() {
     let report = fixture("gateway-attestation.json");
     let unreachable = OnChain::answering(Err("connection refused"));
-    rejected_with(
+    unavailable_with(
         verify_gateway_with(&report, GATEWAY_NOW, &unreachable).await,
         "compose allow-list lookup for app 89c51ab856bee41efe78c40309a4deb277a02a0f failed",
+    );
+    let unreachable = OnChain::answering(Err("connection refused"));
+    unavailable_with(
+        glm_session_with(&glm_run(&unreachable, GLM_SERVED_AT, GLM_SERVED_AT)).await,
+        "compose allow-list lookup for app 76e3ab15bbe919d7e3080b5fdcb71dcaeac23926 failed",
     );
 }
 
@@ -425,7 +459,7 @@ fn compiled_trust_anchors_are_pinned() {
     assert_eq!(hex::encode(sha256(cvm::REFERENCES)), MEASUREMENTS_SHA256);
     assert_eq!(hex::encode(sha256(KMS_LIST)), KMS_LIST_SHA256);
     let published: Value = serde_json::from_slice(KMS_LIST).unwrap();
-    for kms in [&GATEWAY_APP.kms, &glm().app.kms] {
+    for kms in [&GATEWAY_APP.kms, &glm().apps[0].kms] {
         let listed = published["items"]
             .as_array()
             .unwrap()
@@ -537,7 +571,7 @@ fn unknown_measurements_name_the_registers_that_differ() {
     let mut other_firmware = td;
     other_firmware.mr_td = [0; 48];
     rejected_with(
-        cvm::check_workload(&other_firmware, &log, &glm().app).map(|_| ()),
+        cvm::check_workload(&other_firmware, &log, glm().apps).map(|_| ()),
         "unknown measurements: MRTD differ",
     );
     let other_hardware = [td.mr_td, [0; 48], td.rt_mr1, [0; 48]];
@@ -548,16 +582,41 @@ fn unknown_measurements_name_the_registers_that_differ() {
 }
 
 #[test]
-fn a_cvm_of_another_app_fails_closed() {
+fn a_cvm_of_an_app_off_the_list_or_an_empty_list_fails_closed() {
     let (td, events) = glm_measurements();
     let log = MeasuredLog::new(&events).unwrap();
-    let other = App {
-        id: "0000000000000000000000000000000000000000",
-        ..model_app("")
-    };
+    let other = model_app("0000000000000000000000000000000000000000");
+    let glm_app = model_app(glm().apps[0].id);
     rejected_with(
-        cvm::check_workload(&td, &log, &other).map(|_| ()),
-        "measured app-id is not",
+        cvm::check_workload(&td, &log, std::slice::from_ref(&other)).map(|_| ()),
+        "measured app-id 76e3ab15bbe919d7e3080b5fdcb71dcaeac23926 is not an approved app",
+    );
+    rejected_with(
+        cvm::check_workload(&td, &log, &[]).map(|_| ()),
+        "measured app-id 76e3ab15bbe919d7e3080b5fdcb71dcaeac23926 is not an approved app",
+    );
+    let listed = [other, glm_app];
+    let workload = cvm::check_workload(&td, &log, &listed).unwrap();
+    assert_eq!(workload.app, &listed[1]);
+}
+
+#[test]
+fn every_model_has_an_approved_app_and_qwen_has_two() {
+    for target in &TARGETS {
+        assert!(!target.apps.is_empty(), "{}", target.model);
+    }
+    let qwen: Vec<_> = target("phala/qwen4-35b-a3b-uncensored")
+        .unwrap()
+        .apps
+        .iter()
+        .map(|app| app.id)
+        .collect();
+    assert_eq!(
+        qwen,
+        [
+            "12af0aa4f9c0a4ec8564cdbca7479cbf04c5ea97",
+            "bb3828ddb275bc5f05802b9b5f9a881539f441c1"
+        ]
     );
 }
 
@@ -566,17 +625,17 @@ fn a_cvm_must_measure_its_apps_kms_once() {
     let (mut td, mut events) = glm_measurements();
     let base_kms = App {
         kms: BASE_KMS,
-        ..model_app(glm().app.id)
+        ..model_app(glm().apps[0].id)
     };
     let log = MeasuredLog::new(&events).unwrap();
     rejected_with(
-        cvm::check_workload(&td, &log, &base_kms).map(|_| ()),
+        cvm::check_workload(&td, &log, std::slice::from_ref(&base_kms)).map(|_| ()),
         "key provider is not Phala's base KMS",
     );
     event_log::tests::set_runtime_events(&mut events, "key-provider", &[]);
     let log = MeasuredLog::new(&events).unwrap();
     td.rt_mr3 = log.registers()[3];
-    let missing = cvm::check_workload(&td, &log, &glm().app).map(|_| ());
+    let missing = cvm::check_workload(&td, &log, glm().apps).map(|_| ());
     assert_eq!(
         missing,
         Err(malformed("key-provider must be measured once"))
@@ -620,6 +679,19 @@ async fn an_expired_keyset_fails_closed() {
     let report = fixture("gateway-attestation.json");
     let result = verify_gateway_with(&report, not_after, &OnChain::allowing()).await;
     assert_eq!(result.err(), Some(rejected("gateway keyset expired")));
+}
+
+#[tokio::test]
+async fn a_renewed_gateway_result_must_attest_the_same_keyset() {
+    let first = gateway_at(GLM_SERVED_AT).await;
+    let renewed = gateway_at(GLM_SERVED_AT + 200).await;
+    assert!(first.same_keyset(&renewed));
+    let mut other = renewed.clone();
+    other.receipt_keys.pop();
+    assert!(!first.same_keyset(&other));
+    let mut later = renewed;
+    later.keyset_not_after += 1;
+    assert!(!first.same_keyset(&later));
 }
 
 #[tokio::test]
@@ -771,6 +843,17 @@ fn a_session_other_than_the_receipted_one_fails_closed() {
         result,
         Err(rejected("session record does not hash to its id"))
     );
+}
+
+#[test]
+fn a_gateway_report_without_its_attestation_fields_is_malformed() {
+    malformed_result(GatewayReport::parse(br#"{"attestation":{}}"#).map(|_| ()));
+}
+
+#[tokio::test]
+async fn session_evidence_without_its_fields_is_malformed() {
+    let result = glm_session(|_, evidence| *evidence = value!({})).await;
+    malformed_result(result);
 }
 
 #[tokio::test]
@@ -953,7 +1036,8 @@ const GLM_LORA: &str = "--lora-paths, \"unc=";
 fn every_target_pins_the_weights_its_compose_serves() {
     for (name, model) in [
         ("glm", "phala/glm-5.3-uncensored"),
-        ("qwen", "phala/qwen4-35b-a3b-uncensored"),
+        ("qwen-12af0aa4", "phala/qwen4-35b-a3b-uncensored"),
+        ("qwen-bb3828dd", "phala/qwen4-35b-a3b-uncensored"),
         ("gemma", "phala/gemma-4-26b-a4b-uncensored"),
         ("deepseek", "phala/deepseek-v4.1-flash-1017-uncensored"),
     ] {
@@ -1154,7 +1238,7 @@ fn a_compose_hash_that_is_not_32_bytes_fails_closed() {
     event_log::tests::set_runtime_events(&mut events, "compose-hash", &[&[0; 31]]);
     let log = MeasuredLog::new(&events).unwrap();
     td.rt_mr3 = log.registers()[3];
-    malformed_result(cvm::check_workload(&td, &log, &glm().app).map(|_| ()));
+    malformed_result(cvm::check_workload(&td, &log, glm().apps).map(|_| ()));
 }
 
 #[tokio::test]
@@ -1305,23 +1389,24 @@ async fn a_cached_session_needs_a_fresh_allow_list_answer() {
         Err(CoverageError::StaleAllowList)
     );
 
-    for (answer, expected) in [
-        (
-            Ok(false),
-            "app 76e3ab15bbe919d7e3080b5fdcb71dcaeac23926 does not allow",
-        ),
-        (
-            Err("connection refused"),
-            "compose allow-list lookup for app",
-        ),
-    ] {
-        let refused = OnChain::answering(answer);
-        rejected_with(verified.refresh_allow_list(&refused, stale).await, expected);
-        assert_eq!(
-            verified.covers(&receipt, stale),
-            Err(CoverageError::StaleAllowList)
-        );
-    }
+    let refused = OnChain::answering(Ok(false));
+    rejected_with(
+        verified.refresh_allow_list(&refused, stale).await,
+        "app 76e3ab15bbe919d7e3080b5fdcb71dcaeac23926 does not allow",
+    );
+    assert_eq!(
+        verified.covers(&receipt, stale),
+        Err(CoverageError::StaleAllowList)
+    );
+    let unreachable = OnChain::answering(Err("connection refused"));
+    unavailable_with(
+        verified.refresh_allow_list(&unreachable, stale).await,
+        "compose allow-list lookup for app",
+    );
+    assert_eq!(
+        verified.covers(&receipt, stale),
+        Err(CoverageError::StaleAllowList)
+    );
 
     let refreshed = OnChain::allowing();
     verified
@@ -1338,7 +1423,7 @@ async fn a_cached_session_needs_a_fresh_allow_list_answer() {
     );
     let expected = ComposeQuery {
         chain: Chain::Ethereum,
-        app_id: bytes(glm().app.id),
+        app_id: bytes(glm().apps[0].id),
         compose_hash: bytes("e3197fa1ca243102abea20c040e2e8260b14cecb94558f5d26c29d620361bd3f"),
     };
     assert_eq!(refreshed.queries(), [expected]);
@@ -1401,7 +1486,7 @@ async fn re_verification_reuses_a_fresh_allow_list_answer_for_the_same_compose()
             ..glm_run(&unreachable, GLM_SERVED_AT, now)
         })
         .await;
-        rejected_with(result, "compose allow-list lookup for app");
+        unavailable_with(result, "compose allow-list lookup for app");
         assert_eq!(unreachable.queries().len(), 1);
     }
 }
@@ -1575,7 +1660,24 @@ async fn a_cached_answer_for_another_target_is_not_reused() {
         ..glm_run(&unreachable, GLM_SERVED_AT, GLM_SERVED_AT + 10)
     })
     .await;
-    rejected_with(result, "compose allow-list lookup for app");
+    unavailable_with(result, "compose allow-list lookup for app");
+    assert_eq!(unreachable.queries().len(), 1);
+}
+
+#[tokio::test]
+async fn a_cached_answer_for_another_app_is_not_reused() {
+    let allow_list = OnChain::allowing();
+    let mut cached = glm_session_with(&glm_run(&allow_list, GLM_SERVED_AT, GLM_SERVED_AT))
+        .await
+        .unwrap();
+    cached.set_app(&target("phala/qwen4-35b-a3b-uncensored").unwrap().apps[0]);
+    let unreachable = OnChain::answering(Err("connection refused"));
+    let result = glm_session_with(&SessionRun {
+        cached: Some(&cached),
+        ..glm_run(&unreachable, GLM_SERVED_AT, GLM_SERVED_AT + 10)
+    })
+    .await;
+    unavailable_with(result, "compose allow-list lookup for app");
     assert_eq!(unreachable.queries().len(), 1);
 }
 
@@ -1703,4 +1805,47 @@ fn a_session_without_established_at_fails_closed() {
 #[test]
 fn an_app_compose_that_is_not_json_fails_closed() {
     malformed_result(weights_of("not json", glm()));
+}
+
+#[tokio::test]
+async fn a_session_refreshes_its_allow_list_on_the_app_it_measured() {
+    for (name, app) in [
+        ("qwen-12af0aa4", "12af0aa4f9c0a4ec8564cdbca7479cbf04c5ea97"),
+        ("qwen-bb3828dd", "bb3828ddb275bc5f05802b9b5f9a881539f441c1"),
+    ] {
+        let headers = String::from_utf8(fixture(&format!("{name}-response-headers.txt"))).unwrap();
+        let now = response_time(&headers);
+        let receipt_json = json(&format!("{name}-receipt.json"));
+        let model = receipt_json["model"].as_str().unwrap();
+        let sent_at = receipt_json["served_at"].as_u64().unwrap();
+        let receipt = verify_receipt(
+            &fixture(&format!("{name}-receipt.json")),
+            &gateway_at(sent_at).await,
+            &expectation(name, model, sent_at, now),
+        )
+        .unwrap();
+        let allow_list = OnChain::allowing();
+        let run = SessionRun {
+            receipt,
+            now,
+            gpus: 1,
+            nras_nonce: None,
+            gpus_expire: None,
+            allow_list: &allow_list,
+            cached: None,
+        };
+        let session = fixture(&format!("{name}-session.json"));
+        let mut verified = verify_session(name, &session, &run).await.unwrap();
+        let refreshed = OnChain::allowing();
+        verified
+            .refresh_allow_list(&refreshed, now + ALLOW_LIST_TTL)
+            .await
+            .unwrap();
+        let asked: Vec<_> = refreshed
+            .queries()
+            .iter()
+            .map(|query| query.app_id)
+            .collect();
+        assert_eq!(asked, [bytes(app)], "{name}");
+    }
 }

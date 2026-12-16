@@ -64,6 +64,12 @@ impl VerifiedGateway {
         self.valid_until
     }
 
+    /// Whether `other` attests the same receipt keyset as this result.
+    #[must_use]
+    pub fn same_keyset(&self, other: &Self) -> bool {
+        self.receipt_keys == other.receipt_keys && self.keyset_not_after == other.keyset_not_after
+    }
+
     /// Check that a request sent at `sent_at` on a connection with
     /// `connection_spki_sha256` is covered. Call it before sending.
     ///
@@ -183,13 +189,13 @@ impl GatewayReport {
             ));
         }
         let log = MeasuredLog::new(&self.events)?;
-        let workload = cvm::check_workload(&quote.td, &log, &GATEWAY_APP)?;
+        let workload = cvm::check_workload(&quote.td, &log, std::slice::from_ref(&GATEWAY_APP))?;
         check_tls(keyset, &connection_spki_sha256)?;
         if keyset.not_after <= now {
             return Err(rejected("gateway keyset expired"));
         }
         let receipt_keys = receipt_keys(keyset)?;
-        require_allowed(allow_list, &GATEWAY_APP, workload.compose_hash).await?;
+        require_allowed(allow_list, workload.app, workload.compose_hash).await?;
         Ok(VerifiedGateway {
             receipt_keys,
             connection_spki_sha256,
