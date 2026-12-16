@@ -50,6 +50,10 @@ name = "gm-kubetee-verify-proxy"
 path = "src/bin/kubetee_verify_proxy.rs"
 
 [[bin]]
+name = "gm-phala-verify-proxy"
+path = "src/bin/phala_verify_proxy.rs"
+
+[[bin]]
 name = "gm-bedrock-mantle-proxy"
 path = "src/bin/bedrock_mantle_proxy.rs"
 
@@ -62,7 +66,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
@@ -93,3 +97,4 @@ webpki-roots = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+wiremock = "=0.6.5"

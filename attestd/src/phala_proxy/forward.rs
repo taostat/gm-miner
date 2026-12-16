@@ -1,0 +1,520 @@
+//! The loopback HTTP surface: validates a chat request, sends it on an
+//! attested gateway connection, and releases the response, or for a stream
+//! its usage and `[DONE]`, only after the gateway's receipt for exactly those
+//! bytes verifies.
+//!
+//! A failure has one of two outcomes, set by whether response headers were
+//! already sent:
+//!
+//! - Before headers, it is an HTTP error response: the passed-through
+//!   upstream status, 400 or 401 for the caller's request, 502 for rejected
+//!   evidence and 503 when evidence could not be obtained.
+//! - After headers, which only a stream sends early, the response body
+//!   aborts. Content already sent stays sent; the usage frame and `[DONE]`
+//!   never are.
+//!
+//! Evidence is complete once the receipt, and the session when one is
+//! fetched, have been read whole. A gateway connection that closes before
+//! then makes the evidence unavailable; one that closes after it does not
+//! undo a verdict reached on complete evidence, and a verified response is
+//! released.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
+use futures_util::StreamExt as _;
+use http_body_util::{BodyExt as _, LengthLimitError, Limited};
+use hyper::body::Incoming;
+use serde_json::value::RawValue;
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Semaphore;
+use tokio::time::{sleep, timeout, Instant};
+use tracing::warn;
+
+use crate::attested_pool::{Attested, Pool, PoolLimits};
+use crate::phala_proxy::error::UpstreamSignal;
+use crate::phala_proxy::link::{
+    bearer, Bound, Clock, Exchange, Grant as _, Link, OnLapse, Pooled, Upstream, MIN_REMAINING,
+    READY_TIMEOUT,
+};
+use crate::phala_proxy::tail::Tail;
+use crate::phala_proxy::{ProxyError, CHAT_COMPLETIONS, SELECTOR_HEADER};
+use crate::phala_verify::gateway::GATEWAY_TTL;
+use crate::phala_verify::{models, GATEWAY_HOST};
+use crate::strict_json::parse_unique_json;
+
+const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// The most of an upstream error body read to keep its connection.
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+const ERROR_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const RECEIPT_HEADER: &str = "x-receipt-id";
+/// Envoy's route timeout: a non-streaming completion sends its headers
+/// only when it is done.
+const INFERENCE_TIMEOUT: Duration = Duration::from_secs(1800);
+/// The bound on verifying one response once it has been received.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
+/// The bound on opening and attesting a connection, every attempt included.
+pub const OPEN_DEADLINE: Duration = Duration::from_secs(20);
+const OPEN_ATTEMPTS: usize = 3;
+/// How many connections may be opened and attested at once.
+pub const COLD_OPENS: usize = 4;
+
+pub struct PhalaProxy<U: Upstream> {
+    upstream: Arc<U>,
+    pool: Arc<Pool<Bound<U::Grant>>>,
+    clock: Arc<dyn Clock>,
+    cold_opens: Semaphore,
+    open_deadline: Duration,
+}
+
+struct Prepared {
+    model: &'static str,
+    api_key: String,
+    body: Bytes,
+    request_sha256: [u8; 32],
+    stream: bool,
+}
+
+/// A request in flight on its connection.
+struct InFlight<U: Upstream> {
+    upstream: Arc<U>,
+    pool: Arc<Pool<Bound<U::Grant>>>,
+    clock: Arc<dyn Clock>,
+    connection: Pooled<U::Grant>,
+    exchange: Exchange,
+}
+
+impl<U: Upstream> InFlight<U> {
+    /// Verify the exchange. The connection goes back to the pool unless the
+    /// evidence was rejected.
+    async fn verify(self, response_sha256: [u8; 32]) -> Result<(), ProxyError> {
+        let Self {
+            upstream,
+            pool,
+            clock,
+            mut connection,
+            exchange,
+        } = self;
+        let mut link = Link::new(&*upstream, &*clock, &mut connection);
+        let verdict = timeout(VERIFY_TIMEOUT, async {
+            upstream
+                .verify(&mut link, &exchange, response_sha256)
+                .await?;
+            link.recheck().await
+        })
+        .await
+        .unwrap_or_else(|_| Err(ProxyError::unavailable("receipt verification timed out")));
+        match &verdict {
+            Ok(()) | Err(ProxyError::Unavailable(_)) => pool.give_back(connection),
+            Err(_) => connection.retire(),
+        }
+        verdict
+    }
+}
+
+impl<U: Upstream> PhalaProxy<U> {
+    /// A proxy for `upstream` that reads the time from `clock`.
+    pub fn new(upstream: U, clock: Arc<dyn Clock>) -> Self {
+        Self::with_clock(upstream, clock, OPEN_DEADLINE, COLD_OPENS)
+    }
+
+    pub(crate) fn with_clock(
+        upstream: U,
+        clock: Arc<dyn Clock>,
+        open_deadline: Duration,
+        cold_opens: usize,
+    ) -> Self {
+        let limits = PoolLimits {
+            age: Duration::from_secs(GATEWAY_TTL),
+            ..PoolLimits::default()
+        };
+        Self {
+            upstream: Arc::new(upstream),
+            pool: Arc::new(Pool::new(limits)),
+            clock,
+            cold_opens: Semaphore::new(cold_opens),
+            open_deadline,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upstream(&self) -> &U {
+        &self.upstream
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upstream_mut(&mut self) -> &mut U {
+        Arc::get_mut(&mut self.upstream).unwrap_or_else(|| unreachable!("shared upstream"))
+    }
+
+    /// Serve one request; every failure becomes a response naming its cause.
+    pub async fn forward(&self, request: Request<Body>) -> Response<Body> {
+        self.try_forward(request)
+            .await
+            .unwrap_or_else(ProxyError::into_response)
+    }
+
+    async fn try_forward(&self, request: Request<Body>) -> Result<Response<Body>, ProxyError> {
+        let prepared = prepare(request).await?;
+        let mut connection = self.checkout().await?;
+        connection.requests += 1;
+        let upstream = upstream_request(&prepared)?;
+        let mut link = Link::new(&*self.upstream, &*self.clock, &mut connection);
+        let (response, sent_at) = timeout(INFERENCE_TIMEOUT, link.send(upstream, OnLapse::Fail))
+            .await
+            .unwrap_or_else(|_| Err(ProxyError::unavailable("Redpill inference timed out")))?;
+        let (parts, body) = response.into_parts();
+        if !parts.status.is_success() {
+            warn!(status = %parts.status, model = prepared.model, "Redpill answered an error");
+            let signal = match read_error(body).await {
+                Some(body) => {
+                    self.pool.give_back(connection);
+                    UpstreamSignal::read(&parts.headers, &body)
+                }
+                None => UpstreamSignal::read(&parts.headers, &[]),
+            };
+            return Err(ProxyError::Upstream {
+                status: parts.status,
+                signal,
+            });
+        }
+        let receipt_id = receipt_id(&parts.headers)?;
+        let in_flight = InFlight {
+            upstream: Arc::clone(&self.upstream),
+            pool: Arc::clone(&self.pool),
+            clock: Arc::clone(&self.clock),
+            connection,
+            exchange: Exchange {
+                model: prepared.model,
+                request_sha256: prepared.request_sha256,
+                api_key: prepared.api_key,
+                receipt_id,
+                sent_at,
+            },
+        };
+        if prepared.stream {
+            return Ok(stream_response(body, in_flight));
+        }
+        let body = Limited::new(body, MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|error| {
+                if error.is::<LengthLimitError>() {
+                    ProxyError::rejected(format_args!(
+                        "response exceeds {MAX_RESPONSE_BYTES} bytes"
+                    ))
+                } else {
+                    ProxyError::unavailable(format_args!("read Redpill response: {error}"))
+                }
+            })?
+            .to_bytes();
+        in_flight.verify(Sha256::digest(&body).into()).await?;
+        Ok(with_content_type(Body::from(body), "application/json"))
+    }
+
+    /// A pooled connection with at least [`MIN_REMAINING`] of attestation
+    /// left that can take a request, else a newly attested one. Only this
+    /// check, on the proxy's clock, decides how long attestation lasts.
+    pub(crate) async fn checkout(&self) -> Result<Pooled<U::Grant>, ProxyError> {
+        while let Some(mut connection) = self.pool.take() {
+            if let Ok(Ok(())) = timeout(READY_TIMEOUT, connection.sender.ready()).await {
+                let now = self.clock.now()?;
+                let left = connection.grant.grant.valid_until();
+                if left >= now.saturating_add(MIN_REMAINING) {
+                    return Ok(connection);
+                }
+            }
+            connection.retire();
+        }
+        self.open().await
+    }
+
+    /// Open and attest a connection within the open deadline, retrying only
+    /// what could not run; rejected evidence fails at once.
+    async fn open(&self) -> Result<Pooled<U::Grant>, ProxyError> {
+        let attempts = async {
+            let _permit = self
+                .cold_opens
+                .acquire()
+                .await
+                .map_err(|_| ProxyError::unavailable("the proxy is shutting down"))?;
+            let mut attempt = 0;
+            loop {
+                match self.open_once(attempt).await {
+                    Err(error @ ProxyError::Unavailable(_)) if attempt + 1 < OPEN_ATTEMPTS => {
+                        warn!(attempt, error = %error, "Redpill gateway attestation unavailable");
+                        attempt += 1;
+                        sleep(Duration::from_millis(100 * attempt as u64)).await;
+                    }
+                    result => return result,
+                }
+            }
+        };
+        timeout(self.open_deadline, attempts)
+            .await
+            .unwrap_or_else(|_| {
+                Err(ProxyError::unavailable(format_args!(
+                    "no gateway connection attested within {:?}",
+                    self.open_deadline
+                )))
+            })
+    }
+
+    async fn open_once(&self, attempt: usize) -> Result<Pooled<U::Grant>, ProxyError> {
+        let mut opened = self.upstream.connect(attempt).await?;
+        let grant = match self
+            .upstream
+            .attest(&mut opened.sender, opened.spki_sha256)
+            .await
+        {
+            Ok(grant) => grant,
+            Err(error) => {
+                opened.driver.abort();
+                return Err(error);
+            }
+        };
+        let mut connection = Attested {
+            sender: opened.sender,
+            driver: opened.driver,
+            attested_at: Instant::now(),
+            idle_since: None,
+            expires_at: None,
+            requests: 0,
+            grant: Bound {
+                grant,
+                spki_sha256: opened.spki_sha256,
+            },
+        };
+        let Ok(Ok(())) = timeout(READY_TIMEOUT, connection.sender.ready()).await else {
+            return Err(ProxyError::unavailable(
+                "Redpill closed a newly attested connection",
+            ));
+        };
+        let now = self.clock.now()?;
+        if connection.grant.grant.valid_until() < now.saturating_add(MIN_REMAINING) {
+            return Err(ProxyError::unavailable(
+                "a new gateway attestation is already too close to its end",
+            ));
+        }
+        Ok(connection)
+    }
+}
+
+/// The upstream error body, if it was read whole within the bounds; only
+/// then can its connection take another request.
+async fn read_error(body: Incoming) -> Option<Bytes> {
+    let read = Limited::new(body, MAX_ERROR_BYTES).collect();
+    match timeout(ERROR_READ_TIMEOUT, read).await {
+        Ok(Ok(collected)) => Some(collected.to_bytes()),
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+async fn prepare(request: Request<Body>) -> Result<Prepared, ProxyError> {
+    let bad = |message: String| ProxyError::BadRequest(message);
+    if request.method() != Method::POST || request.uri().path() != CHAT_COMPLETIONS {
+        return Err(bad(format!(
+            "Redpill is served only at POST {CHAT_COMPLETIONS}, not {} {}",
+            request.method(),
+            request.uri().path()
+        )));
+    }
+    let mut selectors = request.headers().get_all(SELECTOR_HEADER).iter();
+    let (Some(selector), None) = (selectors.next(), selectors.next()) else {
+        return Err(bad(format!("Redpill needs exactly one {SELECTOR_HEADER}")));
+    };
+    let model = models()
+        .into_iter()
+        .find(|model| selector.as_bytes() == model.as_bytes())
+        .ok_or_else(|| bad("unsupported Redpill model selector".to_owned()))?;
+    let api_key = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|key| !key.is_empty())
+        .ok_or(ProxyError::MissingCredential)?
+        .to_owned();
+    let body = Limited::new(request.into_body(), MAX_REQUEST_BYTES)
+        .collect()
+        .await
+        .map_err(|error| {
+            if error.is::<LengthLimitError>() {
+                bad(format!("request body exceeds {MAX_REQUEST_BYTES} bytes"))
+            } else {
+                bad(format!("request body could not be read: {error}"))
+            }
+        })?
+        .to_bytes();
+    let Ok(Value::Object(payload)) = parse_unique_json(&body) else {
+        return Err(bad(
+            "request body is not a unique-key JSON object".to_owned()
+        ));
+    };
+    if payload.get("model").and_then(Value::as_str) != Some(model) {
+        return Err(bad(format!("body model must equal the selector {model}")));
+    }
+    let stream = match payload.get("stream") {
+        None | Some(Value::Bool(false) | Value::Null) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(bad("stream must be a boolean".to_owned())),
+    };
+    let body = if stream { with_usage(&body)? } else { body };
+    Ok(Prepared {
+        model,
+        api_key,
+        request_sha256: Sha256::digest(&body).into(),
+        body,
+        stream,
+    })
+}
+
+/// `body` asking for the stream's usage frame: `stream_options.include_usage`
+/// set to true, every other byte of the request as the caller sent it.
+fn with_usage(body: &Bytes) -> Result<Bytes, ProxyError> {
+    let bad = |message: &str| ProxyError::BadRequest(message.to_owned());
+    let text = std::str::from_utf8(body).map_err(|_| bad("request body is not UTF-8"))?;
+    let members: std::collections::HashMap<String, &RawValue> =
+        serde_json::from_str(text).map_err(|_| bad("request body is not a JSON object"))?;
+    let Some(options) = members.get("stream_options") else {
+        let open = text
+            .find('{')
+            .ok_or_else(|| bad("request body is not a JSON object"))?;
+        let inserted = r#""stream_options":{"include_usage":true},"#;
+        return Ok(splice(text, open + 1..open + 1, inserted));
+    };
+    let Ok(Value::Object(mut fields)) = parse_unique_json(options.get().as_bytes()) else {
+        return Err(bad("stream_options must be an object"));
+    };
+    if fields.get("include_usage") == Some(&Value::Bool(true)) {
+        return Ok(body.clone());
+    }
+    fields.insert("include_usage".to_owned(), Value::Bool(true));
+    let start = options.get().as_ptr() as usize - text.as_ptr() as usize;
+    let end = start + options.get().len();
+    Ok(splice(text, start..end, &Value::Object(fields).to_string()))
+}
+
+fn splice(text: &str, range: std::ops::Range<usize>, inserted: &str) -> Bytes {
+    let mut spliced = String::with_capacity(text.len() + inserted.len());
+    spliced.push_str(&text[..range.start]);
+    spliced.push_str(inserted);
+    spliced.push_str(&text[range.end..]);
+    Bytes::from(spliced)
+}
+
+fn upstream_request(prepared: &Prepared) -> Result<Request<Body>, ProxyError> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(CHAT_COMPLETIONS)
+        .header(HOST, GATEWAY_HOST)
+        .header(CONTENT_TYPE, "application/json")
+        .header(AUTHORIZATION, bearer(&prepared.api_key)?)
+        .body(Body::from(prepared.body.clone()))
+        .map_err(|error| ProxyError::BadRequest(format!("build upstream request: {error}")))
+}
+
+/// The receipt id a response names, safe to place in a path.
+fn receipt_id(headers: &axum::http::HeaderMap) -> Result<String, ProxyError> {
+    let mut values = headers.get_all(RECEIPT_HEADER).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return Err(ProxyError::rejected(
+            "response must name exactly one receipt",
+        ));
+    };
+    let id = value.to_str().unwrap_or_default();
+    let safe = (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    if !safe {
+        return Err(ProxyError::rejected("receipt id is not a plain token"));
+    }
+    Ok(id.to_owned())
+}
+
+fn stream_response<U: Upstream>(body: Incoming, in_flight: InFlight<U>) -> Response<Body> {
+    let state = Some((body.into_data_stream(), Tail::default(), in_flight));
+    let events = futures_util::stream::unfold(state, |state| async move {
+        let (mut upstream, mut tail, in_flight) = state?;
+        loop {
+            let outcome = match upstream.next().await {
+                Some(Ok(bytes)) => tail.feed(&bytes).map_err(|error| format!("{error:#}")),
+                Some(Err(error)) => Err(format!("read Redpill stream: {error}")),
+                None => {
+                    return Some((release(tail, in_flight).await, None));
+                }
+            };
+            match outcome {
+                Ok(output) if output.is_empty() => {}
+                Ok(output) => {
+                    return Some((Ok(Bytes::from(output)), Some((upstream, tail, in_flight))))
+                }
+                Err(error) => return Some((Err(aborted(&error)), None)),
+            }
+        }
+    });
+    with_content_type(Body::from_stream(events), "text/event-stream")
+}
+
+/// The held usage and `[DONE]` of a stream whose receipt verified.
+async fn release<U: Upstream>(tail: Tail, in_flight: InFlight<U>) -> std::io::Result<Bytes> {
+    let ended = tail
+        .finish()
+        .map_err(|error| aborted(&format!("{error:#}")))?;
+    in_flight
+        .verify(ended.response_sha256)
+        .await
+        .map_err(|error| aborted(&error.to_string()))?;
+    Ok(Bytes::from(ended.held))
+}
+
+fn aborted(cause: &str) -> std::io::Error {
+    warn!(cause, "Redpill stream aborted");
+    std::io::Error::other(cause.to_owned())
+}
+
+fn with_content_type(body: Body, content_type: &'static str) -> Response<Body> {
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::OK;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test bodies are local JSON")]
+mod tests {
+    use super::*;
+
+    fn usage_requested(body: &str) -> String {
+        let spliced = with_usage(&Bytes::from(body.to_owned())).unwrap();
+        String::from_utf8(spliced.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn only_include_usage_is_added_to_a_stream_request() {
+        let body = r#"{"model":"m","temperature":0.10000000000000001,"stream":true}"#;
+        assert_eq!(
+            usage_requested(body),
+            r#"{"stream_options":{"include_usage":true},"model":"m","temperature":0.10000000000000001,"stream":true}"#
+        );
+        let body = r#"{"model":"m", "stream_options": {"include_usage": false}, "n": 1e0}"#;
+        assert_eq!(
+            usage_requested(body),
+            r#"{"model":"m", "stream_options": {"include_usage":true}, "n": 1e0}"#
+        );
+        let body = r#"{"model":"m","stream_options":{"include_usage":true}}"#;
+        assert_eq!(usage_requested(body), body);
+        let spliced = usage_requested(r#" {"stream_options":{},"model":"m"}"#);
+        let value: Value = serde_json::from_str(&spliced).unwrap();
+        assert_eq!(value["stream_options"]["include_usage"], true);
+        assert!(with_usage(&Bytes::from_static(br#"{"stream_options":[]}"#)).is_err());
+    }
+}

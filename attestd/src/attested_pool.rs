@@ -36,16 +36,18 @@ impl Default for PoolLimits {
     }
 }
 
-pub struct Attested {
+/// An attested connection and what its attestation established, `grant`.
+pub struct Attested<G = ()> {
     pub sender: SendRequest<Body>,
     pub driver: JoinHandle<Result<(), hyper::Error>>,
     pub attested_at: Instant,
     pub idle_since: Option<Instant>,
     pub expires_at: Option<DateTime<Utc>>,
     pub requests: usize,
+    pub grant: G,
 }
 
-impl Attested {
+impl<G> Attested<G> {
     fn usable(&self, limits: PoolLimits) -> bool {
         self.usable_at(limits, Utc::now())
     }
@@ -68,7 +70,7 @@ impl Attested {
     }
 }
 
-impl Drop for Attested {
+impl<G> Drop for Attested<G> {
     fn drop(&mut self) {
         // Dropping a JoinHandle detaches its task. Cancellation must close the
         // transport even while a request body or response headers are pending.
@@ -76,7 +78,7 @@ impl Drop for Attested {
     }
 }
 
-impl std::fmt::Debug for Attested {
+impl<G> std::fmt::Debug for Attested<G> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Attested")
@@ -88,13 +90,19 @@ impl std::fmt::Debug for Attested {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Pool {
-    idle: Mutex<Vec<Attested>>,
+#[derive(Debug)]
+pub struct Pool<G = ()> {
+    idle: Mutex<Vec<Attested<G>>>,
     limits: PoolLimits,
 }
 
-impl Pool {
+impl<G> Default for Pool<G> {
+    fn default() -> Self {
+        Self::new(PoolLimits::default())
+    }
+}
+
+impl<G> Pool<G> {
     #[must_use]
     pub fn new(limits: PoolLimits) -> Self {
         Self {
@@ -103,7 +111,7 @@ impl Pool {
         }
     }
 
-    pub fn take(&self) -> Option<Attested> {
+    pub fn take(&self) -> Option<Attested<G>> {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         // Sweep the whole pool so a frequently reused entry cannot keep
         // older, closed transports occupying the remaining idle slots.
@@ -111,7 +119,7 @@ impl Pool {
         idle.pop()
     }
 
-    pub fn give_back(&self, mut connection: Attested) {
+    pub fn give_back(&self, mut connection: Attested<G>) {
         connection.idle_since = Some(Instant::now());
         if !connection.usable(self.limits) {
             connection.retire();
@@ -128,7 +136,7 @@ impl Pool {
     }
 
     #[must_use]
-    pub fn usable(&self, connection: &Attested) -> bool {
+    pub fn usable(&self, connection: &Attested<G>) -> bool {
         connection.usable(self.limits)
     }
 
@@ -225,6 +233,7 @@ mod tests {
                 idle_since: None,
                 expires_at,
                 requests: 0,
+                grant: (),
             },
             peer,
         )

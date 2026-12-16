@@ -3062,6 +3062,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
+ "wiremock",
  "x509-parser 0.18.1",
 ]
 
