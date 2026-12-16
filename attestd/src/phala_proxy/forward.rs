@@ -465,7 +465,9 @@ fn receipt_id(headers: &axum::http::HeaderMap) -> Result<String, ProxyError> {
 }
 
 /// The stream must end by `deadline`, leaving the rest of Envoy's route
-/// timeout to verify it.
+/// timeout to verify it. The deadline is checked whenever the caller asks
+/// for more, before the upstream is read: a caller that stops reading must
+/// not carry the stream past it on data already buffered.
 fn stream_response<U: Upstream>(
     body: Incoming,
     in_flight: InFlight<U>,
@@ -475,12 +477,15 @@ fn stream_response<U: Upstream>(
     let events = futures_util::stream::unfold(state, move |state| async move {
         let (mut upstream, mut tail, in_flight) = state?;
         loop {
+            if Instant::now() >= deadline {
+                return Some((Err(aborted(&over_budget().to_string())), None));
+            }
             let outcome = match timeout_at(deadline, upstream.next()).await {
                 Err(_) => Err(over_budget().to_string()),
                 Ok(Some(Ok(bytes))) => tail.feed(&bytes).map_err(|error| format!("{error:#}")),
                 Ok(Some(Err(error))) => Err(format!("read Redpill stream: {error}")),
                 Ok(None) => {
-                    return Some((release(tail, in_flight).await, None));
+                    return Some((release(tail, in_flight, deadline).await, None));
                 }
             };
             match outcome {
@@ -495,8 +500,16 @@ fn stream_response<U: Upstream>(
     with_content_type(Body::from_stream(events), "text/event-stream")
 }
 
-/// The held usage and `[DONE]` of a stream whose receipt verified.
-async fn release<U: Upstream>(tail: Tail, in_flight: InFlight<U>) -> std::io::Result<Bytes> {
+/// The held usage and `[DONE]` of a stream that ended by `deadline` and
+/// whose receipt verified.
+async fn release<U: Upstream>(
+    tail: Tail,
+    in_flight: InFlight<U>,
+    deadline: Instant,
+) -> std::io::Result<Bytes> {
+    if Instant::now() >= deadline {
+        return Err(aborted(&over_budget().to_string()));
+    }
     let ended = tail
         .finish()
         .map_err(|error| aborted(&format!("{error:#}")))?;

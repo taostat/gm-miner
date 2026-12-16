@@ -1165,3 +1165,18 @@ async fn an_attestation_that_would_lapse_during_verification_is_renewed_before_t
     ];
     assert_eq!(log, expected);
 }
+
+#[tokio::test]
+async fn a_caller_that_stops_reading_past_the_budget_gets_no_verified_tail() {
+    let (_, reply) = streamed();
+    let mut setup = Setup::new(Verdict::Verified, reply);
+    setup.inference_budget = Duration::from_millis(300);
+    let proxy = setup.build().await;
+    let response = proxy.forward(request(&chat(true))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (delivered, aborted) = delivered(response).await;
+    assert!(aborted);
+    assert!(!delivered.contains("[DONE]") && !delivered.contains("completion_tokens"));
+    assert_eq!(proxy.upstream().checked(), 0);
+}
