@@ -250,7 +250,7 @@ impl<U: Upstream> PhalaProxy<U> {
     /// A pooled connection that passes [`ready_for_inference`], else a newly
     /// attested one.
     pub(crate) async fn checkout(&self) -> Result<Attested<U::Grant>, ProxyError> {
-        match self.pooled().await? {
+        match self.pooled().await {
             Some(connection) => Ok(connection),
             None => self.open().await,
         }
@@ -258,17 +258,17 @@ impl<U: Upstream> PhalaProxy<U> {
 
     /// A pooled connection that passes [`ready_for_inference`]; others are
     /// retired.
-    async fn pooled(&self) -> Result<Option<Attested<U::Grant>>, ProxyError> {
+    async fn pooled(&self) -> Option<Attested<U::Grant>> {
         while let Some(mut connection) = self.pool.take() {
             if ready_for_inference(&mut connection, &*self.clock)
                 .await
                 .is_ok()
             {
-                return Ok(Some(connection));
+                return Some(connection);
             }
             connection.retire();
         }
-        Ok(None)
+        None
     }
 
     /// Open and attest a connection within the open deadline, retrying only
@@ -281,7 +281,7 @@ impl<U: Upstream> PhalaProxy<U> {
                 .acquire()
                 .await
                 .map_err(|_| ProxyError::unavailable("the proxy is shutting down"))?;
-            if let Some(connection) = self.pooled().await? {
+            if let Some(connection) = self.pooled().await {
                 return Ok(connection);
             }
             let mut attempt = 0;
