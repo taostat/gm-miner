@@ -82,17 +82,66 @@ pub fn already_done(title: &str, detail: &str) {
 /// # Errors
 /// Returns an error if stdin cannot be read.
 pub fn prompt_line(question: &str, assume_yes: bool) -> Result<Option<String>> {
-    if assume_yes || !std::io::stdin().is_terminal() {
+    prompt(question, assume_yes, false)
+}
+
+/// Prompt for one line without echoing it, returning the trimmed value.
+///
+/// Same skip rules as [`prompt_line`]. Echo is restored before returning,
+/// including when the read fails.
+///
+/// # Errors
+/// Returns an error if the terminal mode cannot be changed or stdin cannot be read.
+pub fn prompt_hidden(question: &str, assume_yes: bool) -> Result<Option<String>> {
+    prompt(question, assume_yes, true)
+}
+
+fn prompt(question: &str, assume_yes: bool, hidden: bool) -> Result<Option<String>> {
+    let stdin = std::io::stdin();
+    if assume_yes || !stdin.is_terminal() {
         return Ok(None);
     }
     print!("{question} ");
     std::io::stdout().flush().ok();
+    let echo = hidden.then(|| EchoOff::new(&stdin)).transpose()?;
     let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .context("read wizard input")?;
+    let read = stdin.read_line(&mut line).context("read wizard input");
+    if echo.is_some() {
+        drop(echo);
+        println!();
+    }
+    read?;
     let value = line.trim().to_owned();
     Ok((!value.is_empty()).then_some(value))
+}
+
+/// Turns terminal echo off for its lifetime.
+struct EchoOff {
+    saved: rustix::termios::Termios,
+}
+
+impl EchoOff {
+    fn new(stdin: &std::io::Stdin) -> Result<Self> {
+        use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
+        let saved = tcgetattr(stdin).context("read terminal mode")?;
+        let mut quiet = saved.clone();
+        quiet.local_modes.remove(LocalModes::ECHO);
+        tcsetattr(stdin, OptionalActions::Flush, &quiet).context("turn terminal echo off")?;
+        Ok(Self { saved })
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        let restored = rustix::termios::tcsetattr(
+            std::io::stdin(),
+            rustix::termios::OptionalActions::Now,
+            &self.saved,
+        );
+        if let Err(error) = restored {
+            eprintln!("warning: could not restore terminal echo ({error}); run `stty echo`");
+        }
+    }
 }
 
 #[cfg(test)]
