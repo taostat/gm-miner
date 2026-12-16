@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
-use axum::http::header::{AUTHORIZATION, HOST};
-use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Limited};
 use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
@@ -341,6 +341,9 @@ async fn ready(sender: &mut SendRequest<Body>) -> Result<(), ProxyError> {
     }
 }
 
+/// The whole evidence body. A body delimited only by the connection
+/// closing has no framing to show it is complete, so one that ends inside
+/// its JSON document was cut off: that is unavailable, not malformed.
 async fn read_evidence(path: &str, response: Response<Incoming>) -> Result<Bytes, ProxyError> {
     let (parts, body) = response.into_parts();
     let body = Limited::new(body, MAX_EVIDENCE_BYTES)
@@ -351,7 +354,25 @@ async fn read_evidence(path: &str, response: Response<Incoming>) -> Result<Bytes
     if !parts.status.is_success() {
         return Err(ProxyError::upstream(parts.status));
     }
+    if delimited_by_close(&parts.headers) && ends_inside_json(&body) {
+        return Err(ProxyError::unavailable(format_args!(
+            "GET {path}: the connection closed inside the document"
+        )));
+    }
     Ok(body)
+}
+
+fn delimited_by_close(headers: &HeaderMap) -> bool {
+    let chunked = headers.get_all(TRANSFER_ENCODING).iter().any(|value| {
+        value
+            .to_str()
+            .is_ok_and(|codings| codings.contains("chunked"))
+    });
+    !chunked && !headers.contains_key(CONTENT_LENGTH)
+}
+
+fn ends_inside_json(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err_and(|error| error.is_eof())
 }
 
 /// GET `path` with no credential, as attestation does before the connection

@@ -1131,6 +1131,11 @@ fn cut_off(body: &str) -> String {
     format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n{body}")
 }
 
+/// A reply framed only by the connection closing after it.
+fn close_delimited(body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}")
+}
+
 fn answer(stream: bool) -> (String, String) {
     if stream {
         let body = sse(&[&content("hi"), &usage(), "[DONE]"]);
@@ -1376,5 +1381,35 @@ async fn a_close_after_complete_evidence_then_a_lapse_is_unavailable() {
             "{case}"
         );
         assert_eq!(proxy.upstream().opened(), 1, "no reconnect: {case}");
+    }
+}
+
+#[tokio::test]
+async fn evidence_that_ends_at_a_close_inside_its_document_is_unavailable() {
+    for cut_session in [false, true] {
+        for document in ["{\"receipt", "{}"] {
+            let head = format!("content-type: application/json\r\nx-receipt-id: {RECEIPT}\r\n");
+            let mut replies = vec![whole("", "{}"), whole(&head, &completion())];
+            if cut_session {
+                replies.extend([whole("", "{}"), close_delimited(document)]);
+            } else {
+                replies.push(close_delimited(document));
+            }
+            let mut proxy = proxy(Verdict::Verified, completed()).await;
+            proxy.upstream_mut().address = Some(scripted(replies).await);
+            // The receipt's close leaves no connection for a session fetch.
+            proxy
+                .upstream()
+                .session_cached
+                .store(!cut_session, Ordering::SeqCst);
+            let response = proxy.forward(request(&chat(false))).await;
+            let case = format!("cut_session={cut_session} document={document}");
+            if document == "{}" {
+                assert_eq!(response.status(), StatusCode::OK, "{case}");
+            } else {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+                assert!(!text(response).await.contains("secret answer"), "{case}");
+            }
+        }
     }
 }
