@@ -62,7 +62,7 @@ cargo test -p gmcli
 
 | Command | Purpose |
 |---|---|
-| `init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products, then offer optional payout-address setup; skips lifecycle steps already done |
+| `init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products, then offer optional payout-address and notification-channel setup (the URL is read without echo); skips lifecycle steps already done |
 | `set-api-keys` | Persist provider API keys (Anthropic, OpenAI, Google, Chutes, Z.ai, Moonshot, DeepInfra, KubeTEE, Engy, Moonmath) and cloud-upstream selectors (Bedrock, Microsoft Foundry, Azure OpenAI) to `~/.gmcli/config.json` |
 | `deploy` | Full trust-correct deploy: build/push image + Phala Cloud deploy + hash verification + image registration |
 | `login` | Device-code OAuth flow; stores access token in config |
@@ -73,7 +73,7 @@ cargo test -p gmcli
 | `declare-products` | Fan one discount across the catalog (or one provider) |
 | `undeclare-product` | Withdraw a single offer (catalog product or sourcing route); re-declaring re-offers it |
 | `undeclare-products` | Withdraw every standing offer (`--all`) or one provider's slice (`--provider`) |
-| `status` | Show current registration state, per-product eligibility, and the per-Mtok rate received; every ineligible offer is explained beneath the table with the registry's reason and the fix (`list-products` is a hidden alias) |
+| `status` | Show current registration state, a one-line hint while no verified notification channel is set, per-product eligibility, and the per-Mtok rate received; every ineligible offer is explained beneath the table with the registry's reason and the fix (`list-products` is a hidden alias) |
 | `pricing` | Rank each offer against the eligible field on the scalar the gateway routes on — your rank, the field's size, its best/median cost, and the products others serve and you do not |
 | `sources` | List the sourcing routes you can serve: a buyer product served from a cheaper upstream, with the buyer retail you settle on, how many of your workers currently serve it, and whether you already offer it |
 | `earnings` | Read the hotkey's neuron row from the subnet metagraph (via btcli) and report UID, stake, and per-tempo emission |

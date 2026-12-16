@@ -35,7 +35,7 @@ handles the full operator lifecycle from your laptop.
 
 ## Quick start
 
-Three steps to a running miner.
+Three steps to a running miner, and one to hear from the registry.
 
 1. **Install Phala CLI 1.2.1 or newer** (the miner deploys to Phala Cloud) and have a funded account:
 
@@ -79,7 +79,12 @@ Three steps to a running miner.
    ```
 
    `gmcli init` walks you through hotkey → login → provider keys → deploy → declare products,
-   then offers optional payout-address setup. It skips lifecycle steps already done. That's it.
+   then offers optional payout-address and notification setup. It skips lifecycle steps already
+   done.
+
+4. **Get notified.** The registry sends notices when a worker is suspended or restored, or
+   when the image version it runs is revoked. Set a channel in the last step of `gmcli init`,
+   or follow [Get notified](#7-get-notified) later.
 
 ## Manual setup (advanced)
 
@@ -374,9 +379,39 @@ gmcli status
 ```
 
 Shows your registration state and, for each declared product, whether it is offered and
-eligible, plus the per-Mtok rate you will actually receive.
+eligible, plus the per-Mtok rate you will actually receive. A `Notify` line appears while no
+verified notification channel is set.
 
-### 7. Monitor your earnings
+### 7. Get notified
+
+Choose a Discord, Telegram, Slack or HTTPS JSON webhook destination, written as an
+[Apprise](https://github.com/caronc/apprise/wiki) URL:
+
+- Discord webhook: `discord://<webhook_id>/<webhook_token>`
+- Telegram bot: `tgram://<bot_token>/<chat_id>`
+- Slack: `slack://<tokenA>/<tokenB>/<tokenC>`
+- JSON webhook: `jsons://example.com/webhook`
+
+Run this command, paste the URL, press Enter, then press Ctrl-D.
+
+```sh
+gmcli notifications set -
+```
+
+Replace `123456` with the six-digit code sent to your channel, then check its status.
+
+```sh
+gmcli notifications confirm 123456
+gmcli notifications status
+```
+
+`set -` reads stdin until EOF, so the URL stays out of your shell history; gmcli never prints
+or saves it. Setting a channel replaces the previous one. The code expires after 15 minutes;
+run `set -` again for a new one. `gmcli status` reminds you while no verified channel is set,
+and `gmcli notifications list` shows recent notices even without a channel. See the
+[command reference](#command-reference) for `off` and `--digest`.
+
+### 8. Monitor your earnings
 
 ```sh
 gmcli earnings
@@ -501,7 +536,7 @@ shows it `active`. gmcli reuses the worker's `worker_id` and node secret.
 
 | Command | Description |
 |---|---|
-| `gmcli init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products → optional payout address |
+| `gmcli init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products → optional payout address → optional notifications |
 | `gmcli login` | Device-code OAuth login; stores credentials in `~/.gmcli/config.json` |
 | `gmcli register-hotkey` | Record the serving hotkey (`--hotkey-ss58` or assisted via btcli) |
 | `gmcli deploy` | Full deploy: fetch approved image, launch Phala CVM, verify hashes, register worker |
