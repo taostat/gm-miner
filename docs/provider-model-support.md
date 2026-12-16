@@ -145,7 +145,8 @@ their presence here does not establish registry admission.
 | `Kimi K3 TEE` | Chutes: `chutes/moonshotai/Kimi-K3-TEE` (`--chutes`) |
 | `Kimi K3.1 Pro` | Moonshot API: `moonshot/kimi-k3.1-pro` (`--moonshot`); Engy: `engy/kimi-k3.1-pro` (`--engy`); KubeTEE (TEE sibling): `kubetee/moonshotai/kimi-k3.1-pro-tee` (`--kubetee`) |
 | `Kimi K3.1 Pro TEE` | KubeTEE: `kubetee/moonshotai/kimi-k3.1-pro-tee` (`--kubetee`) |
-| `MiniMax H3` | Engy: `engy/MiniMax-H3` (`--engy`, native async video API); KubeTEE (**route not yet published**): `kubetee/minimaxai/minimax-h3-tee` (`--kubetee`, OpenAI-compatible `/v1/videos` jobs) |
+| `MiniMax H3` | Engy: `engy/MiniMax-H3` (`--engy`, native async video API); KubeTEE: `kubetee/minimaxai/minimax-h3-tee` (`--kubetee`, verified async video API) |
+| `MiniMax H3 Image` | KubeTEE: `kubetee/minimaxai/minimax-h3-image-tee` (`--kubetee`, verified image generation) |
 | `Mistral Nemo Instruct 2407 TEE` | Chutes: `chutes/unsloth/Mistral-Nemo-Instruct-2407-TEE` (`--chutes`) |
 | `Nano Banana 2.1` | Google native `generateContent`: `gemini/gemini-nano-banana-2.1` (`--google`) |
 | `Nano Banana 3` | Google native `generateContent`: `gemini/gemini-nano-banana-3` (`--google`) |
@@ -169,9 +170,16 @@ The buyer API for `FLUX.2 klein 4B` uses the OpenAI images shape,
 uses the native `POST /v1/inference/black-forest-labs/FLUX-2-klein-4b` route after
 gateway adaptation. It requires an approved image carrying
 `deepinfra-native-images`; the miner forwards that native request unchanged
-without retries. The NEAR image route remains disabled in the catalog. KubeTEE no
-longer serves FLUX.2 klein 4B; its image model `minimaxai/minimax-h3-image-tee`
-has no buyer product yet.
+without retries. The NEAR image route remains disabled in the catalog.
+
+Run `gmcli sources` to check which KubeTEE media routes your registry publishes.
+The miner accepts image generation at `POST /v1/images/generations` with a JSON body
+whose `model` is `minimaxai/minimax-h3-image-tee`. KubeTEE video creation uses
+`POST /v1/videos` with a multipart form body whose `model` is
+`minimaxai/minimax-h3-tee`. Status and content use
+`GET /v1/videos/{id}` and `GET /v1/videos/{id}/content`. These requests are
+sent only on SNP-attested KubeTEE TLS connections. The verifier streams video
+content and does not retry image generation or video creation.
 
 Gemini image-generation SKUs use the native
 `POST /v1beta/models/{model}:generateContent` request shape. Envoy forwards

@@ -5,7 +5,7 @@ A **route** is how your worker fulfils it: which host it calls, with which key.
 
 One buyer product can have several routes, and none of them is the canonical one.
 `zai/glm-5.2` is the open GLM weights; Z.ai runs an API for them, and so do
-DeepInfra, Engy, KubeTEE, Moonmath and NEAR. The product id names the model, not the
+DeepInfra, Engy, Moonmath and NEAR. The product id names the model, not the
 company you buy it from. Buyers see the product they asked for either way.
 
 Routes differ on more than price — latency, availability, region, context window,
@@ -63,7 +63,6 @@ explains the table and how to set each upstream up.
 | `zai/glm-5.3-flash-tee` | `kubetee/z-ai/glm-5.3-flash` | retired by KubeTEE | `--kubetee` |
 | `zai/glm-5.3-tee` | `kubetee/z-ai/glm-5.3-tee` | retired by KubeTEE (2026-12-11) | `--kubetee` |
 | `zai/glm-5.3-tee` | `kubetee/z-ai/glm-5.3` | retired by KubeTEE | `--kubetee` |
-| `minimax/h3` | `kubetee/minimax/h3` | retired by KubeTEE (2026-11-03) | `--kubetee` |
 | `minimax/h3` | `kubetee/minimaxai/minimax-h3-tee` | `llm.kubetee.ai` (`/v1/videos`) | `--kubetee` |
 | `minimax/h3` | `engy/MiniMax-H3` | `api.engy.ai` (`/v2/video_generation`) | `--engy` |
 | `qwen/qwen3.8-flash-next` | `kubetee/qwen/qwen3.8-flash-next` | retired by KubeTEE | `--kubetee` |
@@ -79,7 +78,6 @@ explains the table and how to set each upstream up.
 | `ornith/ornith-1.5-397b-tee` | `kubetee/ornith/ornith-1.5-397b` | retired by KubeTEE (2026-11-03) | `--kubetee` |
 | `xiaomi/mimo-v2.6-pro-ultraspeed-tee` | `kubetee/xiaomi/mimo-v2.6-pro-tee` | retired by KubeTEE (2026-12-10) | `--kubetee` |
 | `xiaomi/mimo-v2.6-pro-ultraspeed-tee` | `kubetee/xiaomi/mimo-v2.6-pro` | retired by KubeTEE (2026-12-10) | `--kubetee` |
-| `bfl/flux.2-klein-4b` | `kubetee/black-forest-labs/flux.2-klein-4b` | retired by KubeTEE (2026-12-11) | `--kubetee` |
 | `moonshot/kimi-k3` | `engy/kimi-k3` | `api.engy.ai` | `--engy` |
 | `moonshot/kimi-k3.1-pro` | `engy/kimi-k3.1-pro` | `api.engy.ai` | `--engy` |
 | `amazon/ergo-1.0` | `engy/ergo-1.0` | `api.engy.ai` | `--engy` |
@@ -111,22 +109,14 @@ Engy's `MiniMax-H3` route additionally requires the approved image feature
 `--engy` key. Engy keeps video prompts and finished clips until the task is deleted, even
 when account-level zero data retention is enabled; the gateway deletes the task after the
 buyer's one-hour artifact window.
-KubeTEE's `minimaxai/minimax-h3-tee` route uses the gateway's OpenAI-compatible
-asynchronous jobs (`POST /v1/videos`, `GET /v1/videos/{id}`,
-`GET /v1/videos/{id}/content`) and the existing `--kubetee` key. Like image
-generation, these requests take the direct route to `llm.kubetee.ai`, not the
-chat verifier, and are never retried. The route needs `video-jobs-v1` and a
-published registry route before miners can declare it with
-`gmcli declare-product --provider kubetee --model minimaxai/minimax-h3-tee --discount-pct <pct>`.
 
-### KubeTEE image generation
+### KubeTEE media
 
-KubeTEE serves `minimaxai/minimax-h3-image-tee` on its OpenAI-compatible
-`POST /v1/images/generations` endpoint. The existing `--kubetee` key and the
-no-retry Envoy image route (image feature `kubetee-no-retry-images`) carry the
-request; no separate image key or model-specific miner transport is needed.
-The catalog has no buyer product for this model yet, so no KubeTEE image route
-is declarable. KubeTEE no longer serves `black-forest-labs/flux.2-klein-4b`.
+The `--kubetee` key configures the [local verifier](#kubetee-attestation-verification)
+for H3 video jobs and H3 image generation. The miner advertises `video-jobs-v1`
+and `kubetee-no-retry-images`. Use `gmcli sources` to check which routes the
+registry publishes and which workers can serve them. The verifier's model
+list describes the models supported by the miner and upstream.
 
 ### Gemini image products
 
@@ -410,52 +400,51 @@ image build and the normal image-approval process.
 
 ### KubeTEE attestation verification
 
-With a KubeTEE key set, the image runs a co-located KubeTEE verifier, and every
-KubeTEE chat request is served through it. The verifier keeps a small pool of
-keep-alive TLS 1.3 connections to `llm.kubetee.ai`. Each connection is attested
-before serving inference: the verifier requests a quote for a fresh nonce on
-that connection and requires
+With a KubeTEE key set, the image runs a local verifier for chat, model
+discovery, image generation, and video jobs. It opens TLS 1.3 connections to
+`llm.kubetee.ai` with session resumption disabled. Each new connection gets a
+full handshake and a fresh nonce. The verifier admits AMD SEV-SNP connections
+whose signed evidence and release pair pass the configured admission checks.
 
-- the nonce echoed back exactly;
-- a `kubetee.attestation.v2` keyset that names this connection's serving key
-  for `llm.kubetee.ai`, has not expired and does not outlive the certificate,
-  and a canonical binding statement over the per-boot key, the nonce and a
-  context that commits the keyset's digest. A response without the v2 `keyset`
-  and `bindings` fields is refused;
-- TLS-key custody: this connection's certificate carries the per-boot key the
-  statement binds. The guest generates that key and the hardware report
-  commits it, so a serving key held outside the attested guest is refused;
-- the hardware evidence's `report_data` equal to SHA-384 of the statement's
-  framed key, nonce and context, zero-padded to 64 bytes, and the per-boot key
-  signing that `report_data`;
-- on Intel TDX: the quote verifying at `UpToDate` TCB with the debug bit clear,
-  and the CC event log replaying to the quote's RTMR0-3;
-- on AMD SEV-SNP: the report signed by a VCEK that chains to AMD's root for
-  the report's processor generation and was issued for the report's chip and
-  firmware level, that level at or above the AMD-SB-3059 floor, the ASK not
-  revoked by AMD's intermediate CRL, debugging and migration disallowed, VMPL
-  0, and, in the signed release document at
-  `https://kubetee.ai/.well-known/tee-measurements.json`: the chip listed as
-  active, the report's `(measurement, host_data)` pair listed, its guest
-  policy equal to the signed one, and its current TCB at or above the signed
-  minimum.
+For each connection the verifier checks the following.
 
-The verifier's connections to `llm.kubetee.ai` and `kubetee.ai` use TLS 1.3
-only. AMD's intermediate CRL is fetched from `kdsintf.amd.com`, which serves
-only TLS 1.2, so that one client also accepts TLS 1.2. It connects to no other host, follows no
-redirect and uses no proxy. The CRL's trust comes from its ARK signature,
-issuer, authority key id and update window, not from the transport.
+- The response echoes the nonce. Its `kubetee.attestation.v2` keyset names
+  the serving key for `llm.kubetee.ai` and expires no later than the TLS leaf.
+  The leaf carries the per-boot key in the binding statement.
+- The signed report commits to the framed key, nonce and context, including
+  the keyset digest. Its `report_data` equals the SHA-384 digest padded to
+  64 bytes with zeroes. The per-boot key signs that value.
+- The VCEK chains to the AMD root for the processor generation and matches
+  the chip and reported TCB. The AMD-SB-3059 floor applies. The intermediate
+  must pass AMD's CRL check. Debugging and migration are disabled and VMPL is 0.
+- The [signed release document](https://kubetee.ai/.well-known/tee-measurements.json)
+  lists the chip as active and the exact `(measurement, host_data)` pair.
+  The guest policy must match. Each component of the current and reported TCB
+  must meet the corresponding signed minimum.
+- The pair must also appear in `GM_APPROVED_RELEASES` in
+  `attestd/src/kubetee_verify/reference.rs`. Updating this list requires
+  GM review and a new image. The signed and compiled release lists must name
+  the same pair for the connection to be admitted.
 
-An attested connection carries one request at a time and is renewed after ten
-minutes from the start of attestation or 100 requests, or when its quote-bound
-keyset expires. The verifier retains up to eight idle connections within these
-limits. A connection that fails or closes is retired and the next request
-attests a new one. Successful attestation is required to serve a request;
-verification failures return a 502. Each chat request is sent at most once.
-The supplier's `x-kubetee-*` and `x-litellm-*` response headers are removed
-before the response leaves the worker. The verifier logs the replica's pod name
-and measured registers (MRTD, MRCONFIGID, RTMR0-3) for each attested
-connection.
+The document client requires TLS 1.3 and follows no redirects. The CRL
+client also allows TLS 1.2 for `kdsintf.amd.com`. It connects only to that
+host, follows no redirects and uses no proxy. The verifier checks the CRL's
+ARK signature, issuer, authority key ID and update window.
+
+Up to four new connections can undergo appraisal at once. When all four
+slots are busy, a request that needs a new connection receives 503 before
+dispatch. Requests can still use available pooled connections. The verifier checks
+the release document, keyset, AMD certificates and CRL at the final appraisal
+time. A connection serves one request at a time and retires at the earliest of
+100 requests, ten minutes from the start of attestation, keyset expiry, AMD
+certificate expiry or the CRL's next update. The pool holds up to eight idle
+connections. Failed connections are retired. A verification failure returns
+502. The verifier sends each chat or media request at most once. It returns
+502 for upstream redirects on chat, media and model discovery without
+following the redirect or passing it on to the caller. It removes
+supplier `x-kubetee-*` and `x-litellm-*` response headers and logs the pod,
+signed release version, SNP measurement, host data, policy and chip ID on
+admission.
 
 The signed release document is cached and re-fetched every 60 seconds. It
 admits a connection only while it is inside its own `not_after`, if it has
@@ -469,46 +458,34 @@ document each time it is taken from or returned to the pool, without a
 network call, and is closed once its chip, release, guest policy or TCB is no
 longer admitted or the document is expired or stale.
 
-A newer signed document replaces the cached one only when its version is
-higher. What a signed document with a higher version does when it fails
-validation depends on why:
+A higher signed version in scope takes effect once its validity period
+starts. A withdrawal, expired document or invalid content stops affected
+admissions. A document for a different schema, role, TEE or runtime class,
+a future document or an invalid signature leaves the current cache unchanged.
+Refreshing the same version requires the same canonical digest.
 
-- It names this verifier's schema, role, TEE and runtime class, has started,
-  and its content is refused (for example a status other than `active`, or a
-  malformed entry): all admissions stop at once, until a valid document at
-  that version or later arrives, and the version is recorded as the highest
-  seen.
-- It is this verifier's document and is past its `not_after`: admissions stop
-  in this process until a valid document at that version or later arrives.
-  Nothing is recorded on disk, because expiry is read against the host clock.
-- It names another schema, role, TEE or runtime class, its `not_before` is in
-  the future, or a local setting refuses it: nothing changes. The key may
-  sign documents for other verifiers, and an unknown schema cannot be told
-  from one of those.
-- Its signature does not verify: nothing changes.
-
-Where nothing changes the cached document stays in force, and the staleness
-bound applies if no valid document follows.
-
-Two optional settings harden this, both off by default:
-
-- `KUBETEE_TEE_MEASUREMENTS_STATE_DIR` is an absolute path to an existing,
-  writable directory that survives a restart. The verifier keeps the highest
-  signed version it has accepted, or refused for its content, there, in
-  `tee-measurements-version` (written to a temporary file, synced, renamed).
-  A signed document below that version is refused and admits nothing, also
-  after a restart; the same version is accepted. A missing directory, a file
-  that is not a plain decimal version, or a version that cannot be written
-  admits nothing. An existing directory without the file is a first run and
-  adopts the first verified version, so a host with no state yet (a new host,
-  or a state directory that was wiped) is not protected against an older
-  signed document. Unset, the rule holds only within one process.
-- `KUBETEE_TEE_MEASUREMENTS_REQUIRE_NOT_AFTER=true` refuses every document
-  that has no `not_after`. The document published today has none, so this
-  setting refuses it.
-
-`not_after` is read against the host's wall clock: a clock set back extends
-it. The staleness bound uses the monotonic clock.
+- Production persists the highest applicable signed version and canonical
+  SHA-256 digest by default in
+  `/var/lib/gm-miner/kubetee/tee-measurements-version`. The file is protected
+  by an OS lock across processes and updated with a unique temporary file,
+  sync, and rename. The image provisions the directory for the `envoy` user.
+  State survives process restarts within the same container. A fresh container
+  starts from the pinned head unless it retains the directory. The initial pinned
+  head is supplier-signed version 147 with digest
+  `706f71346ffd3a6806dde12d3db48b8fe9a321b6483c6441c69d1a0ae70c0a7c`; this
+  bounds first boot as well as later restarts. A document below the stored
+  version is refused, and the same version must have the same canonical
+  digest. Signed withdrawals and expired documents also advance the stored
+  head. A legacy decimal-only version file is read and upgraded when a signed
+  document is next recorded.
+- `KUBETEE_TEE_MEASUREMENTS_STATE_DIR` overrides the default directory. It
+  must be an absolute path to an existing, writable directory that survives
+  a restart. An absent file starts at the pinned head. A malformed file or
+  failed write prevents admission of the fetched document.
+- With `KUBETEE_TEE_MEASUREMENTS_REQUIRE_NOT_AFTER=true`, a document without
+  `not_after` cannot grant access. If a newer signed document omits the deadline
+  and removes a chip or release, the verifier records its head and stops
+  admissions. Otherwise a missing deadline alone leaves the cache unchanged.
 
 Each admitted AMD SEV-SNP connection has a receipt
 (`gm.kubetee.snp-appraisal-receipt/1`): the attestation response as served,
@@ -516,18 +493,49 @@ the nonce sent, the connection's TLS leaf, AMD's CRL and the signed release
 document. `kubetee_verify::snp_receipt::verify` repeats the admission checks
 from a receipt alone, at the time the receipt records.
 
-The verifier serves only the chat model compiled into the image,
-`moonshotai/kimi-k3.1-pro-tee`. A route
-`kubetee/<id>` sends `<id>` to `llm.kubetee.ai` as the model, unchanged; the
-gateway's chat model ids end in `-tee`. Envoy answers a chat request for any other KubeTEE model
-with 400, and the verifier refuses a request whose body names a model other than
-the one selected. Image generation and video jobs keep their direct routes. Its
-`GET /v1/models` answer is KubeTEE's own list narrowed to that chat model, the
-image model `minimaxai/minimax-h3-image-tee` and the video model
-`minimaxai/minimax-h3-tee` served by the direct routes. Discovery does not establish registry admission. Each attestation
-and model-list response is read within 60 seconds, body included. Adding a
-KubeTEE chat model requires a new image build and the normal image-approval
-process.
+The verifier serves the following compiled model ids.
+
+- Chat: `moonshotai/kimi-k3.1-pro-tee` at `POST /v1/chat/completions`.
+- Image: `minimaxai/minimax-h3-image-tee` at `POST /v1/images/generations`,
+  with a JSON request body.
+- Video: `minimaxai/minimax-h3-tee` at `POST /v1/videos`, with a
+  `multipart/form-data` request body. The `model` field must match the selected
+  model.
+- Video status and content: `GET /v1/videos/{id}` and
+  `GET /v1/videos/{id}/content`. The id is one ASCII segment of 1–128 letters,
+  digits, underscores, or hyphens.
+
+For chat and image generation, the body `model` must match the selected model.
+Video creation requires exactly one text `model` field in the multipart body.
+The verifier returns a local 4xx for unsupported requests.
+The verifier allows 60 seconds to read and validate a request body of up
+to 32 MiB. Uploads and model lists share four parser slots on blocking workers.
+Waiting for a slot counts toward the upload or model-list deadline.
+Chat, image and video uploads share a 256 MiB budget for request buffers.
+Each upload reserves at least 1 MiB. The multipart parser also reserves
+space for its temporary copy of a video upload during validation. If either
+buffer cannot fit, the verifier returns 503 before dispatch. It releases
+each reservation when the corresponding bytes are dropped, including
+on cancellation.
+Video forms may contain up to 64 fields. Video status, video content and
+model discovery use an empty body. Media and discovery paths are query-free.
+The verifier streams media responses, including video content. It reads each
+attestation and model-list response within 60 seconds, with a 2 MiB limit
+on each of those two response types. Every forwarded request uses
+an upstream TLS connection that passed SNP attestation and the signed release
+checks above.
+
+The verifier's `GET /v1/models` answer is KubeTEE's list narrowed to the chat,
+image, and video model ids above. Discovery requires a complete 200 response
+with a JSON `data` array. An empty array is valid. If present, `has_more`
+must be `false` and `error` must be `null`. Every entry must have a
+nonblank string `id`, including entries the miner filters out. Partial responses
+and malformed lists return 502, and supplier 4xx and 5xx errors pass through.
+Adding a target requires a new image build and the normal image-approval
+process. The optional `--model` argument to
+`gm-kubetee-verify-proxy --verify-once` accepts a single compiled id as
+`--model ID` or `--model=ID`. The command checks the id locally and attests
+the endpoint without querying the model list or sending an inference request.
 
 `gmcli sources` prints this line for you, pre-filled, for every undeclared route
 where declaring it would actually get you somewhere — one a worker already
