@@ -21,8 +21,8 @@ use crate::phala_proxy::rpc::RpcAllowList;
 use crate::phala_proxy::sessions::Sessions;
 use crate::phala_proxy::{ProxyError, PROVIDER};
 use crate::phala_verify::{
-    verify_receipt, GatewayInputs, GatewayReport, PhalaError, ReceiptExpectation, Session,
-    SessionInputs, VerifiedGateway, VerifiedReceipt, VerifiedSession, GATEWAY_HOST,
+    off_runtime, verify_receipt, GatewayInputs, GatewayReport, PhalaError, ReceiptExpectation,
+    Session, SessionInputs, VerifiedGateway, VerifiedReceipt, VerifiedSession, GATEWAY_HOST,
 };
 use crate::tee_evidence::nras::NrasClient;
 use crate::tee_evidence::{self, random_nonce, spki_sha256};
@@ -210,7 +210,7 @@ impl Upstream for LiveGateway {
             response_sha256,
             now: clock.now()?,
         };
-        let receipt = verify_receipt(&receipt, &gateway, &expected)?;
+        let receipt = off_runtime(move || verify_receipt(&receipt, &gateway, &expected)).await?;
         let cover = self.sessions.cover(
             &receipt,
             &self.allow_list,

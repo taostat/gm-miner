@@ -19,8 +19,8 @@ use crate::phala_verify::allow_list::require_allowed;
 use crate::phala_verify::cvm;
 use crate::phala_verify::event_log::{JsonEvent, MeasuredLog};
 use crate::phala_verify::{
-    hex_array, malformed, parse_json, rejected, ComposeAllowList, PhalaError, GATEWAY_APP,
-    GATEWAY_HOST,
+    hex_array, malformed, off_runtime, parse_json, rejected, ComposeAllowList, PhalaError,
+    GATEWAY_APP, GATEWAY_HOST,
 };
 
 const PURPOSE: &str = "aci.report_data.v1";
@@ -182,7 +182,8 @@ impl GatewayReport {
             now,
         } = inputs;
         let keyset = &self.keyset;
-        let quote = cvm::verify_quote(&self.quote, collateral, now)?;
+        let quote_hex = self.quote.clone();
+        let quote = off_runtime(move || cvm::verify_quote(&quote_hex, collateral, now)).await?;
         if quote.td.report_data != report_data(&self.keyset_digest, nonce) {
             return Err(rejected(
                 "gateway report_data does not bind the keyset and nonce",

@@ -69,6 +69,16 @@ pub(crate) fn rejected(detail: impl std::fmt::Display) -> PhalaError {
     PhalaError::Rejected(detail.to_string())
 }
 
+/// Run a CPU-bound `check` off the async workers, with
+/// [`crate::upstream_proxy::blocking`].
+pub(crate) async fn off_runtime<T: Send + 'static>(
+    check: impl FnOnce() -> Result<T, PhalaError> + Send + 'static,
+) -> Result<T, PhalaError> {
+    crate::upstream_proxy::blocking(move || Ok(check()))
+        .await
+        .unwrap_or_else(|error| Err(PhalaError::Unavailable(format!("{error:#}"))))
+}
+
 /// Decode a fixed-length hex field.
 ///
 /// # Errors

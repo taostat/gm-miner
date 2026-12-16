@@ -22,8 +22,8 @@ use crate::phala_verify::event_log::{JsonEvent, MeasuredLog};
 use crate::phala_verify::receipt::VerifiedReceipt;
 use crate::phala_verify::weights::check_served_weights;
 use crate::phala_verify::{
-    from_json, hex_array, malformed, parse_json, rejected, App, ComposeAllowList, PhalaError,
-    Target,
+    from_json, hex_array, malformed, off_runtime, parse_json, rejected, App, ComposeAllowList,
+    PhalaError, Target,
 };
 use crate::tee_evidence::nras::{self, Jwks};
 
@@ -298,21 +298,21 @@ impl Session {
         } = inputs;
         let target = receipt.target;
         self.nras_request()?;
-        let quote = cvm::verify_quote(&self.attestation.quote, collateral, now)?;
+        let quote_hex = self.attestation.quote.clone();
+        let quote = off_runtime(move || cvm::verify_quote(&quote_hex, collateral, now)).await?;
         self.check_binding(&quote.td.report_data)?;
         let workload = self.check_workload(&quote.td, target)?;
         let count = self.gpus.evidence_list.len();
         if count == 0 || count != workload.reference.gpu_count {
             return Err(rejected("GPU evidence does not cover the measured GPUs"));
         }
-        let gpus_expire = nras::appraise_v4(
-            nras_response,
-            jwks,
-            &self.attestation.request_nonce,
-            count,
-            now,
-        )
-        .map_err(|error| rejected(format_args!("NVIDIA NRAS: {error:#}")))?;
+        let (response, jwks) = (nras_response.clone(), jwks.clone());
+        let nonce = self.attestation.request_nonce.clone();
+        let gpus_expire = off_runtime(move || {
+            nras::appraise_v4(&response, &jwks, &nonce, count, now)
+                .map_err(|error| rejected(format_args!("NVIDIA NRAS: {error:#}")))
+        })
+        .await?;
         let established_at = self.record.established_at;
         let reusable = cached.filter(|cached| {
             cached.session_id == self.id
