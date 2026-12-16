@@ -40,8 +40,8 @@ use tracing::warn;
 use crate::attested_pool::{AbortOnDrop, Attested, Pool, PoolLimits};
 use crate::phala_proxy::error::UpstreamSignal;
 use crate::phala_proxy::link::{
-    bearer, Clock, Exchange, Grant as _, Link, OnLapse, Upstream, MIN_REMAINING, READY_TIMEOUT,
-    REATTEST_BUDGET, RECEIPT_WAIT, SESSION_BUDGET,
+    bearer, ready_for_inference, Clock, Exchange, Link, OnLapse, Upstream, REATTEST_BUDGET,
+    RECEIPT_WAIT, SESSION_BUDGET,
 };
 use crate::phala_proxy::tail::Tail;
 use crate::phala_proxy::{ProxyError, CHAT_COMPLETIONS, SELECTOR_HEADER};
@@ -240,9 +240,8 @@ impl<U: Upstream> PhalaProxy<U> {
         Ok(with_content_type(Body::from(body), "application/json"))
     }
 
-    /// A pooled connection with at least [`MIN_REMAINING`] of attestation
-    /// left that can take a request, else a newly attested one. Only this
-    /// check, on the proxy's clock, decides how long attestation lasts.
+    /// A pooled connection that passes [`ready_for_inference`], else a newly
+    /// attested one.
     pub(crate) async fn checkout(&self) -> Result<Attested<U::Grant>, ProxyError> {
         match self.pooled().await? {
             Some(connection) => Ok(connection),
@@ -250,16 +249,15 @@ impl<U: Upstream> PhalaProxy<U> {
         }
     }
 
-    /// A pooled connection that can take a request now and has at least
-    /// [`MIN_REMAINING`] of attestation left; others are retired.
+    /// A pooled connection that passes [`ready_for_inference`]; others are
+    /// retired.
     async fn pooled(&self) -> Result<Option<Attested<U::Grant>>, ProxyError> {
         while let Some(mut connection) = self.pool.take() {
-            if let Ok(Ok(())) = timeout(READY_TIMEOUT, connection.sender.ready()).await {
-                let now = self.clock.now()?;
-                let left = connection.grant.valid_until();
-                if left >= now.saturating_add(MIN_REMAINING) {
-                    return Ok(Some(connection));
-                }
+            if ready_for_inference(&mut connection, &*self.clock)
+                .await
+                .is_ok()
+            {
+                return Ok(Some(connection));
             }
             connection.retire();
         }
@@ -320,17 +318,9 @@ impl<U: Upstream> PhalaProxy<U> {
             grant,
         };
         unattested.disarm();
-        let Ok(Ok(())) = timeout(READY_TIMEOUT, connection.sender.ready()).await else {
-            return Err(ProxyError::unavailable(
-                "Redpill closed a newly attested connection",
-            ));
-        };
-        let now = self.clock.now()?;
-        if connection.grant.valid_until() < now.saturating_add(MIN_REMAINING) {
-            return Err(ProxyError::unavailable(
-                "a new gateway attestation is already too close to its end",
-            ));
-        }
+        ready_for_inference(&mut connection, &*self.clock)
+            .await
+            .map_err(|error| ProxyError::unavailable(format_args!("new connection: {error}")))?;
         Ok(connection)
     }
 }

@@ -183,13 +183,12 @@ impl<'a, U: Upstream + ?Sized> Link<'a, U> {
     ) -> Result<(Response<Incoming>, u64), ProxyError> {
         let mut reattested = false;
         loop {
-            ready(&mut self.connection.sender).await?;
+            match on_lapse {
+                OnLapse::Fail => ready_for_inference(self.connection, self.clock).await?,
+                OnLapse::Reattest => ready(&mut self.connection.sender).await?,
+            }
             let now = self.clock.now()?;
-            let lasting = match on_lapse {
-                OnLapse::Fail => self.grant().valid_until() >= now.saturating_add(MIN_REMAINING),
-                OnLapse::Reattest => true,
-            };
-            if lasting && self.grant().covers(now) {
+            if self.grant().covers(now) {
                 let response = self.connection.sender.send_request(request);
                 let response = response.await.map_err(|error| {
                     ProxyError::unavailable(format_args!("send to {GATEWAY_HOST}: {error}"))
@@ -306,6 +305,27 @@ pub(crate) fn bearer(key: &str) -> Result<HeaderValue, ProxyError> {
         .map_err(|_| ProxyError::MissingCredential)?;
     value.set_sensitive(true);
     Ok(value)
+}
+
+/// Whether `connection` can take a new inference request: it accepts a
+/// request within [`READY_TIMEOUT`] and its attestation has at least
+/// [`MIN_REMAINING`] left.
+///
+/// # Errors
+///
+/// Unavailable naming which of the two it fails.
+pub(crate) async fn ready_for_inference<G: Grant>(
+    connection: &mut Attested<G>,
+    clock: &dyn Clock,
+) -> Result<(), ProxyError> {
+    ready(&mut connection.sender).await?;
+    let now = clock.now()?;
+    if connection.grant.valid_until() < now.saturating_add(MIN_REMAINING) {
+        return Err(ProxyError::unavailable(format_args!(
+            "the connection's attestation has under {MIN_REMAINING} s left"
+        )));
+    }
+    Ok(())
 }
 
 /// Wait until `sender` can take a request.
