@@ -16,6 +16,24 @@ routes:
       host_rewrite_literal: api.deepinfra.com
       timeout: 1800s
 
+  ##  Image generation can be billed after an upstream reset;
+  ##  never replay it.
+  - match:
+      safe_regex:
+        regex: "^/v1/images/generations/?$"
+      headers:
+        - name: ":method"
+          string_match:
+            exact: "POST"
+        - name: "x-gm-provider"
+          string_match:
+            exact: "deepinfra"
+    route:
+      cluster: deepinfra
+      host_rewrite_literal: api.deepinfra.com
+      prefix_rewrite: "/v1/openai/images/generations"
+      timeout: 300s
+
   ## Video requests must bypass the /v1/openai path rewrite.
   - match:
       path: "/v1/videos"
