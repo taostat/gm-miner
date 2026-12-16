@@ -31,10 +31,16 @@ pub const MIN_REMAINING: u64 = 240;
 /// How long a connection may take to accept its next request.
 pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EVIDENCE_BYTES: usize = 8 * 1024 * 1024;
-/// The bound on one evidence fetch, a re-attestation before it included.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long fetching a receipt may take, polling while it is not yet served.
-const RECEIPT_WAIT: Duration = Duration::from_secs(10);
+/// The bound on one evidence GET once the connection is attested.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// One re-attestation: the report GET, Intel collateral and the compose-hash
+/// lookup, each bounded at 10 s.
+pub(crate) const REATTEST_BUDGET: Duration = Duration::from_secs(30);
+/// How long polling for a receipt may take once the connection is attested.
+pub(crate) const RECEIPT_WAIT: Duration = Duration::from_secs(10);
+/// Covering a receipt with its session: the session GET, Intel collateral
+/// alongside NVIDIA NRAS, then the compose-hash lookup.
+pub(crate) const SESSION_BUDGET: Duration = Duration::from_secs(30);
 const RECEIPT_POLL: Duration = Duration::from_millis(250);
 
 /// The time requests are checked against, in Unix seconds.
@@ -218,7 +224,20 @@ impl<'a, U: Upstream + ?Sized> Link<'a, U> {
     ///
     /// Unavailable when re-attesting fails.
     pub async fn recheck(&mut self) -> Result<(), ProxyError> {
-        if self.grant().covers(self.clock.now()?) {
+        self.renew_ahead(Duration::ZERO).await
+    }
+
+    /// Re-attest the connection unless its attestation covers now and lasts
+    /// at least `horizon` more, so evidence fetched within `horizon` needs
+    /// no re-attestation of its own.
+    ///
+    /// # Errors
+    ///
+    /// Unavailable when re-attesting fails.
+    pub async fn renew_ahead(&mut self, horizon: Duration) -> Result<(), ProxyError> {
+        let now = self.clock.now()?;
+        let lasting = self.grant().valid_until() >= now.saturating_add(horizon.as_secs());
+        if lasting && self.grant().covers(now) {
             return Ok(());
         }
         self.reattest().await
@@ -226,10 +245,16 @@ impl<'a, U: Upstream + ?Sized> Link<'a, U> {
 
     async fn reattest(&mut self) -> Result<(), ProxyError> {
         let spki_sha256 = self.spki_sha256();
-        let renewed = self
+        let attest = self
             .upstream
-            .attest(&mut self.connection.sender, spki_sha256)
+            .attest(&mut self.connection.sender, spki_sha256);
+        let renewed = timeout(REATTEST_BUDGET, attest)
             .await
+            .unwrap_or_else(|_| {
+                Err(ProxyError::unavailable(format_args!(
+                    "not done within {REATTEST_BUDGET:?}"
+                )))
+            })
             .map_err(|error| ProxyError::unavailable(format_args!("re-attest: {error}")))?;
         if !renewed.renews(self.grant()) {
             return Err(ProxyError::unavailable(
@@ -248,7 +273,8 @@ impl<'a, U: Upstream + ?Sized> Link<'a, U> {
         Ok(())
     }
 
-    /// GET `path` under a current attestation and read the whole body.
+    /// GET `path` under a current attestation and read the whole body. A
+    /// re-attestation it needs first is bounded on its own, not by the GET's.
     ///
     /// # Errors
     ///
@@ -265,6 +291,7 @@ impl<'a, U: Upstream + ?Sized> Link<'a, U> {
         let request = request
             .body(Body::empty())
             .map_err(|error| ProxyError::unavailable(format_args!("build GET {path}: {error}")))?;
+        self.recheck().await?;
         let fetch = async {
             let (response, _) = self.send(request, OnLapse::Reattest).await?;
             read_evidence(path, response).await
@@ -344,16 +371,20 @@ pub(crate) async fn fetch_unauthenticated(
 }
 
 /// The receipt `id`, polled while the gateway answers that it does not have
-/// it yet, for at most [`RECEIPT_WAIT`] in all.
+/// it yet, for at most [`RECEIPT_WAIT`] in all. The connection is first
+/// re-attested unless its attestation outlasts the poll and the session
+/// check after it, so neither waits on a re-attestation.
 ///
 /// # Errors
 ///
-/// Unavailable when the receipt is not served in time or cannot be fetched.
+/// Unavailable when re-attesting fails, or the receipt is not served in
+/// time or cannot be fetched.
 pub async fn fetch_receipt<U: Upstream + ?Sized>(
     link: &mut Link<'_, U>,
     id: &str,
     api_key: &str,
 ) -> Result<Bytes, ProxyError> {
+    link.renew_ahead(RECEIPT_WAIT + SESSION_BUDGET).await?;
     let path = format!("/v1/aci/receipts/{id}");
     let poll = async {
         loop {

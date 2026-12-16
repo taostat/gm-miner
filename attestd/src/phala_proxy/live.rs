@@ -15,7 +15,7 @@ use tracing::info;
 
 use crate::phala_proxy::link::{
     fetch_receipt, fetch_unauthenticated, Clock, Connection, Exchange, Grant as LinkGrant, Link,
-    Upstream,
+    Upstream, SESSION_BUDGET,
 };
 use crate::phala_proxy::rpc::RpcAllowList;
 use crate::phala_proxy::sessions::Sessions;
@@ -207,18 +207,21 @@ impl Upstream for LiveGateway {
             now: clock.now()?,
         };
         let receipt = verify_receipt(&receipt, &gateway, &expected)?;
-        self.sessions
-            .cover(
-                &receipt,
-                &self.allow_list,
-                || {
-                    clock
-                        .now()
-                        .map_err(|error| PhalaError::Unavailable(error.to_string()))
-                },
-                |cached| self.verify_session(link, &receipt, cached),
-            )
-            .await?;
+        let cover = self.sessions.cover(
+            &receipt,
+            &self.allow_list,
+            || {
+                clock
+                    .now()
+                    .map_err(|error| PhalaError::Unavailable(error.to_string()))
+            },
+            |cached| self.verify_session(link, &receipt, cached),
+        );
+        timeout(SESSION_BUDGET, cover).await.map_err(|_| {
+            ProxyError::unavailable(format_args!(
+                "session not verified within {SESSION_BUDGET:?}"
+            ))
+        })??;
         Ok(())
     }
 }

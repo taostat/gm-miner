@@ -1091,3 +1091,23 @@ async fn a_close_after_complete_evidence_releases_the_verified_response() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_attestation_that_would_lapse_during_verification_is_renewed_before_the_receipt() {
+    let proxy = proxy(Verdict::Verified, completed()).await;
+    proxy
+        .upstream()
+        .before_receipt
+        .store(TTL - 30, Ordering::SeqCst);
+    let response = proxy.forward(request(&chat(false))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let log = proxy.upstream().log().await;
+    let expected = [
+        (ATTESTATION.to_owned(), false),
+        (CHAT_COMPLETIONS.to_owned(), true),
+        (ATTESTATION.to_owned(), false),
+        (RECEIPT_PATH.to_owned(), true),
+        (SESSION_PATH.to_owned(), false),
+    ];
+    assert_eq!(log, expected);
+}
