@@ -431,7 +431,7 @@ async fn init_treats_an_existing_payout_address_as_a_completed_step() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("Not finished — 1 step(s) still to do"),
+        stdout.contains("Not finished — 2 step(s) still to do"),
         "{stdout}"
     );
 }
@@ -696,7 +696,7 @@ async fn init_leaves_skipped_payout_address_outstanding_and_omits_success_banner
         "{stdout}"
     );
     assert!(
-        stdout.contains("Not finished — 6 step(s) still to do"),
+        stdout.contains("Not finished — 7 step(s) still to do"),
         "{stdout}"
     );
     assert!(!stdout.contains("All set."), "{stdout}");
