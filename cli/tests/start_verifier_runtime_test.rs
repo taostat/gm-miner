@@ -32,22 +32,23 @@ fn redpill_port() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Mock lines that listen on `port` after `GM_TEST_BIND_DELAY` seconds,
-/// for as long as the mock runs. A port already taken is left to its owner.
+/// The marker the Redpill proxy mock writes once it listens.
+const REDPILL_BOUND: &str = "gm-phala-verify-proxy-bound";
+
+/// Mock lines that listen on `port` after `GM_TEST_BIND_DELAY` seconds, then
+/// write [`REDPILL_BOUND`], for as long as the mock runs. A failed bind ends
+/// the listener, and with it the mock.
 fn listener(port: u16) -> String {
     format!(
         r#"python3 -c '
-import socket, sys, time
+import pathlib, socket, sys, time
 time.sleep(float(sys.argv[2]))
 server = socket.socket()
-server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-try:
-    server.bind(("127.0.0.1", int(sys.argv[1])))
-    server.listen()
-except OSError:
-    pass
+server.bind(("127.0.0.1", int(sys.argv[1])))
+server.listen()
+pathlib.Path(sys.argv[3]).touch()
 time.sleep(60)
-' {port} "${{GM_TEST_BIND_DELAY:-0}}" </dev/null >/dev/null 2>&1 &
+' {port} "${{GM_TEST_BIND_DELAY:-0}}" "${{GM_TEST_MARKERS}}/{REDPILL_BOUND}" </dev/null >/dev/null 2>&1 &
 listener=$!
 "#
     )
@@ -56,13 +57,13 @@ listener=$!
 /// A service mock: records its start and its SIGTERM. With
 /// `GM_TEST_<NAME>_EXIT` set it exits with that status once the other
 /// services are up; otherwise it runs until terminated. The Redpill proxy
-/// mock listens on [`REDPILL_PORT`]; the Envoy mock records whether that
-/// port was already listening when it started.
+/// mock listens on [`REDPILL_PORT`] and runs only as long as its listener;
+/// the Envoy mock records whether that listener was bound when it started.
 fn service(name: &str) -> String {
     let setup = match name {
         "gm-phala-verify-proxy" => listener(REDPILL_PORT),
         "envoy" => format!(
-            "(exec 3<>/dev/tcp/127.0.0.1/{REDPILL_PORT}) 2>/dev/null && \\\n  \
+            "[[ -e \"${{GM_TEST_MARKERS}}/{REDPILL_BOUND}\" ]] && \\\n  \
              touch \"${{GM_TEST_MARKERS}}/envoy-after-redpill\"\n"
         ),
         _ => String::new(),
@@ -71,8 +72,8 @@ fn service(name: &str) -> String {
         r#"#!/usr/bin/env bash
 sleeper=""
 listener=""
-trap '[[ -n "$listener" ]] && kill "$listener"' EXIT
-trap 'touch "${{GM_TEST_MARKERS}}/{name}-term"; [[ -n "$sleeper" ]] && kill "$sleeper"; exit 0' TERM
+trap '[[ -n "$listener" ]] && kill "$listener" 2>/dev/null' EXIT
+trap 'touch "${{GM_TEST_MARKERS}}/{name}-term"; [[ -n "$sleeper" ]] && kill "$sleeper" 2>/dev/null; exit 0' TERM
 {setup}touch "${{GM_TEST_MARKERS}}/{name}"
 exit_var="GM_TEST_{upper}_EXIT"
 if [[ -n "${{!exit_var:-}}" ]]; then
@@ -85,9 +86,13 @@ if [[ -n "${{!exit_var:-}}" ]]; then
   done
   exit "${{!exit_var}}"
 fi
-sleep 30 </dev/null >/dev/null 2>&1 &
-sleeper=$!
-wait
+if [[ -n "$listener" ]]; then
+  sleeper=$listener
+else
+  sleep 30 </dev/null >/dev/null 2>&1 &
+  sleeper=$!
+fi
+wait "$sleeper"
 "#,
         upper = name.to_ascii_uppercase().replace('-', "_"),
     )
