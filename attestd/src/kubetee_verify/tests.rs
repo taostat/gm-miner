@@ -978,11 +978,7 @@ fn the_upstream_request_carries_no_supplier_or_selector_header() {
         .body(Body::empty())
         .unwrap();
     let upstream = upstream_request(request, RequestKind::Chat).unwrap();
-    assert!(upstream
-        .headers()
-        .keys()
-        .all(|name| !name.as_str().starts_with("x-kubetee-")
-            && !name.as_str().starts_with("x-litellm-")));
+    assert_no_supplier_headers(upstream.headers());
     assert!(!upstream.headers().contains_key(SELECTOR_HEADER));
     assert!(!upstream.headers().contains_key("connection"));
     assert_eq!(upstream.headers()[HOST], HOST_NAME);
@@ -1097,6 +1093,32 @@ fn reply(status: u16, body: impl Into<Bytes>) -> Reply {
         .status(status)
         .body(Either::Left(Full::new(body.into())))
         .unwrap()
+}
+
+// Keep the expected prefixes independent of the production filter.
+const EXPECTED_SUPPLIER_PREFIXES: [&str; 2] = ["x-kubetee-", "x-litellm-"];
+
+/// The fixture upstream sets one header per supplier prefix on every reply.
+fn with_supplier_headers(mut response: Reply) -> Reply {
+    for prefix in EXPECTED_SUPPLIER_PREFIXES {
+        let name = axum::http::HeaderName::try_from(format!("{prefix}fixture")).unwrap();
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static("supplier"));
+    }
+    response
+}
+
+fn assert_no_supplier_headers(headers: &HeaderMap) {
+    let leaked = headers
+        .keys()
+        .filter(|name| {
+            EXPECTED_SUPPLIER_PREFIXES
+                .iter()
+                .any(|prefix| name.as_str().starts_with(prefix))
+        })
+        .collect::<Vec<_>>();
+    assert!(leaked.is_empty(), "supplier headers leaked: {leaked:?}");
 }
 
 /// A body that sends its frames in order, then ends or never sends another.
@@ -1387,7 +1409,10 @@ async fn serve(evidence: Evidence, chat: Chat, limits: Limits) -> (KubeteeVerifi
                 if let Some(kind) = tls.get_ref().1.handshake_kind() {
                     state.handshakes.lock().unwrap().push(kind);
                 }
-                let service = service_fn(move |request| handle(Arc::clone(&state), request));
+                let service = service_fn(move |request| {
+                    let reply = handle(Arc::clone(&state), request);
+                    async move { reply.await.map(with_supplier_headers) }
+                });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
                     .await;
@@ -1812,9 +1837,7 @@ async fn a_chat_streams_through_unchanged_without_supplier_headers() {
     let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
     let response = verifier.forward(chat(TARGETS[0])).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(response.headers().keys().all(|name| {
-        !name.as_str().starts_with("x-kubetee-") && !name.as_str().starts_with("x-litellm-")
-    }));
+    assert_no_supplier_headers(response.headers());
     assert_eq!(response.headers()["x-request-id"], "served");
     assert_eq!(response.headers()["content-type"], "text/event-stream");
     let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -2168,7 +2191,7 @@ async fn verified_image_and_video_routes_forward_the_validated_body_once() {
     );
     let response = verifier.forward(image).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(!response.headers().contains_key("x-litellm-key-spend"));
+    assert_no_supplier_headers(response.headers());
     assert_eq!(
         response.into_body().collect().await.unwrap().to_bytes(),
         br#"{"accepted":true}"#.as_slice()
@@ -2190,7 +2213,7 @@ async fn verified_image_and_video_routes_forward_the_validated_body_once() {
     ] {
         let response = verifier.forward(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(!response.headers().contains_key("x-litellm-key-spend"));
+        assert_no_supplier_headers(response.headers());
         response.into_body().collect().await.unwrap();
     }
 
@@ -2268,7 +2291,7 @@ async fn video_content_streams_large_frames_without_buffering_them() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "video/mp4");
-    assert!(!response.headers().contains_key("x-litellm-key-spend"));
+    assert_no_supplier_headers(response.headers());
     let mut body = response.into_body();
     assert!(
         !hyper::body::Body::is_end_stream(&body),
@@ -2757,6 +2780,7 @@ async fn media_create_returns_the_first_upstream_error_response() {
     ] {
         let response = verifier.forward(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_no_supplier_headers(response.headers());
         assert_eq!(
             response.into_body().collect().await.unwrap().to_bytes(),
             "unavailable"
@@ -2929,10 +2953,25 @@ async fn a_failed_chat_is_never_retried_and_its_connection_is_retired() {
 
 #[tokio::test]
 async fn an_upstream_error_status_passes_through() {
-    let (verifier, _) = serve(Evidence::Genuine, Chat::Unauthorized, limits()).await;
-    let (status, body) = round_trip(&verifier, TARGETS[0]).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body, "{\"error\":\"unauthorized\"}".as_bytes());
+    for (upstream, status, body) in [
+        (
+            Chat::Unauthorized,
+            StatusCode::UNAUTHORIZED,
+            "{\"error\":\"unauthorized\"}",
+        ),
+        (
+            Chat::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        ),
+    ] {
+        let (verifier, _) = serve(Evidence::Genuine, upstream, limits()).await;
+        let response = verifier.forward(chat(TARGETS[0])).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_no_supplier_headers(response.headers());
+        let received = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(received, body.as_bytes());
+    }
 }
 
 #[tokio::test]
@@ -2945,6 +2984,7 @@ async fn the_model_list_is_fetched_on_an_attested_connection_and_narrowed() {
         .unwrap();
     let response = verifier.models(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_no_supplier_headers(response.headers());
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let list: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
@@ -2958,12 +2998,28 @@ async fn the_model_list_is_fetched_on_an_attested_connection_and_narrowed() {
     let keyless = Request::builder().uri(MODELS).body(Body::empty()).unwrap();
     let response = verifier.models(keyless).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_no_supplier_headers(response.headers());
     round_trip(&verifier, TARGETS[0]).await;
     assert_eq!(
         counts(&upstream),
         (1, 1, 1),
         "one attested connection serves the chat model and model list"
     );
+}
+
+#[tokio::test]
+async fn a_supplier_model_list_error_passes_through_without_supplier_headers() {
+    let body = r#"{"error":"supplier failure"}"#;
+    for (upstream, status) in [
+        (401, StatusCode::UNAUTHORIZED),
+        (503, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let response = discover(upstream, body).await;
+        assert_eq!(response.status(), status);
+        assert_no_supplier_headers(response.headers());
+        let received = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(received, body.as_bytes());
+    }
 }
 
 async fn discover(status: u16, body: &'static str) -> Response<Body> {
