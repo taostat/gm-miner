@@ -770,6 +770,31 @@ async fn cold_opens_beyond_the_cap_wait_their_turn() {
 }
 
 #[tokio::test]
+async fn a_request_queued_for_an_open_takes_a_connection_returned_meanwhile() {
+    let mut setup = Setup::new(Verdict::Verified, completed());
+    setup.cold_opens = 1;
+    let proxy = setup.build().await;
+    Mock::given(path(ATTESTATION))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("{}")
+                .set_delay(Duration::from_millis(300)),
+        )
+        .with_priority(1)
+        .mount(&proxy.upstream().server)
+        .await;
+    let requests = (0..3).map(|_| proxy.forward(request(&chat(false))));
+    for response in futures_util::future::join_all(requests).await {
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        proxy.upstream().opened(),
+        2,
+        "the third request waited behind the second open and found the first connection back"
+    );
+}
+
+#[tokio::test]
 async fn a_stream_that_outlives_its_attestation_re_attests_the_connection_then_fetches() {
     let (body, reply) = streamed();
     let proxy = proxy(Verdict::Verified, reply).await;

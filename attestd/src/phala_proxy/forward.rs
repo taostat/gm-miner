@@ -242,21 +242,31 @@ impl<U: Upstream> PhalaProxy<U> {
     /// left that can take a request, else a newly attested one. Only this
     /// check, on the proxy's clock, decides how long attestation lasts.
     pub(crate) async fn checkout(&self) -> Result<Pooled<U::Grant>, ProxyError> {
+        match self.pooled().await? {
+            Some(connection) => Ok(connection),
+            None => self.open().await,
+        }
+    }
+
+    /// A pooled connection that can take a request now and has at least
+    /// [`MIN_REMAINING`] of attestation left; others are retired.
+    async fn pooled(&self) -> Result<Option<Pooled<U::Grant>>, ProxyError> {
         while let Some(mut connection) = self.pool.take() {
             if let Ok(Ok(())) = timeout(READY_TIMEOUT, connection.sender.ready()).await {
                 let now = self.clock.now()?;
                 let left = connection.grant.grant.valid_until();
                 if left >= now.saturating_add(MIN_REMAINING) {
-                    return Ok(connection);
+                    return Ok(Some(connection));
                 }
             }
             connection.retire();
         }
-        self.open().await
+        Ok(None)
     }
 
     /// Open and attest a connection within the open deadline, retrying only
-    /// what could not run; rejected evidence fails at once.
+    /// what could not run; rejected evidence fails at once. A connection
+    /// returned to the pool while this waited for its turn is used instead.
     async fn open(&self) -> Result<Pooled<U::Grant>, ProxyError> {
         let attempts = async {
             let _permit = self
@@ -264,6 +274,9 @@ impl<U: Upstream> PhalaProxy<U> {
                 .acquire()
                 .await
                 .map_err(|_| ProxyError::unavailable("the proxy is shutting down"))?;
+            if let Some(connection) = self.pooled().await? {
+                return Ok(connection);
+            }
             let mut attempt = 0;
             loop {
                 match self.open_once(attempt).await {
