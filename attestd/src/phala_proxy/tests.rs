@@ -17,7 +17,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::gateway_contract::signals_drain;
-use crate::phala_proxy::forward::{PhalaProxy, COLD_OPENS, OPEN_DEADLINE};
+use crate::phala_proxy::forward::{PhalaProxy, COLD_OPENS, INFERENCE_BUDGET, OPEN_DEADLINE};
 use crate::phala_proxy::link::{
     fetch_receipt, fetch_unauthenticated, Clock, Connection, Exchange, Grant, Link, OnLapse,
     Upstream, MIN_REMAINING,
@@ -233,6 +233,7 @@ struct Setup {
     reply: ResponseTemplate,
     open_deadline: Duration,
     cold_opens: usize,
+    inference_budget: Duration,
 }
 
 impl Setup {
@@ -243,6 +244,7 @@ impl Setup {
             reply,
             open_deadline: OPEN_DEADLINE,
             cold_opens: COLD_OPENS,
+            inference_budget: INFERENCE_BUDGET,
         }
     }
 
@@ -287,7 +289,13 @@ impl Setup {
             attest_takes: AtomicU64::new(0),
             session_cached: std::sync::atomic::AtomicBool::new(false),
         };
-        PhalaProxy::with_clock(fake, clock, self.open_deadline, self.cold_opens)
+        PhalaProxy::with_clock(
+            fake,
+            clock,
+            self.open_deadline,
+            self.cold_opens,
+            self.inference_budget,
+        )
     }
 }
 
@@ -975,6 +983,16 @@ async fn a_re_attestation_that_has_lapsed_by_its_use_is_not_used() {
 /// A gateway that serves one connection, answering each request in turn
 /// with the next of `replies`, then closes it.
 async fn scripted(replies: Vec<String>) -> std::net::SocketAddr {
+    serve(replies, false).await
+}
+
+/// As [`scripted`], but the connection stays open, silent, after the last
+/// reply.
+async fn stalled_after(replies: Vec<String>) -> std::net::SocketAddr {
+    serve(replies, true).await
+}
+
+async fn serve(replies: Vec<String>, stall: bool) -> std::net::SocketAddr {
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -998,6 +1016,9 @@ async fn scripted(replies: Vec<String>) -> std::net::SocketAddr {
             let mut body = vec![0; length];
             socket.read_exact(&mut body).await.unwrap();
             socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+        if stall {
+            std::future::pending::<()>().await;
         }
     });
     address
@@ -1090,6 +1111,39 @@ async fn a_close_after_complete_evidence_releases_the_verified_response() {
             assert_eq!(sessions, usize::from(!cached), "{case}");
         }
     }
+}
+
+#[tokio::test]
+async fn inference_past_its_budget_is_unavailable_and_never_verified() {
+    let mut setup = Setup::new(
+        Verdict::Verified,
+        completed().set_delay(Duration::from_secs(5)),
+    );
+    setup.inference_budget = Duration::from_millis(300);
+    let proxy = setup.build().await;
+    let started = std::time::Instant::now();
+    let response = proxy.forward(request(&chat(false))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(proxy.upstream().checked(), 0);
+
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-receipt-id: {RECEIPT}\r\n\
+         content-length: 100000\r\n\r\n{}",
+        sse(&[&content("hi")])
+    );
+    let mut setup = Setup::new(Verdict::Verified, completed());
+    setup.inference_budget = Duration::from_millis(300);
+    let mut proxy = setup.build().await;
+    proxy.upstream_mut().address = Some(stalled_after(vec![whole("", "{}"), head]).await);
+    let started = std::time::Instant::now();
+    let response = proxy.forward(request(&chat(true))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (delivered, aborted) = delivered(response).await;
+    assert!(aborted);
+    assert_eq!(delivered, sse(&[&content("hi")]));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(proxy.upstream().checked(), 0);
 }
 
 #[tokio::test]

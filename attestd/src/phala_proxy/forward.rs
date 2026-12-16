@@ -32,14 +32,14 @@ use serde_json::value::RawValue;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tracing::warn;
 
 use crate::attested_pool::{Attested, Pool, PoolLimits};
 use crate::phala_proxy::error::UpstreamSignal;
 use crate::phala_proxy::link::{
     bearer, Bound, Clock, Exchange, Grant as _, Link, OnLapse, Pooled, Upstream, MIN_REMAINING,
-    READY_TIMEOUT,
+    READY_TIMEOUT, REATTEST_BUDGET, RECEIPT_WAIT, SESSION_BUDGET,
 };
 use crate::phala_proxy::tail::Tail;
 use crate::phala_proxy::{ProxyError, CHAT_COMPLETIONS, SELECTOR_HEADER};
@@ -53,11 +53,23 @@ const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 const ERROR_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIPT_HEADER: &str = "x-receipt-id";
-/// Envoy's route timeout: a non-streaming completion sends its headers
-/// only when it is done.
-const INFERENCE_TIMEOUT: Duration = Duration::from_secs(1800);
-/// The bound on verifying one response once it has been received.
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Envoy's route timeout for Redpill, in `image/envoy/upstreams/redpill.yaml`.
+const ENVOY_ROUTE_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Time for the proxy's own answer to reach Envoy before its route times out.
+const ANSWER_MARGIN: Duration = Duration::from_secs(5);
+/// Verifying a received response: a re-attestation before the receipt, the
+/// receipt poll, the session check and a re-attestation after it.
+const VERIFY_RESERVE: Duration = Duration::from_secs(
+    REATTEST_BUDGET.as_secs()
+        + RECEIPT_WAIT.as_secs()
+        + SESSION_BUDGET.as_secs()
+        + REATTEST_BUDGET.as_secs(),
+);
+/// Checkout, generation and reading the whole response, so that what is left
+/// of Envoy's route timeout always covers verification.
+pub(crate) const INFERENCE_BUDGET: Duration = Duration::from_secs(
+    ENVOY_ROUTE_TIMEOUT.as_secs() - VERIFY_RESERVE.as_secs() - ANSWER_MARGIN.as_secs(),
+);
 /// The bound on opening and attesting a connection, every attempt included.
 pub const OPEN_DEADLINE: Duration = Duration::from_secs(20);
 const OPEN_ATTEMPTS: usize = 3;
@@ -70,6 +82,7 @@ pub struct PhalaProxy<U: Upstream> {
     clock: Arc<dyn Clock>,
     cold_opens: Semaphore,
     open_deadline: Duration,
+    inference_budget: Duration,
 }
 
 struct Prepared {
@@ -101,7 +114,7 @@ impl<U: Upstream> InFlight<U> {
             exchange,
         } = self;
         let mut link = Link::new(&*upstream, &*clock, &mut connection);
-        let verdict = timeout(VERIFY_TIMEOUT, async {
+        let verdict = timeout(VERIFY_RESERVE, async {
             upstream
                 .verify(&mut link, &exchange, response_sha256)
                 .await?;
@@ -120,7 +133,7 @@ impl<U: Upstream> InFlight<U> {
 impl<U: Upstream> PhalaProxy<U> {
     /// A proxy for `upstream` that reads the time from `clock`.
     pub fn new(upstream: U, clock: Arc<dyn Clock>) -> Self {
-        Self::with_clock(upstream, clock, OPEN_DEADLINE, COLD_OPENS)
+        Self::with_clock(upstream, clock, OPEN_DEADLINE, COLD_OPENS, INFERENCE_BUDGET)
     }
 
     pub(crate) fn with_clock(
@@ -128,6 +141,7 @@ impl<U: Upstream> PhalaProxy<U> {
         clock: Arc<dyn Clock>,
         open_deadline: Duration,
         cold_opens: usize,
+        inference_budget: Duration,
     ) -> Self {
         let limits = PoolLimits {
             age: Duration::from_secs(GATEWAY_TTL),
@@ -139,6 +153,7 @@ impl<U: Upstream> PhalaProxy<U> {
             clock,
             cold_opens: Semaphore::new(cold_opens),
             open_deadline,
+            inference_budget,
         }
     }
 
@@ -161,13 +176,19 @@ impl<U: Upstream> PhalaProxy<U> {
 
     async fn try_forward(&self, request: Request<Body>) -> Result<Response<Body>, ProxyError> {
         let prepared = prepare(request).await?;
-        let mut connection = self.checkout().await?;
-        connection.requests += 1;
-        let upstream = upstream_request(&prepared)?;
-        let mut link = Link::new(&*self.upstream, &*self.clock, &mut connection);
-        let (response, sent_at) = timeout(INFERENCE_TIMEOUT, link.send(upstream, OnLapse::Fail))
+        let deadline = Instant::now() + self.inference_budget;
+        let sent = async {
+            let mut connection = self.checkout().await?;
+            connection.requests += 1;
+            let upstream = upstream_request(&prepared)?;
+            let (response, sent_at) = Link::new(&*self.upstream, &*self.clock, &mut connection)
+                .send(upstream, OnLapse::Fail)
+                .await?;
+            Ok((connection, response, sent_at))
+        };
+        let (connection, response, sent_at) = timeout_at(deadline, sent)
             .await
-            .unwrap_or_else(|_| Err(ProxyError::unavailable("Redpill inference timed out")))?;
+            .unwrap_or_else(|_| Err(over_budget()))?;
         let (parts, body) = response.into_parts();
         if !parts.status.is_success() {
             warn!(status = %parts.status, model = prepared.model, "Redpill answered an error");
@@ -198,11 +219,11 @@ impl<U: Upstream> PhalaProxy<U> {
             },
         };
         if prepared.stream {
-            return Ok(stream_response(body, in_flight));
+            return Ok(stream_response(body, in_flight, deadline));
         }
-        let body = Limited::new(body, MAX_RESPONSE_BYTES)
-            .collect()
+        let body = timeout_at(deadline, Limited::new(body, MAX_RESPONSE_BYTES).collect())
             .await
+            .map_err(|_| over_budget())?
             .map_err(|error| {
                 if error.is::<LengthLimitError>() {
                     ProxyError::rejected(format_args!(
@@ -303,6 +324,10 @@ impl<U: Upstream> PhalaProxy<U> {
         }
         Ok(connection)
     }
+}
+
+fn over_budget() -> ProxyError {
+    ProxyError::unavailable("Redpill inference did not finish within its budget")
 }
 
 /// The upstream error body, if it was read whole within the bounds; only
@@ -438,15 +463,22 @@ fn receipt_id(headers: &axum::http::HeaderMap) -> Result<String, ProxyError> {
     Ok(id.to_owned())
 }
 
-fn stream_response<U: Upstream>(body: Incoming, in_flight: InFlight<U>) -> Response<Body> {
+/// The stream must end by `deadline`, leaving the rest of Envoy's route
+/// timeout to verify it.
+fn stream_response<U: Upstream>(
+    body: Incoming,
+    in_flight: InFlight<U>,
+    deadline: Instant,
+) -> Response<Body> {
     let state = Some((body.into_data_stream(), Tail::default(), in_flight));
-    let events = futures_util::stream::unfold(state, |state| async move {
+    let events = futures_util::stream::unfold(state, move |state| async move {
         let (mut upstream, mut tail, in_flight) = state?;
         loop {
-            let outcome = match upstream.next().await {
-                Some(Ok(bytes)) => tail.feed(&bytes).map_err(|error| format!("{error:#}")),
-                Some(Err(error)) => Err(format!("read Redpill stream: {error}")),
-                None => {
+            let outcome = match timeout_at(deadline, upstream.next()).await {
+                Err(_) => Err(over_budget().to_string()),
+                Ok(Some(Ok(bytes))) => tail.feed(&bytes).map_err(|error| format!("{error:#}")),
+                Ok(Some(Err(error))) => Err(format!("read Redpill stream: {error}")),
+                Ok(None) => {
                     return Some((release(tail, in_flight).await, None));
                 }
             };
