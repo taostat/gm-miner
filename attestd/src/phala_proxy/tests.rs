@@ -18,7 +18,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::gateway_contract::{gateway_status_verdict, signals_drain, GatewayStatusVerdict};
 use crate::phala_proxy::forward::{
-    Outcome, PhalaProxy, StreamAbort, COLD_OPENS, INFERENCE_BUDGET, OPEN_DEADLINE,
+    Outcome, PhalaProxy, StreamAbort, CHECKOUT_DEADLINE, COLD_OPENS, INFERENCE_BUDGET,
 };
 use crate::phala_proxy::link::{
     fetch_receipt, fetch_unauthenticated, Clock, Connection, Exchange, Grant, Link, OnLapse,
@@ -257,7 +257,7 @@ struct Setup {
     verdict: Verdict,
     ttl: u64,
     reply: ResponseTemplate,
-    open_deadline: Duration,
+    checkout_deadline: Duration,
     cold_opens: usize,
     inference_budget: Duration,
 }
@@ -268,7 +268,7 @@ impl Setup {
             verdict,
             ttl: TTL,
             reply,
-            open_deadline: OPEN_DEADLINE,
+            checkout_deadline: CHECKOUT_DEADLINE,
             cold_opens: COLD_OPENS,
             inference_budget: INFERENCE_BUDGET,
         }
@@ -321,7 +321,7 @@ impl Setup {
         PhalaProxy::with_clock(
             fake,
             clock,
-            self.open_deadline,
+            self.checkout_deadline,
             self.cold_opens,
             self.inference_budget,
         )
@@ -786,7 +786,7 @@ async fn proxy_with_closed_opens(count: usize) -> PhalaProxy<Fake> {
 #[tokio::test]
 async fn opening_a_connection_stops_at_its_deadline() {
     let mut setup = Setup::new(Verdict::Verified, completed());
-    setup.open_deadline = Duration::from_millis(300);
+    setup.checkout_deadline = Duration::from_millis(300);
     let proxy = setup.build().await;
     Mock::given(path(ATTESTATION))
         .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
@@ -818,6 +818,57 @@ async fn cold_opens_beyond_the_cap_wait_their_turn() {
         assert_eq!(response.status(), StatusCode::OK);
     }
     assert_eq!(proxy.upstream().most_attesting.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_connection_given_back_wakes_a_request_waiting_for_an_open_slot() {
+    let mut setup = Setup::new(Verdict::Verified, completed());
+    setup.cold_opens = 1;
+    let proxy = setup.build().await;
+    let held = proxy.checkout().await.unwrap();
+    // Every later attestation hangs past the test, holding the only slot.
+    Mock::given(path(ATTESTATION))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("{}")
+                .set_delay(Duration::from_secs(60)),
+        )
+        .with_priority(1)
+        .mount(&proxy.upstream().server)
+        .await;
+    let opening = proxy.forward(request(&chat(false)));
+    tokio::pin!(opening);
+    let slot_taken = async {
+        while proxy.upstream().attesting.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = &mut opening => panic!("the gated open finished"),
+        () = slot_taken => {}
+    }
+    let waiting = async {
+        let response = proxy.forward(request(&chat(false))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    };
+    let give_back = async {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        proxy.give_back(held);
+    };
+    let served = async { tokio::join!(waiting, give_back) };
+    tokio::select! {
+        _ = &mut opening => panic!("the gated open finished"),
+        served = tokio::time::timeout(Duration::from_secs(3), served) => {
+            assert!(served.is_ok(), "the waiting request did not take the returned connection");
+        }
+    }
+    assert_eq!(
+        proxy.upstream().opened(),
+        2,
+        "the held connection and the gated open"
+    );
 }
 
 #[tokio::test]
@@ -1358,7 +1409,7 @@ async fn a_connection_cancelled_while_it_attests_has_its_task_aborted() {
         while socket.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
     });
     let mut setup = Setup::new(Verdict::Verified, completed());
-    setup.open_deadline = Duration::from_millis(300);
+    setup.checkout_deadline = Duration::from_millis(300);
     let mut proxy = setup.build().await;
     proxy.upstream_mut().address = Some(address);
     proxy.upstream_mut().lingering_drivers = true;

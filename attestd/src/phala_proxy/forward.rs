@@ -33,7 +33,7 @@ use hyper::body::Incoming;
 use serde_json::value::RawValue;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tracing::warn;
 
@@ -73,19 +73,35 @@ const VERIFY_RESERVE: Duration = Duration::from_secs(
 pub(crate) const INFERENCE_BUDGET: Duration = Duration::from_secs(
     ENVOY_ROUTE_TIMEOUT.as_secs() - VERIFY_RESERVE.as_secs() - ANSWER_MARGIN.as_secs(),
 );
-/// The bound on opening and attesting a connection, every attempt included.
-pub const OPEN_DEADLINE: Duration = Duration::from_secs(20);
+/// The bound on checking out a connection: searching the pool, waiting for
+/// a returned connection or an open slot, and opening and attesting one,
+/// every attempt included.
+pub const CHECKOUT_DEADLINE: Duration = Duration::from_secs(20);
 const OPEN_ATTEMPTS: usize = 3;
 /// How many connections may be opened and attested at once.
 pub const COLD_OPENS: usize = 4;
 
 pub struct PhalaProxy<U: Upstream> {
     upstream: Arc<U>,
-    pool: Arc<Pool<U::Grant>>,
+    idle: Arc<Idle<U::Grant>>,
     clock: Arc<dyn Clock>,
     cold_opens: Semaphore,
-    open_deadline: Duration,
+    checkout_deadline: Duration,
     inference_budget: Duration,
+}
+
+/// The idle connections, and a signal each time one is given back, so a
+/// request waiting for an open slot can take it instead.
+struct Idle<G> {
+    pool: Pool<G>,
+    returned: Notify,
+}
+
+impl<G> Idle<G> {
+    fn give_back(&self, connection: Attested<G>) {
+        self.pool.give_back(connection);
+        self.returned.notify_waiters();
+    }
 }
 
 struct Prepared {
@@ -99,7 +115,7 @@ struct Prepared {
 /// A request in flight on its connection.
 struct InFlight<U: Upstream> {
     upstream: Arc<U>,
-    pool: Arc<Pool<U::Grant>>,
+    idle: Arc<Idle<U::Grant>>,
     clock: Arc<dyn Clock>,
     connection: Attested<U::Grant>,
     exchange: Exchange,
@@ -111,7 +127,7 @@ impl<U: Upstream> InFlight<U> {
     async fn verify(self, response_sha256: [u8; 32]) -> Result<(), ProxyError> {
         let Self {
             upstream,
-            pool,
+            idle,
             clock,
             mut connection,
             exchange,
@@ -126,7 +142,7 @@ impl<U: Upstream> InFlight<U> {
         .await
         .unwrap_or_else(|_| Err(ProxyError::unavailable("receipt verification timed out")));
         match &verdict {
-            Ok(()) | Err(ProxyError::Unavailable(_)) => pool.give_back(connection),
+            Ok(()) | Err(ProxyError::Unavailable(_)) => idle.give_back(connection),
             Err(_) => connection.retire(),
         }
         verdict
@@ -136,13 +152,19 @@ impl<U: Upstream> InFlight<U> {
 impl<U: Upstream> PhalaProxy<U> {
     /// A proxy for `upstream` that reads the time from `clock`.
     pub fn new(upstream: U, clock: Arc<dyn Clock>) -> Self {
-        Self::with_clock(upstream, clock, OPEN_DEADLINE, COLD_OPENS, INFERENCE_BUDGET)
+        Self::with_clock(
+            upstream,
+            clock,
+            CHECKOUT_DEADLINE,
+            COLD_OPENS,
+            INFERENCE_BUDGET,
+        )
     }
 
     pub(crate) fn with_clock(
         upstream: U,
         clock: Arc<dyn Clock>,
-        open_deadline: Duration,
+        checkout_deadline: Duration,
         cold_opens: usize,
         inference_budget: Duration,
     ) -> Self {
@@ -152,12 +174,20 @@ impl<U: Upstream> PhalaProxy<U> {
         };
         Self {
             upstream: Arc::new(upstream),
-            pool: Arc::new(Pool::new(limits)),
+            idle: Arc::new(Idle {
+                pool: Pool::new(limits),
+                returned: Notify::new(),
+            }),
             clock,
             cold_opens: Semaphore::new(cold_opens),
-            open_deadline,
+            checkout_deadline,
             inference_budget,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn give_back(&self, connection: Attested<U::Grant>) {
+        self.idle.give_back(connection);
     }
 
     #[cfg(test)]
@@ -197,7 +227,7 @@ impl<U: Upstream> PhalaProxy<U> {
             warn!(status = %parts.status, model = prepared.model, "Redpill answered an error");
             let signal = match read_error(body).await {
                 Some(body) => {
-                    self.pool.give_back(connection);
+                    self.idle.give_back(connection);
                     UpstreamSignal::read(&parts.headers, &body)
                 }
                 None => UpstreamSignal::read(&parts.headers, &[]),
@@ -210,7 +240,7 @@ impl<U: Upstream> PhalaProxy<U> {
         let receipt_id = receipt_id(&parts.headers)?;
         let in_flight = InFlight {
             upstream: Arc::clone(&self.upstream),
-            pool: Arc::clone(&self.pool),
+            idle: Arc::clone(&self.idle),
             clock: Arc::clone(&self.clock),
             connection,
             exchange: Exchange {
@@ -248,18 +278,47 @@ impl<U: Upstream> PhalaProxy<U> {
     }
 
     /// A pooled connection that passes [`ready_for_inference`], else a newly
-    /// attested one.
+    /// attested one, all within the checkout deadline. While it waits for an
+    /// open slot, a connection given back to the pool is taken instead.
     pub(crate) async fn checkout(&self) -> Result<Attested<U::Grant>, ProxyError> {
-        match self.pooled().await {
-            Some(connection) => Ok(connection),
-            None => self.open().await,
+        timeout(self.checkout_deadline, self.acquire())
+            .await
+            .unwrap_or_else(|_| {
+                Err(ProxyError::unavailable(format_args!(
+                    "no gateway connection checked out within {:?}",
+                    self.checkout_deadline
+                )))
+            })
+    }
+
+    async fn acquire(&self) -> Result<Attested<U::Grant>, ProxyError> {
+        loop {
+            // Listen before searching, so a give-back between the search and
+            // the wait is not missed.
+            let returned = self.idle.returned.notified();
+            tokio::pin!(returned);
+            returned.as_mut().enable();
+            if let Some(connection) = self.pooled().await {
+                return Ok(connection);
+            }
+            tokio::select! {
+                permit = self.cold_opens.acquire() => {
+                    let _permit = permit
+                        .map_err(|_| ProxyError::unavailable("the proxy is shutting down"))?;
+                    if let Some(connection) = self.pooled().await {
+                        return Ok(connection);
+                    }
+                    return self.open().await;
+                }
+                () = &mut returned => {}
+            }
         }
     }
 
     /// A pooled connection that passes [`ready_for_inference`]; others are
     /// retired.
     async fn pooled(&self) -> Option<Attested<U::Grant>> {
-        while let Some(mut connection) = self.pool.take() {
+        while let Some(mut connection) = self.idle.pool.take() {
             if ready_for_inference(&mut connection, &*self.clock)
                 .await
                 .is_ok()
@@ -271,39 +330,20 @@ impl<U: Upstream> PhalaProxy<U> {
         None
     }
 
-    /// Open and attest a connection within the open deadline, retrying only
-    /// what could not run; rejected evidence fails at once. A connection
-    /// returned to the pool while this waited for its turn is used instead.
+    /// Open and attest a connection, retrying only what could not run;
+    /// rejected evidence fails at once.
     async fn open(&self) -> Result<Attested<U::Grant>, ProxyError> {
-        let attempts = async {
-            let _permit = self
-                .cold_opens
-                .acquire()
-                .await
-                .map_err(|_| ProxyError::unavailable("the proxy is shutting down"))?;
-            if let Some(connection) = self.pooled().await {
-                return Ok(connection);
-            }
-            let mut attempt = 0;
-            loop {
-                match self.open_once(attempt).await {
-                    Err(error @ ProxyError::Unavailable(_)) if attempt + 1 < OPEN_ATTEMPTS => {
-                        warn!(attempt, error = %error, "Redpill gateway attestation unavailable");
-                        attempt += 1;
-                        sleep(Duration::from_millis(100 * attempt as u64)).await;
-                    }
-                    result => return result,
+        let mut attempt = 0;
+        loop {
+            match self.open_once(attempt).await {
+                Err(error @ ProxyError::Unavailable(_)) if attempt + 1 < OPEN_ATTEMPTS => {
+                    warn!(attempt, error = %error, "Redpill gateway attestation unavailable");
+                    attempt += 1;
+                    sleep(Duration::from_millis(100 * attempt as u64)).await;
                 }
+                result => return result,
             }
-        };
-        timeout(self.open_deadline, attempts)
-            .await
-            .unwrap_or_else(|_| {
-                Err(ProxyError::unavailable(format_args!(
-                    "no gateway connection attested within {:?}",
-                    self.open_deadline
-                )))
-            })
+        }
     }
 
     async fn open_once(&self, attempt: usize) -> Result<Attested<U::Grant>, ProxyError> {
