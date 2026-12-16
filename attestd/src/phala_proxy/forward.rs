@@ -547,7 +547,30 @@ pub(crate) enum StreamAbort {
     Proxy(ProxyError),
 }
 
+/// What a stream abort means for the request, in the proxy's guarantees:
+/// evidence or delivery that could not complete, or a response that failed
+/// its checks. Neither releases what the request is billed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Unavailable,
+    Rejected,
+}
+
 impl StreamAbort {
+    pub(crate) fn outcome(&self) -> Outcome {
+        match self {
+            Self::Malformed(_) | Self::Proxy(ProxyError::Rejected(_)) => Outcome::Rejected,
+            Self::Transport(_)
+            | Self::Incomplete(_)
+            | Self::Proxy(
+                ProxyError::Unavailable(_)
+                | ProxyError::Upstream { .. }
+                | ProxyError::BadRequest(_)
+                | ProxyError::MissingCredential,
+            ) => Outcome::Unavailable,
+        }
+    }
+
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::Transport(_) => "gm_redpill_stream_transport",
@@ -558,7 +581,12 @@ impl StreamAbort {
     }
 
     fn abort(self) -> std::io::Error {
-        warn!(kind = self.kind(), cause = %self, "Redpill stream aborted");
+        warn!(
+            outcome = ?self.outcome(),
+            kind = self.kind(),
+            cause = %self,
+            "Redpill stream aborted"
+        );
         std::io::Error::other(self)
     }
 }
