@@ -77,17 +77,31 @@ impl<G> Attested<G> {
     /// Returns an error when the connection task ended with an error.
     pub async fn close(mut self, provider: &str) -> anyhow::Result<()> {
         let driver = std::mem::replace(&mut self.driver, tokio::spawn(async { Ok(()) }));
-        let _abort = AbortOnDrop(driver.abort_handle());
+        let _abort = AbortOnDrop::new(driver.abort_handle());
         drop(self);
         crate::upstream_proxy::finish_connection(provider, driver).await
     }
 }
 
-struct AbortOnDrop(tokio::task::AbortHandle);
+/// Aborts a connection task when dropped, unless disarmed first.
+pub(crate) struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl AbortOnDrop {
+    pub(crate) fn new(task: tokio::task::AbortHandle) -> Self {
+        Self(Some(task))
+    }
+
+    /// Leave the task running: its new owner aborts it.
+    pub(crate) fn disarm(mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
     }
 }
 

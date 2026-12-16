@@ -35,7 +35,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tracing::warn;
 
-use crate::attested_pool::{Attested, Pool, PoolLimits};
+use crate::attested_pool::{AbortOnDrop, Attested, Pool, PoolLimits};
 use crate::phala_proxy::error::UpstreamSignal;
 use crate::phala_proxy::link::{
     bearer, Bound, Clock, Exchange, Grant as _, Link, OnLapse, Pooled, Upstream, MIN_REMAINING,
@@ -301,17 +301,13 @@ impl<U: Upstream> PhalaProxy<U> {
 
     async fn open_once(&self, attempt: usize) -> Result<Pooled<U::Grant>, ProxyError> {
         let mut opened = self.upstream.connect(attempt).await?;
-        let grant = match self
+        // Until the driver moves into `Attested`, whose drop aborts it, a
+        // failed or cancelled attestation must not leave it running.
+        let unattested = AbortOnDrop::new(opened.driver.abort_handle());
+        let grant = self
             .upstream
             .attest(&mut opened.sender, opened.spki_sha256)
-            .await
-        {
-            Ok(grant) => grant,
-            Err(error) => {
-                opened.driver.abort();
-                return Err(error);
-            }
-        };
+            .await?;
         let mut connection = Attested {
             sender: opened.sender,
             driver: opened.driver,
@@ -324,6 +320,7 @@ impl<U: Upstream> PhalaProxy<U> {
                 spki_sha256: opened.spki_sha256,
             },
         };
+        unattested.disarm();
         let Ok(Ok(())) = timeout(READY_TIMEOUT, connection.sender.ready()).await else {
             return Err(ProxyError::unavailable(
                 "Redpill closed a newly attested connection",

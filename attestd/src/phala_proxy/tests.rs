@@ -117,6 +117,11 @@ struct Fake {
     after_receipt: AtomicU64,
     /// Seconds that pass after the session is fetched.
     after_session: AtomicU64,
+    /// When set, a connection task keeps running after its transport ends,
+    /// until it is aborted, as one with a request still pending would.
+    lingering_drivers: bool,
+    /// The task of every connection opened.
+    drivers: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 #[async_trait]
@@ -130,7 +135,15 @@ impl Upstream for Fake {
         let (sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
             .await
             .unwrap();
-        let driver = tokio::spawn(driver);
+        let lingering = self.lingering_drivers;
+        let driver = tokio::spawn(async move {
+            let ended = driver.await;
+            if lingering {
+                std::future::pending::<()>().await;
+            }
+            ended
+        });
+        self.drivers.lock().unwrap().push(driver.abort_handle());
         let closing = {
             let mut left = self.closed_opens.lock().unwrap();
             let closing = *left > 0;
@@ -290,6 +303,8 @@ impl Setup {
             after_session: AtomicU64::new(0),
             attest_takes: AtomicU64::new(0),
             session_cached: std::sync::atomic::AtomicBool::new(false),
+            lingering_drivers: false,
+            drivers: Mutex::new(Vec::new()),
         };
         PhalaProxy::with_clock(
             fake,
@@ -1255,4 +1270,33 @@ async fn a_malformed_or_cut_off_stream_aborts_with_its_own_kind() {
     assert_eq!(abort, Some("gm_redpill_stream_transport"));
     assert_eq!(delivered, partial);
     assert_eq!(proxy.upstream().checked(), 0);
+}
+
+#[tokio::test]
+async fn a_connection_cancelled_while_it_attests_has_its_task_aborted() {
+    use tokio::io::AsyncReadExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0; 65536];
+        while socket.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
+    });
+    let mut setup = Setup::new(Verdict::Verified, completed());
+    setup.open_deadline = Duration::from_millis(300);
+    let mut proxy = setup.build().await;
+    proxy.upstream_mut().address = Some(address);
+    proxy.upstream_mut().lingering_drivers = true;
+    let response = proxy.forward(request(&chat(false))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let drivers: Vec<_> = proxy.upstream().drivers.lock().unwrap().clone();
+    assert_eq!(drivers.len(), 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !drivers[0].is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the connection task outlived its cancelled attestation"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
