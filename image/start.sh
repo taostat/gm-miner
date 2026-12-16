@@ -585,11 +585,15 @@ fi
 # Envoy sends Redpill chat and model-list requests to this proxy on
 # 127.0.0.1:8086. It verifies each upstream connection when it opens it, so
 # it has no startup dependency on Redpill; supervision below brings the
-# container down if it exits.
+# container down if it exits. It must be listening before Envoy starts.
 if [[ -n "${REDPILL_API_KEY:-}" ]]; then
   log "starting Redpill verification proxy on 127.0.0.1:8086"
   gm-phala-verify-proxy &
   REDPILL_PROXY_PID=$!
+  if ! wait_for_loopback_port 8086 "${REDPILL_PROXY_PID}"; then
+    log "error: Redpill verification proxy failed to bind 127.0.0.1:8086"
+    exit 1
+  fi
 fi
 
 # Start the adapter before Envoy can accept Bedrock requests. It fixes the

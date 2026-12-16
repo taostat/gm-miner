@@ -10,6 +10,7 @@ use common::{executable, write_test_env};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 fn repo_root() -> PathBuf {
@@ -19,15 +20,60 @@ fn repo_root() -> PathBuf {
         .to_owned()
 }
 
+/// The loopback port start.sh waits on before starting Envoy.
+const REDPILL_PORT: u16 = 8086;
+
+/// Tests that bind [`REDPILL_PORT`] run one at a time.
+static REDPILL_PORT_LOCK: Mutex<()> = Mutex::new(());
+
+fn redpill_port() -> MutexGuard<'static, ()> {
+    REDPILL_PORT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Mock lines that listen on `port` after `GM_TEST_BIND_DELAY` seconds,
+/// for as long as the mock runs. A port already taken is left to its owner.
+fn listener(port: u16) -> String {
+    format!(
+        r#"python3 -c '
+import socket, sys, time
+time.sleep(float(sys.argv[2]))
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    server.bind(("127.0.0.1", int(sys.argv[1])))
+    server.listen()
+except OSError:
+    pass
+time.sleep(60)
+' {port} "${{GM_TEST_BIND_DELAY:-0}}" </dev/null >/dev/null 2>&1 &
+listener=$!
+"#
+    )
+}
+
 /// A service mock: records its start and its SIGTERM. With
 /// `GM_TEST_<NAME>_EXIT` set it exits with that status once the other
-/// services are up; otherwise it runs until terminated.
+/// services are up; otherwise it runs until terminated. The Redpill proxy
+/// mock listens on [`REDPILL_PORT`]; the Envoy mock records whether that
+/// port was already listening when it started.
 fn service(name: &str) -> String {
+    let setup = match name {
+        "gm-phala-verify-proxy" => listener(REDPILL_PORT),
+        "envoy" => format!(
+            "(exec 3<>/dev/tcp/127.0.0.1/{REDPILL_PORT}) 2>/dev/null && \\\n  \
+             touch \"${{GM_TEST_MARKERS}}/envoy-after-redpill\"\n"
+        ),
+        _ => String::new(),
+    };
     format!(
         r#"#!/usr/bin/env bash
 sleeper=""
+listener=""
+trap '[[ -n "$listener" ]] && kill "$listener"' EXIT
 trap 'touch "${{GM_TEST_MARKERS}}/{name}-term"; [[ -n "$sleeper" ]] && kill "$sleeper"; exit 0' TERM
-touch "${{GM_TEST_MARKERS}}/{name}"
+{setup}touch "${{GM_TEST_MARKERS}}/{name}"
 exit_var="GM_TEST_{upper}_EXIT"
 if [[ -n "${{!exit_var:-}}" ]]; then
   # Exit only once every service is up, so the container stops each of them.
@@ -53,6 +99,10 @@ struct Runtime {
 }
 
 fn runtime(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
+    runtime_with(keys, exits, &[])
+}
+
+fn runtime_with(keys: &[(&str, &str)], exits: &[(&str, u8)], settings: &[(&str, &str)]) -> Runtime {
     let root = tempfile::tempdir().expect("temp runtime").keep();
     let bin = root.join("bin");
     let markers = root.join("markers");
@@ -80,13 +130,18 @@ fn runtime(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
             )
         })
         .collect();
-    let mut settings = vec![("GM_TEST_MARKERS", markers.display().to_string())];
-    settings.extend(
+    let mut test_env = vec![("GM_TEST_MARKERS", markers.display().to_string())];
+    test_env.extend(
         exit_vars
             .iter()
             .map(|(name, value)| (name.as_str(), value.clone())),
     );
-    write_test_env(&bin, &settings);
+    test_env.extend(
+        settings
+            .iter()
+            .map(|(name, value)| (*name, (*value).to_owned())),
+    );
+    write_test_env(&bin, &test_env);
     let mut command = Command::new("bash");
     command
         .arg(repo_root().join("image/start.sh"))
@@ -132,6 +187,7 @@ const PROXIES: [(&str, &str, &str); 3] = [
 
 #[test]
 fn a_key_starts_its_verification_proxy_under_supervision() {
+    let _port = redpill_port();
     for (key, proxy, _) in PROXIES {
         let mut runtime = runtime(&[(key, "provider-key")], &[("envoy", 17)]);
         let output = run(&mut runtime);
@@ -158,6 +214,7 @@ fn without_its_key_no_proxy_is_started() {
 
 #[test]
 fn a_proxy_exit_brings_down_the_container_and_names_it() {
+    let _port = redpill_port();
     for (key, proxy, label) in PROXIES {
         let mut runtime = runtime(&[(key, "provider-key")], &[(proxy, 23)]);
         let output = run(&mut runtime);
@@ -174,6 +231,7 @@ fn a_proxy_exit_brings_down_the_container_and_names_it() {
 
 #[test]
 fn sigterm_stops_every_proxy_with_every_other_service() {
+    let _port = redpill_port();
     let mut runtime = runtime(
         &[
             ("CHUTES_API_KEY", "chutes-key"),
@@ -207,4 +265,21 @@ fn sigterm_stops_every_proxy_with_every_other_service() {
             "{service} was not stopped"
         );
     }
+}
+
+#[test]
+fn envoy_starts_only_once_the_redpill_proxy_is_listening() {
+    let _port = redpill_port();
+    let mut runtime = runtime_with(
+        &[("REDPILL_API_KEY", "redpill-key")],
+        &[("envoy", 17)],
+        &[("GM_TEST_BIND_DELAY", "1")],
+    );
+    let output = run(&mut runtime);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(17), "{stderr}");
+    assert!(
+        runtime.markers.join("envoy-after-redpill").exists(),
+        "Envoy started before the Redpill proxy listened: {stderr}"
+    );
 }
