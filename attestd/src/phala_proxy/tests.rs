@@ -881,12 +881,12 @@ async fn a_queued_request_keeps_its_place_when_another_takes_the_returned_connec
     let older = proxy.forward(request(&chat(false)));
     tokio::pin!(older);
     assert!(futures_util::poll!(&mut older).is_pending());
-    let younger = proxy.forward(request(&chat(false)));
-    tokio::pin!(younger);
-    assert!(futures_util::poll!(&mut younger).is_pending());
 
     proxy.give_back(held);
     let taken = proxy.checkout().await.unwrap();
+    let younger = proxy.forward(request(&chat(false)));
+    tokio::pin!(younger);
+    assert!(futures_util::poll!(&mut younger).is_pending());
     assert!(futures_util::poll!(&mut older).is_pending());
     drop(slot);
     for _ in 0..10 {
