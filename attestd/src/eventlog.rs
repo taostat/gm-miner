@@ -117,12 +117,17 @@ pub fn parse(log: &[u8]) -> Result<Vec<Event>> {
 pub fn replay(events: &[Event]) -> [Register; 4] {
     let mut registers = [[0_u8; 48]; 4];
     for event in events {
-        let mut hasher = Sha384::new();
-        hasher.update(registers[event.rtmr]);
-        hasher.update(event.digest);
-        registers[event.rtmr] = hasher.finalize().into();
+        extend(&mut registers[event.rtmr], &event.digest);
     }
     registers
+}
+
+/// `register = SHA-384(register || digest)`, the TDX `TDG.MR.RTMR.EXTEND` rule.
+pub fn extend(register: &mut Register, digest: &Register) {
+    let mut hasher = Sha384::new();
+    hasher.update(*register);
+    hasher.update(digest);
+    *register = hasher.finalize().into();
 }
 
 fn parse_header(cursor: &mut Cursor<'_>) -> Result<Vec<(u16, usize)>> {

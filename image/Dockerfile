@@ -121,8 +121,7 @@ COPY --from=builder /build/target/release/gm-miner-attestd /usr/local/bin/gm-min
 ## mint the data-plane TLS cert via the dstack guest agent.
 COPY --from=builder /build/target/release/gm-miner-ratls /usr/local/bin/gm-miner-ratls
 
-## Copy the NEAR verifier. It attests and forwards each NEAR inference over
-## one exact TLS connection; Envoy never has a direct NEAR origin route.
+## The measured verifier owns the encrypted NEAR connection.
 COPY --from=builder /build/target/release/gm-near-verify-proxy /usr/local/bin/gm-near-verify-proxy
 
 ## Copy the Chutes verifier. It admits Chutes instances on verified evidence

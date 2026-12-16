@@ -23,12 +23,15 @@ explains the table and how to set each upstream up.
 | `nvidia/nemotron-3-nano-omni-30b-tee` | `chutes/Nemotron-3-Nano-Omni-30B-TEE` | retired by Chutes (2026-10-28) | `--chutes` |
 | `qwen/qwen3-235b-a22b-thinking-2507-tee` | `chutes/Qwen/Qwen3-235B-A22B-Thinking-2507-TEE` | retired by Chutes (2026-10-28) | `--chutes` |
 | `qwen/qwen3-32b-tee` | `chutes/Qwen/Qwen3-32B-TEE` | retired by Chutes (2026-10-28) | `--chutes` |
-| `qwen/qwen3.5-397b-a17b-tee` | `chutes/Qwen/Qwen3.5-397B-A17B-TEE` | `llm.chutes.ai` | `--chutes` |
+| `qwen/qwen3.5-397b-a17b-tee` | `chutes/Qwen/Qwen3.5-397B-A17B-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
+| `qwen/qwen3.5-27b-tee` | `chutes/Qwen/Qwen3.5-27B-TEE` | `llm.chutes.ai` | `--chutes` |
 | `qwen/qwen3.6-27b-tee` | `chutes/Qwen/Qwen3.6-27B-TEE` | `llm.chutes.ai` | `--chutes` |
-| `deepseek/deepseek-v3.2-tee` | `chutes/deepseek-ai/DeepSeek-V3.2-TEE` | `llm.chutes.ai` | `--chutes` |
-| `deepseek/deepseek-v4-flash-0731-tee` | `chutes/deepseek-ai/DeepSeek-V4-Flash-0731-TEE` | `llm.chutes.ai` | `--chutes` |
+| `deepseek/deepseek-v3.2-tee` | `chutes/deepseek-ai/DeepSeek-V3.2-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
+| `deepseek/deepseek-v4-flash-0731-tee` | `chutes/deepseek-ai/DeepSeek-V4-Flash-0731-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
+| `deepseek/deepseek-v4.1-flash-1214-tee` | `chutes/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE` | `llm.chutes.ai` | `--chutes` |
+| `google/gemma-4-26b-a4b-it-tee` | `chutes/google/gemma-4-26B-A4B-it-TEE` | `llm.chutes.ai` | `--chutes` |
 | `google/gemma-4-31b-turbo-tee` | `chutes/google/gemma-4-31B-turbo-TEE` | `llm.chutes.ai` | `--chutes` |
-| `moonshot/kimi-k2.6-tee` | `chutes/moonshotai/Kimi-K2.6-TEE` | `llm.chutes.ai` | `--chutes` |
+| `moonshot/kimi-k2.6-tee` | `chutes/moonshotai/Kimi-K2.6-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
 | `moonshot/kimi-k3-tee` | `chutes/moonshotai/Kimi-K3-TEE` | `llm.chutes.ai` | `--chutes` |
 | `amazon/ergo-1.0-tee` | `chutes/Amazon-FMR/Ergo-TEE` | `llm.chutes.ai` | `--chutes` |
 | `mistral/mistral-nemo-instruct-2407-tee` | `chutes/unsloth/Mistral-Nemo-Instruct-2407-TEE` | retired by Chutes (2026-10-28) | `--chutes` |
@@ -87,9 +90,9 @@ explains the table and how to set each upstream up.
 | `deepseek/deepseek-v4-flash-0731-tee` | `near/deepseek-ai/DeepSeek-V4-Flash` | retired by NEAR (2026-09-24) | `--near` |
 | `qwen/qwen3.6-27b-tee` | `near/Qwen/Qwen3.6-27B-FP8` | retired by NEAR (2026-09-24) | `--near` |
 | `google/gemma-4-31b-turbo-tee` | `near/google/gemma-4-31B-it` | retired by NEAR (2026-09-24) | `--near` |
-| `qwen/qwen3.8-27b-tee` | `near/Qwen/Qwen3.8-27B` | `qwen3-8-27b.completions.near.ai` | `--near` |
-| `zai/glm-5.3-flash-tee` | `near/z-ai/glm-5.3-flash` | `glm-5-3-flash.completions.near.ai` | `--near` |
-| `bfl/flux.2-klein-4b` | `near/black-forest-labs/FLUX.2-klein-4B` | `flux2-klein.completions.near.ai` | `--near` |
+| `qwen/qwen3.8-27b-tee` | `near/Qwen/Qwen3.8-27B` | `cloud-api.near.ai` (E2EE v4) | `--near` |
+| `zai/glm-5.3-flash-tee` | `near/z-ai/glm-5.3-flash` | `cloud-api.near.ai` (E2EE v4) | `--near` |
+| `bfl/flux.2-klein-4b` | `near/black-forest-labs/FLUX.2-klein-4B` | `cloud-api.near.ai` (E2EE v4) | `--near` |
 | `bfl/flux.2-klein-4b` | `deepinfra/black-forest-labs/FLUX-2-klein-4b` | `api.deepinfra.com` | `--deepinfra` |
 
 Source pairs that differ from their buyer are absent from the public catalog:
@@ -290,40 +293,91 @@ gmcli declare-product --provider moonmath --model kimi-k3 --discount-pct 5
 
 ### NEAR attestation enforcement
 
-When a NEAR key is present, the image starts and supervises the co-located
-verifier. Each model's endpoint is verified on demand, allowing models and
-providers to start independently. For each compiled target host, the verifier
-keeps up to eight idle keep-alive connections. A new TLS connection receives
-nonce-bound evidence, and the verifier validates its Intel TDX quote, exact
-model id, live TLS public-key fingerprint, and compose measurement binding.
-A positive NVIDIA NRAS verdict is required before inference is forwarded on
-that same connection. An attested connection is reusable for ten minutes
-from the start of attestation and up to 100 inference requests. Each idle
-period is limited to 90 seconds, starting when the complete response body is
-consumed.
+With a NEAR key configured, the miner starts a local verifier for
+`Qwen/Qwen3.8-27B` and `z-ai/glm-5.3-flash` on `POST /v1/chat/completions`
+and `black-forest-labs/FLUX.2-klein-4B` on `POST /v1/images/generations`.
+The local `GET /v1/models` lists those capabilities. A one-token balance
+probe exercises the same encrypted path as a buyer request.
 
-The attestation fetch has a single 120-second deadline covering response
-headers and body, with a 2 MiB body limit; inference response headers have a
-separate 1800-second deadline.
+The verifier attests each TLS connection to `cloud-api.near.ai`. WebPKI
+validates the gateway certificate. A fresh Intel TDX quote binds the live
+TLS key, gateway signing key and nonce. The verifier replays the RTMR3
+events, matches the gateway compose hash to the live quote, and checks
+the gateway app ID and NEAR KMS root against the image pins. The reviewed
+deployment allow-list covers the model's key-holding proxy.
 
-A connection returns to the pool after its complete response body is consumed;
-errors, timeouts, cancellations, and early body drops close it. Diagnostic
-preflights always attest and close a fresh connection. When an inference
-request was never written to the upstream, the verifier allows one retry on a
-freshly attested connection. The same checks cover
-`POST /v1/chat/completions` for `near/Qwen/Qwen3.8-27B` and
-`near/z-ai/glm-5.3-flash`, plus `POST /v1/images/generations` for
-`near/black-forest-labs/FLUX.2-klein-4B`. The verifier streams request bodies to
-the selected endpoint and sends inference only on a connection that passed
-attestation.
+For each model the verifier checks every reported replica presenting the
+pinned key. Each must attest that model and key, the TLS fingerprint and
+the fresh nonce. The verifier checks the launcher identity, compose and
+OS measurements, verifies the same instance's quoted compose-manager log,
+and requires signed NVIDIA NRAS verdicts for the reported GPUs. Verified
+keys last up to ten minutes, bounded by the earliest expiry of the Intel
+collateral, NVIDIA verdicts and deployment checkpoint.
 
-The registry's `GET /v1/models` capability check is answered locally from that
-same compiled allowlist. The registry's follow-up one-token balance check takes
-the fully attested inference path for the exact offered source model.
+#### Deployment checkpoints and rollout
 
-The verifier's endpoint and model allowlist is compiled into the measured miner
-image. Adding a NEAR model therefore requires a new image build and the normal
-registry image-approval process.
+The image includes a baseline generated by gm-provider-audit from reviewed
+NEAR compose files. The registry publishes a GM-signed checkpoint for
+each model at `GET /attestations/near/checkpoint?model=…` on the network
+selected by `GM_NETWORK`. Each checkpoint carries the reviewed policy
+and observations of the measured instances. A newer policy revision can
+add reviewed deployment versions while preserving the pinned targets,
+network and compose repository.
+
+The verifier checks the log's action kinds and deployed or staged file
+versions. The latest deployment of each key-holding proxy touched in
+the current manager lifetime must serve the selected model. For logs
+that have rotated, a checkpoint can supply the earlier deployment for
+the same model, instance, boot, key and manager lifetime. The verifier
+joins the ordered observations to the current quoted log and evaluates
+the resulting history.
+
+1. Bootstrap each model with a survey while the quoted logs show the
+   proxy deployment. The survey requires matching deployments at every
+   gateway address. Publish signed checkpoints before upgrading miners.
+2. Renew each checkpoint within its 18-hour lifetime, carrying forward
+   the previous signed observation. The miner requires a current checkpoint
+   for each model it uses. It can keep using a current cached copy during
+   a registry outage. A missing or expired checkpoint pauses that model
+   until a request obtains a valid copy. At startup and expiry the first
+   request checks immediately. Concurrent requests share that check.
+   While a checkpoint is unavailable, the next request after five seconds
+   retries for that model.
+3. Run `gm-near-verify-proxy --verify-once --model M --connect-ip IP`
+   for every model and gateway address on the target network before
+   directing traffic to the new image. This checks evidence without an
+   inference charge. Compare the verified and listed replica counts.
+4. For NEAR service redeployments, publish the reviewed policy and fresh
+   observations for the new deployment. A miner with a current checkpoint
+   checks for updates during key verification, at most once per minute.
+   Each new manager lifetime needs its own deployment record. Changes
+   to compiled measurements or keys
+   require review and approval of a new miner image. Model keys live in
+   `TARGETS` in `attestd/src/near_verify/mod.rs`, and gateway and launcher
+   measurements in `attestd/src/near_verify/evidence.rs`.
+
+#### Requests, responses and billing
+
+The verifier seals the buyer's exact request bytes to the independently
+attested model key using E2EE v4. The selector, inner model, outer model
+and attested model agree. Every inference carries `X-Model-Pub-Key` and
+`x-no-aliasing: true`. Only a request confirmed unsent can be retried,
+once, with fresh sealing on a newly attested connection.
+
+The verifier releases authenticated decrypted answers. It holds final
+chat usage until the authenticated stream end confirms the event count.
+A single choice can carry final usage on its finishing delta. Multiple
+choices require aggregate usage. An abort ends the response and withholds
+usage. The verifier relays a single valid NEAR `inference-id` UUID as
+`request-id` for supplier billing correlation. Background receipt checks compare model-signed
+hashes with the sealed exchange.
+
+The verifier uses the shared pool limits of eight idle connections per
+model, 90 seconds idle, ten minutes total and 100 requests per connection.
+The attestation fetch allows 120 seconds and 16 MiB. The inference deadline
+matches the 1,800-second Envoy route timeout. The sealed request limit is
+25 MiB. A shared 512 MiB budget covers buffered requests, sealing and
+complete responses.
 
 ### Chutes TEE verification
 

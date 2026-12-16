@@ -10,6 +10,7 @@ use gm_miner_cli::{
     cloud_policy::{configured_cloud_backend, declaration_policy, CloudDeclarationPolicy},
     config::Config,
     dependency::confirm,
+    notifications::channel,
     pricing::{
         effective_dimensions, effective_rate_summary, extra_dimension_lines, format_discount_pct,
         format_usd,
@@ -825,6 +826,7 @@ pub(crate) async fn cmd_status(client: &mut RegistryClient) -> Result<()> {
     let network = client.config.resolved_network();
     let miner: MinerStatus = get_me_json(client, gm_miner_cli::client::ME_PATH).await?;
     let payout_address = crate::commands::payout_address::lookup_optional_status(client).await;
+    let notifications = channel::channel_state(client).await;
 
     println!("Miner status ({network})");
     println!("  Network    : {network} (netuid {})", network.netuid());
@@ -842,6 +844,9 @@ pub(crate) async fn cmd_status(client: &mut RegistryClient) -> Result<()> {
         "  {}",
         crate::commands::payout_address::status_lookup_line(&payout_address)
     );
+    if let Some(hint) = channel::status_hint(&notifications) {
+        println!("  {hint}");
+    }
 
     if miner.products.is_empty() {
         println!("\nNo products declared. Declare some with `gmcli declare-products --discount-pct <pct>`.");
@@ -1125,7 +1130,6 @@ mod tests {
             .await
             .expect("video catalog");
         assert_eq!(catalog.products.len(), 1);
-        assert!(catalog.products[0].has_no_chat_surface());
         assert_eq!(
             catalog.products[0]
                 .retail_price
@@ -1167,7 +1171,6 @@ mod tests {
             .expect("audio-only catalog");
         assert_eq!(catalog.products.len(), 1);
         let product = &catalog.products[0];
-        assert!(product.has_no_chat_surface());
         assert_eq!(product.retail_price.dimensions.output_per_mtok_ndollars, 0);
 
         let retail_by_key = [(
@@ -1694,7 +1697,6 @@ mod tests {
             status: "active".to_owned(),
             retail_price: serde_json::from_value(retail(500_000_000, 3_000_000_000))
                 .expect("decode image retail"),
-            capabilities: None,
         };
         let products = [image];
         let targets = filter_catalog(&products, Some(&Provider::Gemini));

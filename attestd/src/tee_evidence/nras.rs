@@ -1,8 +1,8 @@
 //! NVIDIA Remote Attestation Service verdicts.
 //!
-//! NEAR reads the aggregate verdict of an NRAS v3 response. Chutes submits
-//! evidence to NRAS v4 and additionally verifies every returned token against
-//! NVIDIA's published ES384 keys before reading a claim.
+//! The NEAR and Chutes verifiers submit GPU evidence to NRAS v4 and verify
+//! every returned token against NVIDIA's published ES384 keys before reading
+//! a claim.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -34,39 +34,6 @@ const REQUIRED_GPU_CLAIMS: [&str; 10] = [
     "x-nvidia-gpu-vbios-rim-version-match",
     "x-nvidia-gpu-vbios-rim-measurements-available",
 ];
-
-/// The aggregate verdict token of an NRAS response: `response[0][1]`.
-///
-/// # Errors
-///
-/// Returns an error when the response has no such string.
-pub fn aggregate_token(response: &Value) -> Result<&str> {
-    response
-        .as_array()
-        .and_then(|outer| outer.first())
-        .and_then(Value::as_array)
-        .and_then(|entry| entry.get(1))
-        .and_then(Value::as_str)
-        .context("NVIDIA NRAS response has no verdict token")
-}
-
-/// The JSON claims carried in a compact JWT's payload segment. Callers that
-/// need the signature verified use [`Jwks::verify`], which returns the same
-/// claims after checking it.
-///
-/// # Errors
-///
-/// Returns an error when the token is not a JWT with a JSON payload.
-pub fn unverified_claims(token: &str) -> Result<Value> {
-    let payload = token
-        .split('.')
-        .nth(1)
-        .context("NVIDIA NRAS verdict is not a JWT")?;
-    let bytes = URL_SAFE_NO_PAD
-        .decode(payload)
-        .context("decode NVIDIA NRAS verdict payload")?;
-    serde_json::from_slice(&bytes).context("parse NVIDIA NRAS verdict payload")
-}
 
 /// Require `x-nvidia-overall-att-result` to be boolean `true`.
 ///
@@ -184,6 +151,35 @@ impl Jwks {
         )
         .context("parse NVIDIA token claims")
     }
+}
+
+/// An NRAS v4 request for `evidence`, each item of which must name `arch`.
+///
+/// # Errors
+///
+/// Returns an error when an item is incomplete or of another architecture.
+pub fn v4_request(evidence: &[Value], nonce_hex: &str, arch: &str) -> Result<Value> {
+    let evidence_list = evidence
+        .iter()
+        .map(|item| {
+            let field = |name| {
+                item.get(name)
+                    .and_then(Value::as_str)
+                    .context("GPU evidence item is incomplete")
+            };
+            ensure!(
+                field("arch")?.eq_ignore_ascii_case(arch),
+                "GPU evidence is not {arch} as required"
+            );
+            Ok(serde_json::json!({"evidence": field("evidence")?, "certificate": field("certificate")?}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "nonce": nonce_hex,
+        "evidence_list": evidence_list,
+        "arch": arch,
+        "claims_version": "3.0",
+    }))
 }
 
 /// Appraise a signed NRAS v4 response for `gpu_count` GPUs attested under
@@ -329,38 +325,50 @@ impl NrasClient {
     /// Returns an error when the request fails or the JWKS is malformed.
     pub async fn jwks(&self) -> Result<Jwks> {
         let body = self.get_bounded(self.http.get(NRAS_JWKS)).await?;
-        Jwks::parse(&body)
+        tokio::task::spawn_blocking(move || Jwks::parse(&body))
+            .await
+            .context("join NRAS key parsing")?
     }
 
-    /// Submit GPU evidence to NRAS v4 and return its raw response.
+    /// Submit GPU evidence and appraise the verdict with [`appraise_v4`] at
+    /// the current time, returning the earliest token expiry.
     ///
     /// # Errors
     ///
-    /// Returns an error when the request fails or NRAS answers non-2xx.
-    pub async fn attest_v4(&self, request: &Value) -> Result<Value> {
-        let body = self
-            .get_bounded(self.http.post(NRAS_V4_ATTEST).json(request))
-            .await?;
-        serde_json::from_slice(&body).context("decode NVIDIA NRAS response")
+    /// Returns an error when NRAS cannot be reached or the verdict fails.
+    pub async fn appraise(
+        &self,
+        request: Value,
+        jwks: &Jwks,
+        nonce_hex: &str,
+        gpu_count: usize,
+    ) -> Result<u64> {
+        let builder = self.http.post(NRAS_V4_ATTEST);
+        let post = tokio::task::spawn_blocking(move || builder.json(&request))
+            .await
+            .context("join NRAS request encoding")?;
+        let body = self.get_bounded(post).await?;
+        let jwks = jwks.clone();
+        let nonce = nonce_hex.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let response = serde_json::from_slice(&body).context("decode NVIDIA NRAS response")?;
+            appraise_v4(&response, &jwks, &nonce, gpu_count, super::unix_now()?)
+        })
+        .await
+        .context("join NRAS verification")?
     }
 
     async fn get_bounded(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>> {
-        let mut response = request.send().await.context("reach NVIDIA NRAS")?;
+        let response = request.send().await.context("reach NVIDIA NRAS")?;
         let status = response.status();
         ensure!(status.is_success(), "NVIDIA NRAS answered {status}");
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .context("read NVIDIA NRAS response")?
-        {
-            ensure!(
-                body.len() + chunk.len() <= MAX_NRAS_BYTES,
-                "NVIDIA NRAS response exceeds {MAX_NRAS_BYTES} bytes"
-            );
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+        crate::upstream_proxy::read_bounded(
+            response,
+            MAX_NRAS_BYTES,
+            "NVIDIA NRAS response",
+            Some("read NVIDIA NRAS response"),
+        )
+        .await
     }
 }
 
@@ -372,6 +380,24 @@ pub(crate) mod tests {
     use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P384_SHA384_FIXED_SIGNING};
 
     pub(crate) const NOW: u64 = 1_800_000_000;
+
+    fn token_claims(token: &str) -> Value {
+        let payload = token.split('.').nth(1).unwrap();
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn v4_request_requires_the_reference_architecture() {
+        let item = serde_json::json!({"arch": "HOPPER", "evidence": "ZQ==", "certificate": "Yw=="});
+        let request = v4_request(std::slice::from_ref(&item), "ab", "HOPPER").unwrap();
+        assert_eq!(
+            request["evidence_list"][0],
+            serde_json::json!({"evidence": "ZQ==", "certificate": "Yw=="})
+        );
+        assert_eq!(request["nonce"], "ab");
+        assert!(v4_request(&[item], "ab", "BLACKWELL").is_err());
+        assert!(v4_request(&[serde_json::json!({"arch": "HOPPER"})], "ab", "HOPPER").is_err());
+    }
 
     /// An NRAS signing key and the JWKS that publishes it.
     pub(crate) struct Signer {
@@ -532,7 +558,7 @@ pub(crate) mod tests {
     fn aggregate_failure_fails_closed() {
         let signer = Signer::new();
         let mut response = signer.response(NONCE, 1);
-        let mut aggregate = unverified_claims(response[0][1].as_str().unwrap()).unwrap();
+        let mut aggregate = token_claims(response[0][1].as_str().unwrap());
         aggregate["x-nvidia-overall-att-result"] = Value::Bool(false);
         response[0][1] = Value::String(signer.sign(&aggregate));
         assert!(appraise_v4(&response, &signer.jwks, NONCE, 1, NOW).is_err());

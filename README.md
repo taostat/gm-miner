@@ -28,14 +28,14 @@ handles the full operator lifecycle from your laptop.
 
 | Path | Description |
 |---|---|
-| `image/` | Miner container image with eleven provider routes (Anthropic / OpenAI / Gemini / Chutes / Z.ai / Moonshot / DeepInfra / KubeTEE / Engy / Moonmath / NEAR) and an optional `benchmark` route to a synthetic upstream. Anthropic can target direct Anthropic, AWS Bedrock, or Microsoft Foundry; OpenAI can target direct OpenAI or Azure OpenAI. NEAR requests pass through an in-image verifier which attests the exact upstream TLS connection before forwarding. Chutes `-TEE` requests pass through an in-image verifier which admits the Chutes instance on verified TDX, GPU and measurement evidence and encrypts each request end to end to its attested key. KubeTEE chat requests pass through an in-image verifier which attests each upstream TLS connection before forwarding on it. Pinned to digest. At startup the entrypoint mints the data-plane RA-TLS certificate (one-shot), then runs the attestation server, optional NEAR, Chutes, KubeTEE and Bedrock Mantle adapters, and the Envoy data plane. |
+| `image/` | Miner container image with eleven provider routes (Anthropic / OpenAI / Gemini / Chutes / Z.ai / Moonshot / DeepInfra / KubeTEE / Engy / Moonmath / NEAR) and an optional `benchmark` route to a synthetic upstream. Anthropic can target direct Anthropic, AWS Bedrock, or Microsoft Foundry; OpenAI can target direct OpenAI or Azure OpenAI. NEAR requests pass through an in-image verifier which attests the NEAR AI Cloud gateway and the model replicas behind it, then end-to-end encrypts each request to the attested model key. Chutes `-TEE` requests pass through an in-image verifier which admits the Chutes instance on verified TDX, GPU and measurement evidence and encrypts each request end to end to its attested key. KubeTEE chat requests pass through an in-image verifier which attests each upstream TLS connection before forwarding on it. Pinned to digest. At startup the entrypoint mints the data-plane RA-TLS certificate (one-shot), then runs the attestation server, optional NEAR, Chutes, KubeTEE and Bedrock Mantle adapters, and the Envoy data plane. |
 | `cli/` | `gmcli` CLI (Rust + clap). Operator commands handle login, image registration, products, and prices. The image also uses its hidden `slot-env` command to derive upstream key slots inside the TEE. |
 | `dstack/` | Docker Compose template for the miner workload; `gmcli deploy` renders it and submits it to Phala Cloud. |
 | `docs/` | Operator-facing docs including reproducibility caveats. |
 
 ## Quick start
 
-Three steps to a running miner.
+Three steps to a running miner, and one to hear from the registry.
 
 1. **Install Phala CLI 1.2.1 or newer** (the miner deploys to Phala Cloud) and have a funded account:
 
@@ -79,7 +79,12 @@ Three steps to a running miner.
    ```
 
    `gmcli init` walks you through hotkey → login → provider keys → deploy → declare products,
-   then offers optional payout-address setup. It skips lifecycle steps already done. That's it.
+   then offers optional payout-address and notification setup. It skips lifecycle steps already
+   done.
+
+4. **Get notified.** The registry sends notices when a worker is suspended or restored, or
+   when the image version it runs is revoked. Set a channel in the last step of `gmcli init`,
+   or follow [Get notified](#7-get-notified) later.
 
 ## Manual setup (advanced)
 
@@ -373,9 +378,39 @@ gmcli status
 ```
 
 Shows your registration state and, for each declared product, whether it is offered and
-eligible, plus the per-Mtok rate you will actually receive.
+eligible, plus the per-Mtok rate you will actually receive. A `Notify` line appears while no
+verified notification channel is set.
 
-### 7. Monitor your earnings
+### 7. Get notified
+
+Choose a Discord, Telegram, Slack or HTTPS JSON webhook destination, written as an
+[Apprise](https://github.com/caronc/apprise/wiki) URL:
+
+- Discord webhook: `discord://<webhook_id>/<webhook_token>`
+- Telegram bot: `tgram://<bot_token>/<chat_id>`
+- Slack: `slack://<tokenA>/<tokenB>/<tokenC>`
+- JSON webhook: `jsons://example.com/webhook`
+
+Run this command, paste the URL, press Enter, then press Ctrl-D.
+
+```sh
+gmcli notifications set -
+```
+
+Replace `123456` with the six-digit code sent to your channel, then check its status.
+
+```sh
+gmcli notifications confirm 123456
+gmcli notifications status
+```
+
+`set -` reads stdin until EOF, so the URL stays out of your shell history; gmcli never prints
+or saves it. Setting a channel replaces the previous one. The code expires after 15 minutes;
+run `set -` again for a new one. `gmcli status` reminds you while no verified channel is set,
+and `gmcli notifications list` shows recent notices even without a channel. See the
+[command reference](#command-reference) for `off` and `--digest`.
+
+### 8. Monitor your earnings
 
 ```sh
 gmcli earnings
@@ -500,7 +535,7 @@ shows it `active`. gmcli reuses the worker's `worker_id` and node secret.
 
 | Command | Description |
 |---|---|
-| `gmcli init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products → optional payout address |
+| `gmcli init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products → optional payout address → optional notifications |
 | `gmcli login` | Device-code OAuth login; stores credentials in `~/.gmcli/config.json` |
 | `gmcli register-hotkey` | Record the serving hotkey (`--hotkey-ss58` or assisted via btcli) |
 | `gmcli deploy` | Full deploy: fetch approved image, launch Phala CVM, verify hashes, register worker |
@@ -522,7 +557,7 @@ shows it `active`. gmcli reuses the worker's `worker_id` and node secret.
 | `gmcli payout-address confirm <signature>` | Submit the coldkey signature returned by `btcli wallet sign` |
 | `gmcli payout-address show` | Show the current payout address, any pending challenge and history |
 | `gmcli doctor` | Preflight checklist (network, login, keys, Phala CLI + key, hotkey) |
-| `gmcli check-streaming` | Probe streaming through one selected worker: its verified provider/model coverage, including each offered sourcing route and upstream key slot |
+| `gmcli check-streaming` | Show each worker's status and image, last successful attestation, any attestation error, recovery details and unverified key slots; each offered product's worker coverage and eligibility with ineligibility reasons and hints; and recorded gateway traffic by provider/model (TTFT, TPS, success percentage, requests). No requests are sent to workers |
 | `gmcli update` | Upgrade gmcli in place to the latest release (no login required) |
 | `gmcli worker add` | Attach a new Phala CVM as an additional worker |
 | `gmcli worker list` | List workers with per-worker status, last attestation, and image version (supported, deprecated with its grace epoch, or revoked) |
