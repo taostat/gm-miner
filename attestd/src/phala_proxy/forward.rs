@@ -400,7 +400,8 @@ async fn prepare(request: Request<Body>) -> Result<Prepared, ProxyError> {
 }
 
 /// `body` asking for the stream's usage frame: `stream_options.include_usage`
-/// set to true, every other byte of the request as the caller sent it.
+/// set to true. Every byte outside `stream_options` is kept as the caller
+/// sent it; an existing `stream_options` object is re-serialized.
 fn with_usage(body: &Bytes) -> Result<Bytes, ProxyError> {
     let bad = |message: &str| ProxyError::BadRequest(message.to_owned());
     let text = std::str::from_utf8(body).map_err(|_| bad("request body is not UTF-8"))?;
