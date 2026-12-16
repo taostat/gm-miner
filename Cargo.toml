@@ -47,6 +47,8 @@ flate2 = { version = "=1.1.10", default-features = false, features = ["rust_back
 futures-util = { version = "=0.3.32", default-features = false }
 ml-kem = { version = "=0.3.2", features = ["getrandom", "zeroize"] }
 ring = "=0.17.14"
+# Read the docker compose a Phala model CVM serves.
+serde_norway = "=0.9.42"
 # XChaCha20-Poly1305 for NEAR E2EE v4, which ring does not provide (it has only
 # the 12-byte-nonce IETF construction). Shares chacha20 0.10 with rand.
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc"] }
