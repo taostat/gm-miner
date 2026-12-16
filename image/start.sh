@@ -533,6 +533,36 @@ shutdown() {
 }
 trap shutdown TERM INT
 
+# Print the name of the first started proxy that has exited, if any.
+exited_proxy() {
+  local -a proxies=(
+    "NEAR verification proxy" "${NEAR_PROXY_PID}"
+    "Chutes verification proxy" "${CHUTES_PROXY_PID}"
+    "KubeTEE verification proxy" "${KUBETEE_PROXY_PID}"
+    "Redpill verification proxy" "${REDPILL_PROXY_PID}"
+    "Bedrock Mantle adapter" "${BEDROCK_PROXY_PID}"
+  )
+  local i
+  for ((i = 0; i < ${#proxies[@]}; i += 2)); do
+    if [[ -n "${proxies[i + 1]}" ]] && ! kill -0 "${proxies[i + 1]}" 2>/dev/null; then
+      printf '%s\n' "${proxies[i]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Stop every process started so far, before Envoy exists to supervise them.
+stop_started() {
+  local pid
+  for pid in "${ATTESTD_PID}" "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" \
+    "${KUBETEE_PROXY_PID}" "${REDPILL_PROXY_PID}" "${BEDROCK_PROXY_PID}"; do
+    if [[ -n "${pid}" ]]; then
+      kill -TERM "${pid}" 2>/dev/null || true
+    fi
+  done
+}
+
 loopback_port_answers() {
   (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
@@ -637,20 +667,21 @@ if [[ "${AZURE_ENABLED}" -eq 1 ]]; then
     if ! kill -0 "${ATTESTD_PID}" 2>/dev/null; then
       wait "${ATTESTD_PID}" || true
       log "error: attestation server exited before Azure readiness"
-      for pid in "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" "${KUBETEE_PROXY_PID}" \
-        "${REDPILL_PROXY_PID}" "${BEDROCK_PROXY_PID}"; do
-        if [[ -n "${pid}" ]]; then
-          kill -TERM "${pid}" 2>/dev/null || true
-        fi
-      done
+      stop_started
+      exit 1
+    fi
+    if dead="$(exited_proxy)"; then
+      log "error: ${dead} exited before Azure readiness"
+      stop_started
       exit 1
     fi
     sleep 0.1
   done
 fi
 
-if [[ -n "${REDPILL_PROXY_PID}" ]] && ! kill -0 "${REDPILL_PROXY_PID}" 2>/dev/null; then
-  log "error: Redpill verification proxy exited before Envoy started"
+if dead="$(exited_proxy)"; then
+  log "error: ${dead} exited before Envoy started"
+  stop_started
   exit 1
 fi
 

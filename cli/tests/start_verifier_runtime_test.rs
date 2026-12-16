@@ -56,12 +56,20 @@ listener=$!
 }
 
 /// A service mock: records its start and its SIGTERM. With
-/// `GM_TEST_<NAME>_EXIT` set it exits with that status once the other
-/// services are up; otherwise it runs until terminated. The Redpill proxy
+/// `GM_TEST_<NAME>_EXIT` set it exits with that status once the services
+/// named in `GM_TEST_EXIT_AFTER` (default: the attestation server and
+/// Envoy) are up; otherwise it runs until terminated. The Redpill proxy
 /// mock listens on [`REDPILL_PORT`] and runs only as long as its listener;
 /// the Envoy mock records whether that listener was bound when it started.
+/// The attestation server mock passes the Azure one-shot check and never
+/// reports Azure readiness.
 fn service(name: &str) -> String {
     let setup = match name {
+        "gm-miner-attestd" => "case \"${1:-}\" in\n  \
+                               --verify-azure-once) exit 0 ;;\n  \
+                               --check-ready) exit 1 ;;\n\
+                               esac\n"
+            .to_owned(),
         "gm-phala-verify-proxy" => listener(REDPILL_PORT),
         "envoy" => format!(
             "[[ -e \"${{GM_TEST_MARKERS}}/{REDPILL_BOUND}\" ]] && \\\n  \
@@ -79,7 +87,7 @@ trap 'touch "${{GM_TEST_MARKERS}}/{name}-term"; [[ -n "$sleeper" ]] && kill "$sl
 exit_var="GM_TEST_{upper}_EXIT"
 if [[ -n "${{!exit_var:-}}" ]]; then
   # Exit only once every service is up, so the container stops each of them.
-  for peer in gm-miner-attestd envoy; do
+  for peer in ${{GM_TEST_EXIT_AFTER:-gm-miner-attestd envoy}}; do
     for _ in $(seq 200); do
       [[ -e "${{GM_TEST_MARKERS}}/${{peer}}" ]] && break
       sleep 0.05
@@ -288,6 +296,54 @@ fn envoy_starts_only_once_the_redpill_proxy_is_listening() {
         runtime.markers.join("envoy-after-redpill").exists(),
         "Envoy started before the Redpill proxy listened: {stderr}"
     );
+}
+
+#[test]
+fn a_proxy_exit_during_the_azure_readiness_wait_stops_startup() {
+    let _port = redpill_port();
+    for (key, proxy, label) in PROXIES {
+        let mut runtime = runtime_with(
+            &[
+                (key, "provider-key"),
+                ("OPENAI_UPSTREAM", "azure"),
+                ("AZURE_OPENAI_ENDPOINT", "https://gm-test.openai.azure.com"),
+                ("AZURE_OPENAI_API_KEY", "azure-key"),
+                ("GM_NODE_SECRET", "test-node-secret-0001"),
+            ],
+            &[(proxy, 23)],
+            &[("GM_TEST_EXIT_AFTER", "gm-miner-attestd")],
+        );
+        let mut child = runtime
+            .command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn start.sh");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().expect("poll start.sh").is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let exited = child.try_wait().expect("poll start.sh").is_some();
+        let output = if exited {
+            child.wait_with_output().expect("collect start.sh output")
+        } else {
+            terminate(child)
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            exited,
+            "startup kept waiting after the {label} proxy exited: {stderr}"
+        );
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "{label} verification proxy exited before Azure readiness"
+            )),
+            "{stderr}"
+        );
+        assert!(runtime.markers.join("gm-miner-attestd-term").exists());
+        assert!(!runtime.markers.join("envoy").exists());
+    }
 }
 
 #[test]
