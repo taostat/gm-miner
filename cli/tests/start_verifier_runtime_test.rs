@@ -35,9 +35,10 @@ fn redpill_port() -> MutexGuard<'static, ()> {
 /// The marker the Redpill proxy mock writes once it listens.
 const REDPILL_BOUND: &str = "gm-phala-verify-proxy-bound";
 
-/// Mock lines that listen on `port` after `GM_TEST_BIND_DELAY` seconds, then
-/// write [`REDPILL_BOUND`], for as long as the mock runs. A failed bind ends
-/// the listener, and with it the mock.
+/// Mock lines that bind `port` after `GM_TEST_BIND_DELAY` seconds, write
+/// [`REDPILL_BOUND`], then listen, for as long as the mock runs: the marker
+/// exists before anything can connect. A failed bind ends the listener, and
+/// with it the mock.
 fn listener(port: u16) -> String {
     format!(
         r#"python3 -c '
@@ -45,8 +46,8 @@ import pathlib, socket, sys, time
 time.sleep(float(sys.argv[2]))
 server = socket.socket()
 server.bind(("127.0.0.1", int(sys.argv[1])))
-server.listen()
 pathlib.Path(sys.argv[3]).touch()
+server.listen()
 time.sleep(60)
 ' {port} "${{GM_TEST_BIND_DELAY:-0}}" "${{GM_TEST_MARKERS}}/{REDPILL_BOUND}" </dev/null >/dev/null 2>&1 &
 listener=$!
