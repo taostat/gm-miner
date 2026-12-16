@@ -565,38 +565,6 @@ static_resources:
                             end
                             strip_internal_headers(headers, provider, bare)
                           end
-
-                          -- KubeTEE's gateway answers with its own x-litellm-* and
-                          -- x-kubetee-* headers. The verify proxy removes them on every
-                          -- KubeTEE route; Envoy applies the same rule to each KubeTEE
-                          -- response. The provider comes from the metadata set after
-                          -- the node-key check, never from the response.
-                          local supplier_response_prefixes = {
-                            kubetee = {"x-litellm-", "x-kubetee-"},
-                          }
-
-                          function envoy_on_response(handle)
-                            local access = handle:streamInfo():dynamicMetadata():get("gm.access_log")
-                            local provider = access and access["provider"]
-                            local prefixes = provider and supplier_response_prefixes[provider]
-                            if prefixes == nil then
-                              return
-                            end
-                            local headers = handle:headers()
-                            local names = {}
-                            for name in pairs(headers) do
-                              local lowered = name:lower()
-                              for _, prefix in ipairs(prefixes) do
-                                if lowered:sub(1, #prefix) == prefix then
-                                  names[#names + 1] = name
-                                  break
-                                end
-                              end
-                            end
-                            for _, name in ipairs(names) do
-                              headers:remove(name)
-                            end
-                          end
                   ## The saturation signal: 429 when the process-wide bucket of 500
                   ## requests/s is empty (JSON body via local_reply_config above). Tunable
                   ## until per-CVM benchmarking refines it; /attestation/info has its own
