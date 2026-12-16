@@ -533,13 +533,19 @@ shutdown() {
 }
 trap shutdown TERM INT
 
+loopback_port_answers() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+# Succeeds once the port answers while `pid` is still running.
 wait_for_loopback_port() {
   local port="$1"
   local pid="$2"
   local attempt
   for ((attempt = 0; attempt < 50; attempt++)); do
-    if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
-      return 0
+    if loopback_port_answers "${port}"; then
+      kill -0 "${pid}" 2>/dev/null
+      return
     fi
     if ! kill -0 "${pid}" 2>/dev/null; then
       return 1
@@ -585,8 +591,13 @@ fi
 # Envoy sends Redpill chat and model-list requests to this proxy on
 # 127.0.0.1:8086. It verifies each upstream connection when it opens it, so
 # it has no startup dependency on Redpill; supervision below brings the
-# container down if it exits. It must be listening before Envoy starts.
+# container down if it exits. It must be listening before Envoy starts, and
+# the port must be free before it starts, so that what answers is the proxy.
 if [[ -n "${REDPILL_API_KEY:-}" ]]; then
+  if loopback_port_answers 8086; then
+    log "error: 127.0.0.1:8086 is already in use; the Redpill verification proxy needs it"
+    exit 1
+  fi
   log "starting Redpill verification proxy on 127.0.0.1:8086"
   gm-phala-verify-proxy &
   REDPILL_PROXY_PID=$!
@@ -636,6 +647,11 @@ if [[ "${AZURE_ENABLED}" -eq 1 ]]; then
     fi
     sleep 0.1
   done
+fi
+
+if [[ -n "${REDPILL_PROXY_PID}" ]] && ! kill -0 "${REDPILL_PROXY_PID}" 2>/dev/null; then
+  log "error: Redpill verification proxy exited before Envoy started"
+  exit 1
 fi
 
 # ── Launch envoy ──────────────────────────────────────────────────────

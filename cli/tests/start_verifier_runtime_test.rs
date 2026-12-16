@@ -288,3 +288,23 @@ fn envoy_starts_only_once_the_redpill_proxy_is_listening() {
         "Envoy started before the Redpill proxy listened: {stderr}"
     );
 }
+
+#[test]
+fn a_redpill_port_already_in_use_stops_startup_before_envoy() {
+    let _port = redpill_port();
+    let _held = std::net::TcpListener::bind(("127.0.0.1", REDPILL_PORT));
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", REDPILL_PORT)).is_ok(),
+        "the test could not occupy the port"
+    );
+    let mut runtime = runtime(&[("REDPILL_API_KEY", "redpill-key")], &[("envoy", 17)]);
+    let output = run(&mut runtime);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("127.0.0.1:8086 is already in use"),
+        "{stderr}"
+    );
+    assert!(!runtime.markers.join("gm-phala-verify-proxy").exists());
+    assert!(!runtime.markers.join("envoy").exists());
+}
