@@ -29,7 +29,10 @@
 #   6. gm-bedrock-mantle-proxy (when ANTHROPIC_UPSTREAM=bedrock) —
 #      accepts registry-bound Anthropic Messages models on 127.0.0.1:8085
 #      and constructs the fixed Mantle request.
-#   7. envoy — the data plane on :8080. Terminates RA-TLS with the
+#   7. gm-phala-verify-proxy (when REDPILL_API_KEY is configured) —
+#      serves Redpill chat and model-list requests on 127.0.0.1:8086 and
+#      forwards only on upstream connections it has verified.
+#   8. envoy — the data plane on :8080. Terminates RA-TLS with the
 #      minted certificate, proxies provider inference traffic and the
 #      registry's x-gm-provider capability probes, and forwards
 #      /attestation/info to the attestation server.
@@ -342,10 +345,14 @@ if [[ -n "${NEAR_API_KEY:-}" ]]; then
   HAS_KEY=1
   log "NEAR_API_KEY set (NEAR requests require the local attestation proxy)"
 fi
+if [[ -n "${REDPILL_API_KEY:-}" ]]; then
+  HAS_KEY=1
+  log "REDPILL_API_KEY set"
+fi
 
 if [[ "${HAS_KEY}" -eq 0 ]]; then
   if [[ "${ANTHROPIC_UPSTREAM}" == "direct" && "${OPENAI_UPSTREAM}" == "direct" ]]; then
-    log "error: at least one of ANTHROPIC_API_KEY / OPENAI_API_KEY / GOOGLE_API_KEY / CHUTES_API_KEY / ZAI_API_KEY / MOONSHOT_API_KEY / DEEPINFRA_API_KEY / KUBETEE_API_KEY / ENGY_API_KEY / MOONMATH_API_KEY / NEAR_API_KEY must be set"
+    log "error: at least one of ANTHROPIC_API_KEY / OPENAI_API_KEY / GOOGLE_API_KEY / CHUTES_API_KEY / ZAI_API_KEY / MOONSHOT_API_KEY / DEEPINFRA_API_KEY / KUBETEE_API_KEY / ENGY_API_KEY / MOONMATH_API_KEY / NEAR_API_KEY / REDPILL_API_KEY must be set"
   else
     log "error: at least one usable provider key must be set"
   fi
@@ -393,6 +400,9 @@ if [[ -n "${MOONMATH_API_KEY:-}" ]]; then
 fi
 if [[ -n "${NEAR_API_KEY:-}" ]]; then
   fan_out_slots near NEAR_API_KEY
+fi
+if [[ -n "${REDPILL_API_KEY:-}" ]]; then
+  fan_out_slots redpill REDPILL_API_KEY
 fi
 if [[ "${ANTHROPIC_UPSTREAM}" == "foundry" && -n "${AZURE_FOUNDRY_API_KEY:-}" ]]; then
   fan_out_slots anthropic AZURE_FOUNDRY_API_KEY
@@ -500,6 +510,7 @@ log "RA-TLS certificate ready"
 NEAR_PROXY_PID=""
 CHUTES_PROXY_PID=""
 KUBETEE_PROXY_PID=""
+REDPILL_PROXY_PID=""
 BEDROCK_PROXY_PID=""
 ATTESTD_PID=""
 ENVOY_PID=""
@@ -509,7 +520,7 @@ shutdown() {
   local -a pids=()
   local pid
   for pid in "${ENVOY_PID}" "${ATTESTD_PID}" "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" \
-    "${KUBETEE_PROXY_PID}" "${BEDROCK_PROXY_PID}"; do
+    "${KUBETEE_PROXY_PID}" "${REDPILL_PROXY_PID}" "${BEDROCK_PROXY_PID}"; do
     if [[ -n "${pid}" ]]; then
       pids+=("${pid}")
     fi
@@ -573,6 +584,17 @@ if [[ -n "${KUBETEE_API_KEY:-}" ]]; then
   KUBETEE_PROXY_PID=$!
 fi
 
+# ── Launch the Redpill verification proxy ─────────────────────────────
+# Envoy sends Redpill chat and model-list requests to this proxy on
+# 127.0.0.1:8086. It verifies each upstream connection when it opens it, so
+# it has no startup dependency on Redpill; supervision below brings the
+# container down if it exits.
+if [[ -n "${REDPILL_API_KEY:-}" ]]; then
+  log "starting Redpill verification proxy on 127.0.0.1:8086"
+  gm-phala-verify-proxy &
+  REDPILL_PROXY_PID=$!
+fi
+
 # Start the adapter before Envoy can accept Bedrock requests. It fixes the
 # model selector, Mantle hostname, path, TLS roots and configured credential.
 if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" ]]; then
@@ -603,7 +625,8 @@ if [[ "${AZURE_ENABLED}" -eq 1 ]]; then
     if ! kill -0 "${ATTESTD_PID}" 2>/dev/null; then
       wait "${ATTESTD_PID}" || true
       log "error: attestation server exited before Azure readiness"
-      for pid in "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" "${KUBETEE_PROXY_PID}" "${BEDROCK_PROXY_PID}"; do
+      for pid in "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" "${KUBETEE_PROXY_PID}" \
+        "${REDPILL_PROXY_PID}" "${BEDROCK_PROXY_PID}"; do
         if [[ -n "${pid}" ]]; then
           kill -TERM "${pid}" 2>/dev/null || true
         fi
@@ -616,7 +639,7 @@ fi
 
 # ── Launch envoy ──────────────────────────────────────────────────────
 # Not `exec`d: the script stays PID 1 so it can supervise the attestation
-# server, optional NEAR, Chutes and KubeTEE verifiers, and Envoy. SIGTERM
+# server, optional NEAR, Chutes, KubeTEE and Redpill verifiers, and Envoy. SIGTERM
 # from the container runtime is forwarded to every child.
 log "starting envoy"
 envoy \
@@ -632,7 +655,7 @@ ENVOY_PID=$!
 # keeps the startup/supervision integration tests honest. Whichever process
 # exits first, the container must come down so the runtime's
 # `restart: unless-stopped` policy recreates the whole stack: a miner
-# missing Envoy, attestd, or a configured NEAR, Chutes or KubeTEE verifier
+# missing Envoy, attestd, or a configured NEAR, Chutes, KubeTEE or Redpill verifier
 # cannot serve the registry.
 #
 # `|| FIRST_EXIT_STATUS=$?` captures the exited child's status AND keeps
@@ -650,6 +673,9 @@ if [[ -n "${CHUTES_PROXY_PID}" ]]; then
 fi
 if [[ -n "${KUBETEE_PROXY_PID}" ]]; then
   SUPERVISED_PIDS+=("${KUBETEE_PROXY_PID}")
+fi
+if [[ -n "${REDPILL_PROXY_PID}" ]]; then
+  SUPERVISED_PIDS+=("${REDPILL_PROXY_PID}")
 fi
 if [[ -n "${BEDROCK_PROXY_PID}" ]]; then
   SUPERVISED_PIDS+=("${BEDROCK_PROXY_PID}")
@@ -677,6 +703,8 @@ elif [[ -n "${CHUTES_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${CHUTES_PROXY_PID}"
   log "error: Chutes verification proxy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ -n "${KUBETEE_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${KUBETEE_PROXY_PID}" ]]; then
   log "error: KubeTEE verification proxy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
+elif [[ -n "${REDPILL_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${REDPILL_PROXY_PID}" ]]; then
+  log "error: Redpill verification proxy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ -n "${BEDROCK_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${BEDROCK_PROXY_PID}" ]]; then
   log "error: Bedrock Mantle adapter exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ "${FIRST_EXIT_PID}" == "${ENVOY_PID}" ]]; then

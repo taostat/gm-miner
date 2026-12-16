@@ -154,6 +154,13 @@ fn provider_from_str_accepts_kubetee() {
 }
 
 #[test]
+fn provider_from_str_accepts_redpill() {
+    let provider = Provider::from_str("redpill").unwrap();
+    assert_eq!(provider, Provider::Redpill);
+    assert_eq!(provider.as_str(), "redpill");
+}
+
+#[test]
 fn provider_from_str_accepts_moonmath() {
     let provider = Provider::from_str("moonmath").unwrap();
     assert_eq!(provider, Provider::Moonmath);

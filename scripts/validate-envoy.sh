@@ -60,10 +60,11 @@ render() {
 render direct-all GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" \
   ANTHROPIC_API_KEY=a OPENAI_API_KEY="o1;o2" GOOGLE_API_KEY=g CHUTES_API_KEY=c \
   ZAI_API_KEY=z MOONSHOT_API_KEY=m DEEPINFRA_API_KEY=d KUBETEE_API_KEY=k \
-  ENGY_API_KEY=e MOONMATH_API_KEY=mm NEAR_API_KEY=n
+  ENGY_API_KEY=e MOONMATH_API_KEY=mm NEAR_API_KEY=n REDPILL_API_KEY=r
 render chutes-slots GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" CHUTES_API_KEY="c1;c2"
 render chutes-runtime GM_NETWORK=testnet CHUTES_API_KEY=c
 render kubetee-runtime GM_NETWORK=testnet KUBETEE_API_KEY=k
+render redpill-runtime GM_NETWORK=testnet REDPILL_API_KEY=r
 render mainnet GM_NETWORK=mainnet GM_NODE_SECRET="${SECRET}" ANTHROPIC_API_KEY=a
 render no-node-secret GM_NETWORK=testnet OPENAI_API_KEY=o
 render azure-clouds GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" \
@@ -127,8 +128,8 @@ for config in "${WORK}"/configs/*.yaml; do
     failed=1
   fi
 done
-# Runtime checks of the Chutes and KubeTEE routes in the pinned Envoy image,
-# with no verifier listening on 127.0.0.1:8083 or 127.0.0.1:8084.
+# Runtime checks of the Chutes, KubeTEE and Redpill routes in the pinned Envoy
+# image, with no verifier listening on 127.0.0.1:8083, :8084 or :8086.
 # serve <config> <key env> <key> starts the named rendered config.
 serve() {
   local config="$1" key_env="$2" key="$3" container
@@ -257,6 +258,33 @@ kubetee_runtime() {
   return "${ok}"
 }
 PROVIDER=kubetee kubetee_runtime || failed=1
+
+redpill_runtime() {
+  local container port ok=0 selector id
+  container="$(serve redpill-runtime REDPILL_API_KEY r)"
+  port="$(docker port "${container}" 8080/tcp | head -n 1 | sed 's/.*://')"
+  await_listener "${port}"
+  expect "missing selector" 400 "missing Redpill source model" \
+    "$(request "${port}" POST /v1/chat/completions)" || ok=1
+  for selector in phala/glm-5.3-uncensored phala/glm-5.3; do
+    id="rp-${selector#phala/}"
+    expect "unreachable verifier ${selector}" 502 "envoy_upstream_error" \
+      "$(request "${port}" POST /v1/chat/completions -H "x-gm-upstream-model: ${selector}" \
+        -H "x-gm-request-id: ${id}")" || ok=1
+    expect_log "${container}" "${id}" \
+      '"upstream_cluster":"redpill_verify_proxy"' '"response_flags":"UF"' || ok=1
+  done
+  expect "model list" 502 "envoy_upstream_error" \
+    "$(request "${port}" GET /v1/models -H 'x-gm-request-id: rp-models')" || ok=1
+  expect_log "${container}" rp-models \
+    '"upstream_cluster":"redpill_verify_proxy"' '"response_flags":"UF"' || ok=1
+  expect "unverified path" 501 "provider not configured" \
+    "$(request "${port}" POST /v1/images/generations \
+      -H 'x-gm-upstream-model: phala/glm-5.3-uncensored')" || ok=1
+  docker stop "${container}" >/dev/null
+  return "${ok}"
+}
+PROVIDER=redpill redpill_runtime || failed=1
 
 # Counts what reaches a fake Gemini upstream that reads each request in full,
 # records "<method> <path>", then resets the connection before any response

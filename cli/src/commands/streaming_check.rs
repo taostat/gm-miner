@@ -309,6 +309,7 @@ fn offer_model_ids(offer: &ProductOfferStatus) -> Vec<&str> {
                 | Provider::Kubetee
                 | Provider::Moonmath
                 | Provider::Near
+                | Provider::Redpill
         )
     });
     if sourcing_route {
@@ -459,6 +460,9 @@ fn configured_providers(keys: Option<&ProviderKeys>) -> Result<Vec<Provider>> {
     }
     if non_empty(keys.near.as_deref()) {
         providers.push(Provider::Near);
+    }
+    if non_empty(keys.redpill.as_deref()) {
+        providers.push(Provider::Redpill);
     }
     Ok(providers)
 }

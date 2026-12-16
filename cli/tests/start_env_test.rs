@@ -24,7 +24,7 @@ const SECRET: &str = "test-node-secret-0001";
 
 /// The compose file's `environment:` list: `allowed_envs` plus the rendered
 /// `GM_NETWORK`.
-const COMPOSE_ENV: [&str; 31] = [
+const COMPOSE_ENV: [&str; 32] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_UPSTREAM",
     "BEDROCK_REGION",
@@ -54,6 +54,7 @@ const COMPOSE_ENV: [&str; 31] = [
     "ENGY_API_KEY",
     "MOONMATH_API_KEY",
     "NEAR_API_KEY",
+    "REDPILL_API_KEY",
     "GM_NODE_SECRET",
     "GM_NETWORK",
 ];

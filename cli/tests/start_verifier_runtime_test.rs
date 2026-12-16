@@ -63,6 +63,7 @@ fn runtime(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
         "gm-miner-attestd",
         "gm-chutes-verify-proxy",
         "gm-kubetee-verify-proxy",
+        "gm-phala-verify-proxy",
         "envoy",
     ] {
         executable(&bin.join(name), &service(name));
@@ -123,9 +124,10 @@ fn terminate(child: Child) -> Output {
 
 /// Each key-gated verification proxy: its key, its binary and the name
 /// start.sh gives it when it exits.
-const PROXIES: [(&str, &str, &str); 2] = [
+const PROXIES: [(&str, &str, &str); 3] = [
     ("CHUTES_API_KEY", "gm-chutes-verify-proxy", "Chutes"),
     ("KUBETEE_API_KEY", "gm-kubetee-verify-proxy", "KubeTEE"),
+    ("REDPILL_API_KEY", "gm-phala-verify-proxy", "Redpill"),
 ];
 
 #[test]
@@ -176,6 +178,7 @@ fn sigterm_stops_every_proxy_with_every_other_service() {
         &[
             ("CHUTES_API_KEY", "chutes-key"),
             ("KUBETEE_API_KEY", "kubetee-key"),
+            ("REDPILL_API_KEY", "redpill-key"),
         ],
         &[],
     );
@@ -188,6 +191,7 @@ fn sigterm_stops_every_proxy_with_every_other_service() {
     let services = [
         "gm-chutes-verify-proxy",
         "gm-kubetee-verify-proxy",
+        "gm-phala-verify-proxy",
         "envoy",
         "gm-miner-attestd",
     ];
