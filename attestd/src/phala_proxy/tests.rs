@@ -17,7 +17,9 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::gateway_contract::signals_drain;
-use crate::phala_proxy::forward::{PhalaProxy, COLD_OPENS, INFERENCE_BUDGET, OPEN_DEADLINE};
+use crate::phala_proxy::forward::{
+    PhalaProxy, StreamAbort, COLD_OPENS, INFERENCE_BUDGET, OPEN_DEADLINE,
+};
 use crate::phala_proxy::link::{
     fetch_receipt, fetch_unauthenticated, Clock, Connection, Exchange, Grant, Link, OnLapse,
     Upstream, MIN_REMAINING,
@@ -347,15 +349,37 @@ async fn text(response: Response<Body>) -> String {
 /// The bytes a stream delivered before it ended, and whether it ended in an
 /// error.
 async fn delivered(response: Response<Body>) -> (String, bool) {
+    let (delivered, abort) = delivered_until(response).await;
+    (delivered, abort.is_some())
+}
+
+/// The bytes a stream delivered before it ended, and the kind of
+/// [`StreamAbort`] that ended it, if one did.
+async fn delivered_until(response: Response<Body>) -> (String, Option<&'static str>) {
     let mut frames = response.into_body().into_data_stream();
     let mut delivered = Vec::new();
     while let Some(frame) = frames.next().await {
         match frame {
             Ok(bytes) => delivered.extend_from_slice(&bytes),
-            Err(_) => return (String::from_utf8(delivered).unwrap(), true),
+            Err(error) => {
+                let kind = abort_kind(&error).unwrap_or("not a stream abort");
+                return (String::from_utf8(delivered).unwrap(), Some(kind));
+            }
         }
     }
-    (String::from_utf8(delivered).unwrap(), false)
+    (String::from_utf8(delivered).unwrap(), None)
+}
+
+fn abort_kind(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        let io = error.downcast_ref::<std::io::Error>();
+        if let Some(abort) = io.and_then(|io| io.get_ref()?.downcast_ref::<StreamAbort>()) {
+            return Some(abort.kind());
+        }
+        cause = error.source();
+    }
+    None
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -461,13 +485,16 @@ async fn a_failure_is_an_http_error_before_headers_and_an_abort_after() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
 
-    for verdict in [Verdict::Rejected, Verdict::Unavailable] {
+    for (verdict, kind) in [
+        (Verdict::Rejected, "gm_redpill_attestation_rejected"),
+        (Verdict::Unavailable, "gm_redpill_attestation_unavailable"),
+    ] {
         let (_, reply) = streamed();
         let proxy = proxy(verdict, reply).await;
         let response = proxy.forward(request(&chat(true))).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let (delivered, failed) = delivered(response).await;
-        assert!(failed, "the stream must end in an error");
+        let (delivered, abort) = delivered_until(response).await;
+        assert_eq!(abort, Some(kind), "the stream must end in an error");
         assert_eq!(delivered, sse(&[&content("hi")]));
         assert_eq!(proxy.upstream().checked(), 1);
     }
@@ -480,8 +507,8 @@ async fn a_stream_that_ends_without_usage_or_done_is_not_verified_or_released() 
         sse(&[&content("hi"), &usage()]),
     ] {
         let proxy = proxy(Verdict::Verified, receipted("text/event-stream", &body)).await;
-        let (delivered, failed) = delivered(proxy.forward(request(&chat(true))).await).await;
-        assert!(failed);
+        let (delivered, abort) = delivered_until(proxy.forward(request(&chat(true))).await).await;
+        assert_eq!(abort, Some("gm_redpill_stream_incomplete"));
         assert!(!delivered.contains("usage") && !delivered.contains("[DONE]"));
         assert_eq!(proxy.upstream().checked(), 0);
     }
@@ -1175,8 +1202,32 @@ async fn a_caller_that_stops_reading_past_the_budget_gets_no_verified_tail() {
     let response = proxy.forward(request(&chat(true))).await;
     assert_eq!(response.status(), StatusCode::OK);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let (delivered, aborted) = delivered(response).await;
-    assert!(aborted);
+    let (delivered, abort) = delivered_until(response).await;
+    assert_eq!(abort, Some("gm_redpill_attestation_unavailable"));
     assert!(!delivered.contains("[DONE]") && !delivered.contains("completion_tokens"));
+    assert_eq!(proxy.upstream().checked(), 0);
+}
+
+#[tokio::test]
+async fn a_malformed_or_cut_off_stream_aborts_with_its_own_kind() {
+    let malformed = sse(&[&content("hi"), "{not json", &usage(), "[DONE]"]);
+    let bad = proxy(
+        Verdict::Verified,
+        receipted("text/event-stream", &malformed),
+    )
+    .await;
+    let (_, abort) = delivered_until(bad.forward(request(&chat(true))).await).await;
+    assert_eq!(abort, Some("gm_redpill_stream_malformed"));
+    assert_eq!(bad.upstream().checked(), 0);
+
+    let head = format!("content-type: text/event-stream\r\nx-receipt-id: {RECEIPT}\r\n");
+    let partial = sse(&[&content("hi")]);
+    let length = partial.len() + 50;
+    let cut = format!("HTTP/1.1 200 OK\r\n{head}content-length: {length}\r\n\r\n{partial}");
+    let mut proxy = proxy(Verdict::Verified, completed()).await;
+    proxy.upstream_mut().address = Some(scripted(vec![whole("", "{}"), cut]).await);
+    let (delivered, abort) = delivered_until(proxy.forward(request(&chat(true))).await).await;
+    assert_eq!(abort, Some("gm_redpill_stream_transport"));
+    assert_eq!(delivered, partial);
     assert_eq!(proxy.upstream().checked(), 0);
 }

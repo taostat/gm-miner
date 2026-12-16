@@ -110,7 +110,7 @@ impl ProxyError {
         }
     }
 
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::BadRequest(_) => "gm_redpill_bad_request",
             Self::MissingCredential => "gm_redpill_missing_credential",

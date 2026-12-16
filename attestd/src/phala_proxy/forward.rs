@@ -478,12 +478,12 @@ fn stream_response<U: Upstream>(
         let (mut upstream, mut tail, in_flight) = state?;
         loop {
             if Instant::now() >= deadline {
-                return Some((Err(aborted(&over_budget().to_string())), None));
+                return Some((Err(StreamAbort::Proxy(over_budget()).abort()), None));
             }
             let outcome = match timeout_at(deadline, upstream.next()).await {
-                Err(_) => Err(over_budget().to_string()),
-                Ok(Some(Ok(bytes))) => tail.feed(&bytes).map_err(|error| format!("{error:#}")),
-                Ok(Some(Err(error))) => Err(format!("read Redpill stream: {error}")),
+                Err(_) => Err(StreamAbort::Proxy(over_budget())),
+                Ok(Some(Ok(bytes))) => tail.feed(&bytes).map_err(StreamAbort::Malformed),
+                Ok(Some(Err(error))) => Err(StreamAbort::Transport(error)),
                 Ok(None) => {
                     return Some((release(tail, in_flight, deadline).await, None));
                 }
@@ -493,7 +493,7 @@ fn stream_response<U: Upstream>(
                 Ok(output) => {
                     return Some((Ok(Bytes::from(output)), Some((upstream, tail, in_flight))))
                 }
-                Err(error) => return Some((Err(aborted(&error)), None)),
+                Err(abort) => return Some((Err(abort.abort()), None)),
             }
         }
     });
@@ -508,21 +508,52 @@ async fn release<U: Upstream>(
     deadline: Instant,
 ) -> std::io::Result<Bytes> {
     if Instant::now() >= deadline {
-        return Err(aborted(&over_budget().to_string()));
+        return Err(StreamAbort::Proxy(over_budget()).abort());
     }
     let ended = tail
         .finish()
-        .map_err(|error| aborted(&format!("{error:#}")))?;
+        .map_err(|error| StreamAbort::Incomplete(error).abort())?;
     in_flight
         .verify(ended.response_sha256)
         .await
-        .map_err(|error| aborted(&error.to_string()))?;
+        .map_err(|error| StreamAbort::Proxy(error).abort())?;
     Ok(Bytes::from(ended.held))
 }
 
-fn aborted(cause: &str) -> std::io::Error {
-    warn!(cause, "Redpill stream aborted");
-    std::io::Error::other(cause.to_owned())
+/// Why a stream was cut off after its headers went out. The caller sees
+/// only an aborted body; the cause is logged once, by [`StreamAbort::abort`],
+/// and kept as the abort's source.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StreamAbort {
+    /// Reading the upstream stream failed.
+    #[error("read Redpill stream: {0}")]
+    Transport(#[source] hyper::Error),
+    /// The upstream sent an event the proxy cannot pass on.
+    #[error("malformed Redpill stream: {0:#}")]
+    Malformed(#[source] anyhow::Error),
+    /// The stream ended without its usage frame and `[DONE]`.
+    #[error("incomplete Redpill stream: {0:#}")]
+    Incomplete(#[source] anyhow::Error),
+    /// The inference budget ran out, or the receipt was unavailable or
+    /// rejected.
+    #[error(transparent)]
+    Proxy(ProxyError),
+}
+
+impl StreamAbort {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Transport(_) => "gm_redpill_stream_transport",
+            Self::Malformed(_) => "gm_redpill_stream_malformed",
+            Self::Incomplete(_) => "gm_redpill_stream_incomplete",
+            Self::Proxy(error) => error.kind(),
+        }
+    }
+
+    fn abort(self) -> std::io::Error {
+        warn!(kind = self.kind(), cause = %self, "Redpill stream aborted");
+        std::io::Error::other(self)
+    }
 }
 
 fn with_content_type(body: Body, content_type: &'static str) -> Response<Body> {
