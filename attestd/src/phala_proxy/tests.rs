@@ -860,8 +860,8 @@ async fn a_stream_that_outlives_its_attestation_re_attests_the_connection_then_f
     ];
     assert_eq!(log, expected);
     assert_eq!(proxy.upstream().opened(), 1);
-    let response = proxy.forward(request(&chat(false))).await;
-    assert_eq!(response.status(), StatusCode::OK);
+    let (_, abort) = delivered_until(proxy.forward(request(&chat(true))).await).await;
+    assert_eq!(abort, None);
     assert_eq!(
         proxy.upstream().opened(),
         1,
@@ -1412,4 +1412,30 @@ async fn evidence_that_ends_at_a_close_inside_its_document_is_unavailable() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_completion_that_is_not_billable_json_is_rejected_unverified() {
+    for body in [
+        "not json".to_owned(),
+        json!({"error": {"message": "overloaded", "type": "server_error"}}).to_string(),
+        json!({"model": MODEL, "choices": []}).to_string(),
+        json!({"model": MODEL, "choices": [], "usage": {"prompt_tokens": 3}}).to_string(),
+    ] {
+        let proxy = proxy(Verdict::Verified, receipted("application/json", &body)).await;
+        let response = proxy.forward(request(&chat(false))).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(proxy.upstream().checked(), 0, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_completion_cut_off_at_a_close_is_unavailable() {
+    let head = format!("content-type: application/json\r\nx-receipt-id: {RECEIPT}\r\n");
+    let cut = format!("HTTP/1.1 200 OK\r\n{head}connection: close\r\n\r\n{{\"choices\":[");
+    let mut proxy = proxy(Verdict::Verified, completed()).await;
+    proxy.upstream_mut().address = Some(scripted(vec![whole("", "{}"), cut]).await);
+    let response = proxy.forward(request(&chat(false))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(proxy.upstream().checked(), 0);
 }

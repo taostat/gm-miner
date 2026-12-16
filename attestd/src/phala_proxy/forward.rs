@@ -40,14 +40,15 @@ use tracing::warn;
 use crate::attested_pool::{AbortOnDrop, Attested, Pool, PoolLimits};
 use crate::phala_proxy::error::UpstreamSignal;
 use crate::phala_proxy::link::{
-    bearer, ready_for_inference, Clock, Exchange, Link, OnLapse, Upstream, REATTEST_BUDGET,
-    RECEIPT_WAIT, SESSION_BUDGET,
+    bearer, delimited_by_close, ends_inside_json, ready_for_inference, Clock, Exchange, Link,
+    OnLapse, Upstream, REATTEST_BUDGET, RECEIPT_WAIT, SESSION_BUDGET,
 };
 use crate::phala_proxy::tail::Tail;
 use crate::phala_proxy::{ProxyError, CHAT_COMPLETIONS, SELECTOR_HEADER};
 use crate::phala_verify::gateway::GATEWAY_TTL;
 use crate::phala_verify::{models, GATEWAY_HOST};
 use crate::strict_json::parse_unique_json;
+use crate::usage::require_billable;
 
 const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -236,6 +237,12 @@ impl<U: Upstream> PhalaProxy<U> {
                 }
             })?
             .to_bytes();
+        if delimited_by_close(&parts.headers) && ends_inside_json(&body) {
+            return Err(ProxyError::unavailable(
+                "the Redpill connection closed inside the completion",
+            ));
+        }
+        require_completion(&body)?;
         in_flight.verify(Sha256::digest(&body).into()).await?;
         Ok(with_content_type(Body::from(body), "application/json"))
     }
@@ -323,6 +330,25 @@ impl<U: Upstream> PhalaProxy<U> {
             .map_err(|error| ProxyError::unavailable(format_args!("new connection: {error}")))?;
         Ok(connection)
     }
+}
+
+/// A completion is billed on its `usage`, so it must be a unique-key JSON
+/// object with a `choices` array and billable usage, as a stream's tail must.
+/// Its bytes are forwarded unchanged.
+fn require_completion(body: &[u8]) -> Result<(), ProxyError> {
+    let Ok(Value::Object(completion)) = parse_unique_json(body) else {
+        return Err(ProxyError::rejected(
+            "completion is not a unique-key JSON object",
+        ));
+    };
+    if !completion.get("choices").is_some_and(Value::is_array) {
+        return Err(ProxyError::rejected("completion has no choices array"));
+    }
+    let usage = completion
+        .get("usage")
+        .ok_or_else(|| ProxyError::rejected("completion has no usage"))?;
+    require_billable(usage).map_err(|error| ProxyError::rejected(format_args!("{error:#}")))?;
+    Ok(())
 }
 
 fn over_budget() -> ProxyError {

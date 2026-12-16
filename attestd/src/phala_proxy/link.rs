@@ -362,7 +362,8 @@ async fn read_evidence(path: &str, response: Response<Incoming>) -> Result<Bytes
     Ok(body)
 }
 
-fn delimited_by_close(headers: &HeaderMap) -> bool {
+/// Whether a response body ends only when its connection closes.
+pub(crate) fn delimited_by_close(headers: &HeaderMap) -> bool {
     let chunked = headers.get_all(TRANSFER_ENCODING).iter().any(|value| {
         value
             .to_str()
@@ -371,7 +372,8 @@ fn delimited_by_close(headers: &HeaderMap) -> bool {
     !chunked && !headers.contains_key(CONTENT_LENGTH)
 }
 
-fn ends_inside_json(body: &[u8]) -> bool {
+/// Whether `body` stops inside a JSON document.
+pub(crate) fn ends_inside_json(body: &[u8]) -> bool {
     serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err_and(|error| error.is_eof())
 }
 
