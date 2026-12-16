@@ -1,9 +1,11 @@
 //! Verified model sessions by id, shared by every request whose receipt names
 //! one. Each session is checked, refreshed and re-verified by one request at
-//! a time.
+//! a time. Requests that waited on a session while its allow-list refresh
+//! failed share that failure; a request that arrives after it retries.
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tracing::info;
@@ -19,7 +21,22 @@ const KEEP_FOR: u64 = MAX_SESSION_AGE + SERVED_AT_SKEW;
 /// The most sessions kept at once.
 const MAX_SESSIONS: usize = 1024;
 
-type Slot = Arc<tokio::sync::Mutex<Option<VerifiedSession>>>;
+type Slot = Arc<Entry>;
+
+#[derive(Default)]
+struct Entry {
+    cached: tokio::sync::Mutex<Cached>,
+    /// Allow-list refreshes finished, read without the lock so a request
+    /// knows which ones ran while it waited.
+    refreshes: AtomicU64,
+}
+
+#[derive(Default)]
+struct Cached {
+    session: Option<VerifiedSession>,
+    /// The last refresh, by its number in `refreshes`, if it failed.
+    failed_refresh: Option<(u64, PhalaError)>,
+}
 
 #[derive(Default)]
 pub struct Sessions {
@@ -51,7 +68,12 @@ impl Sessions {
         F: Future<Output = Result<VerifiedSession, PhalaError>>,
     {
         let slot = self.slot(receipt.session_id(), clock()?)?;
-        let mut cached = slot.lock().await;
+        let refreshes_seen = slot.refreshes.load(Ordering::SeqCst);
+        let mut cached = slot.cached.lock().await;
+        let Cached {
+            session: cached,
+            failed_refresh,
+        } = &mut *cached;
         let mut verify = Some(verify);
         if cached.is_none() {
             let verify = verify.take().ok_or_else(|| unreachable_state("verify"))?;
@@ -65,7 +87,15 @@ impl Sessions {
             match session.covers(receipt, clock()?) {
                 Ok(()) => return Ok(()),
                 Err(CoverageError::StaleAllowList) if !refreshed => {
-                    session.refresh_allow_list(allow_list, clock()?).await?;
+                    if let Some((refresh, error)) = failed_refresh {
+                        if *refresh > refreshes_seen {
+                            return Err(error.clone());
+                        }
+                    }
+                    let result = session.refresh_allow_list(allow_list, clock()?).await;
+                    let refresh = slot.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
+                    *failed_refresh = result.as_ref().err().map(|error| (refresh, error.clone()));
+                    result?;
                     info!(
                         session = receipt.session_id(),
                         "session allow-list answer refreshed"
@@ -302,6 +332,64 @@ mod tests {
             result.unwrap();
         }
         assert_eq!(refresh.inner.queries().len(), 1);
+        assert_eq!(verifier.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn receipts_waiting_on_a_failing_refresh_share_its_failure_then_retry() {
+        let sessions = Sessions::default();
+        let verifier = Verifier::new();
+        cover(
+            &sessions,
+            &verifier,
+            &OnChain::allowing(),
+            GLM_SERVED_AT,
+            GLM_SERVED_AT,
+        )
+        .await
+        .unwrap();
+        let refresh = Gated {
+            inner: OnChain::answering(Err("connection refused")),
+            entered: tokio::sync::Notify::new(),
+            gate: tokio::sync::Notify::new(),
+        };
+        let stale = GLM_SERVED_AT + ALLOW_LIST_TTL;
+        let waiters = (1..=3).map(|offset| {
+            let receipt = glm_receipt_for(&glm_session_id(), GLM_SERVED_AT + offset);
+            let (sessions, verifier, refresh) = (&sessions, &verifier, &refresh);
+            async move {
+                sessions
+                    .cover(
+                        &receipt,
+                        refresh,
+                        || Ok(stale),
+                        |cached| verifier.verify(cached, GLM_SERVED_AT + offset, stale),
+                    )
+                    .await
+            }
+        });
+        let release = async {
+            refresh.entered.notified().await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            refresh.gate.notify_one();
+        };
+        let both = async { tokio::join!(futures_util::future::join_all(waiters), release) };
+        let (results, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), both)
+            .await
+            .unwrap();
+        for result in results {
+            let error = result.unwrap_err();
+            assert!(matches!(error, PhalaError::Unavailable(_)), "{error}");
+        }
+        assert_eq!(refresh.inner.queries().len(), 1);
+
+        let allowing = OnChain::allowing();
+        cover(&sessions, &verifier, &allowing, GLM_SERVED_AT, stale)
+            .await
+            .unwrap();
+        assert_eq!(allowing.queries().len(), 1, "a later request retries");
         assert_eq!(verifier.calls(), 1);
     }
 
