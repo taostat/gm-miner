@@ -1,5 +1,6 @@
 //! Reusable HTTP/1 connections that were attested on their live TLS session.
 
+use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
@@ -11,6 +12,13 @@ use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use hyper::client::conn::http1::SendRequest;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+
+/// Shared UTC clock for pooled connections and their approval checks.
+pub(crate) type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+pub(crate) fn system_clock() -> Clock {
+    Arc::new(Utc::now)
+}
 
 pub const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 pub const MAX_IDLE_AGE: Duration = Duration::from_secs(90);
@@ -55,10 +63,6 @@ pub struct Attested {
 }
 
 impl Attested {
-    fn usable(&self, limits: PoolLimits) -> bool {
-        self.usable_at(limits, Utc::now())
-    }
-
     fn usable_at(&self, limits: PoolLimits, now: DateTime<Utc>) -> bool {
         self.expires_at.is_none_or(|deadline| now < deadline)
             && self.attested_at.elapsed() < limits.age
@@ -122,18 +126,23 @@ impl std::fmt::Debug for Attested {
     }
 }
 
-#[derive(Debug, Default)]
 pub struct Pool {
     idle: Mutex<Vec<Attested>>,
     limits: PoolLimits,
+    clock: Clock,
 }
 
 impl Pool {
     #[must_use]
     pub fn new(limits: PoolLimits) -> Self {
+        Self::with_clock(limits, system_clock())
+    }
+
+    pub(crate) fn with_clock(limits: PoolLimits, clock: Clock) -> Self {
         Self {
             idle: Mutex::new(Vec::new()),
             limits,
+            clock,
         }
     }
 
@@ -141,18 +150,18 @@ impl Pool {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         // Sweep the whole pool so a frequently reused entry cannot keep
         // older, closed transports occupying the remaining idle slots.
-        idle.retain(|connection| connection.usable(self.limits));
+        idle.retain(|connection| self.usable(connection));
         idle.pop()
     }
 
     pub fn give_back(&self, mut connection: Attested) {
         connection.idle_since = Some(Instant::now());
-        if !connection.usable(self.limits) {
+        if !self.usable(&connection) {
             connection.retire();
             return;
         }
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        idle.retain(|connection| connection.usable(self.limits));
+        idle.retain(|connection| self.usable(connection));
         if idle.len() < self.limits.idle {
             idle.push(connection);
         } else {
@@ -163,7 +172,7 @@ impl Pool {
 
     #[must_use]
     pub fn usable(&self, connection: &Attested) -> bool {
-        connection.usable(self.limits)
+        connection.usable_at(self.limits, (self.clock)())
     }
 
     #[must_use]
@@ -172,6 +181,26 @@ impl Pool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+}
+
+impl Default for Pool {
+    fn default() -> Self {
+        Self::new(PoolLimits::default())
+    }
+}
+
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the injected clock is intentionally omitted from debug output"
+)]
+impl fmt::Debug for Pool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Pool")
+            .field("idle", &self.idle)
+            .field("limits", &self.limits)
+            .finish()
     }
 }
 

@@ -33,6 +33,8 @@
 //! SEV-SNP ABI report layout and are cross-checked against
 //! `evidence.quote_report_data` (which must equal the report's `report_data`).
 
+use std::sync::Arc;
+
 use anyhow::{ensure, Context, Result};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -74,6 +76,7 @@ const MEASUREMENT: std::ops::Range<usize> = 0x0090..0x00C0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedIntermediate {
     pub(crate) generation: Generation,
+    pub(crate) not_after: DateTime<Utc>,
     pub ark_der: Vec<u8>,
     pub ask_der: Vec<u8>,
     pub vcek_der: Vec<u8>,
@@ -116,7 +119,7 @@ pub struct SnpEvidence {
     pub raw_report: Vec<u8>,
     /// The `cert_chain` VCEK/ASK/ARK entries (raw DER).
     pub cert_chain: Vec<CertEntry>,
-    report_mirror: serde_json::Value,
+    report_mirror: Arc<serde_json::Map<String, serde_json::Value>>,
 }
 
 fn decode_b64(value: &str) -> Result<Vec<u8>> {
@@ -157,24 +160,20 @@ fn cert_entry(node: &serde_json::Value) -> Result<CertEntry> {
 ///
 /// # Errors
 ///
-/// Returns an error when `raw_report` is missing, is not base64, is not
-/// exactly [`REPORT_LEN`] bytes, or when `cert_chain` is missing or any of its
-/// entries is not an array of bytes. Every one of those is a reject — this is
-/// the fail-closed parse boundary, so malformed evidence never reaches the
-/// cryptographic appraisal below it.
+/// Returns an error for an unsupported schema, a missing or empty report
+/// mirror, a `raw_report` that does not decode from base64 to exactly 1184
+/// bytes, or a missing or malformed `cert_chain`.
 pub fn parse_snp(node: &serde_json::Value) -> Result<SnpEvidence> {
     let object = node.as_object().context("evidence.snp is not an object")?;
     ensure!(
         object.get("schema").and_then(serde_json::Value::as_str) == Some("kubetee.snp-evidence/1"),
         "evidence.snp has an unsupported schema"
     );
-    ensure!(
-        object
-            .get("attestation_report")
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|report| !report.is_empty()),
-        "evidence.snp.attestation_report mirror is absent or empty"
-    );
+    let report_mirror = object
+        .get("attestation_report")
+        .and_then(serde_json::Value::as_object)
+        .filter(|report| !report.is_empty())
+        .context("evidence.snp.attestation_report mirror is absent or empty")?;
     let raw_report = node
         .get("raw_report")
         .and_then(|v| v.as_str())
@@ -216,7 +215,7 @@ pub fn parse_snp(node: &serde_json::Value) -> Result<SnpEvidence> {
     Ok(SnpEvidence {
         raw_report,
         cert_chain,
-        report_mirror: node.clone(),
+        report_mirror: Arc::new(report_mirror.clone()),
     })
 }
 
@@ -261,15 +260,16 @@ fn verify_anchored_chain(
         .is_ok_and(|root_der| root_der == served_ark_der);
     ensure!(anchored, "SNP ARK is not AMD's {generation} root");
 
-    for (name, der) in [("ARK", ark_der), ("ASK", ask_der), ("VCEK", vcek_der)] {
-        snp_platform::ensure_valid_at(name, der, now)?;
-    }
+    let not_after = snp_platform::ensure_valid_at("ARK", ark_der, now)?
+        .min(snp_platform::ensure_valid_at("ASK", ask_der, now)?)
+        .min(snp_platform::ensure_valid_at("VCEK", vcek_der, now)?);
 
     Chain::from((&ask, &ark, &vcek))
         .verify()
         .map_err(|_| anyhow::anyhow!("SNP certificate chain does NOT verify (ARK->ASK->VCEK)"))?;
     Ok(VerifiedIntermediate {
         generation,
+        not_after,
         ark_der: ark_der.to_vec(),
         ask_der: ask_der.to_vec(),
         vcek_der: vcek_der.to_vec(),
@@ -411,11 +411,10 @@ fn mirror_tcb(node: &serde_json::Value, name: &str, tcb: TcbVersion) -> Result<(
 
 /// Parse the served mirror strictly, but only compare it after authenticating
 /// the raw AMD report. Mirror values never become appraisal inputs.
-fn check_report_mirror(node: &serde_json::Value, report: &AttestationReport) -> Result<()> {
-    let mirror = node
-        .get("attestation_report")
-        .and_then(serde_json::Value::as_object)
-        .context("SNP attestation_report mirror is not an object")?;
+fn check_report_mirror(
+    mirror: &serde_json::Map<String, serde_json::Value>,
+    report: &AttestationReport,
+) -> Result<()> {
     for (field, actual) in [
         ("version", u64::from(report.version)),
         ("vmpl", u64::from(report.vmpl)),
@@ -710,8 +709,32 @@ mod tests {
     fn a_malformed_snp_node_fails_closed() {
         let empty = serde_json::json!({});
         assert!(parse_snp(&empty).is_err());
-        let short = serde_json::json!({"raw_report": STANDARD.encode([0u8; 10]), "cert_chain": []});
-        assert!(parse_snp(&short).is_err(), "short raw_report must fail");
+        // A missing schema or a stale digest must not mask the length check.
+        let mut root = live_root();
+        let short = &mut root["evidence"]["snp"];
+        let bytes = [0u8; 10];
+        short["raw_report"] = STANDARD.encode(bytes).into();
+        short["raw_report_sha256"] = hex::encode(sha2::Sha256::digest(bytes)).into();
+        let error = parse_snp(short).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "evidence.snp.raw_report is 10 bytes, expected 1184"
+        );
+    }
+
+    #[test]
+    fn report_mirror_does_not_duplicate_the_decoded_chain_and_raw_report() {
+        let root = live_root();
+        let node = &root["evidence"]["snp"];
+        let parsed = parse_snp(node).unwrap();
+        assert_eq!(
+            parsed.report_mirror.as_ref(),
+            node["attestation_report"].as_object().unwrap()
+        );
+        assert!(Arc::ptr_eq(
+            &parsed.report_mirror,
+            &parsed.clone().report_mirror
+        ));
     }
 
     // ---- Golden v2 SNP evidence (captured live from llm.kubetee.ai) ----
@@ -900,9 +923,10 @@ mod tests {
         // body, not the whole 1184 bytes.)
         let mut snp = live_snp();
         snp.raw_report[MEASUREMENT.start] ^= 0x01;
-        assert!(
-            verify_snp(&snp, Some(&live_qrd()), recorded_at()).is_err(),
-            "a single flipped signed byte must break the AMD signature"
+        let error = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "SNP report signature does NOT verify against the VCEK"
         );
         // The unsigned tail is not covered by the signature; it holds the
         // signature/reserved fields the appraiser never reads. Flipping a tail

@@ -3119,6 +3119,7 @@ dependencies = [
  "dcap-qvl",
  "dstack-sdk",
  "ed25519-dalek",
+ "fd-lock",
  "flate2",
  "futures-util",
  "gm-azure-verify",
@@ -3127,6 +3128,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ml-kem",
+ "multer",
  "rand 0.10.2",
  "reqwest 0.12.28",
  "ring",
@@ -4440,6 +4442,23 @@ checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
 dependencies = [
  "num-traits",
  "pxfm",
+]
+
+[[package]]
+name = "multer"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
+dependencies = [
+ "bytes",
+ "encoding_rs",
+ "futures-util",
+ "http",
+ "httparse",
+ "memchr",
+ "mime",
+ "spin",
+ "version_check",
 ]
 
 [[package]]

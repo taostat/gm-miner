@@ -115,22 +115,25 @@ impl std::fmt::Display for Generation {
 }
 
 /// Check that `der`, the certificate named `name`, is inside its validity
-/// period at `now`.
+/// period at `now` and return its `notAfter` deadline.
 ///
 /// # Errors
 ///
-/// Returns an error when the certificate does not parse, or `now` is before
-/// its `notBefore` or after its `notAfter`.
-pub(crate) fn ensure_valid_at(name: &str, der: &[u8], now: DateTime<Utc>) -> Result<()> {
+/// Returns an error when the certificate does not parse, `now` is before its
+/// `notBefore` or after its `notAfter`, or its deadline is outside chrono's
+/// range.
+pub(crate) fn ensure_valid_at(name: &str, der: &[u8], now: DateTime<Utc>) -> Result<DateTime<Utc>> {
     let certificate = parse(name, der)?;
     let instant = ASN1Time::from_timestamp(now.timestamp())
         .map_err(|error| anyhow::anyhow!("time {now} is outside the X.509 range: {error}"))?;
+    let validity = certificate.validity();
     ensure!(
-        certificate.validity().is_valid_at(instant),
+        validity.is_valid_at(instant),
         "SNP {name} certificate is not valid at {}",
         now.format("%Y-%m-%dT%H:%M:%SZ")
     );
-    Ok(())
+    DateTime::from_timestamp(validity.not_after.timestamp(), 0)
+        .context("SNP certificate notAfter is outside chrono's range")
 }
 
 fn parse<'a>(name: &str, der: &'a [u8]) -> Result<X509Certificate<'a>> {

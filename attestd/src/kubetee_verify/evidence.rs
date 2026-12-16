@@ -1,12 +1,13 @@
-//! The checks on a `KubeTEE` `/v1/attestation` payload, apart from fetching
-//! it: the `kubetee.attestation.v2` quote-bound key binding, the DCAP
-//! appraisal, the event log replay and the key-possession proof.
+//! `KubeTEE` v2 key binding, SNP evidence and key-possession checks.
+//! The TDX fixture tests also exercise DCAP appraisal and event log replay.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+#[cfg(test)]
 use dcap_qvl::policy::QuoteClaims;
+#[cfg(test)]
 use dcap_qvl::quote::TDReport10;
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_FIXED};
 use serde::Deserialize;
@@ -18,18 +19,22 @@ use x509_parser::prelude::FromDer;
 use x509_parser::public_key::PublicKey;
 use x509_parser::x509::SubjectPublicKeyInfo;
 
+#[cfg(test)]
 use crate::eventlog::{self, Register};
 use crate::kubetee_verify::binding;
 use crate::kubetee_verify::evidence_snp;
+#[cfg(test)]
 use crate::tee_evidence;
 
 /// The `GET /v1/attestation` response body.
 #[derive(Clone, Debug, Deserialize)]
 pub struct AttestationPayload {
     pub nonce: String,
+    #[cfg(test)]
     /// The Intel TDX quote (base64). `None` on an AMD SEV-SNP gateway, whose
     /// hardware evidence lives in `evidence.snp` instead.
     pub quote: Option<String>,
+    #[cfg(test)]
     pub cc_eventlog: Option<String>,
     pub key_possession: Option<KeyPossession>,
     #[serde(default)]
@@ -38,9 +43,7 @@ pub struct AttestationPayload {
 
 /// Proof that the endpoint holds the per-boot generated key the quote binds:
 /// an ECDSA P-256 / SHA-256 signature over the quote-bound 64-byte
-/// `report_data`, under the exact DER SPKI the v2 statement names. The
-/// signature verifies only under that key — the operator-custodied serving
-/// key plays no part in it.
+/// `report_data` under the key named in the v2 statement and TLS leaf.
 #[derive(Clone, Debug, Deserialize)]
 pub struct KeyPossession {
     /// The input class the signature covers: must be `quote_report_data`.
@@ -306,6 +309,7 @@ impl BindingGuard {
 /// The domain the v2 keyset's serving key must name.
 const HOST_DOMAIN: &str = "llm.kubetee.ai";
 
+#[cfg(test)]
 /// The measured registers of the TD that minted a quote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Measurements {
@@ -314,6 +318,7 @@ pub struct Measurements {
     pub rtmrs: [Register; 4],
 }
 
+#[cfg(test)]
 impl Measurements {
     fn of(td: &TDReport10) -> Self {
         Self {
@@ -324,15 +329,7 @@ impl Measurements {
     }
 }
 
-/// The measured registers of an attested upstream, whichever TEE produced the
-/// hardware evidence: an Intel TDX TD ([`Measurements`]) or an AMD SEV-SNP guest
-/// ([`evidence_snp::SnpMeasurements`]).
-#[derive(Clone, Debug)]
-pub enum TeeMeasurements {
-    Tdx(Box<Measurements>),
-    Snp(Box<evidence_snp::SnpMeasurements>),
-}
-
+#[cfg(test)]
 /// Check a verified attestation against the nonce this proxy sent, the
 /// `report_data` its v2 binding statement requires, the key-possession proof
 /// under the quote-bound key, and the certificate of the connection it
@@ -377,32 +374,15 @@ pub fn verify_attestation(
     Ok(measurements)
 }
 
-/// How a response's hardware evidence is shaped — which TEE produced it and
-/// where its signed evidence lives. The `kubetee.attestation.v2` SNP gateway
-/// serves `evidence.snp` with a null `quote`; the Intel TDX path serves a
-/// base64 `quote`. [`evidence_tee`] fails closed when the `tee` tag and the
-/// evidence nodes disagree.
-#[derive(Clone, Debug)]
-pub(crate) enum EvidenceTee {
-    /// AMD SEV-SNP: the signed report + chain live in `evidence.snp`.
-    Snp {
-        snp: Value,
-        quote_report_data: Option<String>,
-        vm_config: Value,
-    },
-    /// Intel TDX: a base64 DCAP `quote`.
-    Tdx { quote: String },
+#[derive(Debug)]
+pub(crate) struct SnpFields<'a> {
+    snp: &'a Value,
+    quote_report_data: Option<&'a str>,
+    vm_config: &'a Value,
 }
 
-/// Classify a response's hardware evidence from its `tee` / `evidence` /
-/// `quote` fields, failing closed on any inconsistency (a `tee` that claims
-/// SNP without `evidence.snp`, an `evidence.snp` on a non-SNP `tee`, or a
-/// response with neither). This is the only place the two TEE paths diverge.
-///
-/// # Errors
-///
-/// Returns an error when the shape is inconsistent or no evidence is present.
-pub(crate) fn evidence_tee(root: &Value) -> Result<EvidenceTee> {
+/// Live appraisal and receipt replay require the same SNP response shape.
+pub(crate) fn snp_fields(root: &Value) -> Result<SnpFields<'_>> {
     let object = root
         .as_object()
         .context("KubeTEE attestation is not an object")?;
@@ -445,42 +425,27 @@ pub(crate) fn evidence_tee(root: &Value) -> Result<EvidenceTee> {
                 snp.as_object().is_some_and(|node| !node.is_empty()),
                 "KubeTEE evidence.snp is not a populated object"
             );
-            Ok(EvidenceTee::Snp {
-                snp: snp.clone(),
-                quote_report_data: evidence
-                    .get("quote_report_data")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
+            Ok(SnpFields {
+                snp,
+                quote_report_data: evidence.get("quote_report_data").and_then(Value::as_str),
                 vm_config: evidence
                     .get("vm_config")
-                    .context("KubeTEE SNP evidence has no vm_config")?
-                    .clone(),
+                    .context("KubeTEE SNP evidence has no vm_config")?,
             })
         }
         ("snp", None) => bail!("KubeTEE tee=snp but evidence.snp is absent"),
         ("tdx", None) => {
-            ensure!(
-                runtime_class == "kata-qemu-tdx-runtime-rs",
-                "KubeTEE TDX runtime_class is not kata-qemu-tdx-runtime-rs"
-            );
-            let quote = object
-                .get("quote")
-                .and_then(Value::as_str)
-                .filter(|quote| !quote.is_empty())
-                .context("KubeTEE attestation has no TDX quote")?;
-            Ok(EvidenceTee::Tdx {
-                quote: quote.to_owned(),
-            })
+            bail!("KubeTEE TDX admission is disabled until a TDX release policy exists")
         }
         (_, Some(_)) => bail!("KubeTEE evidence.snp present but tee/tee_type are not snp"),
         (_, None) => bail!("KubeTEE attestation has neither SNP nor TDX evidence"),
     }
 }
 
-/// Exact public `InitData` retained for an offline appraisal replay receipt.
+/// Exact public `InitData` borrowed from the attestation response.
 #[derive(Clone, Debug)]
-pub struct VerifiedInitData {
-    pub toml: String,
+pub struct VerifiedInitData<'a> {
+    pub toml: &'a str,
     pub digest: [u8; 48],
 }
 
@@ -490,10 +455,10 @@ pub struct VerifiedInitData {
 /// # Errors
 /// Returns an error for absent, oversized or wrong-role configuration, invalid
 /// encodings, or a SHA-384/HOST_DATA mismatch with the authenticated report.
-pub fn verify_snp_vm_config(
-    vm_config: &Value,
+pub fn verify_snp_vm_config<'a>(
+    vm_config: &'a Value,
     measurements: &evidence_snp::SnpMeasurements,
-) -> Result<VerifiedInitData> {
+) -> Result<VerifiedInitData<'a>> {
     const MAX_INITDATA_BYTES: usize = 1024 * 1024;
     let object = vm_config
         .as_object()
@@ -548,10 +513,7 @@ pub fn verify_snp_vm_config(
             && hex::decode(host_mirror).ok().as_deref() == Some(measurements.host_data.as_slice()),
         "KubeTEE SNP host_data mirror does not match the authenticated report"
     );
-    Ok(VerifiedInitData {
-        toml: toml.to_owned(),
-        digest,
-    })
+    Ok(VerifiedInitData { toml, digest })
 }
 
 /// Check an AMD SEV-SNP attestation against the nonce this proxy sent, the
@@ -559,45 +521,44 @@ pub fn verify_snp_vm_config(
 /// under the quote-bound key, and the connection's `evidence.snp` hardware
 /// evidence.
 ///
-/// `binding` is from [`BindingGuard::run`] on the same response (which has
-/// already tied the served keyset to the connection's certificate). The SNP
-/// chain is root-anchored to AMD and the report signature checked in
-/// [`evidence_snp::verify_snp`].
+/// Supply the [`Binding`] derived from the same response after checking the
+/// served keyset against the connection's certificate. [`evidence_snp::verify_snp`]
+/// checks the AMD certificate chain and report signature.
 ///
 /// # Errors
 ///
-/// Returns an error naming the first check that fails: the echoed nonce, the
-/// SNP chain/report appraisal, the binding in `report_data`, or the
-/// key-possession proof.
+/// Returns an error if the evidence shape, nonce, SNP chain or report,
+/// `report_data` binding, VM configuration or key-possession proof fails
+/// validation.
 pub fn verify_attestation_snp(
     payload: &AttestationPayload,
-    evidence_node: &serde_json::Value,
-    quote_report_data: Option<&str>,
-    vm_config: &serde_json::Value,
+    root: &Value,
     nonce: &str,
     binding: &Binding,
     now: DateTime<Utc>,
-) -> Result<TeeMeasurements> {
+) -> Result<Box<evidence_snp::SnpMeasurements>> {
+    let fields = snp_fields(root).context("kubetee.attestation.v2 evidence shape")?;
     ensure!(
         payload.nonce.as_bytes() == nonce.as_bytes(),
         "KubeTEE echoed a different nonce"
     );
-    let snp = evidence_snp::parse_snp(evidence_node)?;
-    let measurements = evidence_snp::verify_snp(&snp, quote_report_data, now)
+    let snp = evidence_snp::parse_snp(fields.snp)?;
+    let measurements = evidence_snp::verify_snp(&snp, fields.quote_report_data, now)
         .context("AMD SEV-SNP evidence appraisal")?;
     ensure!(
         measurements.report_data == binding.report_data,
         "SNP report_data is not the kubetee.attestation.v2 binding for the nonce sent"
     );
-    verify_snp_vm_config(vm_config, &measurements)?;
+    verify_snp_vm_config(fields.vm_config, &measurements)?;
     let possession = payload
         .key_possession
         .as_ref()
         .context("KubeTEE attestation has no key_possession")?;
     verify_key_possession(possession, &binding.report_data, &binding.bound_key)?;
-    Ok(TeeMeasurements::Snp(Box::new(measurements)))
+    Ok(Box::new(measurements))
 }
 
+#[cfg(test)]
 fn verify_event_log(log: &str, quoted: &[Register; 4]) -> Result<()> {
     let log = STANDARD.decode(log).context("decode KubeTEE cc_eventlog")?;
     let replayed = eventlog::replay(&eventlog::parse(&log)?);
@@ -610,12 +571,8 @@ fn verify_event_log(log: &str, quoted: &[Register; 4]) -> Result<()> {
     Ok(())
 }
 
-/// Check that the key-possession proof verifies over the quote-bound 64-byte
-/// `report_data` under the **bound** key — the DER SPKI the v2 statement
-/// names — not under the TLS serving key. This is what proves the guest
-/// generated (and holds) a fresh per-boot key: the signature covers the exact
-/// `report_data` the hardware quote commits, and only the key committed by
-/// that quote can produce it.
+/// Verify the signature over the hardware report's 64-byte `report_data`.
+/// The binding check ties the signing key to this connection's TLS leaf.
 ///
 /// The proof names `input: "quote_report_data"` and
 /// `alg: "ecdsa-secp256r1-sha256"` (ECDSA P-256 / SHA-256, DER encoding —
@@ -678,33 +635,17 @@ pub(crate) fn p256_point(pkix: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// Log the replica and measured registers of a newly attested connection.
-pub fn log_attested(pod: &str, measurements: &TeeMeasurements) {
-    match measurements {
-        TeeMeasurements::Tdx(m) => {
-            let [rtmr0, rtmr1, rtmr2, rtmr3] = m.rtmrs.map(hex::encode);
-            info!(
-                pod,
-                mrtd = hex::encode(m.mrtd),
-                mr_config_id = hex::encode(m.mr_config_id),
-                rtmr0,
-                rtmr1,
-                rtmr2,
-                rtmr3,
-                "KubeTEE connection attested"
-            );
-        }
-        TeeMeasurements::Snp(m) => {
-            info!(
-                pod,
-                measurement = hex::encode(m.measurement),
-                host_data = hex::encode(m.host_data),
-                policy = m.policy,
-                chip_id = hex::encode(m.chip_id),
-                "KubeTEE connection attested"
-            );
-        }
-    }
+/// Log the replica and SNP measurements of a newly attested connection.
+pub fn log_attested(pod: &str, m: &evidence_snp::SnpMeasurements, release_version: u64) {
+    info!(
+        pod,
+        release_version,
+        measurement = hex::encode(m.measurement),
+        host_data = hex::encode(m.host_data),
+        policy = m.policy,
+        chip_id = hex::encode(m.chip_id),
+        "KubeTEE connection attested"
+    );
 }
 
 #[cfg(test)]
@@ -750,10 +691,7 @@ mod snp_composition_tests {
 
     #[test]
     fn coherent_snp_labels_and_populated_evidence_are_required() {
-        assert!(matches!(
-            evidence_tee(&root()).unwrap(),
-            EvidenceTee::Snp { .. }
-        ));
+        snp_fields(&root()).unwrap();
         for (field, value) in [
             ("tee", "tdx"),
             ("tee_type", "tdx"),
@@ -762,14 +700,14 @@ mod snp_composition_tests {
         ] {
             let mut changed = root();
             changed[field] = Value::from(value);
-            assert!(evidence_tee(&changed).is_err(), "accepted {field} mismatch");
+            assert!(snp_fields(&changed).is_err(), "accepted {field} mismatch");
         }
         let mut absent = root();
         absent["evidence"]["snp"] = Value::Null;
-        assert!(evidence_tee(&absent).is_err());
+        assert!(snp_fields(&absent).is_err());
         let mut wrong_binding = root();
         wrong_binding["bindings"]["version"] = Value::from("kubetee.attestation.v1");
-        assert!(evidence_tee(&wrong_binding).is_err());
+        assert!(snp_fields(&wrong_binding).is_err());
     }
 
     #[test]
@@ -860,19 +798,9 @@ mod snp_composition_tests {
         let binding =
             BindingGuard::run(&bytes, nonce, CUSTODY_LEAF, custody_recorded_at()).unwrap();
         let payload: AttestationPayload = serde_json::from_value(root.clone()).unwrap();
-        let measurements = verify_attestation_snp(
-            &payload,
-            &root["evidence"]["snp"],
-            root["evidence"]["quote_report_data"].as_str(),
-            &root["evidence"]["vm_config"],
-            nonce,
-            &binding,
-            custody_recorded_at(),
-        )
-        .unwrap();
-        let TeeMeasurements::Snp(measurements) = measurements else {
-            unreachable!("SNP fixture selected another TEE")
-        };
+        let measurements =
+            verify_attestation_snp(&payload, &root, nonce, &binding, custody_recorded_at())
+                .unwrap();
         assert_eq!(
             measurements.report,
             ByteParser::from_bytes(&measurements.evidence.raw_report).unwrap()

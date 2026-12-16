@@ -2,26 +2,16 @@
     clippy::unwrap_used,
     reason = "test fixtures intentionally fail hard on malformed local values"
 )]
-#![expect(
-    clippy::panic,
-    reason = "test helpers assert the recorded TDX fixture shape"
-)]
+//! The successful end-to-end path uses the recorded SNP v2 capture, signed
+//! release document and AMD CRL. A recorded TDX response exercises the
+//! fail-closed admission gate. Direct evidence tests retain the TDX appraisal
+//! fixtures for the verification code used by other paths.
 
-//! The hardware evidence (quote, collateral, event log) is one live
-//! `kubetee.attestation` `GET /v1/attestation` response from `llm.kubetee.ai`
-//! (2026-11-04, pod `litellm-5dcbc54579-7rm6g`) and the Intel collateral for
-//! its quote. The **binding** is rebuilt as `kubetee.attestation.v2` around a
-//! per-boot generated key (the quote's `report_data` is set to that key's
-//! binding), since v2 is the only contract this proxy accepts. The end-to-end
-//! tests serve that quote from a local TLS server whose certificate chains to
-//! a test root and which signs the v2 key-possession proof with its own
-//! per-boot key. [`FixtureChain`] is the only substitution on the hardware
-//! path.
-
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use dcap_qvl::policy::QuoteClaims;
@@ -35,6 +25,7 @@ use ring::signature::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
@@ -291,16 +282,6 @@ fn verify_with_v2(
     let mut claims = claims();
     td_mut(&mut claims).report_data = v2.report_data;
     verify_attestation(payload, nonce, &claims, FIXTURE_NOW, &binding_of(v2))
-}
-
-/// The `Attestation.measurements` field is the TEE-dispatched enum; the
-/// fixtures are the recorded Intel TDX evidence, so every attested result is
-/// the `Tdx` arm. Panic if that ever changes.
-fn tdx(m: &TeeMeasurements) -> &Measurements {
-    match m {
-        TeeMeasurements::Tdx(t) => t,
-        TeeMeasurements::Snp(_) => panic!("expected TDX measurements"),
-    }
 }
 
 fn failure(result: Result<Measurements>) -> String {
@@ -880,7 +861,7 @@ fn an_rtmr3_extended_without_events_does_not_replay() {
 }
 
 #[test]
-fn the_model_list_is_narrowed_to_the_chat_image_and_video_models() {
+fn the_model_list_is_narrowed_to_verified_chat_and_media_models() {
     let list = serde_json::json!({"object": "list", "data": [
         {"id": "moonshotai/kimi-k3.1-pro-tee", "object": "model"},
         {"id": "moonshotai/kimi-k3.1-pro", "object": "model"},
@@ -911,6 +892,8 @@ fn the_model_list_is_narrowed_to_the_chat_image_and_video_models() {
 
 /// The `KubeTEE` gateway chat model gm sources; its id ends in `-tee`.
 const GATEWAY_MODELS: [&str; 1] = ["moonshotai/kimi-k3.1-pro-tee"];
+const GATEWAY_IMAGE_MODELS: [&str; 1] = ["minimaxai/minimax-h3-image-tee"];
+const GATEWAY_VIDEO_MODELS: [&str; 1] = ["minimaxai/minimax-h3-tee"];
 
 /// Ids the gateway no longer serves, gateway models gm does not source, and
 /// the image and video models, which are never chat targets.
@@ -938,8 +921,10 @@ const NOT_TARGETS: [&str; 20] = [
 ];
 
 #[test]
-fn the_targets_are_exactly_the_gateway_chat_models() {
+fn the_targets_are_exactly_the_gateway_chat_and_media_models() {
     assert_eq!(TARGETS.as_slice(), GATEWAY_MODELS.as_slice());
+    assert_eq!(IMAGE_MODELS.as_slice(), GATEWAY_IMAGE_MODELS.as_slice());
+    assert_eq!(VIDEO_MODELS.as_slice(), GATEWAY_VIDEO_MODELS.as_slice());
     for name in NOT_TARGETS {
         assert!(!TARGETS.contains(&name), "{name}");
     }
@@ -992,7 +977,7 @@ fn the_upstream_request_carries_no_supplier_or_selector_header() {
         .header("connection", "keep-alive")
         .body(Body::empty())
         .unwrap();
-    let upstream = upstream_request(request).unwrap();
+    let upstream = upstream_request(request, RequestKind::Chat).unwrap();
     assert!(upstream
         .headers()
         .keys()
@@ -1013,31 +998,28 @@ enum Chat {
     Dropped,
     /// The model list sends headers and half its body, then nothing.
     StalledModelList,
-    /// The chat sends its first event, then nothing more.
+    ModelList(u16, &'static str),
+    /// The response sends its first frame, then nothing more.
     FirstEventOnly,
     /// The chat sends one event, then supplier and ordinary trailers.
     Trailed,
+    /// The supplier returns an HTTP error for a submitted request.
+    Unavailable,
+    Redirect,
+    /// A video content response arrives in two large frames.
+    LargeMediaContent,
 }
 
 #[derive(Clone, Copy)]
 enum Evidence {
     Genuine,
+    Tdx,
     Snp,
     SnpMissingInitData,
     Unavailable,
-    /// A `key_possession` proof under a per-boot key the quote does not bind.
-    OtherKey,
-    /// A self-consistent binding whose keyset names the connection's serving
-    /// key while the statement binds another per-boot key: a serving key
-    /// held outside the guest. It also carries a legacy `tls_possession`.
-    ForeignServingKey,
     /// The recorded pre-ACME SNP capture: genuine hardware evidence served
     /// under a TLS key that is not its quote-bound key.
     SnpPreCustody,
-    /// The recorded response echoed under a nonce other than the one sent.
-    Replayed,
-    /// The recorded response without its `keyset` and `bindings`.
-    Unbound,
     /// Headers and half the body, then nothing.
     Stalled,
 }
@@ -1048,26 +1030,29 @@ struct Upstream {
     accepts: AtomicUsize,
     attestations: AtomicUsize,
     chats: AtomicUsize,
+    media_requests: AtomicUsize,
     model_lists: AtomicUsize,
+    handshakes: Mutex<Vec<rustls::HandshakeKind>>,
     chat_headers: Mutex<Vec<HeaderMap>>,
     /// Every chat request body, as the gateway received it.
     chat_bodies: Mutex<Vec<Bytes>>,
+    media_routes: Mutex<Vec<String>>,
+    media_headers: Mutex<Vec<HeaderMap>>,
+    media_bodies: Mutex<Vec<Bytes>>,
     /// Every attestation request's query, headers and body length.
     attestation_requests: Mutex<Vec<(String, HeaderMap, usize)>>,
 }
 
 /// The per-boot key + v2 binding the local upstream serves for the test leaf
-/// and the fixture nonce: one pair for the whole test, since the quote's
-/// `report_data` and the possession signature must agree on it.
+/// and the fixture nonce.
 struct TestBinding {
     key: PerBootKey,
     v2: V2Binding,
     nonce: String,
 }
 
-/// The recorded quote's `report_data` is replaced — the one substitution — by
-/// the value the served v2 statement derives, exactly as the hardware quote
-/// binds whatever `report_data` the guest minted its binding into.
+/// A v2 binding for the TDX fixture response, used only to reach the TDX
+/// admission gate after the response binding itself has been checked.
 static TEST_BINDING: LazyLock<TestBinding> = LazyLock::new(|| {
     let key = PerBootKey::custody_with(&ECDSA_P256_SHA256_FIXED_SIGNING);
     let nonce = payload().nonce.clone();
@@ -1079,22 +1064,14 @@ fn test_binding() -> &'static TestBinding {
     &TEST_BINDING
 }
 
-struct FixtureChain;
-
-#[async_trait]
-impl QuoteChain for FixtureChain {
-    async fn verify(&self, quote: &[u8]) -> Result<(QuoteClaims, u64)> {
-        let mut claims = tee_evidence::verify_signature_chain(quote, collateral(), FIXTURE_NOW)?;
-        td_mut(&mut claims).report_data = test_binding().v2.report_data;
-        Ok((claims, FIXTURE_NOW))
-    }
-}
-
 fn attestation_body(evidence: Evidence) -> Vec<u8> {
     if matches!(evidence, Evidence::SnpPreCustody) {
         return SNP_PRE_CUSTODY_CAPTURE.to_vec();
     }
-    if matches!(evidence, Evidence::Snp | Evidence::SnpMissingInitData) {
+    if matches!(
+        evidence,
+        Evidence::Genuine | Evidence::Snp | Evidence::SnpMissingInitData
+    ) {
         // Served as captured; only `SnpMissingInitData` removes a field.
         let mut packet: Value = serde_json::from_slice(SNP_CAPTURE).unwrap();
         if matches!(evidence, Evidence::SnpMissingInitData) {
@@ -1106,48 +1083,11 @@ fn attestation_body(evidence: Evidence) -> Vec<u8> {
         return serde_json::to_vec(&packet).unwrap();
     }
     let served = test_binding();
-    let nonce = match evidence {
-        Evidence::Replayed => hex::encode([5_u8; 32]),
-        _ => served.nonce.clone(),
-    };
-    // The possession proof is over the served binding's report_data (the same
-    // one FixtureChain puts in the quote), so `Genuine` verifies end to end.
-    let possession = match evidence {
-        Evidence::OtherKey => Some(PerBootKey::es256().possession(&served.v2.report_data)),
-        _ => Some(served.key.possession(&served.v2.report_data)),
-    };
-    let mut body: Value = if matches!(evidence, Evidence::ForeignServingKey) {
-        let foreign = PerBootKey::es256();
-        let v2 = v2_binding_with(
-            &foreign,
-            &served.nonce,
-            CUSTODY_LEAF,
-            TEST_KEYSET_NOT_AFTER,
-            None,
-        );
-        let mut body: Value = serde_json::from_slice(&v2_body(
-            &v2,
-            &served.nonce,
-            Some(foreign.possession(&v2.report_data)),
-        ))
-        .unwrap();
-        body["tls_possession"] = serde_json::json!({
-            "tls_signature": STANDARD.encode([7_u8; 64]),
-            "tls_signature_alg": "ES256",
-            "tls_signature_input": "sha256(nonce)",
-            "tls_cert_sha256": hex::encode(Sha256::digest(CUSTODY_LEAF)),
-        });
-        body
-    } else {
-        serde_json::from_slice(&v2_body(&served.v2, &served.nonce, possession)).unwrap()
-    };
-    body["nonce"] = Value::from(nonce);
-    if matches!(evidence, Evidence::Unbound) {
-        let fields = body.as_object_mut().unwrap();
-        fields.remove("keyset");
-        fields.remove("bindings");
-    }
-    serde_json::to_vec(&body).unwrap()
+    v2_body(
+        &served.v2,
+        &served.nonce,
+        Some(served.key.possession(&served.v2.report_data)),
+    )
 }
 
 type Reply = Response<Either<Full<Bytes>, Frames>>;
@@ -1185,6 +1125,13 @@ impl Frames {
             then_stall: false,
         }
     }
+
+    fn chunked(chunks: Vec<Bytes>) -> Self {
+        Self {
+            frames: chunks.into_iter().map(hyper::body::Frame::data).collect(),
+            then_stall: false,
+        }
+    }
 }
 
 impl hyper::body::Body for Frames {
@@ -1214,10 +1161,21 @@ fn stalled(body: &[u8]) -> Reply {
         .unwrap()
 }
 
+fn redirect() -> Reply {
+    let mut response = reply(307, "moved");
+    response.headers_mut().insert(
+        axum::http::header::LOCATION,
+        HeaderValue::from_static("https://example.invalid/new"),
+    );
+    response
+}
+
 async fn chat_reply(chat: Chat) -> Option<Reply> {
     match chat {
         Chat::Unauthorized => return Some(reply(401, "{\"error\":\"unauthorized\"}")),
+        Chat::Redirect => return Some(redirect()),
         Chat::Dropped => return None,
+        Chat::Unavailable => return Some(reply(503, "unavailable")),
         Chat::Slow => tokio::time::sleep(Duration::from_millis(300)).await,
         Chat::FirstEventOnly => {
             let response = Response::builder()
@@ -1243,7 +1201,7 @@ async fn chat_reply(chat: Chat) -> Option<Reply> {
                 .body(Either::Right(Frames::trailed(FIRST_EVENT, trailers)));
             return Some(response.unwrap());
         }
-        Chat::Served | Chat::StalledModelList => {}
+        Chat::Served | Chat::ModelList(..) | Chat::StalledModelList | Chat::LargeMediaContent => {}
     }
     let response = Response::builder()
         .status(200)
@@ -1282,6 +1240,22 @@ async fn handle(
     }
     if path == MODELS {
         upstream.model_lists.fetch_add(1, Ordering::SeqCst);
+        if matches!(upstream.chat, Chat::Redirect) {
+            return Ok(redirect());
+        }
+        if let Chat::ModelList(status, body) = upstream.chat {
+            let mut response = reply(status, body);
+            for (name, value) in [
+                ("etag", r#""upstream-catalog""#),
+                ("content-digest", "sha-256=:AA==:"),
+                ("x-request-id", "catalog"),
+            ] {
+                response
+                    .headers_mut()
+                    .insert(name, HeaderValue::from_static(value));
+            }
+            return Ok(response);
+        }
         let authorized = request
             .headers()
             .get(AUTHORIZATION)
@@ -1302,6 +1276,21 @@ async fn handle(
             reply(401, "{\"error\":\"no key\"}")
         });
     }
+    if path == IMAGE_GENERATIONS || path == VIDEOS || path.starts_with("/v1/videos/") {
+        upstream.media_requests.fetch_add(1, Ordering::SeqCst);
+        let (parts, body) = request.into_parts();
+        upstream
+            .media_routes
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", parts.method, parts.uri));
+        upstream.media_headers.lock().unwrap().push(parts.headers);
+        let body = body.collect().await.unwrap().to_bytes();
+        upstream.media_bodies.lock().unwrap().push(body);
+        return media_reply(upstream.chat, &path)
+            .await
+            .ok_or_else(|| std::io::Error::other("media request upstream connection was dropped"));
+    }
     upstream.chats.fetch_add(1, Ordering::SeqCst);
     let (parts, body) = request.into_parts();
     upstream.chat_headers.lock().unwrap().push(parts.headers);
@@ -1310,6 +1299,46 @@ async fn handle(
     chat_reply(upstream.chat)
         .await
         .ok_or_else(|| std::io::Error::other("dropped"))
+}
+
+async fn media_reply(chat: Chat, path: &str) -> Option<Reply> {
+    match chat {
+        Chat::Unauthorized => return Some(reply(401, "{\"error\":\"unauthorized\"}")),
+        Chat::Redirect => return Some(redirect()),
+        Chat::Dropped => return None,
+        Chat::Unavailable => return Some(reply(503, "unavailable")),
+        Chat::Slow => tokio::time::sleep(Duration::from_millis(300)).await,
+        Chat::FirstEventOnly => return Some(stalled(b"media-data")),
+        Chat::LargeMediaContent if path.ends_with("/content") => {
+            let chunks = vec![
+                Bytes::from(vec![b'a'; 2 * 1024 * 1024]),
+                Bytes::from(vec![b'b'; 1024 * 1024]),
+            ];
+            return Some(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "video/mp4")
+                    .header("x-litellm-key-spend", "0.42")
+                    .body(Either::Right(Frames::chunked(chunks)))
+                    .unwrap(),
+            );
+        }
+        Chat::Served
+        | Chat::ModelList(..)
+        | Chat::StalledModelList
+        | Chat::Trailed
+        | Chat::LargeMediaContent => {}
+    }
+    Some(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .header("x-litellm-key-spend", "0.42")
+            .body(Either::Left(Full::new(Bytes::from_static(
+                br#"{"accepted":true}"#,
+            ))))
+            .unwrap(),
+    )
 }
 
 fn limits() -> Limits {
@@ -1324,9 +1353,14 @@ async fn serve(evidence: Evidence, chat: Chat, limits: Limits) -> (KubeteeVerifi
         accepts: AtomicUsize::new(0),
         attestations: AtomicUsize::new(0),
         chats: AtomicUsize::new(0),
+        media_requests: AtomicUsize::new(0),
         model_lists: AtomicUsize::new(0),
+        handshakes: Mutex::new(Vec::new()),
         chat_headers: Mutex::new(Vec::new()),
         chat_bodies: Mutex::new(Vec::new()),
+        media_routes: Mutex::new(Vec::new()),
+        media_headers: Mutex::new(Vec::new()),
+        media_bodies: Mutex::new(Vec::new()),
         attestation_requests: Mutex::new(Vec::new()),
     });
     let mut config =
@@ -1350,6 +1384,9 @@ async fn serve(evidence: Evidence, chat: Chat, limits: Limits) -> (KubeteeVerifi
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
+                if let Some(kind) = tls.get_ref().1.handshake_kind() {
+                    state.handshakes.lock().unwrap().push(kind);
+                }
                 let service = service_fn(move |request| handle(Arc::clone(&state), request));
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
@@ -1359,16 +1396,33 @@ async fn serve(evidence: Evidence, chat: Chat, limits: Limits) -> (KubeteeVerifi
     });
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(TEST_ROOT.to_vec())).unwrap();
-    let mut verifier = KubeteeVerifier::with_parts(
-        roots,
-        Some(address),
-        Arc::new(FixtureChain),
-        fixture_nonce,
-        limits,
-    );
-    // The local upstream terminates TLS with the RSA test leaf; the binding
-    // is checked against the P-256 leaf that carries the per-boot key.
-    verifier.tls_binding_leaf = Some(CUSTODY_LEAF.to_vec());
+    let is_tdx = matches!(evidence, Evidence::Tdx);
+    let nonce = if is_tdx { fixture_nonce } else { snp_nonce };
+    let mut verifier = KubeteeVerifier::from_parts(roots, Some(address), nonce, limits);
+    // The local upstream uses a test TLS leaf; the captured SNP statement is
+    // bound to its recorded custody leaf.
+    verifier.tls_binding_leaf = Some(if is_tdx {
+        CUSTODY_LEAF.to_vec()
+    } else {
+        SNP_CAPTURE_LEAF.to_vec()
+    });
+    if !is_tdx {
+        verifier.crls = Some(Arc::new(RecordedCrl));
+        verifier.clock = snp_capture_clock();
+        verifier.pool = Arc::new(Pool::with_clock(
+            limits.pool_limits(),
+            Arc::clone(&verifier.clock),
+        ));
+        verifier.references = Some(
+            reference::ReferenceCache::from_signed_snapshot_for_test(
+                SNP_CAPTURE_REFERENCE,
+                &reference::pinned_verifying_key().unwrap(),
+                snp_capture_clock(),
+            )
+            .await
+            .unwrap(),
+        );
+    }
     (verifier, upstream)
 }
 
@@ -1394,7 +1448,7 @@ impl snp_collateral::IntermediateCrlFetch for OfflineCrl {
 
 /// An instant shortly after the SNP captures were recorded, inside the
 /// validity of their certificates, keysets, release document and CRL.
-fn snp_capture_clock() -> reference::Clock {
+fn snp_capture_clock() -> Clock {
     Arc::new(|| "2026-12-08T11:00:00Z".parse().unwrap())
 }
 
@@ -1411,6 +1465,23 @@ impl snp_collateral::IntermediateCrlFetch for RecordedCrl {
             generation,
             AMD_GENOA_CRL,
         ))
+    }
+}
+
+struct AdvancingCrl {
+    clock_seconds: Arc<AtomicI64>,
+    next_time: i64,
+}
+
+#[async_trait]
+impl snp_collateral::IntermediateCrlFetch for AdvancingCrl {
+    async fn fetch(
+        &self,
+        generation: snp_platform::Generation,
+    ) -> Result<snp_collateral::RetrievedCrl> {
+        let response = snp_collateral::retrieved_for_test(generation, AMD_GENOA_CRL);
+        self.clock_seconds.store(self.next_time, Ordering::SeqCst);
+        Ok(response)
     }
 }
 
@@ -1441,7 +1512,9 @@ async fn serve_snp(policy: SnpReference, evidence: Evidence) -> (KubeteeVerifier
     }
     verifier.crls = Some(Arc::new(OfflineCrl));
     verifier.clock = snp_capture_clock();
-    if !matches!(policy, SnpReference::Missing) {
+    if matches!(policy, SnpReference::Missing) {
+        verifier.references = None;
+    } else {
         let mut document: Value = serde_json::from_slice(SNP_CAPTURE_REFERENCE).unwrap();
         document.as_object_mut().unwrap().remove("signature");
         if matches!(policy, SnpReference::Nonmember) {
@@ -1477,6 +1550,7 @@ async fn serve_snp(policy: SnpReference, evidence: Evidence) -> (KubeteeVerifier
                 &key,
                 snp_capture_clock(),
             )
+            .await
             .unwrap(),
         );
     }
@@ -1495,6 +1569,77 @@ fn chat(selector: &str) -> Request<Body> {
             serde_json::json!({"model": selector, "stream": true}).to_string(),
         ))
         .unwrap()
+}
+
+fn media_request(
+    method: Method,
+    path: &str,
+    selector: Option<&str>,
+    content_type: Option<&str>,
+    body: Body,
+) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(AUTHORIZATION, "Bearer kt");
+    if let Some(selector) = selector {
+        request = request.header(SELECTOR_HEADER, selector);
+    }
+    if let Some(content_type) = content_type {
+        request = request.header(CONTENT_TYPE, content_type);
+    }
+    request.body(body).unwrap()
+}
+
+fn image_request(body: &str, selector: Option<&str>) -> Request<Body> {
+    media_request(
+        Method::POST,
+        IMAGE_GENERATIONS,
+        selector,
+        Some("application/json"),
+        Body::from(body.to_owned()),
+    )
+}
+
+fn video_create_request(body: &str, selector: Option<&str>) -> Request<Body> {
+    media_request(
+        Method::POST,
+        VIDEOS,
+        selector,
+        Some("multipart/form-data; boundary=gm-test-boundary"),
+        Body::from(body.to_owned()),
+    )
+}
+
+fn video_multipart_body(models: &[&str]) -> String {
+    let mut body = String::new();
+    for model in models {
+        body.push_str(
+            "--gm-test-boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n",
+        );
+        body.push_str(model);
+        body.push_str("\r\n");
+    }
+    body.push_str(
+        "--gm-test-boundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\na red apple on a white table\r\n--gm-test-boundary--\r\n",
+    );
+    body
+}
+
+fn video_read_request(method: Method, path: &str, selector: Option<&str>) -> Request<Body> {
+    media_request(method, path, selector, None, Body::empty())
+}
+
+async fn assert_local_bad_request(verifier: &KubeteeVerifier, request: Request<Body>) {
+    let error = verifier.forward(request).await.unwrap_err();
+    let response = error_response(&error);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{error:#}");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&body).contains("KubeTEE"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
 }
 
 fn chat_with_session(selector: &str, ids: &[&str], supplier_id: Option<&str>) -> Request<Body> {
@@ -1524,6 +1669,136 @@ async fn round_trip(verifier: &KubeteeVerifier, selector: &str) -> (StatusCode, 
     )
 }
 
+#[tokio::test]
+async fn separate_kubetee_connections_use_full_tls_handshakes() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    for _ in 0..2 {
+        let (connection, _) = verifier.connect_and_attest().await.unwrap();
+        connection.driver.abort();
+    }
+    assert_eq!(
+        *upstream.handshakes.lock().unwrap(),
+        [rustls::HandshakeKind::Full, rustls::HandshakeKind::Full]
+    );
+}
+
+#[tokio::test]
+async fn cancelling_attestation_aborts_a_stalled_connection_driver() {
+    let (verifier, _) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    // Keep the HTTP dispatcher alive but stalled, so dropping the sender
+    // alone cannot finish the driver.
+    let (io, mut peer) = tokio::io::duplex(1024);
+    let (sender, dispatcher) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io))
+            .await
+            .unwrap();
+    let driver = tokio::spawn(async move {
+        let _dispatcher = dispatcher;
+        std::future::pending().await
+    });
+    let upstream = UpstreamConnection {
+        sender,
+        driver,
+        leaf: CertificateDer::from(TEST_LEAF),
+        peer: verifier.address.unwrap(),
+    };
+    let slot = Arc::clone(&verifier.appraisal_slots)
+        .try_acquire_owned()
+        .unwrap();
+    let mut pending = Box::pin(verifier.attest_connection(upstream, Arc::new(slot)));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    drop(pending);
+    assert_eq!(
+        timeout(Duration::from_secs(1), peer.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "cancelled attestation must close the transport"
+    );
+}
+
+#[tokio::test]
+async fn evidence_work_runs_off_the_reactor_and_keeps_its_slot_on_cancellation() {
+    check_appraisal_worker(false).await;
+}
+
+#[tokio::test]
+async fn crl_work_runs_off_the_reactor_and_keeps_its_slot_on_cancellation() {
+    check_appraisal_worker(true).await;
+}
+
+async fn check_appraisal_worker(after_crl_fetch: bool) {
+    // Pause on the first clock read in the selected phase. AdvancingCrl
+    // marks the fetch boundary without changing the fixture time.
+    let (mut verifier, _) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    let fetched = Arc::new(AtomicI64::new(0));
+    verifier.crls = Some(Arc::new(AdvancingCrl {
+        clock_seconds: Arc::clone(&fetched),
+        next_time: 1,
+    }));
+    let reactor = std::thread::current().id();
+    let (started, observed) = tokio::sync::oneshot::channel();
+    let (release, pause) = tokio::sync::oneshot::channel();
+    let gate = Mutex::new(Some((started, pause)));
+    let now = snp_capture_clock()();
+    verifier.clock = Arc::new(move || {
+        if after_crl_fetch && fetched.load(Ordering::SeqCst) == 0 {
+            return now;
+        }
+        if let Some((started, pause)) = gate.lock().unwrap().take() {
+            let worker = std::thread::current().id();
+            started.send(worker).unwrap();
+            if worker != reactor {
+                let _ = pause.blocking_recv();
+            }
+        }
+        now
+    });
+    let slots = Arc::clone(&verifier.appraisal_slots);
+    let task = tokio::spawn(async move { verifier.preflight().await });
+    let worker = timeout(Duration::from_secs(5), observed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(worker, reactor, "appraisal work blocked the async worker");
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(slots.available_permits(), MAX_CONCURRENT_APPRAISALS - 1);
+    release.send(()).unwrap();
+    let all = u32::try_from(MAX_CONCURRENT_APPRAISALS).unwrap();
+    let _slots = timeout(Duration::from_secs(5), slots.acquire_many(all))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn new_attestations_respect_the_concurrency_limit() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    let held_slots = (0..MAX_CONCURRENT_APPRAISALS)
+        .map(|_| {
+            Arc::clone(&verifier.appraisal_slots)
+                .try_acquire_owned()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("concurrent attestation limit"),
+        "{error:#}"
+    );
+    assert_eq!(
+        error_response(&error).status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(counts(&upstream), (0, 0, 0));
+    drop(held_slots);
+    assert_eq!(round_trip(&verifier, TARGETS[0]).await.0, StatusCode::OK);
+    assert_eq!(counts(&upstream), (1, 1, 1));
+}
+
 fn counts(upstream: &Upstream) -> (usize, usize, usize) {
     (
         upstream.accepts.load(Ordering::SeqCst),
@@ -1550,7 +1825,7 @@ async fn a_chat_streams_through_unchanged_without_supplier_headers() {
         "one connection, one quote, one chat"
     );
     let (query, _, _) = upstream.attestation_requests.lock().unwrap().remove(0);
-    assert_eq!(query, format!("nonce={}", payload().nonce));
+    assert_eq!(query, format!("nonce={}", hex::encode(snp_nonce())));
     let sent = upstream.chat_headers.lock().unwrap().remove(0);
     assert!(sent
         .keys()
@@ -1601,20 +1876,26 @@ async fn chat_session_ids_are_validated_and_supplier_values_are_untrusted() {
 async fn retiring_an_expired_connection_attests_again_before_chat_or_models() {
     let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
     let mut connection = verifier.checkout().await.unwrap();
-    assert_eq!(
-        connection.expires_at,
-        Some(TEST_KEYSET_NOT_AFTER.parse().unwrap())
-    );
-    connection.expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+    let keyset_expiry: DateTime<Utc> = serde_json::from_slice::<Value>(SNP_CAPTURE).unwrap()
+        ["keyset"]["not_after"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(connection
+        .expires_at
+        .is_some_and(|expires| expires <= keyset_expiry));
+    connection.expires_at = Some((verifier.clock)());
     verifier.pool.give_back(connection);
     assert_eq!(verifier.idle_connections(), 0);
     assert_eq!(round_trip(&verifier, TARGETS[0]).await.1, SSE.as_bytes());
     assert_eq!(counts(&upstream), (2, 2, 1));
 
     let mut connection = verifier.pool.take().unwrap();
-    connection.expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+    connection.expires_at = Some((verifier.clock)());
     verifier.pool.give_back(connection);
     let request = Request::builder()
+        .uri(MODELS)
         .header(AUTHORIZATION, "Bearer kt")
         .body(Body::empty())
         .unwrap();
@@ -1624,6 +1905,110 @@ async fn retiring_an_expired_connection_attests_again_before_chat_or_models() {
     );
     assert_eq!(counts(&upstream), (3, 3, 1));
     assert_eq!(upstream.model_lists.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_snp_fixture_pool_uses_the_capture_clock() {
+    let (verifier, _) = serve_admitted_snp().await;
+    let (mut pooled, attestation) = verifier.connect_and_attest().await.unwrap();
+    let now = attestation.replay.verified_at;
+    pooled.expires_at = Some(now + chrono::Duration::nanoseconds(1));
+    assert!(verifier.pool.usable(&pooled));
+    verifier.pool.give_back(pooled);
+    let mut reused = verifier.pool.take().unwrap();
+    reused.expires_at = Some(now);
+    assert!(!verifier.pool.usable(&reused));
+    verifier.pool.give_back(reused);
+    assert_eq!(verifier.idle_connections(), 0);
+}
+
+#[tokio::test]
+async fn pooled_snp_expiry_uses_the_earlier_crl_deadline() {
+    let (verifier, _) = serve_admitted_snp().await;
+    let (pooled, attestation) = verifier.connect_and_attest().await.unwrap();
+    let crl_deadline = attestation.replay.crl.next_update;
+    assert!(crl_deadline < attestation.keyset_not_after);
+    let certificate_deadline = attestation.measurements.intermediate.not_after;
+    assert!(crl_deadline < certificate_deadline);
+    let expected_deadline = attestation
+        .keyset_not_after
+        .min(certificate_deadline)
+        .min(crl_deadline);
+    assert_eq!(attestation.expires_at, expected_deadline);
+
+    assert_eq!(pooled.expires_at, Some(expected_deadline));
+}
+
+#[test]
+fn snp_admission_deadline_is_the_earliest_validity_bound() {
+    let verified_at: DateTime<Utc> = "2026-12-08T11:00:00Z".parse().unwrap();
+    let later = |seconds| verified_at + chrono::Duration::seconds(seconds);
+    for (keyset, certificate, crl, expected) in [
+        (later(10), later(20), later(30), later(10)),
+        (later(20), later(10), later(30), later(10)),
+        (later(20), later(30), later(10), later(10)),
+    ] {
+        assert_eq!(
+            snp_admission_deadline(keyset, certificate, crl, verified_at).unwrap(),
+            expected
+        );
+    }
+    for (keyset, certificate, crl) in [
+        (later(20), verified_at, later(30)),
+        (later(20), later(30), verified_at),
+    ] {
+        assert!(snp_admission_deadline(keyset, certificate, crl, verified_at).is_err());
+    }
+}
+
+#[tokio::test]
+async fn snp_preflight_checks_the_release_deadline_after_the_crl_fetch() {
+    let (mut verifier, _) = serve_admitted_snp_with_updates().await;
+    let deadline = "2026-12-08T12:00:00Z";
+    let document = next_capture_reference(|doc, _, _| doc["not_after"] = deadline.into());
+    verifier
+        .references
+        .as_ref()
+        .unwrap()
+        .publish_for_test(&document)
+        .await
+        .unwrap();
+    let clock_seconds = Arc::new(AtomicI64::new(snp_capture_clock()().timestamp()));
+    let clock_state = Arc::clone(&clock_seconds);
+    verifier.clock =
+        Arc::new(move || DateTime::from_timestamp(clock_state.load(Ordering::SeqCst), 0).unwrap());
+    verifier.crls = Some(Arc::new(AdvancingCrl {
+        clock_seconds,
+        next_time: deadline.parse::<DateTime<Utc>>().unwrap().timestamp(),
+    }));
+    let result = verifier.preflight().await;
+    assert!(
+        result.is_err(),
+        "preflight accepted an expired release document"
+    );
+    let error = result.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("measurement document is expired"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn snp_receipt_uses_the_time_after_the_crl_fetch() {
+    let (mut verifier, _) = serve_admitted_snp().await;
+    let initial: DateTime<Utc> = "2026-12-08T11:00:00Z".parse().unwrap();
+    let final_time: DateTime<Utc> = "2026-12-08T12:00:00Z".parse().unwrap();
+    let clock_seconds = Arc::new(AtomicI64::new(initial.timestamp()));
+    let clock_state = Arc::clone(&clock_seconds);
+    verifier.clock =
+        Arc::new(move || DateTime::from_timestamp(clock_state.load(Ordering::SeqCst), 0).unwrap());
+    verifier.crls = Some(Arc::new(AdvancingCrl {
+        clock_seconds,
+        next_time: final_time.timestamp(),
+    }));
+
+    let attestation = verifier.preflight().await.unwrap();
+    assert_eq!(attestation.replay.verified_at, final_time);
 }
 
 #[tokio::test]
@@ -1696,6 +2081,12 @@ async fn a_connection_is_renewed_after_its_request_limit() {
 #[tokio::test]
 async fn the_idle_pool_is_capped() {
     let (verifier, upstream) = serve(Evidence::Genuine, Chat::Slow, limits()).await;
+    // This test exercises the idle-pool cap independently from the production
+    // appraisal concurrency bound.
+    let verifier = KubeteeVerifier {
+        appraisal_slots: Arc::new(Semaphore::new(pool::MAX_IDLE + 2)),
+        ..verifier
+    };
     let verifier = Arc::new(verifier);
     let burst = |verifier: Arc<KubeteeVerifier>| async move {
         let requests = (0..pool::MAX_IDLE + 2).map(|_| {
@@ -1758,26 +2149,674 @@ async fn off_list_requests_are_refused_before_any_connection() {
 }
 
 #[tokio::test]
-async fn a_serving_key_that_is_not_the_quote_bound_key_never_carries_a_chat() {
-    // The keyset names the connection's key and a legacy tls_possession is
-    // served, but neither substitutes for custody of the quote-bound key.
-    let (verifier, upstream) = serve(Evidence::ForeignServingKey, Chat::Served, limits()).await;
-    let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+async fn verified_image_and_video_routes_forward_the_validated_body_once() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    let image_body = serde_json::json!({
+        "model": IMAGE_MODELS[0],
+        "prompt": "a red apple on a white table",
+        "n": 1,
+        "size": "1024x640",
+        "response_format": "b64_json",
+    })
+    .to_string();
+    let mut image = image_request(&image_body, Some(IMAGE_MODELS[0]));
+    image.headers_mut().insert(
+        SESSION_ID_HEADER,
+        HeaderValue::from_static(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+    );
+    let response = verifier.forward(image).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("x-litellm-key-spend"));
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        br#"{"accepted":true}"#.as_slice()
+    );
+
+    let video_body = video_multipart_body(&[VIDEO_MODELS[0]]);
+    for request in [
+        video_create_request(&video_body, Some(VIDEO_MODELS[0])),
+        video_read_request(
+            Method::GET,
+            "/v1/videos/video_abc-123",
+            Some(VIDEO_MODELS[0]),
+        ),
+        video_read_request(
+            Method::GET,
+            "/v1/videos/video_abc-123/content",
+            Some(VIDEO_MODELS[0]),
+        ),
+    ] {
+        let response = verifier.forward(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("x-litellm-key-spend"));
+        response.into_body().collect().await.unwrap();
+    }
+
+    assert_eq!(upstream.media_requests.load(Ordering::SeqCst), 4);
+    assert_eq!(counts(&upstream), (1, 1, 0));
+    assert_eq!(
+        *upstream.media_routes.lock().unwrap(),
+        [
+            "POST /v1/images/generations",
+            "POST /v1/videos",
+            "GET /v1/videos/video_abc-123",
+            "GET /v1/videos/video_abc-123/content",
+        ]
+    );
+    let bodies = upstream.media_bodies.lock().unwrap();
+    assert_eq!(bodies[0], image_body.as_bytes());
+    assert_eq!(bodies[1], video_body.as_bytes());
+    assert!(bodies[2].is_empty());
+    assert!(bodies[3].is_empty());
+    let headers = upstream.media_headers.lock().unwrap();
+    assert_eq!(headers[0][AUTHORIZATION], "Bearer kt");
+    assert_eq!(headers[0][CONTENT_TYPE], "application/json");
+    assert_eq!(
+        headers[1][CONTENT_TYPE],
+        "multipart/form-data; boundary=gm-test-boundary"
+    );
+    assert!(headers
+        .iter()
+        .all(|headers| !headers.contains_key(SELECTOR_HEADER)));
+    assert!(headers
+        .iter()
+        .all(|headers| !headers.contains_key(SESSION_ID_HEADER)
+            && !headers.contains_key(LITELLM_SESSION_ID_HEADER)));
+}
+
+#[tokio::test]
+async fn every_media_route_streams_before_the_upstream_finishes() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::FirstEventOnly, limits()).await;
+    let image = serde_json::json!({"model": IMAGE_MODELS[0]}).to_string();
+    let video = video_multipart_body(&VIDEO_MODELS);
+    for request in [
+        image_request(&image, Some(IMAGE_MODELS[0])),
+        video_create_request(&video, Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/job", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/job/content", Some(VIDEO_MODELS[0])),
+    ] {
+        timeout(Duration::from_secs(10), async {
+            let mut body = verifier.forward(request).await.unwrap().into_body();
+            let expected = b"media";
+            let mut received = Vec::new();
+            while received.len() < expected.len() {
+                let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                received.extend_from_slice(&data);
+            }
+            assert_eq!(received, expected);
+        })
+        .await
+        .unwrap();
+        assert_eq!(verifier.idle_connections(), 0);
+    }
+    assert_eq!(upstream.media_requests.load(Ordering::SeqCst), 4);
+    assert_eq!(counts(&upstream), (4, 4, 0));
+}
+
+#[tokio::test]
+async fn video_content_streams_large_frames_without_buffering_them() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::LargeMediaContent, limits()).await;
+    let response = verifier
+        .forward(video_read_request(
+            Method::GET,
+            "/v1/videos/video_large/content",
+            Some(VIDEO_MODELS[0]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "video/mp4");
+    assert!(!response.headers().contains_key("x-litellm-key-spend"));
+    let mut body = response.into_body();
     assert!(
-        format!("{error:#}").contains("TLS key custody"),
+        !hyper::body::Body::is_end_stream(&body),
+        "the response is still streaming"
+    );
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(!first.is_empty());
+    assert!(
+        first.len() < 3 * 1024 * 1024,
+        "the complete video is not buffered"
+    );
+    assert!(first.iter().all(|byte| *byte == b'a'));
+    assert!(
+        !hyper::body::Body::is_end_stream(&body),
+        "the response continues after the first frame"
+    );
+    let mut streamed = first.to_vec();
+    let mut frames = 1;
+    while let Some(frame) = body.frame().await {
+        let data = frame.unwrap().into_data().unwrap();
+        streamed.extend_from_slice(&data);
+        frames += 1;
+    }
+    assert!(frames > 1, "video content stays split across frames");
+    assert_eq!(streamed.len(), 3 * 1024 * 1024);
+    assert!(streamed[..2 * 1024 * 1024].iter().all(|byte| *byte == b'a'));
+    assert!(streamed[2 * 1024 * 1024..].iter().all(|byte| *byte == b'b'));
+    assert_eq!(upstream.media_requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn retrieval_rejects_the_first_body_byte_without_waiting_for_eof() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    for path in [MODELS, "/v1/videos/job", "/v1/videos/job/content"] {
+        let request = media_request(
+            Method::GET,
+            path,
+            (path != MODELS).then_some(VIDEO_MODELS[0]),
+            None,
+            Body::new(Frames::stalling(Bytes::from_static(b"x"))),
+        );
+        let error = timeout(Duration::from_secs(2), async {
+            if path == MODELS {
+                verifier.models(request).await
+            } else {
+                verifier.forward(request).await
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            error_response(&error).status(),
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+    assert_eq!(counts(&upstream), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn interrupted_media_upload_is_not_reported_as_oversized() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    let mut image = image_request("", Some(IMAGE_MODELS[0]));
+    *image.body_mut() = Body::from_stream(stream::iter([
+        Ok(Bytes::from_static(b"{")),
+        Err(std::io::Error::other("upload interrupted")),
+    ]));
+    assert_local_bad_request(&verifier, image).await;
+    assert_eq!(counts(&upstream), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn stalled_uploads_share_a_budget_and_cancellation_returns_capacity() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    let other = verifier.clone();
+    let mut uploads = Vec::new();
+    // Each pending upload holds the minimum one MiB reservation, even
+    // though no attestation slot has been acquired yet.
+    for _ in 0..upload::BUDGET_MIB {
+        let mut image = image_request("", Some(IMAGE_MODELS[0]));
+        *image.body_mut() = Body::new(Frames::stalling(Bytes::from_static(b"{")));
+        let mut pending = Box::pin(verifier.forward(image));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        uploads.push(pending);
+    }
+    let error = other.forward(chat(TARGETS[0])).await.unwrap_err();
+    assert_eq!(
+        error_response(&error).status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(counts(&upstream), (0, 0, 0));
+    drop(uploads.pop());
+    assert_eq!(round_trip(&other, TARGETS[0]).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn growing_uploads_reserve_before_copying_and_release_with_the_last_frame() {
+    let budget = Arc::new(Semaphore::new(2));
+    let body = || {
+        Body::new(Frames::chunked(vec![
+            Bytes::from(vec![0; 1024 * 1024]),
+            Bytes::from_static(b"x"),
+        ]))
+    };
+    let held = budget.try_acquire().unwrap();
+    let error = read_request_body(body(), &budget).await.unwrap_err();
+    assert_eq!(
+        error_response(&error).status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        budget.available_permits(),
+        1,
+        "failed growth leaked its first reservation"
+    );
+    drop(held);
+
+    let data = read_request_body(body(), &budget).await.unwrap();
+    let mut outgoing = Body::from(data);
+    let frame = outgoing.frame().await.unwrap().unwrap();
+    drop(outgoing);
+    assert_eq!(
+        budget.available_permits(),
+        0,
+        "queued frame still owns both MiB"
+    );
+    drop(frame);
+    assert_eq!(budget.available_permits(), 2);
+}
+
+#[tokio::test]
+async fn video_parser_reserves_its_copy_only_during_validation() {
+    // Just over one MiB requires two permits for the upload and two for
+    // multer's copy. With one permit held the upload alone still fits.
+    let budget = Arc::new(Semaphore::new(4));
+    let parsers = Arc::new(Semaphore::new(1));
+    let video =
+        video_multipart_body(&VIDEO_MODELS).replace("a red apple", &"x".repeat(1024 * 1024));
+    let validate = || {
+        validate_request_body(
+            video_create_request(&video, Some(VIDEO_MODELS[0])),
+            RequestKind::VideoCreate,
+            VIDEO_MODELS[0],
+            &budget,
+            &parsers,
+        )
+    };
+    let held = budget.try_acquire().unwrap();
+    let error = validate().await.unwrap_err();
+    assert_eq!(
+        error_response(&error).status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(budget.available_permits(), 3);
+    drop(held);
+
+    let outgoing = validate().await.unwrap();
+    assert_eq!(budget.available_permits(), 2);
+    drop(outgoing);
+    assert_eq!(budget.available_permits(), 4);
+}
+
+#[test]
+fn large_uploads_wait_for_a_blocking_worker_before_parsing() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Occupy the only blocking worker. A ready, single-frame body must
+        // remain pending even though reading it doesn't require any I/O.
+        let (release, pause) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || pause.blocking_recv());
+        let budget = Arc::new(Semaphore::new(8));
+        let prompt = "x".repeat(1024 * 1024);
+        let image = serde_json::json!({"model": IMAGE_MODELS[0], "prompt": prompt}).to_string();
+        let video = video_multipart_body(&VIDEO_MODELS).replace("a red apple", &prompt);
+        let parsers = Arc::new(Semaphore::new(2));
+        let mut pending = Vec::new();
+        for request in [
+            image_request(&image, Some(IMAGE_MODELS[0])),
+            video_create_request(&video, Some(VIDEO_MODELS[0])),
+        ] {
+            let kind = validate_request(&request).unwrap();
+            let selector = validate_selector(&request, kind).unwrap();
+            let mut validation = Box::pin(validate_request_body(
+                request, kind, selector, &budget, &parsers,
+            ));
+            assert!(
+                futures_util::poll!(&mut validation).is_pending(),
+                "{kind:?} parsed on the reactor"
+            );
+            pending.push(validation);
+        }
+        assert_eq!(budget.available_permits(), 2);
+        assert_eq!(parsers.available_permits(), 0);
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        for (validation, original) in pending.into_iter().zip([image, video]) {
+            let body = validation.await.unwrap().into_body();
+            assert_eq!(body.collect().await.unwrap().to_bytes(), original);
+        }
+        assert_eq!(budget.available_permits(), 8);
+        assert_eq!(parsers.available_permits(), 2);
+    });
+}
+
+#[tokio::test]
+async fn fragmented_upload_releases_each_frame_as_it_reads() {
+    let chunk = Bytes::from(vec![b'x'; 1024]);
+    let fragments = (0..128).map(move |_| {
+        assert!(chunk.is_unique(), "previous upload frame still retained");
+        Ok::<_, std::io::Error>(chunk.clone())
+    });
+    let body = Body::from_stream(stream::iter(fragments));
+    let data = read_request_body(body, &Arc::new(Semaphore::new(1)))
+        .await
+        .unwrap();
+    assert_eq!(data.len(), 128 * 1024);
+    assert!(data.iter().all(|byte| *byte == b'x'));
+}
+
+#[tokio::test]
+async fn media_request_limits_apply_before_dispatch() {
+    let (verifier, upstream) = serve(
+        Evidence::Genuine,
+        Chat::Served,
+        Limits {
+            request_read_timeout: Duration::from_millis(300),
+            ..limits()
+        },
+    )
+    .await;
+    let mut image = image_request("", Some(IMAGE_MODELS[0]));
+    let chunk = Bytes::from(vec![0; 64 * 1024]);
+    let mut chunks = vec![chunk.clone(); REQUEST_LIMIT / chunk.len()];
+    chunks.push(Bytes::from_static(b"x"));
+    *image.body_mut() = Body::new(Frames::chunked(chunks));
+    let error = verifier.forward(image).await.unwrap_err();
+    assert_eq!(
+        error_response(&error).status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    let mut video = video_create_request("", Some(VIDEO_MODELS[0]));
+    *video.body_mut() = Body::new(Frames::stalling(Bytes::from_static(b"--gm-test-boundary")));
+    let error = timeout(Duration::from_secs(5), verifier.forward(video))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error_response(&error).status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(counts(&upstream), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn multipart_video_checks_the_model_value_and_field_count_independently() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    let model = VIDEO_MODELS[0];
+    // A different value of the same length exercises equality, independently
+    // of the byte limit on the model field.
+    let wrong = video_multipart_body(&[&model.to_ascii_uppercase()]);
+    assert_local_bad_request(&verifier, video_create_request(&wrong, Some(model))).await;
+
+    let field = "--gm-test-boundary\r\nContent-Disposition: form-data; name=\"input\"\r\n\r\nx\r\n";
+    let at_limit = field.repeat(MAX_MULTIPART_FIELDS - 2) + &video_multipart_body(&[model]);
+    let over_limit = format!("{field}{at_limit}");
+    assert_local_bad_request(&verifier, video_create_request(&over_limit, Some(model))).await;
+    assert_eq!(counts(&upstream), (0, 0, 0));
+
+    let response = verifier
+        .forward(video_create_request(&at_limit, Some(model)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        upstream.media_bodies.lock().unwrap()[0],
+        at_limit.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn media_create_requires_the_route_specific_body_format() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    let image = serde_json::json!({"model": IMAGE_MODELS[0]}).to_string();
+    let video = video_multipart_body(&VIDEO_MODELS);
+    let mut duplicate = image_request(&image, Some(IMAGE_MODELS[0]));
+    duplicate
+        .headers_mut()
+        .append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let mut duplicate_video = video_create_request(&video, Some(VIDEO_MODELS[0]));
+    duplicate_video
+        .headers_mut()
+        .append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    for request in [
+        duplicate,
+        duplicate_video,
+        image_request(
+            &serde_json::json!(IMAGE_MODELS).to_string(),
+            Some(IMAGE_MODELS[0]),
+        ),
+        media_request(
+            Method::POST,
+            IMAGE_GENERATIONS,
+            Some(IMAGE_MODELS[0]),
+            None,
+            Body::from(image),
+        ),
+        media_request(
+            Method::POST,
+            VIDEOS,
+            Some(VIDEO_MODELS[0]),
+            Some("application/json"),
+            Body::from(serde_json::json!({"model": VIDEO_MODELS[0]}).to_string()),
+        ),
+        media_request(
+            Method::POST,
+            VIDEOS,
+            Some(VIDEO_MODELS[0]),
+            Some("multipart/form-data"),
+            Body::from(video),
+        ),
+        video_create_request(
+            &video_multipart_body(&[&format!("\u{feff}{}", VIDEO_MODELS[0])]),
+            Some(VIDEO_MODELS[0]),
+        ),
+    ] {
+        assert_local_bad_request(&verifier, request).await;
+    }
+    assert_eq!(counts(&upstream), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn unsupported_media_methods_paths_selectors_and_bodies_return_local_4xx() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    let image_json = serde_json::json!({"model": IMAGE_MODELS[0], "prompt": "p"}).to_string();
+    let wrong_image_model =
+        serde_json::json!({"model": VIDEO_MODELS[0], "prompt": "p"}).to_string();
+    let valid_video = video_multipart_body(&[VIDEO_MODELS[0]]);
+    let missing_model = "--gm-test-boundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\np\r\n--gm-test-boundary--\r\n";
+    let file_model = format!(
+        "--gm-test-boundary\r\nContent-Disposition: form-data; name=\"model\"; filename=\"model.txt\"\r\nContent-Type: text/plain\r\n\r\n{}\r\n--gm-test-boundary--\r\n",
+        VIDEO_MODELS[0]
+    );
+
+    for request in [
+        image_request(&image_json, Some(VIDEO_MODELS[0])),
+        image_request(&wrong_image_model, Some(IMAGE_MODELS[0])),
+        image_request("{\"model\":\"minimaxai/minimax-h3-image-tee\",\"model\":\"minimaxai/minimax-h3-image-tee\"}", Some(IMAGE_MODELS[0])),
+        image_request("{\"prompt\":\"missing model\"}", Some(IMAGE_MODELS[0])),
+        media_request(
+            Method::POST,
+            IMAGE_GENERATIONS,
+            Some(IMAGE_MODELS[0]),
+            Some("multipart/form-data; boundary=gm-test-boundary"),
+            Body::from(image_json.clone()),
+        ),
+        media_request(Method::POST, IMAGE_GENERATIONS, None, Some("application/json"), Body::from(image_json.clone())),
+        image_request(&image_json, Some("moonshotai/kimi-k3.1-pro-tee")),
+        media_request(Method::GET, IMAGE_GENERATIONS, Some(IMAGE_MODELS[0]), Some("application/json"), Body::empty()),
+        media_request(Method::POST, "/v1/images/generations/extra", Some(IMAGE_MODELS[0]), Some("application/json"), Body::from(image_json.clone())),
+        media_request(Method::POST, "/v1/images/generations?size=auto", Some(IMAGE_MODELS[0]), Some("application/json"), Body::from(image_json.clone())),
+        video_create_request("{\"model\":\"minimaxai/minimax-h3-tee\"}", Some(VIDEO_MODELS[0])),
+        video_create_request(missing_model, Some(VIDEO_MODELS[0])),
+        video_create_request(&video_multipart_body(&[VIDEO_MODELS[0], VIDEO_MODELS[0]]), Some(VIDEO_MODELS[0])),
+        video_create_request(&video_multipart_body(&[IMAGE_MODELS[0]]), Some(VIDEO_MODELS[0])),
+        video_create_request(&file_model, Some(VIDEO_MODELS[0])),
+        video_create_request(&valid_video, Some(IMAGE_MODELS[0])),
+        video_read_request(Method::DELETE, "/v1/videos/video_abc-123", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::POST, "/v1/videos/video_abc-123", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/video_abc-123/", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/video_abc-123/remix", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/video_abc-123/content/remix", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/video_abc-123/content?variant=video", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/../video_abc-123", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/video%2Fabc", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/video.abc", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/video_abc-123", Some("moonshotai/kimi-k3.1-pro-tee")),
+        media_request(Method::GET, "/v1/videos/video_abc-123", Some(VIDEO_MODELS[0]), None, Body::from("unexpected body")),
+        media_request(Method::POST, "/v1/videos/video_abc-123/remix", Some(VIDEO_MODELS[0]), Some("application/json"), Body::from("{}")),
+        media_request(Method::DELETE, "/v1/videos/video_abc-123/content", Some(VIDEO_MODELS[0]), None, Body::empty()),
+    ] {
+        assert_local_bad_request(&verifier, request).await;
+    }
+
+    let too_long_id = format!("/v1/videos/{}/content", "a".repeat(129));
+    assert_local_bad_request(
+        &verifier,
+        video_read_request(Method::GET, &too_long_id, Some(VIDEO_MODELS[0])),
+    )
+    .await;
+    let mut duplicate_selector = image_request(&image_json, Some(IMAGE_MODELS[0]));
+    duplicate_selector
+        .headers_mut()
+        .append(SELECTOR_HEADER, HeaderValue::from_static(IMAGE_MODELS[0]));
+    assert_local_bad_request(&verifier, duplicate_selector).await;
+
+    assert_eq!(counts(&upstream), (0, 0, 0));
+    assert_eq!(upstream.media_requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn media_requests_never_reach_an_unattested_upstream() {
+    let (verifier, upstream) = serve(Evidence::Unavailable, Chat::Served, limits()).await;
+    let image_body = serde_json::json!({"model": IMAGE_MODELS[0], "prompt": "p"}).to_string();
+    let video_body = video_multipart_body(&[VIDEO_MODELS[0]]);
+    for request in [
+        image_request(&image_body, Some(IMAGE_MODELS[0])),
+        video_create_request(&video_body, Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/job", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/job/content", Some(VIDEO_MODELS[0])),
+    ] {
+        let error = verifier.forward(request).await.unwrap_err();
+        assert_eq!(error_response(&error).status(), StatusCode::BAD_GATEWAY);
+    }
+    let attempts = 4 * ATTESTATION_ATTEMPTS;
+    assert_eq!(counts(&upstream), (attempts, attempts, 0));
+    assert_eq!(upstream.media_requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn supplier_redirects_end_at_the_verifier_without_a_second_dispatch() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Redirect, limits()).await;
+    let image = serde_json::json!({"model": IMAGE_MODELS[0]}).to_string();
+    let video = video_multipart_body(&VIDEO_MODELS);
+    for request in [
+        chat(TARGETS[0]),
+        image_request(&image, Some(IMAGE_MODELS[0])),
+        video_create_request(&video, Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/job", Some(VIDEO_MODELS[0])),
+        video_read_request(Method::GET, "/v1/videos/job/content", Some(VIDEO_MODELS[0])),
+        Request::builder().uri(MODELS).body(Body::empty()).unwrap(),
+    ] {
+        let path = request.uri().path().to_owned();
+        let response = if path == MODELS {
+            verifier.models(request).await
+        } else {
+            verifier.forward(request).await
+        }
+        .unwrap_or_else(|error| error_response(&error));
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
+        assert!(!response.headers().contains_key("location"));
+        assert_eq!(verifier.idle_connections(), 0);
+    }
+    assert_eq!(counts(&upstream), (6, 6, 1));
+    assert_eq!(upstream.model_lists.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *upstream.media_routes.lock().unwrap(),
+        [
+            "POST /v1/images/generations",
+            "POST /v1/videos",
+            "GET /v1/videos/job",
+            "GET /v1/videos/job/content"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failed_paid_media_dispatches_are_not_retried() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Dropped, limits()).await;
+    let image_body = serde_json::json!({"model": IMAGE_MODELS[0], "prompt": "p"}).to_string();
+    let video_body = video_multipart_body(&[VIDEO_MODELS[0]]);
+    for request in [
+        image_request(&image_body, Some(IMAGE_MODELS[0])),
+        video_create_request(&video_body, Some(VIDEO_MODELS[0])),
+    ] {
+        assert!(verifier.forward(request).await.is_err());
+    }
+    assert_eq!(
+        *upstream.media_routes.lock().unwrap(),
+        ["POST /v1/images/generations", "POST /v1/videos"]
+    );
+    assert_eq!(counts(&upstream), (2, 2, 0));
+}
+
+#[tokio::test]
+async fn media_create_returns_the_first_upstream_error_response() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Unavailable, limits()).await;
+    let image = serde_json::json!({"model": IMAGE_MODELS[0]}).to_string();
+    let video = video_multipart_body(&VIDEO_MODELS);
+    for request in [
+        image_request(&image, Some(IMAGE_MODELS[0])),
+        video_create_request(&video, Some(VIDEO_MODELS[0])),
+    ] {
+        let response = verifier.forward(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "unavailable"
+        );
+    }
+    assert_eq!(
+        *upstream.media_routes.lock().unwrap(),
+        ["POST /v1/images/generations", "POST /v1/videos"]
+    );
+}
+
+#[tokio::test]
+async fn model_discovery_requires_an_empty_get_on_the_exact_path() {
+    let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+    for (method, uri, body) in [
+        (Method::HEAD, MODELS, ""),
+        (Method::POST, MODELS, ""),
+        (Method::GET, "/v1/models?limit=1", ""),
+        (Method::GET, "/v1/models/extra", ""),
+        (Method::GET, MODELS, "{}"),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::from(body))
+            .unwrap();
+        let error = verifier.models(request).await.unwrap_err();
+        assert_eq!(error_response(&error).status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(counts(&upstream), (0, 0, 0));
+}
+
+#[test]
+fn live_and_recorded_evidence_share_the_snp_requirement() {
+    let root: Value = serde_json::from_slice(&attestation_body(Evidence::Tdx)).unwrap();
+    let result = evidence::snp_fields(&root);
+    assert!(result.is_err(), "expected SNP evidence only");
+    let error = result.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("TDX admission is disabled"),
         "{error:#}"
     );
-    assert_eq!(counts(&upstream), (3, 3, 0));
+}
+
+#[tokio::test]
+async fn tdx_admission_is_disabled_until_a_release_policy_exists() {
+    let (verifier, upstream) = serve(Evidence::Tdx, Chat::Served, limits()).await;
+    let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
+    assert!(
+        format!("{error:#}")
+            .contains("TDX admission is disabled until a TDX release policy exists"),
+        "{error:#}"
+    );
+    assert_eq!(upstream.chats.load(Ordering::SeqCst), 0);
+    assert_eq!(verifier.idle_connections(), 0);
 }
 
 #[tokio::test]
 async fn a_connection_that_fails_attestation_never_carries_a_chat() {
-    for (evidence, expected) in [
-        (Evidence::Unavailable, "502"),
-        (Evidence::OtherKey, "does not verify"),
-        (Evidence::Replayed, "echoed a different nonce"),
-        (Evidence::Unbound, "no kubetee.attestation.v2 binding"),
-    ] {
+    for (evidence, expected) in [(Evidence::Unavailable, "502")] {
         let (verifier, upstream) = serve(evidence, Chat::Served, limits()).await;
         let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
         assert!(format!("{error:#}").contains(expected), "{error:#}");
@@ -1923,13 +2962,137 @@ async fn the_model_list_is_fetched_on_an_attested_connection_and_narrowed() {
     assert_eq!(
         counts(&upstream),
         (1, 1, 1),
-        "one attested connection serves all three"
+        "one attested connection serves the chat model and model list"
+    );
+}
+
+async fn discover(status: u16, body: &'static str) -> Response<Body> {
+    let (verifier, upstream) =
+        serve(Evidence::Genuine, Chat::ModelList(status, body), limits()).await;
+    let request = Request::builder().uri(MODELS).body(Body::empty()).unwrap();
+    let result = verifier.models(request).await;
+    assert_eq!(upstream.model_lists.load(Ordering::SeqCst), 1);
+    result.unwrap_or_else(|error| error_response(&error))
+}
+
+#[tokio::test]
+async fn discovery_does_not_relay_partial_or_unexpected_success_responses() {
+    // Even a syntactically complete page is not the requested full catalog.
+    for status in [206, 202, 304] {
+        let body = if status == 304 {
+            ""
+        } else {
+            r#"{"data":[{"id":"retired"}]}"#
+        };
+        let response = discover(status, body).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{status}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
+            "Invalid KubeTEE model list"
+        );
+    }
+}
+
+#[tokio::test]
+async fn discovery_does_not_turn_the_first_page_into_a_complete_catalog() {
+    // Both pages are well formed and name a supported model. Only the
+    // pagination flag distinguishes the incomplete answer.
+    let complete = r#"{"data":[{"id":"moonshotai/kimi-k3.1-pro-tee"}],"has_more":false}"#;
+    let partial = r#"{"data":[{"id":"moonshotai/kimi-k3.1-pro-tee"}],"has_more":true}"#;
+    assert_eq!(discover(200, complete).await.status(), StatusCode::OK);
+    assert_eq!(
+        discover(200, partial).await.status(),
+        StatusCode::BAD_GATEWAY
     );
 }
 
 #[tokio::test]
+async fn discovery_distinguishes_invalid_lists_from_empty_catalogs() {
+    for body in [
+        r#"{"error":"unavailable"}"#,
+        r#"{"data":[],"error":{"message":"unavailable"}}"#,
+        r#"{"data":[],"has_more":"true"}"#,
+        r#"{"data":{}}"#,
+        r#"{"data":[],"data":[]}"#,
+        r#"{"data":[null]}"#,
+        r#"{"data":[{"object":"model"}]}"#,
+        r#"{"data":[{"id":42}]}"#,
+        r#"{"data":[{"id":""}]}"#,
+        r#"{"data":[{"id":"   "}]}"#,
+        r#"{"data":[{"id":"moonshotai/kimi-k3.1-pro-tee"},{}]}"#,
+    ] {
+        let response = discover(200, body).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{body}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
+            "Invalid KubeTEE model list"
+        );
+    }
+    for body in [r#"{"data":[]}"#, r#"{"data":[],"error":null}"#] {
+        let empty = discover(200, body).await;
+        assert_eq!(empty.status(), StatusCode::OK);
+        let bytes = empty.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["data"],
+            serde_json::json!([])
+        );
+    }
+}
+
+#[test]
+fn discovery_parses_on_a_bounded_blocking_worker() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (verifier, upstream) = serve(Evidence::Genuine, Chat::Served, limits()).await;
+        // Warm the connection so the only work waiting for the blocked
+        // worker is catalog parsing, never attestation or upload parsing.
+        round_trip(&verifier, TARGETS[0]).await;
+        let (release, pause) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || pause.blocking_recv());
+        let request = Request::builder()
+            .uri(MODELS)
+            .header(AUTHORIZATION, "Bearer kt")
+            .body(Body::empty())
+            .unwrap();
+        let mut discovery = Box::pin(verifier.models(request));
+        let waiting = async {
+            while verifier.parser_slots.available_permits() == MAX_CONCURRENT_PARSERS {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = &mut discovery => panic!("discovery finished with the worker busy: {result:?}"),
+            result = timeout(Duration::from_secs(5), waiting) => result.unwrap(),
+        }
+        assert_eq!(upstream.model_lists.load(Ordering::SeqCst), 1);
+        assert_eq!(verifier.parser_slots.available_permits(), MAX_CONCURRENT_PARSERS - 1);
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(discovery.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(verifier.parser_slots.available_permits(), MAX_CONCURRENT_PARSERS);
+    });
+}
+
+#[tokio::test]
+async fn rewritten_discovery_removes_original_representation_metadata() {
+    let response = discover(200, r#"{"data":[{"id":"retired"}]}"#).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-request-id"], "catalog");
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+    for name in ["etag", "content-digest", "content-length"] {
+        assert!(!response.headers().contains_key(name), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn the_model_list_is_never_fetched_on_a_connection_that_failed_attestation() {
-    let (verifier, upstream) = serve(Evidence::OtherKey, Chat::Served, limits()).await;
+    let (verifier, upstream) = serve(Evidence::Tdx, Chat::Served, limits()).await;
     let request = Request::builder().uri(MODELS).body(Body::empty()).unwrap();
     assert!(verifier.models(request).await.is_err());
     assert_eq!(counts(&upstream), (3, 3, 0));
@@ -1940,8 +3103,8 @@ async fn the_model_list_is_never_fetched_on_a_connection_that_failed_attestation
 async fn preflight_reports_the_attested_replica() {
     let (verifier, _) = serve(Evidence::Genuine, Chat::Served, limits()).await;
     let attested = verifier.preflight().await.unwrap();
-    assert_eq!(attested.pod, "litellm-5dcbc54579-7rm6g");
-    assert_eq!(tdx(&attested.measurements).rtmrs[3], [0; 48]);
+    assert_eq!(attested.pod, "litellm-b7b8c4497-f8p85");
+    assert_eq!(attested.replay.reference.version, 74);
     assert_eq!(
         verifier.idle_connections(),
         0,
@@ -2030,6 +3193,7 @@ async fn serve_admitted_snp() -> (KubeteeVerifier, Arc<Upstream>) {
             &reference::pinned_verifying_key().unwrap(),
             snp_capture_clock(),
         )
+        .await
         .unwrap(),
     );
     (verifier, upstream)
@@ -2043,14 +3207,12 @@ async fn serve_admitted_snp_with_updates() -> (KubeteeVerifier, Arc<Upstream>) {
     (verifier, upstream)
 }
 
-/// Attest one SNP connection and pool it, as a served chat leaves it. The
-/// capture's keyset deadline is a wall-clock date, so the pooled connection
-/// keeps only its approval.
+/// Attest one SNP connection and pool it, as a served chat leaves it. Its
+/// expiry is the earliest keyset, AMD certificate or CRL deadline.
 async fn pool_one_admitted_connection(verifier: &KubeteeVerifier) {
-    let (connection, attestation, attested_at) = verifier.connect_and_attest().await.unwrap();
-    let mut connection = KubeteeVerifier::attested(connection, &attestation, attested_at);
+    let (connection, _) = verifier.connect_and_attest().await.unwrap();
     assert!(connection.approval.is_some());
-    connection.expires_at = None;
+    assert!(connection.expires_at.is_some());
     assert!(verifier.pool.usable(&connection));
     verifier.pool.give_back(connection);
     assert_eq!(verifier.idle_connections(), 1);
@@ -2087,6 +3249,7 @@ async fn assert_pooled_connection_retired_by(change: impl FnOnce(&mut Value, &st
         .as_ref()
         .unwrap()
         .publish_for_test(&next_capture_reference(change))
+        .await
         .unwrap();
 
     let error = verifier.forward(chat(TARGETS[0])).await.unwrap_err();
@@ -2129,6 +3292,26 @@ async fn a_pooled_snp_connection_is_retired_when_its_chip_is_revoked() {
 }
 
 #[tokio::test]
+async fn pooled_release_updates_require_an_advancing_signed_version() {
+    let (verifier, upstream) = serve_admitted_snp_with_updates().await;
+    pool_one_admitted_connection(&verifier).await;
+    let cache = verifier.references.as_ref().unwrap();
+    let original = next_capture_reference(|_, _, _| {});
+    cache.publish_for_test(&original).await.unwrap();
+    let older = next_capture_reference(|document, _, _| {
+        document["version"] = (document["version"].as_u64().unwrap() - 1).into();
+        document["release_measurements"] = serde_json::json!([]);
+    });
+    let error = cache.publish_for_test(&older).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("below the highest version"),
+        "{error:#}"
+    );
+    round_trip(&verifier, TARGETS[0]).await;
+    assert_eq!(counts(&upstream), (1, 1, 1));
+}
+
+#[tokio::test]
 async fn a_pooled_snp_connection_is_retired_when_its_release_is_withdrawn() {
     assert_pooled_connection_retired_by(|document, _, measurement| {
         document["release_measurements"]
@@ -2159,6 +3342,7 @@ async fn a_leased_snp_connection_is_not_pooled_again_after_its_chip_is_revoked()
         .publish_for_test(&next_capture_reference(|document, _, _| {
             document["attestation"]["machine_identity"]["active"] = Vec::<Value>::new().into();
         }))
+        .await
         .unwrap();
     response.into_body().collect().await.unwrap();
     assert_eq!(verifier.idle_connections(), 0);
@@ -2169,7 +3353,7 @@ async fn a_leased_snp_connection_is_not_pooled_again_after_its_chip_is_revoked()
 async fn an_admitted_snp_connection_yields_the_recorded_receipt() {
     let (verifier, _) = serve_admitted_snp().await;
     let attestation = verifier.preflight().await.unwrap();
-    let receipt = attestation.replay.unwrap().to_json().unwrap();
+    let receipt = attestation.replay.to_json().unwrap();
     if std::env::var_os("GM_WRITE_SNP_RECEIPT_FIXTURE").is_some() {
         std::fs::write(
             concat!(

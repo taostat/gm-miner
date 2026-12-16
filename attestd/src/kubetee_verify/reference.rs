@@ -8,21 +8,17 @@
 //! - [`DEFAULT_MAX_STALENESS`] since the last authenticated refresh, on the
 //!   monotonic clock.
 //! - a newer signed document. One that validates replaces the cached one.
-//!   One that fails validation acts by its [`Effect`]: this verifier's
-//!   document with refused content stops all admissions at once and raises
-//!   the high-water mark; this verifier's expired document stops them in
-//!   this process only; a document for another schema, role, TEE or runtime
-//!   class, one that has not started, or one refused by a local setting
-//!   changes nothing. Neither does one whose signature does not verify. Where
-//!   nothing changes, only the staleness bound applies.
-//! - the version high-water mark. Within a process a lower version never
-//!   replaces a higher one. With [`STATE_DIR_ENV`] set the mark is also kept
-//!   on disk, so a restart cannot be served an older signed document. That
-//!   does not cover a host with no state yet (a first run, or a wiped state
-//!   directory): it adopts the first signed version it is served.
+//!   A signed withdrawal or expired document stops admissions and raises the
+//!   high-water mark. A document for another schema, role, TEE or runtime
+//!   class, one that has not started, or one whose signature does not
+//!   verify changes nothing. Requiring a deadline still applies withdrawals
+//!   from a newer signed document that omits it.
+//! - the signed version and digest high-water mark. Production keeps it on
+//!   disk by default, so process restarts cannot be served older signed
+//!   documents. A pinned initial head also bounds first boot.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -36,14 +32,17 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::StreamExt as _;
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::Value;
+use sev::firmware::guest::GuestPolicy;
+use sev::firmware::host::TcbVersion;
 use sev::parser::ByteParser;
 use sha2::Digest as _;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 use tracing::warn;
 
-use crate::attested_pool::Approval;
+use crate::attested_pool::{system_clock, Approval, Clock};
 use crate::kubetee_verify::evidence_snp::SnpMeasurements;
+use crate::upstream_proxy::blocking;
 
 /// The authenticated `KubeTEE` release-measurement document.
 pub const DOCUMENT_URL: &str = "https://kubetee.ai/.well-known/tee-measurements.json";
@@ -62,27 +61,92 @@ pub const DEFAULT_MAX_STALENESS: Duration = Duration::from_secs(10 * 60);
 /// Operator override of [`DEFAULT_MAX_STALENESS`], in whole seconds. It can
 /// only shorten the bound, and not below one refresh interval.
 pub const MAX_STALENESS_ENV: &str = "KUBETEE_TEE_MEASUREMENTS_MAX_STALENESS_SECONDS";
-/// Directory for the persisted version high-water mark. Unset keeps the mark
-/// in memory only. When set it must be an absolute path to an existing,
-/// writable directory on storage that survives a restart.
+/// Override for the persisted signed-document high-water mark directory. An
+/// unset value uses the production state directory.
 pub const STATE_DIR_ENV: &str = "KUBETEE_TEE_MEASUREMENTS_STATE_DIR";
-/// The high-water mark file inside [`STATE_DIR_ENV`]: the version in decimal.
+/// Default directory for the signed-document high-water mark.
+pub const DEFAULT_STATE_DIRECTORY: &str = "/var/lib/gm-miner/kubetee";
+/// The high-water mark file inside [`STATE_DIR_ENV`]: version and SHA-256.
 pub const STATE_FILE: &str = "tee-measurements-version";
 /// `true` refuses every document without a `not_after`. Default `false`.
 pub const REQUIRE_NOT_AFTER_ENV: &str = "KUBETEE_TEE_MEASUREMENTS_REQUIRE_NOT_AFTER";
 
-/// The wall clock every validity deadline is read against.
-pub(crate) type Clock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
-
-pub(crate) fn system_clock() -> Clock {
-    Arc::new(chrono::Utc::now)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ReferenceMeasurement {
     measurement: [u8; 48],
     host_data: [u8; 32],
 }
+
+const fn hex_nibble(byte: u8) -> u8 {
+    let nibble = match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => 0,
+    };
+    assert!(
+        byte.is_ascii_hexdigit(),
+        "invalid hexadecimal digit in compiled reference"
+    );
+    nibble
+}
+
+const fn decode_const_hex<const N: usize>(value: &str) -> [u8; N] {
+    let bytes = value.as_bytes();
+    assert!(
+        bytes.len() == N * 2,
+        "compiled reference has the wrong hexadecimal length"
+    );
+    let mut decoded = [0; N];
+    let mut index = 0;
+    while index < N {
+        decoded[index] = (hex_nibble(bytes[index * 2]) << 4) | hex_nibble(bytes[index * 2 + 1]);
+        index += 1;
+    }
+    decoded
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SignedHead {
+    version: u64,
+    digest: Option<[u8; 32]>,
+}
+
+/// The live, supplier-signed document head verified during the PR review.
+/// Later documents may advance this version and replace its digest.
+const INITIAL_SIGNED_HEAD: SignedHead = SignedHead {
+    version: 147,
+    digest: Some(decode_const_hex(
+        "706f71346ffd3a6806dde12d3db48b8fe9a321b6483c6441c69d1a0ae70c0a7c",
+    )),
+};
+
+const APPROVED_MEASUREMENT: [u8; 48] = decode_const_hex(
+    "364450991cf112515a0a77883e46daa33bfa28b19a1af6398bc7288981abea80a37ca4fd2052f1519cfec0c5ef5f65e6",
+);
+
+/// Production releases reviewed by GM. Keep the release source behind this
+/// list so a registry-served policy can supply the same pair shape later.
+const GM_APPROVED_RELEASES: [ReferenceMeasurement; 3] = [
+    ReferenceMeasurement {
+        measurement: APPROVED_MEASUREMENT,
+        host_data: decode_const_hex(
+            "59d3cca3ea1dca5efa8816bc7630ea62d617829805dc31ac062747a445e7d4a4",
+        ),
+    },
+    ReferenceMeasurement {
+        measurement: APPROVED_MEASUREMENT,
+        host_data: decode_const_hex(
+            "d44425ed35211cd92792321496baf1a12f545e5050cb7ed04bfa7137f129ab18",
+        ),
+    },
+    ReferenceMeasurement {
+        measurement: APPROVED_MEASUREMENT,
+        host_data: decode_const_hex(
+            "90b428bb3cd4ff84fd135a23dffaacc1f37fd282281c9ffd3888ff4aefc6377c",
+        ),
+    },
+];
 
 /// The exact authenticated snapshot that admitted one release and machine.
 /// Retaining original signed bytes supports offline replay without asserting
@@ -91,7 +155,6 @@ struct ReferenceMeasurement {
 pub struct ReferenceMatch {
     pub version: u64,
     pub document: Vec<u8>,
-    pub canonical: Vec<u8>,
     pub canonical_sha256: [u8; 32],
     measurement: ReferenceMeasurement,
 }
@@ -136,7 +199,7 @@ struct MachineIdentities {
 pub(crate) struct AuthenticatedDocument {
     version: u64,
     not_after: Option<chrono::DateTime<chrono::Utc>>,
-    canonical: Vec<u8>,
+    canonical_sha256: [u8; 32],
     original: Vec<u8>,
     measurements: std::collections::BTreeSet<ReferenceMeasurement>,
     machine_identities: MachineIdentities,
@@ -326,7 +389,7 @@ fn document_machine_identities(document: &Value) -> Result<MachineIdentities> {
 struct SignedDocument {
     version: Option<u64>,
     document: Value,
-    canonical: Vec<u8>,
+    canonical_sha256: [u8; 32],
     original: Vec<u8>,
 }
 
@@ -342,7 +405,7 @@ impl SignedDocument {
                 .and_then(Value::as_u64)
                 .filter(|version| *version > 0),
             document,
-            canonical,
+            canonical_sha256: sha2::Sha256::digest(&canonical).into(),
             original: bytes.to_vec(),
         })
     }
@@ -351,16 +414,15 @@ impl SignedDocument {
 /// What a signed document that failed validation does to the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Effect {
-    /// Nothing: it is not this verifier's document, it has not started, or a
-    /// local setting refuses it.
+    /// Another scope, a future start, or a missing required deadline
+    /// without a withdrawal.
     Ignored,
     /// It is this verifier's document and is expired. When newer than the
-    /// cached one it stops admissions in this process; an expiry is read
-    /// against the wall clock, so it is not recorded on disk.
+    /// cached one it stops admissions and raises the signed version and
+    /// digest high-water mark.
     Superseded,
-    /// It is this verifier's document and its content is refused whatever
-    /// the time or settings. When newer than the cached one it stops
-    /// admissions and raises the version high-water mark.
+    /// Refused content or a withdrawal without a required deadline.
+    /// A newer version stops admissions and records the signed head.
     Withdrawn,
 }
 
@@ -410,7 +472,7 @@ impl AuthenticatedDocument {
     ) -> Result<Self, Rejected> {
         let SignedDocument {
             document,
-            canonical,
+            canonical_sha256,
             original,
             ..
         } = signed;
@@ -441,13 +503,13 @@ impl AuthenticatedDocument {
             )));
         }
         let validated =
-            Self::content(&document, canonical, original).map_err(Rejected::withdrawn)?;
+            Self::content(&document, canonical_sha256, original).map_err(Rejected::withdrawn)?;
         ensure_unexpired(validated.not_after, now).map_err(Rejected::superseded)?;
         Ok(validated)
     }
 
     /// The checks that do not depend on the clock or on local settings.
-    fn content(document: &Value, canonical: Vec<u8>, original: Vec<u8>) -> Result<Self> {
+    fn content(document: &Value, canonical_sha256: [u8; 32], original: Vec<u8>) -> Result<Self> {
         ensure!(
             document.get("status").and_then(Value::as_str) == Some("active"),
             "KubeTEE measurement document status is not active"
@@ -508,7 +570,7 @@ impl AuthenticatedDocument {
         Ok(Self {
             version,
             not_after,
-            canonical,
+            canonical_sha256,
             original,
             measurements,
             machine_identities,
@@ -517,7 +579,7 @@ impl AuthenticatedDocument {
         })
     }
 
-    /// A release pair counts only while some machine may still serve it.
+    #[cfg(test)]
     fn contains(&self, measurement: &[u8; 48], host_data: &[u8; 32]) -> bool {
         let key = ReferenceMeasurement {
             measurement: *measurement,
@@ -527,12 +589,12 @@ impl AuthenticatedDocument {
     }
 
     pub(crate) fn appraise_snp(&self, candidate: &SnpMeasurements) -> Result<ReferenceMatch> {
-        let measurement = self.admits(candidate)?.clone();
+        let admission = SnpAdmissionCandidate::from(candidate);
+        let measurement = *self.admits(&admission)?;
         Ok(ReferenceMatch {
             version: self.version,
             document: self.original.clone(),
-            canonical_sha256: sha2::Sha256::digest(&self.canonical).into(),
-            canonical: self.canonical.clone(),
+            canonical_sha256: self.canonical_sha256,
             measurement,
         })
     }
@@ -540,7 +602,7 @@ impl AuthenticatedDocument {
     /// Every admission condition this document sets for `candidate`: an
     /// active, unrevoked chip, a listed release pair, the exact guest policy
     /// and the TCB floor.
-    fn admits(&self, candidate: &SnpMeasurements) -> Result<&ReferenceMeasurement> {
+    fn admits(&self, candidate: &SnpAdmissionCandidate) -> Result<&ReferenceMeasurement> {
         ensure!(
             !self.machine_identities.revoked.contains(&candidate.chip_id),
             "SNP chip is revoked in KubeTEE's signed machine-identity document"
@@ -556,7 +618,11 @@ impl AuthenticatedDocument {
         let measurement = self.measurements.get(&pair).context(
             "SNP measurement and host_data are not in KubeTEE's signed release allowlist",
         )?;
-        let policy = &candidate.report.policy;
+        ensure!(
+            GM_APPROVED_RELEASES.contains(&pair),
+            "SNP measurement and host_data are not in GM's reviewed release allowlist"
+        );
+        let policy = &candidate.policy;
         for (field, actual, expected) in [
             (
                 "debug_allowed",
@@ -586,23 +652,44 @@ impl AuthenticatedDocument {
                 .context("encode authenticated SNP guest policy")?,
         );
         ensure!(
-            raw == self.policy.raw && candidate.policy == raw,
+            raw == self.policy.raw && candidate.policy_raw == raw,
             "SNP raw guest_policy does not exactly match the signed reference"
         );
-        let tcb = &candidate.current_tcb;
-        for (field, actual, minimum) in [
-            ("bootloader", tcb.bootloader, self.tcb.bootloader),
-            ("tee", Some(tcb.tee), self.tcb.tee),
-            ("snp", Some(tcb.snp), self.tcb.snp),
-            ("microcode", tcb.microcode, self.tcb.microcode),
+        for (tcb_name, tcb) in [
+            ("current_tcb", &candidate.current_tcb),
+            ("reported_tcb", &candidate.reported_tcb),
         ] {
-            let actual = actual.with_context(|| format!("SNP current_tcb has no {field}"))?;
-            ensure!(
-                actual >= minimum,
-                "SNP current_tcb.{field} {actual} is below signed minimum {minimum}"
-            );
+            for (field, actual, minimum) in [
+                ("bootloader", tcb.bootloader, self.tcb.bootloader),
+                ("tee", Some(tcb.tee), self.tcb.tee),
+                ("snp", Some(tcb.snp), self.tcb.snp),
+                ("microcode", tcb.microcode, self.tcb.microcode),
+            ] {
+                let actual = actual.with_context(|| format!("SNP {tcb_name} has no {field}"))?;
+                ensure!(
+                    actual >= minimum,
+                    "SNP {tcb_name}.{field} {actual} is below signed minimum {minimum}"
+                );
+            }
         }
         Ok(measurement)
+    }
+
+    fn withdraws_all(&self) -> bool {
+        self.machine_identities.active.is_empty() || self.measurements.is_empty()
+    }
+
+    fn withdraws_access_from(&self, current: &Self) -> bool {
+        self.withdraws_all()
+            || current
+                .machine_identities
+                .active
+                .iter()
+                .any(|chip| !self.machine_identities.active.contains(chip))
+            || current
+                .measurements
+                .iter()
+                .any(|pair| !self.measurements.contains(pair))
     }
 }
 
@@ -820,20 +907,25 @@ impl HttpsDocumentFetch {
             url.username().is_empty() && url.password().is_none(),
             "KubeTEE measurement document URL must not contain credentials"
         );
+        let client = Self::client_builder()
+            .build()
+            .context("build TLS 1.3 KubeTEE measurement document client")?;
+        Ok(Self { client, url })
+    }
+
+    fn client_builder() -> reqwest::ClientBuilder {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let mut tls = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let client = reqwest::Client::builder()
+        reqwest::Client::builder()
             .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
             .use_preconfigured_tls(tls)
             .connect_timeout(FETCH_TIMEOUT)
             .timeout(FETCH_TIMEOUT)
-            .build()
-            .context("build TLS 1.3 KubeTEE measurement document client")?;
-        Ok(Self { client, url })
     }
 }
 
@@ -850,9 +942,12 @@ impl DocumentFetch for HttpsDocumentFetch {
                     "fetch KubeTEE signed SNP measurement document from {} over TLS 1.3",
                     self.url
                 )
-            })?
-            .error_for_status()
-            .context("KubeTEE measurement document endpoint returned an error")?;
+            })?;
+        ensure!(
+            response.status().is_success(),
+            "KubeTEE measurement document endpoint returned {}",
+            response.status()
+        );
         if response
             .content_length()
             .is_some_and(|length| length > MAX_DOCUMENT_BYTES as u64)
@@ -912,62 +1007,109 @@ impl Head {
     }
 }
 
-/// The highest signed document version this host has accepted or been told
-/// of, kept across restarts when a state directory is configured.
+/// The highest applicable signed document head this host has accepted or
+/// been told of. Production keeps it on disk by default.
 struct HighWater {
     path: Option<PathBuf>,
-    mark: std::sync::Mutex<Mark>,
+    bootstrap: Option<SignedHead>,
+    /// In-memory head, or the pending update when using a state file.
+    mark: std::sync::Mutex<Option<SignedHead>>,
 }
 
-#[derive(Clone, Copy)]
-enum Mark {
-    /// The state file has not been read without error yet.
-    Unread,
-    Known(Option<u64>),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadConflict {
+    Rollback {
+        candidate_version: u64,
+        current_version: u64,
+    },
+    Digest {
+        version: u64,
+    },
 }
+
+fn check_signed_head(current: SignedHead, candidate: SignedHead) -> Result<(), HeadConflict> {
+    if candidate.version < current.version {
+        return Err(HeadConflict::Rollback {
+            candidate_version: candidate.version,
+            current_version: current.version,
+        });
+    }
+    if candidate.version == current.version
+        && matches!((current.digest, candidate.digest), (Some(left), Some(right)) if left != right)
+    {
+        return Err(HeadConflict::Digest {
+            version: candidate.version,
+        });
+    }
+    Ok(())
+}
+
+fn combine_conflict(conflict: HeadConflict) -> anyhow::Error {
+    match conflict {
+        HeadConflict::Rollback {
+            candidate_version,
+            current_version,
+        } => anyhow::anyhow!(
+            "KubeTEE measurement version {candidate_version} is below the highest version {current_version}"
+        ),
+        HeadConflict::Digest { version } => anyhow::anyhow!(
+            "KubeTEE measurement version {version} has conflicting signed digests"
+        ),
+    }
+}
+
+const MAX_STATE_FILE_BYTES: u64 = 86;
 
 impl HighWater {
-    fn new(directory: Option<PathBuf>) -> Self {
+    fn new(directory: Option<PathBuf>, bootstrap: Option<SignedHead>) -> Self {
         Self {
-            mark: std::sync::Mutex::new(if directory.is_some() {
-                Mark::Unread
-            } else {
-                Mark::Known(None)
-            }),
             path: directory.map(|directory| directory.join(STATE_FILE)),
+            bootstrap,
+            mark: std::sync::Mutex::new(None),
         }
     }
 
-    /// The mark, reading the state file on first use. An absent file in an
-    /// existing directory is a first run. Anything else that is not a stored
-    /// version is an error, and stays one until the state is repaired.
-    fn floor(&self) -> Result<Option<u64>> {
-        let mut mark = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Mark::Known(loaded) = *mark {
-            return Ok(loaded);
-        }
-        let path = self
-            .path
-            .as_deref()
-            .context("KubeTEE measurement version state has no path")?;
-        let loaded = Self::read(path)?;
-        *mark = Mark::Known(loaded);
-        Ok(loaded)
+    /// Read the shared state under an OS file lock so every process observes
+    /// the same head before it considers a document.
+    fn floor(&self) -> Result<Option<SignedHead>> {
+        let Some(path) = self.path.as_deref() else {
+            let mark = *self.mark.lock().unwrap_or_else(PoisonError::into_inner);
+            return Self::combine(mark, self.bootstrap);
+        };
+        Self::with_lock(path, || Self::combine(Self::read(path)?, self.bootstrap))
     }
 
-    fn read(path: &Path) -> Result<Option<u64>> {
-        let directory = path
-            .parent()
-            .context("KubeTEE measurement version state has no directory")?;
-        ensure!(
-            std::fs::metadata(directory)
-                .with_context(|| format!("read {STATE_DIR_ENV} {}", directory.display()))?
-                .is_dir(),
-            "{STATE_DIR_ENV} {} is not a directory",
-            directory.display()
-        );
-        let stored = match std::fs::read_to_string(path) {
-            Ok(stored) => stored,
+    fn combine(left: Option<SignedHead>, right: Option<SignedHead>) -> Result<Option<SignedHead>> {
+        match (left, right) {
+            (None, None) => Ok(None),
+            (Some(mark), None) | (None, Some(mark)) => Ok(Some(mark)),
+            (Some(left), Some(right)) if left.version > right.version => {
+                check_signed_head(right, left).map_err(combine_conflict)?;
+                Ok(Some(left))
+            }
+            (Some(left), Some(right)) if right.version > left.version => {
+                check_signed_head(left, right).map_err(combine_conflict)?;
+                Ok(Some(right))
+            }
+            (Some(left), Some(right)) => {
+                check_signed_head(left, right).map_err(combine_conflict)?;
+                Ok(Some(SignedHead {
+                    version: left.version,
+                    digest: left.digest.or(right.digest),
+                }))
+            }
+        }
+    }
+
+    fn read(path: &Path) -> Result<Option<SignedHead>> {
+        let corrupt = || {
+            anyhow::anyhow!(
+                "KubeTEE measurement version state {} is corrupt",
+                path.display()
+            )
+        };
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -975,50 +1117,179 @@ impl HighWater {
                 })
             }
         };
-        let digits = stored.strip_suffix('\n').unwrap_or(&stored);
-        ensure!(
-            !digits.is_empty()
-                && !digits.starts_with('0')
-                && digits.bytes().all(|byte| byte.is_ascii_digit()),
-            "KubeTEE measurement version state {} is corrupt",
-            path.display()
-        );
-        digits.parse().map(Some).with_context(|| {
-            format!(
-                "KubeTEE measurement version state {} is corrupt",
-                path.display()
-            )
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| {
+                format!("read KubeTEE measurement version state {}", path.display())
+            })?;
+        if bytes.len() as u64 > MAX_STATE_FILE_BYTES {
+            return Err(corrupt());
+        }
+        let stored = std::str::from_utf8(&bytes).map_err(|_| corrupt())?;
+        let record = stored.strip_suffix('\n').unwrap_or(stored);
+        let (digits, digest) = record
+            .split_once(' ')
+            .map_or((record, None), |(version, digest)| (version, Some(digest)));
+        if digits.is_empty()
+            || digits.starts_with('0')
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(corrupt());
+        }
+        let version = digits.parse().map_err(|_| corrupt())?;
+        let digest = if let Some(value) = digest {
+            if value.len() != 64
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(corrupt());
+            }
+            let mut decoded = [0; 32];
+            hex::decode_to_slice(value, &mut decoded).map_err(|_| corrupt())?;
+            Some(decoded)
+        } else {
+            None
+        };
+        Ok(Some(SignedHead { version, digest }))
+    }
+
+    fn with_lock<T>(path: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        let filename = path
+            .file_name()
+            .context("KubeTEE measurement state path has no filename")?
+            .to_string_lossy();
+        let lock_path = path.with_file_name(format!("{filename}.lock"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("open {STATE_DIR_ENV} lock file {}", lock_path.display()))?;
+        let mut lock = fd_lock::RwLock::new(file);
+        let _guard = lock
+            .write()
+            .with_context(|| format!("lock KubeTEE measurement state {}", lock_path.display()))?;
+        action()
+    }
+
+    fn check_advance(current: Option<SignedHead>, candidate: SignedHead) -> Result<()> {
+        if let Some(current) = current {
+            match check_signed_head(current, candidate) {
+                Ok(()) => {}
+                Err(HeadConflict::Rollback {
+                    candidate_version,
+                    current_version,
+                }) => bail!(
+                    "KubeTEE measurement version {candidate_version} is below the highest version {current_version}"
+                ),
+                Err(HeadConflict::Digest { version }) => bail!(
+                    "KubeTEE measurement version {version} has a conflicting signed digest"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// Raise the highest signed head under a cross-process lock. The state is
+    /// written to a unique sibling file, synced, renamed and directory-synced.
+    fn raise(&self, version: u64, digest: [u8; 32]) -> Result<()> {
+        let candidate = SignedHead {
+            version,
+            digest: Some(digest),
+        };
+        let mut mark = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = Self::combine(*mark, self.bootstrap)?;
+        Self::check_advance(current, candidate)?;
+        *mark = Some(candidate);
+        self.flush_locked(&mut mark)
+    }
+
+    /// Retry a pending write even if the next fetch returns no document.
+    fn flush(&self) -> Result<()> {
+        let mut mark = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
+        self.flush_locked(&mut mark)
+    }
+
+    fn flush_locked(&self, mark: &mut Option<SignedHead>) -> Result<()> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        let Some(candidate) = *mark else {
+            return Ok(());
+        };
+        Self::with_lock(path, || {
+            let stored = Self::read(path)?;
+            if let Err(error) =
+                Self::check_advance(Self::combine(stored, self.bootstrap)?, candidate)
+            {
+                // A peer has already recorded the authoritative head.
+                *mark = None;
+                return Err(error);
+            }
+            if stored != Some(candidate) {
+                Self::write(path, candidate)?;
+            }
+            *mark = None;
+            Ok(())
         })
     }
 
-    /// Raise the mark to `version`, on disk first when it is persisted. The
-    /// file is written beside its destination, synced, renamed over it, and
-    /// the directory synced.
-    fn raise(&self, version: u64) -> Result<()> {
-        if self.floor()?.is_some_and(|mark| mark >= version) {
-            return Ok(());
-        }
-        if let Some(path) = self.path.as_deref() {
-            let write = || -> std::io::Result<()> {
-                let temporary = path.with_extension("tmp");
-                let mut file = std::fs::File::create(&temporary)?;
-                writeln!(file, "{version}")?;
-                file.sync_all()?;
-                std::fs::rename(&temporary, path)?;
-                if let Some(directory) = path.parent() {
-                    std::fs::File::open(directory)?.sync_all()?;
+    fn write(path: &Path, head: SignedHead) -> Result<()> {
+        static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+        let digest = head
+            .digest
+            .context("KubeTEE measurement state has no signed digest")?;
+        let filename = path
+            .file_name()
+            .context("KubeTEE measurement state path has no filename")?
+            .to_string_lossy();
+        let (temporary_path, mut file) = loop {
+            let sequence = NEXT_TEMPORARY.fetch_add(1, AtomicOrdering::Relaxed);
+            let temporary_path = path.with_file_name(format!(
+                ".{filename}.{}.{}.tmp",
+                std::process::id(),
+                sequence
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary_path)
+            {
+                Ok(file) => break (temporary_path, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "persist KubeTEE measurement version {} to {}",
+                            head.version,
+                            path.display()
+                        )
+                    })
                 }
-                Ok(())
-            };
-            write().with_context(|| {
-                format!(
-                    "persist KubeTEE measurement version {version} to {}",
-                    path.display()
-                )
-            })?;
+            }
+        };
+        let write = (|| -> std::io::Result<()> {
+            writeln!(file, "{} {}", head.version, hex::encode(digest))?;
+            file.sync_all()?;
+            std::fs::rename(&temporary_path, path)?;
+            if let Some(directory) = path.parent() {
+                std::fs::File::open(directory)?.sync_all()?;
+            }
+            Ok(())
+        })();
+        if write.is_err() {
+            let _ = std::fs::remove_file(&temporary_path);
         }
-        *self.mark.lock().unwrap_or_else(PoisonError::into_inner) = Mark::Known(Some(version));
-        Ok(())
+        write.with_context(|| {
+            format!(
+                "persist KubeTEE measurement version {} to {}",
+                head.version,
+                path.display()
+            )
+        })
     }
 }
 
@@ -1028,6 +1299,7 @@ struct Settings {
     max_staleness: Duration,
     require_not_after: bool,
     state_dir: Option<PathBuf>,
+    bootstrap_head: Option<SignedHead>,
 }
 
 impl Default for Settings {
@@ -1036,13 +1308,14 @@ impl Default for Settings {
             max_staleness: DEFAULT_MAX_STALENESS,
             require_not_after: false,
             state_dir: None,
+            bootstrap_head: None,
         }
     }
 }
 
 struct ReferenceInner {
     document: RwLock<Head>,
-    refresh: Mutex<()>,
+    refresh: Arc<Mutex<()>>,
     refresh_generation: AtomicU64,
     fetcher: Arc<dyn DocumentFetch>,
     verifying_key: VerifyingKey,
@@ -1057,6 +1330,14 @@ impl ReferenceInner {
     /// fresh: inside its own `not_after` and within `max_staleness` of the
     /// last authenticated refresh. Reads the cache only; no network.
     fn with_fresh<T>(&self, admit: impl FnOnce(&AuthenticatedDocument) -> Result<T>) -> Result<T> {
+        self.with_fresh_at((self.clock)(), admit)
+    }
+
+    fn with_fresh_at<T>(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        admit: impl FnOnce(&AuthenticatedDocument) -> Result<T>,
+    ) -> Result<T> {
         let head = self.document.read().unwrap_or_else(PoisonError::into_inner);
         let cached = match &*head {
             Head::Empty => bail!("KubeTEE has no authenticated SNP reference document"),
@@ -1070,16 +1351,26 @@ impl ReferenceInner {
             "KubeTEE measurement document was last refreshed more than {} seconds ago",
             self.max_staleness.as_secs()
         );
-        ensure_unexpired(cached.document.not_after, (self.clock)())?;
+        ensure_unexpired(cached.document.not_after, now)?;
         admit(&cached.document)
     }
 
     fn validate(&self, signed: SignedDocument) -> Result<AuthenticatedDocument, Rejected> {
         let document = AuthenticatedDocument::validate(signed, (self.clock)())?;
         if self.require_not_after && document.not_after.is_none() {
-            return Err(Rejected::ignored(anyhow::anyhow!(
+            let current = self.document.read().unwrap_or_else(PoisonError::into_inner);
+            let withdraws = match &*current {
+                Head::Admitting(cached) => document.withdraws_access_from(&cached.document),
+                Head::Empty | Head::Refused { .. } => document.withdraws_all(),
+            };
+            let error = anyhow::anyhow!(
                 "KubeTEE measurement document has no not_after and {REQUIRE_NOT_AFTER_ENV} is set"
-            )));
+            );
+            return Err(if withdraws {
+                Rejected::withdrawn(error)
+            } else {
+                Rejected::ignored(error)
+            });
         }
         Ok(document)
     }
@@ -1092,12 +1383,38 @@ pub struct ReferenceCache {
     inner: Arc<ReferenceInner>,
 }
 
+/// Fixed-width SNP appraisal inputs needed to recheck a pooled connection.
+#[derive(Clone, Copy, Debug)]
+struct SnpAdmissionCandidate {
+    chip_id: [u8; 64],
+    measurement: [u8; 48],
+    host_data: [u8; 32],
+    policy: GuestPolicy,
+    policy_raw: u64,
+    current_tcb: TcbVersion,
+    reported_tcb: TcbVersion,
+}
+
+impl From<&SnpMeasurements> for SnpAdmissionCandidate {
+    fn from(candidate: &SnpMeasurements) -> Self {
+        Self {
+            chip_id: candidate.chip_id,
+            measurement: candidate.measurement,
+            host_data: candidate.host_data,
+            policy: candidate.report.policy,
+            policy_raw: candidate.policy,
+            current_tcb: candidate.current_tcb,
+            reported_tcb: candidate.report.reported_tcb,
+        }
+    }
+}
+
 /// The standing admission of one attested SNP connection: it holds only
 /// while the cached document is fresh and still admits the connection's
 /// chip, release, guest policy and TCB.
 pub(crate) struct SnpApproval {
     cache: ReferenceCache,
-    candidate: Box<SnpMeasurements>,
+    candidate: SnpAdmissionCandidate,
 }
 
 impl std::fmt::Debug for SnpApproval {
@@ -1138,6 +1455,10 @@ fn state_dir_from(value: Option<&str>) -> Result<Option<PathBuf>> {
     Ok(Some(directory))
 }
 
+fn production_state_dir(value: Option<&str>) -> Result<PathBuf> {
+    Ok(state_dir_from(value)?.unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_DIRECTORY)))
+}
+
 fn env_value(name: &str) -> Result<Option<String>> {
     match std::env::var(name) {
         Ok(value) => Ok(Some(value)),
@@ -1175,12 +1496,23 @@ impl ReferenceCache {
     /// constructed.
     pub fn production() -> Result<Self> {
         let url = env_value(DOCUMENT_URL_ENV)?.unwrap_or_else(|| DOCUMENT_URL.to_owned());
+        let state_override = env_value(STATE_DIR_ENV)?;
+        let state_dir = production_state_dir(state_override.as_deref())?;
+        if state_override.is_none() {
+            std::fs::create_dir_all(&state_dir).with_context(|| {
+                format!(
+                    "create default KubeTEE state directory {}",
+                    state_dir.display()
+                )
+            })?;
+        }
         let settings = Settings {
             max_staleness: max_staleness_from(env_value(MAX_STALENESS_ENV)?.as_deref())?,
             require_not_after: require_not_after_from(
                 env_value(REQUIRE_NOT_AFTER_ENV)?.as_deref(),
             )?,
-            state_dir: state_dir_from(env_value(STATE_DIR_ENV)?.as_deref())?,
+            state_dir: Some(state_dir),
+            bootstrap_head: Some(INITIAL_SIGNED_HEAD),
         };
         let cache = Self::with_settings(
             Arc::new(HttpsDocumentFetch::new(&url)?),
@@ -1225,13 +1557,13 @@ impl ReferenceCache {
         Self {
             inner: Arc::new(ReferenceInner {
                 document: RwLock::new(Head::Empty),
-                refresh: Mutex::new(()),
+                refresh: Arc::new(Mutex::new(())),
                 refresh_generation: AtomicU64::new(0),
                 fetcher,
                 verifying_key,
                 max_staleness: settings.max_staleness,
                 require_not_after: settings.require_not_after,
-                high_water: HighWater::new(settings.state_dir),
+                high_water: HighWater::new(settings.state_dir, settings.bootstrap_head),
                 clock,
             }),
         }
@@ -1264,23 +1596,44 @@ impl ReferenceCache {
     }
 
     async fn refresh(&self) -> Result<()> {
-        let _refresh = self.inner.refresh.lock().await;
-        self.refresh_locked().await
+        let refresh = Arc::clone(&self.inner.refresh).lock_owned().await;
+        self.refresh_locked(refresh).await
     }
 
-    async fn refresh_locked(&self) -> Result<()> {
-        let result = async {
-            // Staleness counts from before the fetch: the document is at
-            // least as old as the request that returned it.
-            let refreshed_at = Instant::now();
-            let bytes = self.inner.fetcher.fetch().await?;
-            self.adopt(&bytes, refreshed_at)
-        }
-        .await;
-        self.inner
-            .refresh_generation
-            .fetch_add(1, AtomicOrdering::Release);
-        result
+    async fn refresh_locked(&self, refresh: OwnedMutexGuard<()>) -> Result<()> {
+        // Keep the refresh lock with each blocking job even if the request
+        // that triggered the refresh is cancelled while the job runs.
+        let cache = self.clone();
+        let (refresh, flushed) =
+            blocking(move || Ok((refresh, cache.inner.high_water.flush()))).await?;
+        // Staleness counts from before the fetch.
+        let refreshed_at = Instant::now();
+        let fetched = match flushed {
+            Ok(()) => self.inner.fetcher.fetch().await,
+            Err(error) => Err(error),
+        };
+        self.apply_refresh(refresh, fetched, refreshed_at).await
+    }
+
+    async fn apply_refresh(
+        &self,
+        refresh: OwnedMutexGuard<()>,
+        fetched: Result<Vec<u8>>,
+        refreshed_at: Instant,
+    ) -> Result<()> {
+        let cache = self.clone();
+        blocking(move || {
+            // Authenticate, persist and publish in one job. There is no
+            // cancellation point between writing the head and updating the cache.
+            let _refresh = refresh;
+            let result = fetched.and_then(|bytes| cache.adopt(&bytes, refreshed_at));
+            cache
+                .inner
+                .refresh_generation
+                .fetch_add(1, AtomicOrdering::Release);
+            result
+        })
+        .await
     }
 
     /// Decide what fetched `bytes` do to the cache. Bytes whose signature
@@ -1293,79 +1646,161 @@ impl ReferenceCache {
         let signed = SignedDocument::authenticate(bytes, &inner.verifying_key)?;
         let floor = inner.high_water.floor()?;
         let signed_version = signed.version;
-        let canonical = signed.canonical.clone();
+        let signed_digest = signed.canonical_sha256;
+        self.refuse_rollback(signed_version, signed_digest, floor)?;
         let candidate = match inner.validate(signed) {
             Ok(candidate) => candidate,
-            Err(Rejected { effect, error }) => {
-                let (Some(version), Effect::Superseded | Effect::Withdrawn) =
-                    (signed_version, effect)
-                else {
-                    return Err(error);
-                };
-                let mut head = inner
-                    .document
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if head
-                    .version()
-                    .max(floor)
-                    .is_none_or(|known| version > known)
-                {
-                    *head = Head::Refused {
-                        version,
-                        reason: format!("{error:#}"),
-                    };
-                    drop(head);
-                    if effect == Effect::Withdrawn {
-                        inner.high_water.raise(version)?;
-                    }
-                }
-                return Err(error);
+            Err(rejected) => {
+                return self.apply_rejection(signed_version, signed_digest, rejected);
             }
         };
-        {
-            let mut head = inner
+        self.admit_candidate(candidate, floor, refreshed_at)
+    }
+
+    fn refuse_rollback(
+        &self,
+        signed_version: Option<u64>,
+        signed_digest: [u8; 32],
+        floor: Option<SignedHead>,
+    ) -> Result<()> {
+        let (Some(version), Some(mark)) = (signed_version, floor) else {
+            return Ok(());
+        };
+        let candidate = SignedHead {
+            version,
+            digest: Some(signed_digest),
+        };
+        let conflict = match check_signed_head(mark, candidate) {
+            Ok(()) => return Ok(()),
+            Err(conflict) => conflict,
+        };
+        let reason = match conflict {
+            HeadConflict::Rollback {
+                candidate_version,
+                current_version,
+            } => format!(
+                "KubeTEE measurement document version {candidate_version} is below the highest version {current_version} this host has accepted"
+            ),
+            HeadConflict::Digest { version } => format!(
+                "KubeTEE measurement document version {version} has a conflicting signed digest"
+            ),
+        };
+        let mut head = self
+            .inner
+            .document
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let refused_version = match conflict {
+            HeadConflict::Rollback {
+                current_version, ..
+            } if head
+                .version()
+                .is_some_and(|cached| cached < current_version) =>
+            {
+                Some(current_version)
+            }
+            HeadConflict::Digest { version } if head.version() == Some(version) => Some(version),
+            HeadConflict::Rollback { .. } | HeadConflict::Digest { .. } => None,
+        };
+        if let Some(version) = refused_version {
+            *head = Head::Refused {
+                version,
+                reason: reason.clone(),
+            };
+        }
+        bail!("{reason}")
+    }
+
+    fn apply_rejection(
+        &self,
+        signed_version: Option<u64>,
+        signed_digest: [u8; 32],
+        rejected: Rejected,
+    ) -> Result<()> {
+        let Rejected { effect, error } = rejected;
+        let (Some(version), Effect::Superseded | Effect::Withdrawn) = (signed_version, effect)
+        else {
+            return Err(error);
+        };
+        let should_raise = {
+            let mut head = self
+                .inner
+                .document
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            // The shared floor was checked before validation. A peer may have
+            // recorded this version while our local cache still serves an older one.
+            if head.version().is_none_or(|known| version > known) {
+                *head = Head::Refused {
+                    version,
+                    reason: format!("{error:#}"),
+                };
+                true
+            } else {
+                false
+            }
+        };
+        if should_raise {
+            self.inner.high_water.raise(version, signed_digest)?;
+        }
+        Err(error)
+    }
+
+    fn admit_candidate(
+        &self,
+        candidate: AuthenticatedDocument,
+        floor: Option<SignedHead>,
+        refreshed_at: Instant,
+    ) -> Result<()> {
+        let signed_digest = candidate.canonical_sha256;
+        let unchanged = {
+            let mut head = self
+                .inner
                 .document
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             match &mut *head {
-                Head::Admitting(current) if current.document.canonical == canonical => {
+                Head::Admitting(current)
+                    if current.document.canonical_sha256 == candidate.canonical_sha256 =>
+                {
                     current.refreshed_at = refreshed_at;
-                    return Ok(());
+                    true
                 }
-                Head::Admitting(current) => ensure!(
-                    candidate.version > current.document.version,
-                    "KubeTEE measurement document version {} does not advance cached version {}",
-                    candidate.version,
-                    current.document.version
-                ),
-                Head::Refused { version, .. } => ensure!(
-                    candidate.version >= *version,
-                    "KubeTEE measurement document version {} is below refused signed version {version}",
-                    candidate.version
-                ),
-                Head::Empty => {}
+                Head::Admitting(current) => {
+                    ensure!(
+                        candidate.version > current.document.version,
+                        "KubeTEE measurement document version {} does not advance cached version {}",
+                        candidate.version,
+                        current.document.version
+                    );
+                    false
+                }
+                Head::Refused { version, .. } => {
+                    ensure!(
+                        candidate.version >= *version,
+                        "KubeTEE measurement document version {} is below refused signed version {version}",
+                        candidate.version
+                    );
+                    false
+                }
+                Head::Empty => false,
             }
+        };
+        if unchanged {
+            if floor
+                != Some(SignedHead {
+                    version: candidate.version,
+                    digest: Some(signed_digest),
+                })
+            {
+                self.raise_or_refuse(candidate.version, signed_digest)?;
+            }
+            return Ok(());
         }
-        ensure!(
-            floor.is_none_or(|mark| candidate.version >= mark),
-            "KubeTEE measurement document version {} is below the highest version {} this host has accepted",
-            candidate.version,
-            floor.unwrap_or_default()
-        );
-        // Only this refresh, under the refresh lock, writes the cache, so
-        // the mark is on disk before the document it covers admits anything.
-        if let Err(error) = inner.high_water.raise(candidate.version) {
-            *inner
-                .document
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = Head::Refused {
-                version: candidate.version,
-                reason: format!("{error:#}"),
-            };
-            return Err(error);
-        }
-        *inner
+        // The signed head is on disk before its document is admitted.
+        self.raise_or_refuse(candidate.version, signed_digest)?;
+        *self
+            .inner
             .document
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Head::Admitting(Cached {
@@ -1375,64 +1810,75 @@ impl ReferenceCache {
         Ok(())
     }
 
+    fn raise_or_refuse(&self, version: u64, signed_digest: [u8; 32]) -> Result<()> {
+        if let Err(error) = self.inner.high_water.raise(version, signed_digest) {
+            *self
+                .inner
+                .document
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Head::Refused {
+                version,
+                reason: format!("{error:#}"),
+            };
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn contains(&self, measurement: &[u8; 48], host_data: &[u8; 32]) -> bool {
         self.inner
             .with_fresh(|document| Ok(document.contains(measurement, host_data)))
             .unwrap_or(false)
     }
 
-    /// Admit only an exact pair present in the fresh authenticated cache. A
-    /// miss, a stale cache and an expired document each perform an immediate
-    /// refresh before deciding.
-    ///
-    /// # Errors
-    /// Returns an error when no authenticated document can be loaded, when the
-    /// synchronized refresh fails, or when the exact pair is absent afterward.
-    pub async fn ensure_member(&self, measurement: &[u8; 48], host_data: &[u8; 32]) -> Result<()> {
-        if self.contains(measurement, host_data) {
+    /// Pair-only checks for synthetic cache fixtures.
+    #[cfg(test)]
+    async fn ensure_member(&self, measurement: &[u8; 48], host_data: &[u8; 32]) -> Result<()> {
+        self.check_with_refresh(|| {
+            ensure!(
+                self.contains(measurement, host_data),
+                "SNP measurement and host_data are not in KubeTEE's signed release allowlist"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// Check membership before fetching collateral. Only the final check
+    /// copies the signed document into the receipt.
+    pub(crate) async fn ensure_snp(&self, candidate: &SnpMeasurements) -> Result<()> {
+        let candidate = SnpAdmissionCandidate::from(candidate);
+        self.check_with_refresh(|| {
+            self.inner
+                .with_fresh(|document| document.admits(&candidate).map(|_| ()))
+        })
+        .await
+    }
+
+    async fn check_with_refresh(&self, check: impl Fn() -> Result<()>) -> Result<()> {
+        if check().is_ok() {
             return Ok(());
         }
         let generation = self.inner.refresh_generation.load(AtomicOrdering::Acquire);
-        let _refresh = self.inner.refresh.lock().await;
-        if self.contains(measurement, host_data) {
+        let refresh = Arc::clone(&self.inner.refresh).lock_owned().await;
+        if check().is_ok() {
             return Ok(());
         }
         if self.inner.refresh_generation.load(AtomicOrdering::Acquire) == generation {
-            self.refresh_locked().await?;
+            self.refresh_locked(refresh).await?;
         }
-        ensure!(
-            self.contains(measurement, host_data),
-            "SNP measurement and host_data are not in KubeTEE's signed release allowlist"
-        );
-        Ok(())
+        check()
     }
 
-    fn appraise_current(&self, candidate: &SnpMeasurements) -> Result<ReferenceMatch> {
+    /// Use the current signed document at the final collateral appraisal time.
+    pub(crate) fn appraise_at(
+        &self,
+        candidate: &SnpMeasurements,
+        verified_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ReferenceMatch> {
         self.inner
-            .with_fresh(|document| document.appraise_snp(candidate))
-    }
-
-    /// Require release, active-chip and policy/TCB admission in one fresh
-    /// document. A miss, a stale cache and an expired document share one
-    /// immediate refresh; a cached hit reads the cache only.
-    ///
-    /// # Errors
-    /// Returns the appraisal failure after retrying one synchronized refresh.
-    /// Any missing, stale or expired document, machine identity, release
-    /// pair, policy/TCB requirement, or failed refresh is rejected.
-    pub async fn appraise_snp(&self, candidate: &SnpMeasurements) -> Result<ReferenceMatch> {
-        if let Ok(matched) = self.appraise_current(candidate) {
-            return Ok(matched);
-        }
-        let generation = self.inner.refresh_generation.load(AtomicOrdering::Acquire);
-        let _refresh = self.inner.refresh.lock().await;
-        if let Ok(matched) = self.appraise_current(candidate) {
-            return Ok(matched);
-        }
-        if self.inner.refresh_generation.load(AtomicOrdering::Acquire) == generation {
-            self.refresh_locked().await?;
-        }
-        self.appraise_current(candidate)
+            .with_fresh_at(verified_at, |document| document.appraise_snp(candidate))
     }
 
     /// The standing approval a pooled connection admitted for `candidate`
@@ -1440,7 +1886,7 @@ impl ReferenceCache {
     pub(crate) fn approval(&self, candidate: &SnpMeasurements) -> Arc<dyn Approval> {
         Arc::new(SnpApproval {
             cache: self.clone(),
-            candidate: Box::new(candidate.clone()),
+            candidate: SnpAdmissionCandidate::from(candidate),
         })
     }
 }
@@ -1474,42 +1920,26 @@ pub(crate) fn synthetic_signed_snapshot_for_test(
 
 #[cfg(test)]
 impl ReferenceCache {
-    pub(crate) fn from_signed_snapshot_for_test(
+    pub(crate) async fn from_signed_snapshot_for_test(
         bytes: &[u8],
         verifying_key: &VerifyingKey,
         clock: Clock,
     ) -> Result<Self> {
-        let document = AuthenticatedDocument::parse_at(bytes, verifying_key, clock())?;
         let cache = Self::with_parts(
             Arc::new(OfflineDocumentFetch),
             *verifying_key,
             DEFAULT_MAX_STALENESS,
             clock,
         );
-        cache.replace_for_test(document);
+        cache.publish_for_test(bytes).await?;
         Ok(cache)
     }
 
-    fn replace_for_test(&self, document: AuthenticatedDocument) {
-        *self
-            .inner
-            .document
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Head::Admitting(Cached {
-            document,
-            refreshed_at: Instant::now(),
-        });
-    }
-
-    /// Replace the cached document with a newer signed one, as a refresh does.
-    pub(crate) fn publish_for_test(&self, bytes: &[u8]) -> Result<()> {
-        let document = AuthenticatedDocument::parse_at(
-            bytes,
-            &self.inner.verifying_key,
-            (self.inner.clock)(),
-        )?;
-        self.replace_for_test(document);
-        Ok(())
+    /// Apply a signed fixture through the same cache update as a fetched document.
+    pub(crate) async fn publish_for_test(&self, bytes: &[u8]) -> Result<()> {
+        let refresh = Arc::clone(&self.inner.refresh).lock_owned().await;
+        self.apply_refresh(refresh, Ok(bytes.to_vec()), Instant::now())
+            .await
     }
 }
 
@@ -1522,7 +1952,7 @@ mod tests {
     type ValueMutation = Box<dyn Fn(&mut Value)>;
     type TcbMutation = fn(&mut sev::firmware::host::TcbVersion, u8);
 
-    use std::collections::VecDeque;
+    use std::collections::{BTreeSet, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1547,6 +1977,51 @@ mod tests {
         fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
+    }
+
+    async fn serve_http_response(listener: tokio::net::TcpListener, response: String) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        let _ = socket.read(&mut request).await.unwrap();
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn document_fetch_redirects_are_disabled() {
+        let destination_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = destination_listener.local_addr().unwrap();
+        let destination_task = tokio::spawn(serve_http_response(
+            destination_listener,
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nredirected"
+                .to_owned(),
+        ));
+        let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = source_listener.local_addr().unwrap();
+        let source_response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{destination}/next\r\nContent-Length: 9\r\nConnection: close\r\n\r\nunchanged"
+        );
+        let source_task = tokio::spawn(serve_http_response(source_listener, source_response));
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Use the document client with local HTTP listeners for both origins.
+        let client = HttpsDocumentFetch::client_builder()
+            .https_only(false)
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        let fetcher = HttpsDocumentFetch {
+            client,
+            url: format!("http://{source}/document").parse().unwrap(),
+        };
+        let result = fetcher.fetch().await;
+        assert!(result.is_err(), "unexpected document response: {result:?}");
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("302"), "{error:#}");
+        source_task.await.unwrap();
+        assert!(!destination_task.is_finished());
+        destination_task.abort();
     }
 
     struct CoordinatedFetch {
@@ -1598,6 +2073,61 @@ mod tests {
             "measured_at": "2026-12-02T00:00:00Z",
             "pods": [],
         })
+    }
+
+    #[tokio::test]
+    async fn document_work_runs_off_the_reactor_and_finishes_a_cancelled_refresh() {
+        // The clock is read during validation, after signature verification
+        // and before committing the new head. Stop the worker at that point.
+        let reactor = std::thread::current().id();
+        let (started, observed) = tokio::sync::oneshot::channel();
+        let (release, pause) = tokio::sync::oneshot::channel();
+        let gate = Mutex::new(Some((started, pause)));
+        let clock: Clock = Arc::new(move || {
+            if let Some((started, pause)) = gate.lock().unwrap().take() {
+                let worker = std::thread::current().id();
+                started.send(worker).unwrap();
+                if worker != reactor {
+                    let _ = pause.blocking_recv();
+                }
+            }
+            "2026-12-08T11:00:00Z".parse().unwrap()
+        });
+        let state = StateDir::new();
+        let document = state_document(9);
+        let digest = signed_digest(&document);
+        let cache = ReferenceCache::with_settings(
+            QueueFetch::new(vec![Ok(document)]),
+            signing_key().verifying_key(),
+            Settings {
+                state_dir: Some(state.0.clone()),
+                ..Settings::default()
+            },
+            clock,
+        );
+        let task = tokio::spawn({
+            let cache = cache.clone();
+            async move { cache.refresh().await }
+        });
+        let wait = Duration::from_secs(5);
+        let worker = tokio::time::timeout(wait, observed).await.unwrap().unwrap();
+        assert_ne!(
+            worker, reactor,
+            "document validation blocked the async worker"
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            cache.inner.refresh.try_lock().is_err(),
+            "another refresh could start"
+        );
+        release.send(()).unwrap();
+        let _done = tokio::time::timeout(wait, cache.inner.refresh.lock())
+            .await
+            .unwrap();
+        assert_eq!(state.mark(), "9\n");
+        assert_eq!(state.digest(), Some(digest));
+        assert!(admits(&cache));
     }
 
     #[tokio::test]
@@ -1732,7 +2262,7 @@ mod tests {
                 Ok(signed_document(cache_document(1, listed()))),
                 Ok(signed_document(newer)),
                 Ok(signed_document(cache_document(1, listed()))),
-                Ok(signed_document(cache_document(2, listed()))),
+                Ok(signed_document(cache_document(3, listed()))),
             ]);
             let cache =
                 ReferenceCache::with_fetcher(fetcher.clone(), signing_key().verifying_key());
@@ -1745,7 +2275,7 @@ mod tests {
 
             let error = cache.refresh().await.unwrap_err();
             assert!(
-                format!("{error:#}").contains("below refused signed version 2"),
+                format!("{error:#}").contains("below the highest version 2"),
                 "{error:#}"
             );
             assert!(!cache.contains(&measurement, &host_data), "{expected}");
@@ -1756,7 +2286,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_invalid_signed_document_that_is_not_newer_changes_nothing() {
+    async fn an_older_signed_document_changes_nothing_but_equivocation_refuses() {
         let measurement = [0x81; 48];
         let host_data = [0x91; 32];
         for version in [4, 5] {
@@ -1772,8 +2302,9 @@ mod tests {
             let cache = ReferenceCache::with_fetcher(fetcher, signing_key().verifying_key());
             cache.refresh().await.unwrap();
             cache.refresh().await.unwrap_err();
-            assert!(
+            assert_eq!(
                 cache.contains(&measurement, &host_data),
+                version == 4,
                 "version {version}"
             );
         }
@@ -1824,7 +2355,24 @@ mod tests {
         }
 
         fn mark(&self) -> String {
-            std::fs::read_to_string(self.file()).unwrap()
+            let stored = std::fs::read_to_string(self.file()).unwrap();
+            let version = stored.split_ascii_whitespace().next().unwrap();
+            format!("{version}\n")
+        }
+
+        fn digest(&self) -> Option<String> {
+            let stored = std::fs::read_to_string(self.file()).unwrap();
+            stored
+                .split_ascii_whitespace()
+                .nth(1)
+                .map(ToOwned::to_owned)
+        }
+
+        fn has_temporary_files(&self) -> bool {
+            std::fs::read_dir(&self.0)
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
         }
 
         #[cfg(unix)]
@@ -1869,17 +2417,127 @@ mod tests {
         cache.contains(&STATE_MEASUREMENT, &STATE_HOST_DATA)
     }
 
+    fn signed_digest(bytes: &[u8]) -> String {
+        let mut document: Value = serde_json::from_slice(bytes).unwrap();
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("signature")
+            .unwrap();
+        hex::encode(sha2::Sha256::digest(canonicalize(&document).unwrap()))
+    }
+
+    fn two_member_state_document(version: u64) -> Value {
+        let mut document = cache_document(
+            version,
+            vec![
+                release(STATE_MEASUREMENT, STATE_HOST_DATA),
+                release([0x82; 48], [0x92; 32]),
+            ],
+        );
+        document["attestation"]["machine_identity"]["active"] = serde_json::json!([
+            {"type": "amd-sev-snp-chip-id", "chip_id": SYNTHETIC_CHIP},
+            {
+                "type": "amd-sev-snp-chip-id",
+                "chip_id": hex::encode([0x72; 64]),
+            },
+        ]);
+        document
+    }
+
     #[tokio::test]
     async fn a_first_run_adopts_the_first_verified_version_and_persists_it() {
         let state = StateDir::new();
-        let cache = started(&state.0, vec![Ok(state_document(7)), Ok(state_document(9))]);
+        let seven = state_document(7);
+        let nine = state_document(9);
+        let nine_digest = signed_digest(&nine);
+        let cache = started(&state.0, vec![Ok(seven), Ok(nine)]);
         assert!(!state.file().exists());
         cache.refresh().await.unwrap();
         assert!(admits(&cache));
         assert_eq!(state.mark(), "7\n");
         cache.refresh().await.unwrap();
         assert_eq!(state.mark(), "9\n");
-        assert!(!state.file().with_extension("tmp").exists());
+        assert_eq!(state.digest().as_deref(), Some(nine_digest.as_str()));
+        assert!(!state.has_temporary_files());
+    }
+
+    #[test]
+    fn production_uses_the_default_state_directory_and_pinned_signed_head() {
+        assert_eq!(
+            production_state_dir(None).unwrap(),
+            PathBuf::from(DEFAULT_STATE_DIRECTORY)
+        );
+        let state = StateDir::new();
+        assert_eq!(
+            production_state_dir(Some(state.0.to_str().unwrap())).unwrap(),
+            state.0
+        );
+        let high_water = HighWater::new(Some(state.0.clone()), Some(INITIAL_SIGNED_HEAD));
+        assert_eq!(high_water.floor().unwrap(), Some(INITIAL_SIGNED_HEAD));
+    }
+
+    #[test]
+    fn recording_the_bootstrap_head_persists_its_digest() {
+        let bootstrap = INITIAL_SIGNED_HEAD;
+        let digest = bootstrap.digest.unwrap();
+        for legacy in [false, true] {
+            let state = StateDir::new();
+            if legacy {
+                std::fs::write(state.file(), format!("{}\n", bootstrap.version)).unwrap();
+            }
+            let mark = HighWater::new(Some(state.0.clone()), Some(bootstrap));
+            mark.raise(bootstrap.version, digest).unwrap();
+            assert_eq!(HighWater::read(&state.file()).unwrap(), Some(bootstrap));
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_withdrawal_already_recorded_by_another_process_stops_admission() {
+        let state = StateDir::new();
+        let mut withdrawal = cache_document(2, vec![release(STATE_MEASUREMENT, STATE_HOST_DATA)]);
+        withdrawal.as_object_mut().unwrap().remove("not_after");
+        withdrawal["attestation"]["machine_identity"]["active"] = serde_json::json!([]);
+        let withdrawal = signed_document(withdrawal);
+        let cache = ReferenceCache::with_settings(
+            QueueFetch::new(vec![Ok(state_document(1)), Ok(withdrawal.clone())]),
+            signing_key().verifying_key(),
+            Settings {
+                require_not_after: true,
+                state_dir: Some(state.0.clone()),
+                ..Settings::default()
+            },
+            system_clock(),
+        );
+        cache.refresh().await.unwrap();
+        assert!(admits(&cache));
+        let other = started(&state.0, vec![Ok(withdrawal)]);
+        other.refresh().await.unwrap();
+        assert_eq!(state.mark(), "2\n");
+        let error = cache.refresh().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("has no not_after"),
+            "{error:#}"
+        );
+        assert!(!admits(&cache));
+    }
+
+    #[test]
+    fn independent_high_water_marks_cannot_overwrite_a_newer_version() {
+        let state = StateDir::new();
+        let stale = HighWater::new(Some(state.0.clone()), None);
+        let current = HighWater::new(Some(state.0.clone()), None);
+        assert_eq!(stale.floor().unwrap(), None);
+
+        current.raise(3, [3; 32]).unwrap();
+        let error = stale.raise(2, [2; 32]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("below the highest version 3"),
+            "{error:#}"
+        );
+        assert_eq!(state.mark(), "3\n");
+        let current_digest = hex::encode([3; 32]);
+        assert_eq!(state.digest().as_deref(), Some(current_digest.as_str()));
     }
 
     #[tokio::test]
@@ -1910,6 +2568,35 @@ mod tests {
 
         restarted.refresh().await.unwrap_err();
         assert_eq!(state.mark(), "9\n");
+    }
+
+    #[tokio::test]
+    async fn a_signed_version_cannot_change_its_persisted_digest() {
+        let state = StateDir::new();
+        let original = state_document(9);
+        let original_digest = signed_digest(&original);
+        let mut changed = cache_document(9, vec![release(STATE_MEASUREMENT, STATE_HOST_DATA)]);
+        changed["release_measurements"][0]["image_ref"] =
+            "example.invalid/other-image@sha256:unused".into();
+        let cache = started(
+            &state.0,
+            vec![
+                Ok(original.clone()),
+                Ok(signed_document(changed)),
+                Ok(original),
+            ],
+        );
+        cache.refresh().await.unwrap();
+        let error = cache.refresh().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("conflicting signed digest"),
+            "{error:#}"
+        );
+        assert!(!admits(&cache));
+        assert_eq!(state.digest().as_deref(), Some(original_digest.as_str()));
+
+        cache.refresh().await.unwrap();
+        assert!(admits(&cache));
     }
 
     #[tokio::test]
@@ -2007,7 +2694,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_newer_expired_document_stops_admissions_without_raising_the_mark() {
+    async fn strict_deadline_setting_applies_signed_withdrawals_before_rejecting_the_document() {
+        type Change = fn(&mut Value);
+        let changes: [(&str, Change); 3] = [
+            ("one chip removal", |document| {
+                document["attestation"]["machine_identity"]["active"] = serde_json::json!([
+                    {
+                        "type": "amd-sev-snp-chip-id",
+                        "chip_id": hex::encode([0x72; 64]),
+                    },
+                ]);
+            }),
+            ("one release removal", |document| {
+                document["release_measurements"] =
+                    serde_json::json!([release([0x82; 48], [0x92; 32]),]);
+            }),
+            ("whole-fleet withdrawal", |document| {
+                document["attestation"]["machine_identity"]["active"] = Vec::<Value>::new().into();
+                document["release_measurements"] = Vec::<Value>::new().into();
+            }),
+        ];
+
+        for (name, change) in changes {
+            let mut withdrawal = two_member_state_document(2);
+            withdrawal.as_object_mut().unwrap().remove("not_after");
+            change(&mut withdrawal);
+            let cache = ReferenceCache::with_settings(
+                QueueFetch::new(vec![
+                    Ok(signed_document(two_member_state_document(1))),
+                    Ok(signed_document(withdrawal)),
+                ]),
+                signing_key().verifying_key(),
+                Settings {
+                    require_not_after: true,
+                    ..Settings::default()
+                },
+                system_clock(),
+            );
+            cache.refresh().await.unwrap();
+            assert!(admits(&cache), "{name}: initial document was not admitted");
+
+            let error = cache.refresh().await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("has no not_after"),
+                "{error:#}"
+            );
+            assert!(!admits(&cache), "{name}: prior admission remains active");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_expired_document_stops_admissions_and_records_its_signed_head() {
         let state = StateDir::new();
         let mut expired = cache_document(2, vec![release(STATE_MEASUREMENT, STATE_HOST_DATA)]);
         expired["not_after"] = "2026-12-02T00:00:00Z".into();
@@ -2018,7 +2755,7 @@ mod tests {
                 Ok(state_document(1)),
                 Ok(expired.clone()),
                 Ok(state_document(1)),
-                Ok(state_document(2)),
+                Ok(state_document(3)),
             ],
         );
         cache.refresh().await.unwrap();
@@ -2026,37 +2763,39 @@ mod tests {
         let error = cache.refresh().await.unwrap_err();
         assert!(format!("{error:#}").contains("is expired"), "{error:#}");
         assert!(!admits(&cache));
-        assert_eq!(state.mark(), "1\n");
+        assert_eq!(state.mark(), "2\n");
+        let expired_digest = signed_digest(&expired);
+        assert_eq!(state.digest().as_deref(), Some(expired_digest.as_str()));
 
         cache.refresh().await.unwrap_err();
         assert!(!admits(&cache));
         cache.refresh().await.unwrap();
         assert!(admits(&cache));
-        assert_eq!(state.mark(), "2\n");
+        assert_eq!(state.mark(), "3\n");
 
         let restarted = started(&state.0, vec![Ok(expired)]);
         restarted.refresh().await.unwrap_err();
-        assert_eq!(state.mark(), "2\n");
+        assert_eq!(state.mark(), "3\n");
     }
 
     #[tokio::test]
-    async fn an_expired_document_on_a_first_run_leaves_no_state() {
+    async fn an_expired_document_on_a_first_run_records_its_signed_head() {
         let state = StateDir::new();
         let mut expired = cache_document(5, vec![]);
         expired["not_after"] = "2026-12-02T00:00:00Z".into();
-        let cache = started(
-            &state.0,
-            vec![Ok(signed_document(expired)), Ok(state_document(4))],
-        );
+        let expired = signed_document(expired);
+        let cache = started(&state.0, vec![Ok(expired.clone()), Ok(state_document(4))]);
         cache.refresh().await.unwrap_err();
-        assert!(!state.file().exists());
+        assert_eq!(state.mark(), "5\n");
+        let expired_digest = signed_digest(&expired);
+        assert_eq!(state.digest().as_deref(), Some(expired_digest.as_str()));
         cache.refresh().await.unwrap_err();
         assert!(!admits(&cache));
-        assert!(!state.file().exists());
+        assert_eq!(state.mark(), "5\n");
 
         let restarted = started(&state.0, vec![Ok(state_document(4))]);
-        restarted.refresh().await.unwrap();
-        assert!(admits(&restarted));
+        restarted.refresh().await.unwrap_err();
+        assert!(!admits(&restarted));
     }
 
     #[tokio::test]
@@ -2110,6 +2849,45 @@ mod tests {
         let cache = started(&state.0, vec![Ok(state_document(9))]);
         cache.refresh().await.unwrap_err();
         assert!(!admits(&cache));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_head_is_persisted_when_storage_recovers() {
+        let state = StateDir::new();
+        let mut expired = cache_document(10, vec![]);
+        expired["not_after"] = "2026-12-02T00:00:00Z".into();
+        let expired = signed_document(expired);
+        let cache = started(
+            &state.0,
+            vec![
+                Ok(state_document(9)),
+                Ok(expired.clone()),
+                Err(anyhow::anyhow!("offline")),
+                Ok(expired.clone()),
+            ],
+        );
+        cache.refresh().await.unwrap();
+        state.set_mode(0o500);
+        if std::fs::File::create(state.0.join("probe")).is_ok() {
+            return;
+        }
+        let error = cache.refresh().await.unwrap_err();
+        assert!(format!("{error:#}").contains("persist"), "{error:#}");
+        assert!(!admits(&cache));
+        assert_eq!(state.mark(), "9\n");
+
+        state.set_mode(0o700);
+        let error = cache.refresh().await.unwrap_err();
+        assert!(format!("{error:#}").contains("offline"), "{error:#}");
+        assert_eq!(state.mark(), "10\n");
+        assert_eq!(state.digest(), Some(signed_digest(&expired)));
+        let error = cache.refresh().await.unwrap_err();
+        assert!(format!("{error:#}").contains("is expired"), "{error:#}");
+        assert!(!admits(&cache));
+        let restarted = started(&state.0, vec![Ok(state_document(9))]);
+        restarted.refresh().await.unwrap_err();
+        assert!(!admits(&restarted));
     }
 
     #[cfg(unix)]
@@ -2266,7 +3044,7 @@ mod tests {
     fn standing(cache: &ReferenceCache, candidate: &SnpMeasurements) -> SnpApproval {
         SnpApproval {
             cache: cache.clone(),
-            candidate: Box::new(candidate.clone()),
+            candidate: SnpAdmissionCandidate::from(candidate),
         }
     }
 
@@ -2442,7 +3220,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_standing_approval_ends_with_the_chip_the_release_or_the_whole_fleet() {
-        let report = genuine_report();
+        let report = reviewed_report();
         let chip = hex::encode(report.chip_id);
         let revoke_chip = |document: &mut Value| {
             let identity = &mut document["attestation"]["machine_identity"];
@@ -2486,7 +3264,7 @@ mod tests {
                 Ok(republished(17, |_| {})),
                 Ok(republished(18, change)),
             ]);
-            cache.appraise_snp(&report).await.unwrap();
+            cache.ensure_snp(&report).await.unwrap();
             let approval = standing(&cache, &report);
             assert!(approval.holds(), "{name}: admitted before the update");
             cache.refresh().await.unwrap();
@@ -2497,11 +3275,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_standing_approval_ends_when_the_document_goes_stale_or_expires() {
-        let report = genuine_report();
+        let report = reviewed_report();
         let (cache, _) = genuine_cache(vec![Ok(republished(17, |document| {
             document.as_object_mut().unwrap().remove("not_after");
         }))]);
-        cache.appraise_snp(&report).await.unwrap();
+        cache.ensure_snp(&report).await.unwrap();
         let approval = standing(&cache, &report);
         tokio::time::advance(Duration::from_secs(599)).await;
         assert!(approval.holds());
@@ -2518,7 +3296,7 @@ mod tests {
             DEFAULT_MAX_STALENESS,
             clock,
         );
-        cache.appraise_snp(&report).await.unwrap();
+        cache.ensure_snp(&report).await.unwrap();
         let approval = standing(&cache, &report);
         offset.store(299, Ordering::SeqCst);
         assert!(approval.holds());
@@ -2527,7 +3305,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn equal_or_lower_versions_cannot_replace_the_allowlist() {
+    async fn equal_version_equivocation_refuses_until_the_signed_head_returns() {
         let measurement = [0x13; 48];
         let other_measurement = [0x14; 48];
         let host_data = [0x15; 32];
@@ -2540,20 +3318,25 @@ mod tests {
             3,
             vec![release(other_measurement, host_data)],
         ));
-        let fetcher = QueueFetch::new(vec![Ok(first), Ok(equal), Ok(older)]);
+        let fetcher = QueueFetch::new(vec![Ok(first.clone()), Ok(equal), Ok(first), Ok(older)]);
         let cache = ReferenceCache::with_fetcher(fetcher, signing_key().verifying_key());
 
         cache.ensure_member(&measurement, &host_data).await.unwrap();
-        for expected_version in [4, 3] {
-            let error = cache.refresh().await.unwrap_err();
-            assert!(
-                format!("{error:#}").contains(&format!(
-                    "version {expected_version} does not advance cached version 4"
-                )),
-                "{error:#}"
-            );
-            cache.ensure_member(&measurement, &host_data).await.unwrap();
-        }
+        let error = cache.refresh().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("conflicting signed digest"),
+            "{error:#}"
+        );
+        assert!(!cache.contains(&measurement, &host_data));
+        cache.refresh().await.unwrap();
+        assert!(cache.contains(&measurement, &host_data));
+
+        let error = cache.refresh().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("below the highest version 4"),
+            "{error:#}"
+        );
+        assert!(cache.contains(&measurement, &host_data));
     }
 
     #[tokio::test]
@@ -2665,8 +3448,36 @@ mod tests {
 
     const PUBLIC_V17: &[u8] =
         include_bytes!("../../tests/fixtures/kubetee/snp/tee-measurements-v17.json");
+    const PUBLIC_V74: &[u8] =
+        include_bytes!("../../tests/fixtures/kubetee/snp/tee-measurements-v74.json");
     const SYNTHETIC_CHIP: &str =
         "6675475b98dd9dd7d495c3177cbd867aec663ff1f1a0df9333349d54bbcc166f9bd3fd64d195e8ef553f587f6339ce0de26117386b7f23b819fb8de832e37f3f";
+
+    #[test]
+    fn gm_release_allowlist_matches_production_entries_from_the_latest_fixture() {
+        let signed =
+            SignedDocument::authenticate(PUBLIC_V74, &pinned_verifying_key().unwrap()).unwrap();
+        let production: BTreeSet<_> = signed.document["release_measurements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                entry
+                    .get("derivation")
+                    .and_then(|derivation| derivation.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("production-initdata-from-staging-measurement")
+            })
+            .map(|entry| ReferenceMeasurement {
+                measurement: decode_hex(entry.get("measurement"), "fixture measurement").unwrap(),
+                host_data: decode_hex(entry.get("host_data"), "fixture host_data").unwrap(),
+            })
+            .collect();
+        let reviewed: BTreeSet<_> = GM_APPROVED_RELEASES.into_iter().collect();
+
+        assert_eq!(production.len(), 3);
+        assert_eq!(reviewed, production);
+    }
 
     fn strict_document() -> Value {
         serde_json::json!({
@@ -2796,30 +3607,77 @@ mod tests {
     const LIVE_SNP: &str = include_str!("../../tests/fixtures/kubetee/snp/v2-snp-live.json");
 
     fn genuine_report() -> crate::kubetee_verify::evidence_snp::SnpMeasurements {
-        let root: Value = serde_json::from_str(LIVE_SNP).unwrap();
+        captured_report(LIVE_SNP, "2026-12-02T00:00:00Z".parse().unwrap())
+    }
+
+    fn captured_report(capture: &str, now: chrono::DateTime<chrono::Utc>) -> SnpMeasurements {
+        let root: Value = serde_json::from_str(capture).unwrap();
         let evidence =
             crate::kubetee_verify::evidence_snp::parse_snp(&root["evidence"]["snp"]).unwrap();
         crate::kubetee_verify::evidence_snp::verify_snp(
             &evidence,
             root["evidence"]["quote_report_data"].as_str(),
-            "2026-12-02T00:00:00Z".parse().unwrap(),
+            now,
         )
         .unwrap()
+    }
+
+    fn reviewed_report() -> crate::kubetee_verify::evidence_snp::SnpMeasurements {
+        let mut report = genuine_report();
+        let release = GM_APPROVED_RELEASES[0];
+        report.measurement = release.measurement;
+        report.host_data = release.host_data;
+        report.report.measurement = release.measurement;
+        report.report.host_data = release.host_data;
+        report
     }
 
     fn public_value() -> Value {
         let mut value: Value = serde_json::from_slice(PUBLIC_V17).unwrap();
         value.as_object_mut().unwrap().remove("signature");
+        value["release_measurements"] = GM_APPROVED_RELEASES
+            .iter()
+            .map(|pair| release(pair.measurement, pair.host_data))
+            .collect::<Vec<_>>()
+            .into();
         value
     }
 
-    fn public_document() -> AuthenticatedDocument {
+    fn reviewed_document() -> AuthenticatedDocument {
         AuthenticatedDocument::parse_at(
-            PUBLIC_V17,
-            &pinned_verifying_key().unwrap(),
+            &signed_document(public_value()),
+            &signing_key().verifying_key(),
             "2026-12-02T00:00:00Z".parse().unwrap(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn standing_snp_approval_retains_only_checkout_inputs() {
+        let candidate = reviewed_report();
+        let cache = ReferenceCache::from_signed_snapshot_for_test(
+            &signed_document(public_value()),
+            &signing_key().verifying_key(),
+            Arc::new(|| "2026-12-02T00:00:00Z".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+        let approval = SnpApproval {
+            cache,
+            candidate: SnpAdmissionCandidate::from(&candidate),
+        };
+
+        assert!(std::mem::size_of_val(&approval.candidate) <= 256);
+        assert_eq!(approval.candidate.chip_id, candidate.chip_id);
+        assert_eq!(approval.candidate.measurement, candidate.measurement);
+        assert_eq!(approval.candidate.host_data, candidate.host_data);
+        assert_eq!(approval.candidate.policy, candidate.report.policy);
+        assert_eq!(approval.candidate.policy_raw, candidate.policy);
+        assert_eq!(approval.candidate.current_tcb, candidate.current_tcb);
+        assert_eq!(
+            approval.candidate.reported_tcb,
+            candidate.report.reported_tcb
+        );
     }
 
     fn synthetic_public_document(value: Value) -> AuthenticatedDocument {
@@ -2832,29 +3690,67 @@ mod tests {
     }
 
     #[test]
-    fn genuine_report_and_every_signed_release_pair_appraise_in_the_same_document() {
-        let document = public_document();
-        let released: Vec<_> = document.measurements.iter().cloned().collect();
-        assert_eq!(released.len(), 3);
-        for pair in released {
-            let mut report = genuine_report();
-            // Selection-only candidates for the other signed rollout entries;
-            // no claim is made that the genuine raw report is being re-signed.
-            report.measurement = pair.measurement;
-            report.host_data = pair.host_data;
-            report.report.measurement = pair.measurement;
-            report.report.host_data = pair.host_data;
-            let matched = document.appraise_snp(&report).unwrap();
-            assert_eq!(matched.version, 17);
-            assert_eq!(matched.document, PUBLIC_V17);
-            assert_eq!(matched.measurement, pair);
+    fn the_signed_v74_document_admits_only_production_pairs() {
+        let now = "2026-12-08T11:00:00Z".parse().unwrap();
+        let document =
+            AuthenticatedDocument::parse_at(PUBLIC_V74, &pinned_verifying_key().unwrap(), now)
+                .unwrap();
+        let report = captured_report(
+            include_str!("../../tests/fixtures/kubetee/snp/v2-snp-custody.json"),
+            now,
+        );
+        let matched = document.appraise_snp(&report).unwrap();
+        assert_eq!(matched.version, 74);
+        assert_eq!(matched.document, PUBLIC_V74);
+        assert_eq!(matched.measurement(), &report.measurement);
+        assert_eq!(matched.host_data(), &report.host_data);
+        assert_eq!(document.measurements.len(), 6);
+        let mut admitted = BTreeSet::new();
+        for pair in &document.measurements {
+            let candidate = SnpAdmissionCandidate {
+                measurement: pair.measurement,
+                host_data: pair.host_data,
+                ..SnpAdmissionCandidate::from(&report)
+            };
+            match document.admits(&candidate) {
+                Ok(release) => {
+                    assert_eq!(release, pair);
+                    admitted.insert(*release);
+                }
+                Err(error) => assert!(
+                    error
+                        .to_string()
+                        .contains("GM's reviewed release allowlist"),
+                    "{error:#}"
+                ),
+            }
         }
+        assert_eq!(admitted, BTreeSet::from(GM_APPROVED_RELEASES));
+    }
+
+    #[test]
+    fn a_supplier_signed_release_without_gm_approval_is_not_admitted() {
+        let measurement = [0xa4; 48];
+        let host_data = [0xb5; 32];
+        let mut value = public_value();
+        value["release_measurements"] = serde_json::json!([release(measurement, host_data)]);
+        let document = synthetic_public_document(value);
+        let mut report = genuine_report();
+        report.measurement = measurement;
+        report.host_data = host_data;
+        report.report.measurement = measurement;
+        report.report.host_data = host_data;
+
+        assert!(
+            document.appraise_snp(&report).is_err(),
+            "a supplier-signed release without GM approval was admitted"
+        );
     }
 
     #[test]
     fn machine_revocation_precedes_active_membership_and_a_release_pair_cannot_revive_it() {
         let other = "00".repeat(64);
-        let live_chip = hex::encode(genuine_report().chip_id);
+        let live_chip = hex::encode(reviewed_report().chip_id);
         let mut revoked = public_value();
         revoked["attestation"]["machine_identity"]["active"] = serde_json::json!([
             {"type": "amd-sev-snp-chip-id", "chip_id": other}
@@ -2863,7 +3759,7 @@ mod tests {
             {"type": "amd-sev-snp-chip-id", "chip_id": live_chip}
         ]);
         let error = synthetic_public_document(revoked)
-            .appraise_snp(&genuine_report())
+            .appraise_snp(&reviewed_report())
             .unwrap_err();
         assert!(error.to_string().contains("revoked"), "{error:#}");
 
@@ -2872,7 +3768,7 @@ mod tests {
             {"type": "amd-sev-snp-chip-id", "chip_id": "11".repeat(64)}
         ]);
         let error = synthetic_public_document(nonmember)
-            .appraise_snp(&genuine_report())
+            .appraise_snp(&reviewed_report())
             .unwrap_err();
         assert!(error.to_string().contains("active"), "{error:#}");
 
@@ -2883,14 +3779,14 @@ mod tests {
             .unwrap()
             .truncate(1);
         let error = synthetic_public_document(no_pair)
-            .appraise_snp(&genuine_report())
+            .appraise_snp(&reviewed_report())
             .unwrap_err();
         assert!(error.to_string().contains("release"), "{error:#}");
     }
 
     #[test]
     fn every_policy_component_and_the_exact_raw_guest_policy_are_compared() {
-        let document = public_document();
+        let document = reviewed_document();
         let mutations: Vec<fn(&mut sev::firmware::guest::AttestationReport)> = vec![
             |report| report.policy.set_debug_allowed(true),
             |report| report.policy.set_migrate_ma_allowed(true),
@@ -2899,7 +3795,7 @@ mod tests {
             |report| report.policy.set_abi_minor(1),
         ];
         for (index, mutate) in mutations.into_iter().enumerate() {
-            let mut report = genuine_report();
+            let mut report = reviewed_report();
             // Policy-only parsed report mutation after the hardware-positive
             // control; these are not represented as signed negative reports.
             mutate(&mut report.report);
@@ -2912,7 +3808,7 @@ mod tests {
         let mut raw = public_value();
         raw["snp"]["policy"]["guest_policy"] = "0x0000000000030004".into();
         assert!(synthetic_public_document(raw)
-            .appraise_snp(&genuine_report())
+            .appraise_snp(&reviewed_report())
             .is_err());
     }
 
@@ -2937,11 +3833,14 @@ mod tests {
                 value["snp"]["tcb"][field] = 1.into();
                 synthetic_public_document(value)
             } else {
-                public_document()
+                reviewed_document()
             };
             let floor = baseline.max(1);
             for (value, accepted) in [(floor, true), (floor - 1, false), (floor + 1, true)] {
-                let mut report = genuine_report();
+                let mut report = reviewed_report();
+                if field == "tee" {
+                    report.report.reported_tcb.tee = floor;
+                }
                 set(&mut report.report.current_tcb, value);
                 report.current_tcb = report.report.current_tcb;
                 let result = document.appraise_snp(&report);
@@ -2949,7 +3848,7 @@ mod tests {
             }
         }
         for field in ["bootloader", "microcode"] {
-            let mut report = genuine_report();
+            let mut report = reviewed_report();
             if field == "bootloader" {
                 report.report.current_tcb.bootloader = None;
             } else {
@@ -2957,8 +3856,60 @@ mod tests {
             }
             report.current_tcb = report.report.current_tcb;
             assert!(
-                public_document().appraise_snp(&report).is_err(),
+                reviewed_document().appraise_snp(&report).is_err(),
                 "missing {field} passed"
+            );
+        }
+    }
+
+    #[test]
+    fn all_four_reported_tcb_components_must_meet_the_signed_floor() {
+        let cases: Vec<(&str, TcbMutation)> = vec![
+            ("bootloader", |tcb, value| tcb.bootloader = Some(value)),
+            ("tee", |tcb, value| tcb.tee = value),
+            ("snp", |tcb, value| tcb.snp = value),
+            ("microcode", |tcb, value| tcb.microcode = Some(value)),
+        ];
+        for (field, set) in cases {
+            let baseline = match field {
+                "bootloader" => 12,
+                "tee" => 0,
+                "snp" => 30,
+                "microcode" => 88,
+                _ => unreachable!(),
+            };
+            let document = if baseline == 0 {
+                let mut value = public_value();
+                value["snp"]["tcb"][field] = 1.into();
+                synthetic_public_document(value)
+            } else {
+                reviewed_document()
+            };
+            let floor = baseline.max(1);
+            for (value, accepted) in [(floor, true), (floor - 1, false), (floor + 1, true)] {
+                let mut report = reviewed_report();
+                if field == "tee" {
+                    report.report.current_tcb.tee = floor;
+                    report.current_tcb.tee = floor;
+                }
+                set(&mut report.report.reported_tcb, value);
+                let result = document.appraise_snp(&report);
+                assert_eq!(result.is_ok(), accepted, "reported_tcb.{field}={value}");
+            }
+        }
+        for field in ["bootloader", "microcode"] {
+            let mut report = reviewed_report();
+            if field == "bootloader" {
+                report.report.reported_tcb.bootloader = None;
+            } else {
+                report.report.reported_tcb.microcode = None;
+            }
+            let error = reviewed_document().appraise_snp(&report).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("reported_tcb has no {field}")),
+                "{error:#}"
             );
         }
     }

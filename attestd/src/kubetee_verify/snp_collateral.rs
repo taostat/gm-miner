@@ -279,6 +279,25 @@ fn appraise_retrieved(
     );
     crl.verify_signature(ark.public_key())
         .context("intermediate CRL signature does not verify under the verified ARK")?;
+    let (last_update, next_update) = crl_update_window(&crl, now)?;
+    ensure!(
+        !crl.iter_revoked_certificates()
+            .any(|entry| entry.serial() == &ask.tbs_certificate.serial),
+        "the verified ASK serial is revoked in the ARK-issued intermediate CRL"
+    );
+    Ok(VerifiedCrl {
+        generation: generation.to_string(),
+        der: collateral.der,
+        source: collateral.source,
+        last_update,
+        next_update,
+    })
+}
+
+fn crl_update_window(
+    crl: &x509_parser::revocation_list::CertificateRevocationList<'_>,
+    now: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
     let last_update = chrono_time(crl.last_update())?;
     let next_update = chrono_time(
         crl.next_update()
@@ -296,39 +315,33 @@ fn appraise_retrieved(
         now < next_update,
         "intermediate CRL is expired at next_update"
     );
-    ensure!(
-        !crl.iter_revoked_certificates()
-            .any(|entry| entry.serial() == &ask.tbs_certificate.serial),
-        "the verified ASK serial is revoked in the ARK-issued intermediate CRL"
-    );
-    Ok(VerifiedCrl {
-        generation: generation.to_string(),
-        der: collateral.der,
-        source: collateral.source,
-        last_update,
-        next_update,
-    })
+    Ok((last_update, next_update))
 }
 
 pub(crate) async fn appraise_intermediate_crl(
     intermediate: &VerifiedIntermediate,
     fetcher: &dyn IntermediateCrlFetch,
-    now: DateTime<Utc>,
-    clock: &super::reference::Clock,
-) -> Result<VerifiedCrl> {
+    clock: &crate::attested_pool::Clock,
+    slot: Arc<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<(VerifiedCrl, DateTime<Utc>)> {
     let fetched = fetcher.fetch(intermediate.generation).await?;
-    let valid = appraise_retrieved(
-        &intermediate.ark_der,
-        &intermediate.ask_der,
-        intermediate.generation,
-        fetched,
-        now,
-    )?;
-    ensure!(
-        valid.next_update > clock(),
-        "intermediate CRL next_update is no longer current after appraisal"
-    );
-    Ok(valid)
+    let intermediate = intermediate.clone();
+    let clock = Arc::clone(clock);
+    crate::upstream_proxy::blocking(move || {
+        // Count queued and running CRL work against the same appraisal cap
+        // as evidence verification, even if the request is cancelled.
+        let _slot = slot;
+        let verified_at = clock();
+        let valid = appraise_retrieved(
+            &intermediate.ark_der,
+            &intermediate.ask_der,
+            intermediate.generation,
+            fetched,
+            verified_at,
+        )?;
+        Ok((valid, verified_at))
+    })
+    .await
 }
 
 /// Appraise a CRL a receipt recorded, with no fetch, at the receipt's time.
@@ -570,11 +583,12 @@ mod tests {
             now(),
         )
         .unwrap();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
         assert!(appraise_intermediate_crl(
             &measurements.intermediate,
             &Offline,
-            now(),
-            &crate::kubetee_verify::reference::system_clock(),
+            &crate::attested_pool::system_clock(),
+            Arc::new(slots.try_acquire_owned().unwrap()),
         )
         .await
         .is_err());

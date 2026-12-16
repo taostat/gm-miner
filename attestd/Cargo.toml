@@ -89,9 +89,11 @@ tokio-rustls = { workspace = true }
 x509-parser = { workspace = true, features = ["verify"] }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
+multer = { workspace = true }
 ml-kem = { workspace = true }
 ring = { workspace = true }
 chacha20poly1305 = { workspace = true }
+fd-lock = { workspace = true }
 webpki-roots = { workspace = true }
 
 [dev-dependencies]

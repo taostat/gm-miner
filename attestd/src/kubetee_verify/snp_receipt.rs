@@ -14,13 +14,13 @@
 //! that the platform remains unrevoked later, nor replace a fresh
 //! registry-head/publisher-history witness.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::evidence::{self, AttestationPayload, EvidenceTee, TeeMeasurements};
+use super::evidence::{self, AttestationPayload};
 use super::{reference, snp_collateral};
 
 /// The receipt format this module writes and the only one it reads.
@@ -142,27 +142,8 @@ pub(crate) fn verify_under(receipt: &[u8], document_key: &VerifyingKey) -> Resul
         serde_json::from_slice(body).context("decode the receipt's attestation response")?;
     let root: Value =
         serde_json::from_slice(body).context("decode the receipt's attestation response")?;
-    let EvidenceTee::Snp {
-        snp,
-        quote_report_data,
-        vm_config,
-    } = evidence::evidence_tee(&root).context("kubetee.attestation.v2 evidence shape")?
-    else {
-        bail!("SNP appraisal receipt does not hold SNP evidence");
-    };
-    let measurements = evidence::verify_attestation_snp(
-        &payload,
-        &snp,
-        quote_report_data.as_deref(),
-        &vm_config,
-        nonce,
-        &binding,
-        now,
-    )
-    .context("kubetee.attestation.v2 SNP evidence")?;
-    let TeeMeasurements::Snp(snp) = measurements else {
-        bail!("SNP appraisal returned non-SNP measurements");
-    };
+    let snp = evidence::verify_attestation_snp(&payload, &root, nonce, &binding, now)
+        .context("kubetee.attestation.v2 SNP evidence")?;
 
     let document = reference::AuthenticatedDocument::parse_at(
         &receipt.reference.original_document,
