@@ -319,6 +319,7 @@ static_resources:
                                     or provider == "kubetee")
                                   and name == "x-gm-upstream-model")
                                 and not (provider == "kubetee"
+                                  and bare == "/v1/chat/completions"
                                   and name == "x-gm-session-id")
                                 and not (provider == "chutes" and name == "x-gm-ordinary") then
                                 names[#names + 1] = name
@@ -477,33 +478,49 @@ static_resources:
                               ["black-forest-labs/FLUX.2-klein-4B"] = true,
                             },
                             kubetee = {
-                              ["moonshotai/kimi-k3.1-pro-tee"] = true,
+                              chat = {
+                                ["moonshotai/kimi-k3.1-pro-tee"] = true,
+                              },
+                              image = {
+                                ["minimaxai/minimax-h3-image-tee"] = true,
+                              },
+                              video = {
+                                ["minimaxai/minimax-h3-tee"] = true,
+                              },
                             },
                           }
 
-                          local function verified_selector_accepted(handle, headers, provider)
-                            local model = headers:get("x-gm-upstream-model")
-                            if verified_models[provider][model] then
-                              return true
+                          local function verified_model_set(provider, bare)
+                            if provider == "near" and bare ~= "/v1/models" then
+                              return verified_models.near
                             end
-                            local names = {near = "NEAR", kubetee = "KubeTEE"}
-                            reject(handle, "400",
-                              "missing or unsupported " .. names[provider] .. " source model")
-                            return false
+                            if provider == "kubetee" then
+                              if bare == "/v1/chat/completions" then
+                                return verified_models.kubetee.chat
+                              elseif bare == "/v1/images/generations" then
+                                return verified_models.kubetee.image
+                              elseif bare == "/v1/videos" or bare:sub(1, 11) == "/v1/videos/" then
+                                return verified_models.kubetee.video
+                              end
+                            end
                           end
 
                           local function upstream_selector_accepted(handle, headers, provider, bare)
                             if provider == "chutes" then
                               return chutes_selector_accepted(handle, headers, bare)
                             end
-                            local needs_verified_selector = provider == "near"
-                              and bare ~= "/v1/models"
-                              or provider == "kubetee" and bare == "/v1/chat/completions"
-                            if needs_verified_selector then
-                              return verified_selector_accepted(handle, headers, provider)
+                            local model_set = verified_model_set(provider, bare)
+                            if not model_set then
+                              headers:remove("x-gm-upstream-model")
+                              return true
                             end
-                            headers:remove("x-gm-upstream-model")
-                            return true
+                            if model_set[headers:get("x-gm-upstream-model")] then
+                              return true
+                            end
+                            local names = {near = "NEAR", kubetee = "KubeTEE"}
+                            reject(handle, "400",
+                              "missing or unsupported " .. names[provider] .. " source model")
+                            return false
                           end
 
                           -- Gateway paths never hold dot segments, empty segments, backslashes or

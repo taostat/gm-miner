@@ -80,12 +80,13 @@ python3 - "${WORK}/configs/kubetee-runtime.yaml" "${WORK}/configs/direct-all.yam
 import json
 import sys
 
-def routes(path):
+def provider_config(path):
     with open(path, encoding="utf-8") as config_file:
         config = json.load(config_file)
-    return config["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0][
+    host = config["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0][
         "typed_config"
-    ]["route_config"]["virtual_hosts"][0]["routes"]
+    ]["route_config"]["virtual_hosts"][0]
+    return host, config["static_resources"]["clusters"]
 
 def provider(route):
     for header in route.get("match", {}).get("headers", []):
@@ -99,15 +100,35 @@ def route_for(items, name, path_key, path):
             return item
     raise AssertionError(f"missing {name} route with {path_key} {path}")
 
-kubetee = routes(sys.argv[1])
-direct = routes(sys.argv[2])
-chat = route_for(kubetee, "kubetee", "path", "/v1/chat/completions")
-models = route_for(kubetee, "kubetee", "path", "/v1/models")
-openai = route_for(direct, "openai", "prefix", "/")
-assert "x-gm-session-id" not in chat["request_headers_to_remove"]
-assert "x-gm-session-id" in models["request_headers_to_remove"]
+def check_kubetee(host, clusters):
+    routes = [item for item in host["routes"] if provider(item) == "kubetee"]
+    chat = route_for(routes, "kubetee", "path", "/v1/chat/completions")
+    models = route_for(routes, "kubetee", "path", "/v1/models")
+    media = [
+        route_for(routes, "kubetee", "path", "/v1/images/generations"),
+        route_for(routes, "kubetee", "path", "/v1/videos"),
+        route_for(routes, "kubetee", "prefix", "/v1/videos/"),
+    ]
+    unsupported = route_for(routes, "kubetee", "prefix", "/")
+    forwarded = [chat, models, *media]
+    assert len(routes) == len(forwarded) + 1 and routes[-1] == unsupported
+    assert unsupported["direct_response"]["status"] == 400
+    assert all(cluster["name"] != "kubetee" for cluster in clusters)
+    assert "x-gm-session-id" not in chat["request_headers_to_remove"]
+    for item in [models, *media]:
+        assert "x-gm-session-id" in item["request_headers_to_remove"]
+    for item in forwarded:
+        assert item["route"]["cluster"] == "kubetee_verify_proxy"
+        for policy in ("retry_policy", "retry_policy_typed_config", "hedge_policy"):
+            assert policy not in host and policy not in item["route"], policy
+
+check_kubetee(*provider_config(sys.argv[1]))
+direct, clusters = provider_config(sys.argv[2])
+check_kubetee(direct, clusters)
+openai = route_for(direct["routes"], "openai", "prefix", "/")
 assert "x-gm-session-id" in openai["request_headers_to_remove"]
 print("ok: session header survives only on the KubeTEE chat route")
+print("ok: KubeTEE media routes use only the verifier without retries")
 PY
 
 # The rendered files are 0600 under a 0700 temp dir; ENVOY_UID=0 stops the
@@ -182,6 +203,16 @@ expect_log() {
   echo "ok: ${PROVIDER:-chutes}-runtime ${id} access log"
 }
 
+expect_kubetee_upstream_failure() {
+  local label="$1" container="$2" port="$3" request_id="$4" ok=0
+  shift 4
+  expect "${label}" 502 "envoy_upstream_error" \
+    "$(request "${port}" "$@" -H "x-gm-request-id: ${request_id}")" || ok=1
+  expect_log "${container}" "${request_id}" \
+    '"upstream_cluster":"kubetee_verify_proxy"' '"response_flags":"UF"' || ok=1
+  return "${ok}"
+}
+
 chutes_runtime() {
   local keyed empty port empty_port got ok=0 tee='x-gm-upstream-model: zai-org/GLM-5.2-TEE'
   keyed="$(serve chutes-runtime CHUTES_API_KEY c)"
@@ -238,7 +269,9 @@ await_listener() {
 }
 
 kubetee_runtime() {
-  local container port ok=0 target='x-gm-upstream-model: moonshotai/kimi-k3.1-pro-tee'
+  local container port ok=0 target='x-gm-upstream-model: moonshotai/kimi-k3.1-pro-tee' \
+    image='x-gm-upstream-model: minimaxai/minimax-h3-image-tee' \
+    video='x-gm-upstream-model: minimaxai/minimax-h3-tee'
   container="$(serve kubetee-runtime KUBETEE_API_KEY k)"
   port="$(docker port "${container}" 8080/tcp | head -n 1 | sed 's/.*://')"
   await_listener "${port}"
@@ -248,13 +281,21 @@ kubetee_runtime() {
     "$(request "${port}" POST /v1/chat/completions -H 'x-gm-upstream-model: z-ai/glm-5.3')" || ok=1
   expect "missing selector" 400 "missing or unsupported KubeTEE source model" \
     "$(request "${port}" POST /v1/chat/completions)" || ok=1
-  expect "unreachable verifier" 502 "envoy_upstream_error" \
-    "$(request "${port}" POST /v1/chat/completions -H "${target}" \
-      -H 'x-gm-request-id: kt-unreachable')" || ok=1
-  expect_log "${container}" kt-unreachable \
-    '"upstream_cluster":"kubetee_verify_proxy"' '"response_flags":"UF"' || ok=1
-  expect "unverified path" 501 "provider not configured" \
+  expect_kubetee_upstream_failure "unreachable verifier" "${container}" "${port}" \
+    kt-unreachable POST /v1/chat/completions -H "${target}" || ok=1
+  expect "unsupported path" 400 "unsupported KubeTEE request path" \
     "$(request "${port}" POST /v1/completions -H "${target}")" || ok=1
+  expect "image selector mismatch" 400 "missing or unsupported KubeTEE source model" \
+    "$(request "${port}" POST /v1/images/generations -H "${target}")" || ok=1
+  expect_kubetee_upstream_failure "image generation uses verifier" "${container}" "${port}" \
+    kt-image-unreachable POST /v1/images/generations -H "${image}" || ok=1
+  expect_kubetee_upstream_failure "video creation uses verifier" "${container}" "${port}" \
+    kt-video-create-unreachable POST /v1/videos -H "${video}" \
+    -F 'model=minimaxai/minimax-h3-tee' -F 'prompt=test' || ok=1
+  expect_kubetee_upstream_failure "video status uses verifier" "${container}" "${port}" \
+    kt-video-status-unreachable GET /v1/videos/video-id -H "${video}" || ok=1
+  expect_kubetee_upstream_failure "video content uses verifier" "${container}" "${port}" \
+    kt-video-content-unreachable GET /v1/videos/video-id/content -H "${video}" || ok=1
   docker stop "${container}" >/dev/null
   return "${ok}"
 }

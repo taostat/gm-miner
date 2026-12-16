@@ -566,7 +566,6 @@ clusters:
 
         assert!(!removes_session(route("kubetee", "/v1/chat/completions")));
         assert!(removes_session(route("kubetee", "/v1/models")));
-        assert!(removes_session(route("kubetee", "/v1/images/generations")));
         assert!(removes_session(route("openai", "/")));
     }
 
@@ -682,13 +681,20 @@ clusters:
             lua.globals().get("envoy_on_request").expect("request hook");
         let session_id = "0123456789abcdef".repeat(4);
 
-        for (provider, selector, want_session) in [
-            ("kubetee", Some("moonshotai/kimi-k3.1-pro-tee"), true),
-            ("openai", None, false),
+        for (provider, method, path, selector, want_session) in [
+            (
+                "kubetee",
+                "POST",
+                "/v1/chat/completions",
+                Some("moonshotai/kimi-k3.1-pro-tee"),
+                true,
+            ),
+            ("kubetee", "GET", "/v1/models", None, false),
+            ("openai", "POST", "/v1/chat/completions", None, false),
         ] {
             let mut values = vec![
-                (":method", "POST"),
-                (":path", "/v1/chat/completions"),
+                (":method", method),
+                (":path", path),
                 ("x-gm-provider", provider),
                 ("x-gm-node-key", "secret-0001"),
                 ("x-gm-session-id", session_id.as_str()),

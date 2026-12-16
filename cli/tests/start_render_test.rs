@@ -772,7 +772,6 @@ fn direct_routes_preserve_native_paths_and_tls_pins() {
             "generativelanguage.googleapis.com",
             "/v1beta/models/gemini:generateContent",
         ),
-        ("kubetee", "llm.kubetee.ai", "/v1/images/generations"),
         ("engy", "api.engy.ai", "/v1/chat/completions"),
         ("moonmath", "zro.moonmath.ai", "/v1/chat/completions"),
     ] {
@@ -782,20 +781,7 @@ fn direct_routes_preserve_native_paths_and_tls_pins() {
         assert!(selected["route"].get("regex_rewrite").is_none());
         assert_tls(&parsed, provider, host);
     }
-    let kubetee = cluster(&parsed, "kubetee");
-    assert_eq!(
-        kubetee["transport_socket"]["typed_config"]["common_tls_context"]["tls_params"]
-            ["tls_minimum_protocol_version"],
-        "TLSv1_3"
-    );
-    for provider in [
-        "anthropic",
-        "openai",
-        "gemini",
-        "kubetee",
-        "engy",
-        "moonmath",
-    ] {
+    for provider in ["anthropic", "openai", "gemini", "engy", "moonmath"] {
         assert_eq!(
             cluster(&parsed, provider)["typed_extension_protocol_options"]
                 ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]["explicit_http_config"]
@@ -955,9 +941,6 @@ fn kubetee_chat_and_models_reach_only_the_measured_verifier() {
         assert!(selected["route"].get("retry_policy").is_none(), "{path}");
         assert!(selected["route"].get("host_rewrite_literal").is_none());
     }
-    let images = route(&parsed, "kubetee", "/v1/images/generations");
-    assert_eq!(images["route"]["cluster"], "kubetee");
-    assert!(images["route"].get("retry_policy").is_none());
     for path in ["/v1/completions", "/v1/embeddings", "/v1/responses"] {
         assert!(
             route(&parsed, "kubetee", path)
@@ -976,83 +959,54 @@ fn kubetee_chat_and_models_reach_only_the_measured_verifier() {
 }
 
 #[test]
-fn kubetee_video_routes_use_the_direct_cluster_without_retries() {
+fn kubetee_media_routes_use_only_the_measured_verifier_without_retries() {
     let (status, _, stderr, rendered) = render_envoy([("KUBETEE_API_KEY", "kt-key")]);
     assert!(status.success(), "render failed: {stderr}");
     let parsed = config(&rendered);
+    assert!(parsed["static_resources"]["clusters"]
+        .as_array()
+        .expect("clusters")
+        .iter()
+        .all(|cluster| cluster["name"] != "kubetee"));
     for path in [
+        "/v1/images/generations",
         "/v1/videos",
         "/v1/videos/video-id",
-        "/v1/videos/video-id/content?variant=video",
+        "/v1/videos/video-id/content",
     ] {
         let selected = route(&parsed, "kubetee", path);
-        assert_eq!(selected["route"]["cluster"], "kubetee", "{path}");
         assert_eq!(
-            selected["route"]["host_rewrite_literal"], "llm.kubetee.ai",
+            selected["route"]["cluster"], "kubetee_verify_proxy",
             "{path}"
         );
         assert_eq!(selected["route"]["timeout"], "1800s", "{path}");
         assert!(selected["route"].get("retry_policy").is_none(), "{path}");
-        assert!(selected["route"].get("regex_rewrite").is_none(), "{path}");
-    }
-}
-
-#[test]
-fn kubetee_video_requests_strip_retry_headers_and_the_selector() {
-    let (status, _, stderr, rendered) = render_envoy([("KUBETEE_API_KEY", "kt-key")]);
-    assert!(status.success(), "render failed: {stderr}");
-    for (method, path) in [
-        ("POST", "/v1/videos"),
-        ("GET", "/v1/videos/video-id"),
-        ("GET", "/v1/videos/video-id/content?variant=video"),
-    ] {
-        let lua = run_request(
-            &rendered,
-            &[
-                (":method", method),
-                (":path", path),
-                ("x-gm-provider", "kubetee"),
-                ("x-gm-node-key", "test-node-secret-0001"),
-                ("x-gm-upstream-model", "minimaxai/minimax-h3-tee"),
-                ("authorization", "Bearer caller-key"),
-                ("x-envoy-retry-on", "5xx"),
-                ("x-envoy-retry-grpc-on", "unavailable"),
-                ("x-envoy-max-retries", "4"),
-                ("x-envoy-hedge-on-per-try-timeout", "true"),
-            ],
-            &[("GM_KUBETEE_KEY_SLOT_1", "kt-key")],
+        assert!(selected["route"].get("hedge_policy").is_none(), "{path}");
+        assert!(
+            selected["route"].get("host_rewrite_literal").is_none(),
+            "{path}"
         );
-        let headers = forwarded(&lua).expect("a video request reaches its route");
-        assert_eq!(
-            headers.get::<String>("authorization").expect("auth"),
-            "Bearer kt-key",
-            "{method} {path}"
-        );
-        for name in [
-            "x-envoy-retry-on",
-            "x-envoy-retry-grpc-on",
-            "x-envoy-max-retries",
-            "x-envoy-hedge-on-per-try-timeout",
-            "x-gm-node-key",
-            "x-gm-upstream-model",
-        ] {
-            assert!(
-                headers
-                    .get::<Option<String>>(name)
-                    .expect("header")
-                    .is_none(),
-                "{method} {path} retained {name}"
-            );
-        }
     }
+    let unsupported = route(&parsed, "kubetee", "/v1/images/edits");
+    assert_eq!(unsupported["direct_response"]["status"], 400);
 }
 
 fn kubetee_request(rendered: &str, path: &str, selector: Option<&str>) -> Lua {
+    let method = if path == "/v1/models" || path.starts_with("/v1/videos/") {
+        "GET"
+    } else {
+        "POST"
+    };
     let mut headers = vec![
+        (":method", method),
         (":path", path),
         ("x-gm-provider", "kubetee"),
         ("x-gm-node-key", "test-node-secret-0001"),
         ("authorization", "caller-secret"),
+        ("x-envoy-retry-on", "5xx"),
+        ("x-envoy-retry-grpc-on", "unavailable"),
+        ("x-envoy-max-retries", "4"),
+        ("x-envoy-hedge-on-per-try-timeout", "true"),
     ];
     if let Some(selector) = selector {
         headers.push(("x-gm-upstream-model", selector));
@@ -1076,6 +1030,7 @@ fn forwarded(lua: &Lua) -> Option<mlua::Table> {
 fn kubetee_chat_gate_admits_exactly_the_verifier_targets() {
     let (status, _, stderr, rendered) = render_envoy([("KUBETEE_API_KEY", "kt-key")]);
     assert!(status.success(), "render failed: {stderr}");
+    let parsed = config(&rendered);
     for model in gm_miner_attestd::kubetee_verify::TARGETS {
         let lua = kubetee_request(&rendered, "/v1/chat/completions", Some(model));
         let headers = forwarded(&lua).expect("a target selector is forwarded");
@@ -1115,23 +1070,127 @@ fn kubetee_chat_gate_admits_exactly_the_verifier_targets() {
             "{model:?}"
         );
     }
-    for (path, selector) in [
-        (
-            "/v1/images/generations",
-            Some("moonshotai/kimi-k3.1-pro-tee"),
-        ),
-        ("/v1/models", Some("moonshotai/kimi-k3.1-pro-tee")),
-        ("/v1/models", None),
-    ] {
+    let path = "/v1/models";
+    assert_eq!(
+        route(&parsed, "kubetee", path)["route"]["cluster"],
+        "kubetee_verify_proxy"
+    );
+    for selector in [Some("moonshotai/kimi-k3.1-pro-tee"), None] {
         let lua = kubetee_request(&rendered, path, selector);
-        let headers =
-            forwarded(&lua).expect("a selector off the chat path is dropped, not refused");
+        let headers = forwarded(&lua).expect("model discovery accepts an optional selector");
         assert_eq!(
             headers
                 .get::<Option<String>>("x-gm-upstream-model")
                 .expect("selector"),
             None,
             "{path}"
+        );
+    }
+}
+
+#[test]
+fn rendered_kubetee_lists_match_rust_in_both_directions() {
+    use gm_miner_attestd::kubetee_verify::{IMAGE_MODELS, TARGETS, VIDEO_MODELS};
+    let (status, _, stderr, rendered) = render_envoy([("KUBETEE_API_KEY", "kt-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    let lua = Lua::new();
+    let source = data_plane_lua(&rendered);
+    let lists: mlua::Table = lua
+        .load(format!("{source}\nreturn verified_models.kubetee"))
+        .eval()
+        .expect("rendered model lists");
+    for (kind, models) in [
+        ("chat", TARGETS.as_slice()),
+        ("image", IMAGE_MODELS.as_slice()),
+        ("video", VIDEO_MODELS.as_slice()),
+    ] {
+        let entries: mlua::Table = lists.get(kind).expect("model table");
+        let actual = entries
+            .pairs::<String, bool>()
+            .collect::<mlua::Result<std::collections::BTreeMap<_, _>>>()
+            .expect("model entries");
+        let expected = models
+            .iter()
+            .map(|model| ((*model).to_owned(), true))
+            .collect();
+        assert_eq!(actual, expected, "{kind}");
+    }
+}
+
+#[test]
+fn kubetee_media_gate_admits_exactly_the_verifier_model_lists() {
+    let (status, _, stderr, rendered) = render_envoy([("KUBETEE_API_KEY", "kt-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    let parsed = config(&rendered);
+    for (paths, models) in [
+        (
+            &["/v1/images/generations"][..],
+            gm_miner_attestd::kubetee_verify::IMAGE_MODELS.as_slice(),
+        ),
+        (
+            &[
+                "/v1/videos",
+                "/v1/videos/video-id",
+                "/v1/videos/video-id/content",
+            ][..],
+            gm_miner_attestd::kubetee_verify::VIDEO_MODELS.as_slice(),
+        ),
+    ] {
+        for &path in paths {
+            let missing = kubetee_request(&rendered, path, None);
+            assert_eq!(
+                missing
+                    .globals()
+                    .get::<String>("response_status")
+                    .expect("status"),
+                "400",
+                "{path}"
+            );
+            assert_eq!(
+                route(&parsed, "kubetee", path)["route"]["cluster"],
+                "kubetee_verify_proxy",
+                "{path}"
+            );
+            for &model in models {
+                let lua = kubetee_request(&rendered, path, Some(model));
+                let headers = forwarded(&lua).expect("an admitted media selector is forwarded");
+                for name in [
+                    "x-envoy-retry-on",
+                    "x-envoy-retry-grpc-on",
+                    "x-envoy-max-retries",
+                    "x-envoy-hedge-on-per-try-timeout",
+                ] {
+                    assert!(
+                        !headers.contains_key(name).expect("header lookup"),
+                        "{path} retained {name}"
+                    );
+                }
+                assert_eq!(
+                    headers
+                        .get::<Option<String>>("x-gm-upstream-model")
+                        .expect("selector"),
+                    Some(model.to_owned()),
+                    "{path}"
+                );
+            }
+        }
+    }
+    for (path, wrong_model) in [
+        ("/v1/images/generations", "minimaxai/minimax-h3-tee"),
+        ("/v1/videos", "minimaxai/minimax-h3-image-tee"),
+        (
+            "/v1/videos/video-id/content",
+            "moonshotai/kimi-k3.1-pro-tee",
+        ),
+    ] {
+        let lua = kubetee_request(&rendered, path, Some(wrong_model));
+        assert_eq!(
+            lua.globals()
+                .get::<Option<String>>("response_status")
+                .expect("status")
+                .as_deref(),
+            Some("400"),
+            "{path}: {wrong_model}"
         );
     }
 }
