@@ -39,6 +39,7 @@ use tracing::info;
 
 use crate::mantle_rejection::{self, MantleRejection, PublicRejection};
 use crate::strict_json::parse_unique_json;
+use crate::upstream_proxy;
 
 pub const BEDROCK_MANTLE_FEATURE: &str = "bedrock-mantle-model-bindings-v1";
 pub const BEDROCK_MANTLE_BIND_ADDR: &str = "127.0.0.1:8085";
@@ -1112,7 +1113,7 @@ async fn upstream_rejection(
 ) -> Reject {
     match upstream.status() {
         StatusCode::TOO_MANY_REQUESTS => Reject::UpstreamThrottled {
-            retry_after_secs: retry_after_secs(upstream.headers()),
+            retry_after_secs: upstream_proxy::retry_after_secs(upstream.headers()),
         },
         StatusCode::UNAUTHORIZED => Reject::UpstreamUnauthorized,
         StatusCode::FORBIDDEN => Reject::UpstreamForbidden,
@@ -1131,16 +1132,6 @@ async fn upstream_rejection(
         StatusCode::PAYLOAD_TOO_LARGE => Reject::UpstreamTooLarge,
         status => Reject::UpstreamHttp(status.as_u16()),
     }
-}
-
-/// Only the delay-seconds form is relayed; an HTTP-date or garbage value is
-/// dropped rather than replaced with a guess.
-fn retry_after_secs(headers: &HeaderMap) -> Option<u32> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok()
 }
 
 fn validate_inbound_headers(headers: &HeaderMap) -> Result<(u64, Option<HeaderValue>), Reject> {

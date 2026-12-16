@@ -740,6 +740,25 @@ async fn poll_worker_admission(
     interval: Duration,
     timeout: Duration,
 ) -> AdmissionPollOutcome {
+    poll_worker_admission_with(
+        async |path| fetch_poll_response(client, path).await,
+        hotkey,
+        worker_id,
+        baseline,
+        interval,
+        timeout,
+    )
+    .await
+}
+
+async fn poll_worker_admission_with(
+    mut fetch: impl AsyncFnMut(&str) -> Result<PollResponse>,
+    hotkey: &str,
+    worker_id: &str,
+    baseline: &AdmissionBaseline,
+    interval: Duration,
+    timeout: Duration,
+) -> AdmissionPollOutcome {
     let path = format!("/miners/{hotkey}/workers");
     let deadline = tokio::time::Instant::now() + timeout;
     let mut baseline = baseline.clone();
@@ -748,7 +767,7 @@ async fn poll_worker_admission(
         if tokio::time::Instant::now() >= deadline {
             return AdmissionPollOutcome::TimedOut(observations);
         }
-        let response = tokio::time::timeout_at(deadline, fetch_poll_response(client, &path)).await;
+        let response = tokio::time::timeout_at(deadline, fetch(&path)).await;
         let step = match response {
             Err(_) => {
                 observations.last_poll_error = Some("request timed out".to_owned());
@@ -930,10 +949,10 @@ mod tests {
     use super::{
         admission_baseline_for_registered_worker, admission_outcome_line, admission_stop_condition,
         check_streaming_lines, format_tps, format_ttft, observe_attestation, offer_detail_lines,
-        poll_worker_admission, render_gateway_traffic, render_offer_table, worker_serves_offer,
-        worker_view_lines, AdmissionAttestationObservation, AdmissionBaseline,
-        AdmissionPollObservations, AdmissionPollOutcome, AdmissionStopCondition,
-        ADMISSION_POLL_TIMEOUT,
+        poll_worker_admission, poll_worker_admission_with, render_gateway_traffic,
+        render_offer_table, worker_serves_offer, worker_view_lines,
+        AdmissionAttestationObservation, AdmissionBaseline, AdmissionPollObservations,
+        AdmissionPollOutcome, AdmissionStopCondition, PollResponse, ADMISSION_POLL_TIMEOUT,
     };
 
     const NOW: &str = "2026-12-11T12:00:00Z";
@@ -1476,34 +1495,56 @@ mod tests {
         assert_eq!(responses.load(Ordering::SeqCst), 2);
     }
 
-    #[tokio::test]
-    async fn observe_first_timeout_explains_a_check_finished_before_first_poll() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/miners/hotkey/workers"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(list_body(&[worker_json(
-                    "worker-1",
-                    "active",
-                    Some(BASELINE),
-                    None,
-                    None,
-                )])),
-            )
-            .mount(&server)
-            .await;
+    // Real socket I/O can still be pending when Tokio auto-advances a paused clock.
+    async fn poll_unchanged_worker(
+        worker: serde_json::Value,
+        baseline: &AdmissionBaseline,
+        timeout: Duration,
+    ) -> AdmissionPollOutcome {
+        let body = list_body(&[worker]).to_string();
+        let mut reads = 0;
+        let started = tokio::time::Instant::now();
+        // Allow one retry, then require the final sleep to stop at the deadline.
+        let interval = timeout
+            .checked_sub(Duration::from_secs(5))
+            .expect("timeout must exceed 5 s");
+        let outcome = tokio::time::timeout(
+            timeout + Duration::from_secs(1),
+            poll_worker_admission_with(
+                async |path| {
+                    assert_eq!(path, "/miners/hotkey/workers");
+                    reads += 1;
+                    assert!(reads <= 2, "unexpected extra registry read");
+                    Ok(PollResponse {
+                        status: reqwest::StatusCode::OK,
+                        date: None,
+                        response: http::Response::new(body.clone()).into(),
+                    })
+                },
+                "hotkey",
+                "worker-1",
+                baseline,
+                interval,
+                timeout,
+            ),
+        )
+        .await
+        .expect("polling should stop at the deadline");
+        assert_eq!(reads, 2);
+        assert!(started.elapsed() >= timeout, "polling timed out early");
+        outcome
+    }
 
-        let mut client = RegistryClient::new(config_for(&server));
-        let outcome = poll_worker_admission(
-            &mut client,
-            "hotkey",
-            "worker-1",
+    #[tokio::test(start_paused = true)]
+    async fn observe_first_timeout_explains_a_check_finished_before_first_poll() {
+        let timeout = Duration::from_secs(20);
+        let outcome = poll_unchanged_worker(
+            worker_json("worker-1", "active", Some(BASELINE), None, None),
             &AdmissionBaseline::ObserveFirst,
-            Duration::from_millis(1),
-            Duration::from_millis(20),
+            timeout,
         )
         .await;
-        let message = admission_outcome_line("worker-1", &outcome, Duration::from_secs(20));
+        let message = admission_outcome_line("worker-1", &outcome, timeout);
 
         assert!(matches!(outcome, AdmissionPollOutcome::TimedOut(_)));
         assert_eq!(
@@ -1728,39 +1769,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn admission_poll_times_out_for_always_pending_worker() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/miners/hotkey/workers"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(list_body(&[worker_json(
-                    "worker-1", "pending", None, None, None,
-                )])),
-            )
-            .mount(&server)
-            .await;
-
-        let mut client = RegistryClient::new(config_for(&server));
-        let started_at = Instant::now();
-        let outcome = poll_worker_admission(
-            &mut client,
-            "hotkey",
-            "worker-1",
+        let outcome = poll_unchanged_worker(
+            worker_json("worker-1", "pending", None, None, None),
             &known_baseline(None),
-            Duration::from_millis(2),
-            Duration::from_millis(25),
+            ADMISSION_POLL_TIMEOUT,
         )
         .await;
-        let elapsed = started_at.elapsed();
         assert!(matches!(outcome, AdmissionPollOutcome::TimedOut(_)));
         assert_eq!(
-            admission_outcome_line("worker-1", &outcome, Duration::from_secs(180)),
+            admission_outcome_line("worker-1", &outcome, ADMISSION_POLL_TIMEOUT),
             "the registry has not finished checking worker worker-1 after 180 s; run `gmcli check-streaming`"
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "poll took {elapsed:?}, expected less than 2 seconds"
         );
     }
 
