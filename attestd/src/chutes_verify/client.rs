@@ -84,9 +84,11 @@ impl LiveChutes {
         if !response.status().is_success() {
             return Err(upstream_failure(stage, response).await);
         }
-        read_bounded(response, limit).await.map_err(|error| {
-            ChutesError::Unavailable(error.context(format!("read Chutes {stage}")))
-        })
+        crate::upstream_proxy::read_bounded(response, limit, "response", None)
+            .await
+            .map_err(|error| {
+                ChutesError::Unavailable(error.context(format!("read Chutes {stage}")))
+            })
     }
 
     /// Verify one discovered instance against its evidence row, returning the
@@ -121,10 +123,12 @@ impl LiveChutes {
             reference.gpu_count
         );
         let gpu_nonce = hex::encode(binding);
-        let request = nras::nras_request(&signed.gpu_evidence, &gpu_nonce, arch)?;
-        let response = self.nras.attest_v4(&request).await?;
+        let request = nras::v4_request(&signed.gpu_evidence, &gpu_nonce, arch)?;
+        let gpus_expire = self
+            .nras
+            .appraise(request, jwks, &gpu_nonce, gpu_count)
+            .await?;
         let now = tee_evidence::unix_now()?;
-        let gpus_expire = nras::appraise_v4(&response, jwks, &gpu_nonce, gpu_count, now)?;
         let expires = gpus_expire
             .min(signed.certificate_expires)
             .min(claims.earliest_expiration_date);
@@ -132,15 +136,23 @@ impl LiveChutes {
             expires > now,
             "instance evidence expires before admission completes"
         );
-        info!(
-            instance = %instance.instance_id,
-            release = %reference.version,
-            hardware = %reference.name,
-            gpus = gpu_count,
-            "Chutes instance admitted"
-        );
+        log_admission(instance, reference, gpu_count);
         Ok(expires)
     }
+}
+
+fn log_admission(
+    instance: &DiscoveredInstance,
+    reference: &references::Reference,
+    gpu_count: usize,
+) {
+    info!(
+        instance = %instance.instance_id,
+        release = %reference.version,
+        hardware = %reference.name,
+        gpus = gpu_count,
+        "Chutes instance admitted"
+    );
 }
 
 const BELOW_EVIDENCE_MINIMUM: &str = "chute version below the evidence minimum";
@@ -220,18 +232,6 @@ fn describe_detail(body: &[u8]) -> &'static str {
         .unwrap_or(DETAIL_WITHHELD)
 }
 
-async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            body.len() + chunk.len() <= limit,
-            "response exceeds {limit} bytes"
-        );
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
 #[async_trait]
 impl ChutesApi for LiveChutes {
     async fn discover(&self, api_key: &str, chute_id: &str) -> Result<Discovery, ChutesError> {
@@ -258,7 +258,7 @@ impl ChutesApi for LiveChutes {
         let anchor_wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| ChutesError::Unavailable(anyhow::Error::new(error)))?;
-        let nonce_hex = hex::encode(tee_evidence::random_nonce());
+        let nonce_hex = hex::encode(tee_evidence::random_bytes::<32>());
         let path = format!("/chutes/{chute_id}/evidence?nonce={nonce_hex}");
         let body = self
             .get(api_key, &path, "evidence", MAX_EVIDENCE_BYTES)

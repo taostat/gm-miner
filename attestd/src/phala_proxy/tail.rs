@@ -11,8 +11,9 @@ use anyhow::{bail, ensure, Context as _, Result};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::sse::{emit, require_billable, MAX_LINE_BYTES};
+use crate::sse::{emit, MAX_LINE_BYTES};
 use crate::strict_json::parse_unique_json;
+use crate::usage::require_billable;
 
 #[derive(Default)]
 pub struct Tail {

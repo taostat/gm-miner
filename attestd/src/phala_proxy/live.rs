@@ -115,7 +115,7 @@ impl LiveGateway {
         let (collateral, jwks, response) = tokio::try_join!(
             async { self.collateral(&quote).await.map_err(unavailable) },
             async { self.nras.jwks().await.map_err(nras) },
-            async { self.nras.attest_v4(&request).await.map_err(nras) },
+            async { self.nras.attest_v4(request).await.map_err(nras) },
         )?;
         let now = self.clock.now().map_err(unavailable)?;
         let inputs = SessionInputs {

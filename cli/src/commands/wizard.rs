@@ -4,15 +4,20 @@
 //! lifecycle steps in dependency order, each gated on a `[Y/n/skip]` prompt and
 //! detect-and-skipped when already done.
 
+use std::io::IsTerminal as _;
+
 use anyhow::Result;
 
 use gm_miner_cli::{
-    client::{PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX},
+    client::{RegistryClient, PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX},
     config::{Config, ProviderKeys},
     network::Network,
-    notifications::escape_controls,
+    notifications::{
+        channel::{self, ChannelState},
+        escape_controls,
+    },
     pricing::{format_discount_pct, parse_discount_pct},
-    wizard::{ask_step, prompt_line, StepChoice},
+    wizard::{ask_step, prompt_hidden, prompt_line, StepChoice},
 };
 
 use crate::commands::deploy::{
@@ -234,12 +239,18 @@ async fn run_steps(
         return Ok((outstanding, true));
     }
 
-    let cfg = load_config(explicit_network, api_url)?;
+    let cfg = load_config(explicit_network, api_url.clone())?;
     if record(
         wizard_payout_address(cfg, assume_yes).await?,
         &mut outstanding,
     ) == WizardFlow::Stop
     {
+        return Ok((outstanding, true));
+    }
+
+    let cfg = load_config(explicit_network, api_url)?;
+    let notifications = wizard_notifications(cfg, assume_yes).await?;
+    if record(notifications, &mut outstanding) == WizardFlow::Stop {
         return Ok((outstanding, true));
     }
 
@@ -254,7 +265,7 @@ async fn run_steps(
 /// - Yes → prompt for their ss58; use the bring-your-own path.
 /// - No  → prompt for wallet/hotkey name; use the assisted path.
 async fn wizard_register_hotkey(cfg: &Config, assume_yes: bool) -> Result<StepOutcome> {
-    let title = "Step 1/6 · register hotkey";
+    let title = "Step 1/7 · register hotkey";
     if hotkey_step_done(cfg) {
         let detail = cfg.registered_hotkey().map_or_else(
             || "logged in (hotkey already registered)".to_owned(),
@@ -363,7 +374,7 @@ async fn wizard_login(
     api_url: Option<String>,
     assume_yes: bool,
 ) -> Result<StepOutcome> {
-    let title = "Step 2/6 · login";
+    let title = "Step 2/7 · login";
     let cfg = load_config(explicit_network, api_url.clone())?;
     if has_valid_login(&cfg) {
         gm_miner_cli::wizard::already_done(title, "a valid login token is stored");
@@ -390,7 +401,7 @@ async fn wizard_login(
 /// capacity); the wizard never re-runs `deploy` over a registered worker #1,
 /// which would replace its registry endpoint.
 async fn wizard_deploy(cfg: Config, assume_yes: bool) -> Result<StepOutcome> {
-    let title = "Step 4/6 · deploy worker";
+    let title = "Step 4/7 · deploy worker";
     if has_deployed_worker(&cfg) {
         gm_miner_cli::wizard::already_done(
             title,
@@ -425,7 +436,7 @@ fn wizard_provider_keys(
     cfg: &Config,
     assume_yes: bool,
 ) -> Result<StepOutcome> {
-    let title = "Step 3/6 · provider keys";
+    let title = "Step 3/7 · provider keys";
     if provider_keys_done(cfg) {
         gm_miner_cli::wizard::already_done(title, "provider keys already set");
         return Ok(StepOutcome::Done);
@@ -557,7 +568,7 @@ fn describe_keys_command(keys: &ProviderKeys) -> String {
 
 /// Wizard step 5: declare products across the catalog at one discount.
 async fn wizard_declare_products(cfg: Config, assume_yes: bool) -> Result<StepOutcome> {
-    let title = "Step 5/6 · declare products";
+    let title = "Step 5/7 · declare products";
     let Some(discount_bp) = prompt_discount(assume_yes)? else {
         println!("  No discount entered — skipping. Declare later with `gmcli declare-products --discount-pct <pct>`.");
         return Ok(StepOutcome::Outstanding(
@@ -585,7 +596,7 @@ async fn wizard_declare_products(cfg: Config, assume_yes: bool) -> Result<StepOu
 /// Skipping (or reaching this step without an interactive address) remains
 /// outstanding so the closing summary never claims all setup is complete.
 async fn wizard_payout_address(cfg: Config, assume_yes: bool) -> Result<StepOutcome> {
-    let title = "Step 6/6 · optional payout address";
+    let title = "Step 6/7 · optional payout address";
     let command = "gmcli payout-address set <0x…>";
     if !has_valid_login(&cfg) {
         println!(
@@ -657,9 +668,7 @@ async fn wizard_set_payout_address(
         Ok(SetOutcome::Pending) => Ok(StepOutcome::Outstanding(PAYOUT_CONFIRM_COMMAND.to_owned())),
         Err(error) => {
             let (message, outcome) = payout_setup_failure(&error, command);
-            for line in message.lines() {
-                println!("  {line}");
-            }
+            print_indented(&message);
             Ok(outcome)
         }
     }
@@ -686,6 +695,131 @@ fn payout_setup_failure(error: &anyhow::Error, set_command: &str) -> (String, St
             format!("Payout-address setup failed: {detail}\nFinish it later with `{set_command}`."),
             StepOutcome::Outstanding(set_command.to_owned()),
         )
+    }
+}
+
+/// Wizard step 7: optionally set a notification channel. The URL is read
+/// without echo and is never printed or saved. Skipping, a non-interactive
+/// run, or any failure leaves the step outstanding with the command to run.
+async fn wizard_notifications(cfg: Config, assume_yes: bool) -> Result<StepOutcome> {
+    let title = "Step 7/7 · optional notifications";
+    if !has_valid_login(&cfg) {
+        return Ok(set_channel_later("Notification setup needs a login"));
+    }
+    let mut client = RegistryClient::new(cfg);
+    match channel::channel_state(&mut client).await {
+        Ok(ChannelState::Verified) => {
+            gm_miner_cli::wizard::already_done(title, "a verified notification channel is set");
+            return Ok(StepOutcome::Done);
+        }
+        Ok(ChannelState::Absent | ChannelState::Unverified) => {}
+        Err(error) => {
+            print_indented(&format!(
+                "Notification status is unavailable: {}",
+                escape_controls(&format!("{error:#}"))
+            ));
+            return Ok(set_channel_later("Skipped"));
+        }
+    }
+    if assume_yes || !std::io::stdin().is_terminal() {
+        println!("\n── {title} ──");
+        return Ok(set_channel_later("Skipped (non-interactive)"));
+    }
+    let choice = ask_step(title, channel::SET_COMMAND, assume_yes)?;
+    let destination = if choice == StepChoice::Run {
+        prompt_hidden("Apprise URL for notifications (input hidden):", assume_yes)?
+    } else {
+        None
+    };
+    wizard_notifications_choice(&mut client, choice, destination, || {
+        prompt_hidden(
+            "Six-digit code sent to your channel (input hidden):",
+            assume_yes,
+        )
+    })
+    .await
+}
+
+async fn wizard_notifications_choice(
+    client: &mut RegistryClient,
+    choice: StepChoice,
+    destination: Option<String>,
+    read_code: impl FnOnce() -> Result<Option<String>>,
+) -> Result<StepOutcome> {
+    match choice {
+        StepChoice::Run => match destination {
+            Some(destination) => wizard_set_notifications(client, destination, read_code).await,
+            None => Ok(set_channel_later("No URL entered")),
+        },
+        StepChoice::Skip => Ok(set_channel_later("Skipped")),
+        StepChoice::Stop => Ok(StepOutcome::Stop),
+    }
+}
+
+fn set_channel_later(reason: &str) -> StepOutcome {
+    println!(
+        "  {reason} — set a channel later with `{}`.",
+        channel::SET_COMMAND
+    );
+    StepOutcome::Outstanding(channel::SET_COMMAND.to_owned())
+}
+
+/// Set the channel, then confirm it with the code the miner reads back.
+/// Messages come from the channel module, which never includes the URL.
+async fn wizard_set_notifications(
+    client: &mut RegistryClient,
+    destination: String,
+    read_code: impl FnOnce() -> Result<Option<String>>,
+) -> Result<StepOutcome> {
+    let sent = async {
+        channel::validate_destination(&destination)?;
+        channel::set_channel(client, &destination, false).await
+    }
+    .await;
+    match sent {
+        Ok(message) => print_indented(&message),
+        Err(error) => return Ok(notification_failure(&error, channel::SET_COMMAND)),
+    }
+    let Some(code) = read_code()? else {
+        println!(
+            "  No code entered — confirm later with `{}`.",
+            channel::CONFIRM_COMMAND
+        );
+        return Ok(StepOutcome::Outstanding(
+            channel::CONFIRM_COMMAND.to_owned(),
+        ));
+    };
+    let confirmed = async {
+        channel::validate_code(&code)?;
+        channel::confirm_for_setup(client, &code).await
+    }
+    .await;
+    match confirmed {
+        Ok(()) => {
+            println!(
+                "  Notification channel verified on {}.",
+                client.config.resolved_network()
+            );
+            Ok(StepOutcome::Done)
+        }
+        Err(error) if error.is::<channel::NewCodeRequired>() => {
+            Ok(notification_failure(&error, channel::SET_COMMAND))
+        }
+        Err(error) => Ok(notification_failure(&error, channel::CONFIRM_COMMAND)),
+    }
+}
+
+fn notification_failure(error: &anyhow::Error, command: &str) -> StepOutcome {
+    print_indented(&format!(
+        "Notification setup failed: {}\nFinish it later with `{command}`.",
+        escape_controls(&format!("{error:#}"))
+    ));
+    StepOutcome::Outstanding(command.to_owned())
+}
+
+fn print_indented(message: &str) {
+    for line in message.lines() {
+        println!("  {line}");
     }
 }
 
@@ -731,7 +865,15 @@ mod tests {
         wizard_register_hotkey, wizard_set_payout_address, Config, ProviderKeys, StepOutcome,
         WizardFlow, PAYOUT_ADDRESS_BAD_SIGNATURE_CODE, PAYOUT_ADDRESS_ERROR_CODE_PREFIX,
     };
+    use super::{wizard_notifications, wizard_notifications_choice};
     use gm_miner_cli::config::{NetworkEntry, TokenEntry};
+    use gm_miner_cli::{
+        client::RegistryClient,
+        notifications::channel::{
+            CONFIRM_COMMAND as NOTIFY_CONFIRM_COMMAND, SET_COMMAND as NOTIFY_SET_COMMAND,
+        },
+        wizard::StepChoice,
+    };
     use serde_json::json;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1140,7 +1282,7 @@ mod tests {
             .expect("a fully non-interactive run completes");
 
         assert!(!stopped, "nothing answered `n`");
-        assert_eq!(outstanding.len(), 6, "{outstanding:?}");
+        assert_eq!(outstanding.len(), 7, "{outstanding:?}");
         for expected in [
             "gmcli register-hotkey",
             "gmcli login",
@@ -1148,6 +1290,7 @@ mod tests {
             "gmcli deploy",
             "gmcli declare-products",
             "gmcli payout-address set",
+            "gmcli notifications set -",
         ] {
             assert!(
                 outstanding.iter().any(|c| c.starts_with(expected)),
@@ -1160,6 +1303,298 @@ mod tests {
             !rendered.contains(SUCCESS_BANNER),
             "a run that finished nothing must not claim success:\n{rendered}"
         );
+    }
+
+    // ── notifications step ──────────────────────────────────────────────
+
+    const NOTIFY_PATH: &str = "/miners/me/notifications";
+    const NOTIFY_CONFIRM_PATH: &str = "/miners/me/notifications/confirm";
+    const APPRISE_URL: &str = "tgram://bottoken/chat";
+
+    fn channel_body(verified: bool) -> serde_json::Value {
+        json!({
+            "channel": "telegram",
+            "destination_fingerprint": "telegram:aabbccddeeffaabb",
+            "digest_enabled": false,
+            "verified": verified,
+            "pending": !verified,
+            "code_expires_at": null,
+            "last_success_at": null,
+            "consecutive_failures": 0,
+            "auto_disabled": false,
+        })
+    }
+
+    async fn mount(server: &MockServer, verb: &str, route: &str, reply: ResponseTemplate, n: u64) {
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(reply)
+            .expect(n)
+            .mount(server)
+            .await;
+    }
+
+    fn no_channel() -> ResponseTemplate {
+        ResponseTemplate::new(404).set_body_json(json!({"error": "no_subscription"}))
+    }
+
+    fn code(value: &'static str) -> impl FnOnce() -> anyhow::Result<Option<String>> {
+        move || Ok(Some(value.to_owned()))
+    }
+
+    async fn accept_set_and_forbid_confirm(server: &MockServer) {
+        let set = ResponseTemplate::new(200).set_body_json(channel_body(false));
+        mount(server, "PUT", NOTIFY_PATH, set, 1).await;
+        mount(
+            server,
+            "POST",
+            NOTIFY_CONFIRM_PATH,
+            ResponseTemplate::new(200),
+            0,
+        )
+        .await;
+    }
+
+    fn no_code() -> anyhow::Result<Option<String>> {
+        Err(anyhow::anyhow!("the code prompt must not be reached"))
+    }
+
+    #[tokio::test]
+    async fn a_notifications_step_without_a_login_is_outstanding() {
+        let outcome = wizard_notifications(fresh_config(), true)
+            .await
+            .expect("step runs");
+        assert_eq!(command_of(&outcome), NOTIFY_SET_COMMAND);
+    }
+
+    #[tokio::test]
+    async fn a_noninteractive_notifications_step_skips_and_prints_the_command() {
+        let server = MockServer::start().await;
+        mount(&server, "GET", NOTIFY_PATH, no_channel(), 1).await;
+        mount(&server, "PUT", NOTIFY_PATH, ResponseTemplate::new(200), 0).await;
+
+        let outcome = wizard_notifications(payout_config(&server.uri()), true)
+            .await
+            .expect("step runs");
+
+        assert_eq!(command_of(&outcome), NOTIFY_SET_COMMAND);
+    }
+
+    #[tokio::test]
+    async fn a_pending_channel_is_not_treated_as_set() {
+        let server = MockServer::start().await;
+        let pending = ResponseTemplate::new(200).set_body_json(channel_body(false));
+        mount(&server, "GET", NOTIFY_PATH, pending, 1).await;
+
+        let outcome = wizard_notifications(payout_config(&server.uri()), true)
+            .await
+            .expect("step runs");
+
+        assert_eq!(command_of(&outcome), NOTIFY_SET_COMMAND);
+    }
+
+    #[tokio::test]
+    async fn a_verified_channel_completes_the_notifications_step() {
+        let server = MockServer::start().await;
+        let verified = ResponseTemplate::new(200).set_body_json(channel_body(true));
+        mount(&server, "GET", NOTIFY_PATH, verified, 1).await;
+
+        let outcome = wizard_notifications(payout_config(&server.uri()), true)
+            .await
+            .expect("step runs");
+
+        assert_eq!(outcome, StepOutcome::Done);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_channel_status_is_outstanding_not_an_init_error() {
+        let server = MockServer::start().await;
+        mount(&server, "GET", NOTIFY_PATH, ResponseTemplate::new(500), 1).await;
+
+        let outcome = wizard_notifications(payout_config(&server.uri()), true)
+            .await
+            .expect("a registry failure is recorded as outstanding");
+
+        assert_eq!(command_of(&outcome), NOTIFY_SET_COMMAND);
+    }
+
+    async fn choose(
+        server: &MockServer,
+        choice: StepChoice,
+        destination: Option<&str>,
+        read_code: impl FnOnce() -> anyhow::Result<Option<String>>,
+    ) -> StepOutcome {
+        let mut client = RegistryClient::new(payout_config(&server.uri()));
+        wizard_notifications_choice(
+            &mut client,
+            choice,
+            destination.map(str::to_owned),
+            read_code,
+        )
+        .await
+        .expect("step runs")
+    }
+
+    #[tokio::test]
+    async fn skipping_the_notifications_step_sends_nothing_and_is_outstanding() {
+        let server = MockServer::start().await;
+        mount(&server, "PUT", NOTIFY_PATH, ResponseTemplate::new(200), 0).await;
+
+        let outcome = choose(&server, StepChoice::Skip, None, no_code).await;
+
+        assert_eq!(command_of(&outcome), NOTIFY_SET_COMMAND);
+    }
+
+    #[tokio::test]
+    async fn stopping_at_the_notifications_step_stops_the_wizard() {
+        let server = MockServer::start().await;
+        mount(&server, "PUT", NOTIFY_PATH, ResponseTemplate::new(200), 0).await;
+
+        let outcome = choose(&server, StepChoice::Stop, None, no_code).await;
+
+        assert_eq!(outcome, StepOutcome::Stop);
+    }
+
+    #[tokio::test]
+    async fn a_blank_notification_url_sends_nothing_and_is_outstanding() {
+        let server = MockServer::start().await;
+        mount(&server, "PUT", NOTIFY_PATH, ResponseTemplate::new(200), 0).await;
+
+        let outcome = choose(&server, StepChoice::Run, None, no_code).await;
+
+        assert_eq!(command_of(&outcome), NOTIFY_SET_COMMAND);
+    }
+
+    #[tokio::test]
+    async fn a_set_and_confirm_completes_the_notifications_step() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path(NOTIFY_PATH))
+            .and(body_json(
+                json!({"destination": APPRISE_URL, "digest_enabled": false}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(channel_body(false)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(NOTIFY_CONFIRM_PATH))
+            .and(body_json(json!({"code": "123456"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(channel_body(true)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = choose(&server, StepChoice::Run, Some(APPRISE_URL), code("123456")).await;
+
+        assert_eq!(outcome, StepOutcome::Done);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_confirmation_code_leaves_confirm_outstanding() {
+        let server = MockServer::start().await;
+        let set = ResponseTemplate::new(200).set_body_json(channel_body(false));
+        mount(&server, "PUT", NOTIFY_PATH, set, 1).await;
+        let rejected = ResponseTemplate::new(400)
+            .set_body_json(json!({"error": "code_invalid", "attempts_remaining": 4}));
+        mount(&server, "POST", NOTIFY_CONFIRM_PATH, rejected, 1).await;
+
+        let outcome = choose(&server, StepChoice::Run, Some(APPRISE_URL), code("123456")).await;
+
+        assert_eq!(command_of(&outcome), NOTIFY_CONFIRM_COMMAND);
+    }
+
+    #[tokio::test]
+    async fn an_unusable_code_leaves_set_outstanding() {
+        for error in ["code_expired", "code_exhausted", "channel_not_allowed"] {
+            let server = MockServer::start().await;
+            let set = ResponseTemplate::new(200).set_body_json(channel_body(false));
+            mount(&server, "PUT", NOTIFY_PATH, set, 1).await;
+            let lapsed = ResponseTemplate::new(400).set_body_json(json!({"error": error}));
+            mount(&server, "POST", NOTIFY_CONFIRM_PATH, lapsed, 1).await;
+
+            let outcome = choose(&server, StepChoice::Run, Some(APPRISE_URL), code("123456")).await;
+
+            assert_eq!(command_of(&outcome), NOTIFY_SET_COMMAND, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmation_requires_a_verified_channel_to_finish_setup() {
+        let mut inactive = channel_body(false);
+        inactive["pending"] = json!(false);
+        for (status, body, expected) in [
+            (
+                200,
+                channel_body(false),
+                StepOutcome::Outstanding(NOTIFY_CONFIRM_COMMAND.to_owned()),
+            ),
+            (
+                200,
+                inactive,
+                StepOutcome::Outstanding(NOTIFY_SET_COMMAND.to_owned()),
+            ),
+            (409, json!({"error": "already_verified"}), StepOutcome::Done),
+        ] {
+            let server = MockServer::start().await;
+            let set = ResponseTemplate::new(200).set_body_json(channel_body(false));
+            mount(&server, "PUT", NOTIFY_PATH, set, 1).await;
+            let reply = ResponseTemplate::new(status).set_body_json(body);
+            mount(&server, "POST", NOTIFY_CONFIRM_PATH, reply, 1).await;
+
+            let outcome = choose(&server, StepChoice::Run, Some(APPRISE_URL), code("123456")).await;
+            assert_eq!(outcome, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_code_is_not_sent_and_leaves_confirm_outstanding() {
+        let server = MockServer::start().await;
+        accept_set_and_forbid_confirm(&server).await;
+
+        let outcome = choose(&server, StepChoice::Run, Some(APPRISE_URL), code("12345")).await;
+
+        assert_eq!(command_of(&outcome), NOTIFY_CONFIRM_COMMAND);
+    }
+
+    #[tokio::test]
+    async fn a_blank_code_leaves_confirm_outstanding() {
+        let server = MockServer::start().await;
+        accept_set_and_forbid_confirm(&server).await;
+
+        let outcome = choose(&server, StepChoice::Run, Some(APPRISE_URL), || Ok(None)).await;
+
+        assert_eq!(command_of(&outcome), NOTIFY_CONFIRM_COMMAND);
+    }
+
+    #[tokio::test]
+    async fn a_failed_set_does_not_ask_for_a_code_and_leaves_set_outstanding() {
+        let server = MockServer::start().await;
+        let cooldown = ResponseTemplate::new(429).insert_header("retry-after", "60");
+        mount(&server, "PUT", NOTIFY_PATH, cooldown, 1).await;
+        mount(
+            &server,
+            "POST",
+            NOTIFY_CONFIRM_PATH,
+            ResponseTemplate::new(200),
+            0,
+        )
+        .await;
+
+        let outcome = choose(&server, StepChoice::Run, Some(APPRISE_URL), no_code).await;
+
+        assert_eq!(command_of(&outcome), NOTIFY_SET_COMMAND);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_notification_url_is_not_sent() {
+        let server = MockServer::start().await;
+        mount(&server, "PUT", NOTIFY_PATH, ResponseTemplate::new(200), 0).await;
+        let too_long = "x".repeat(2049);
+
+        let outcome = choose(&server, StepChoice::Run, Some(&too_long), no_code).await;
+
+        assert_eq!(command_of(&outcome), NOTIFY_SET_COMMAND);
     }
 
     #[test]

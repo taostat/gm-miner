@@ -14,6 +14,9 @@ use crate::{client::RegistryClient, network::Network};
 
 pub const CHANNEL_PATH: &str = "/miners/me/notifications";
 pub const CONFIRM_PATH: &str = "/miners/me/notifications/confirm";
+/// Sets a channel from stdin, keeping the URL out of shell history.
+pub const SET_COMMAND: &str = "gmcli notifications set -";
+pub const CONFIRM_COMMAND: &str = "gmcli notifications confirm <code>";
 const SET_HINT: &str = "Run `gmcli notifications set <apprise-url>` (or `gmcli notifications set -` to read from stdin).";
 
 /// Read a destination argument, or stdin when it is `-`.
@@ -34,13 +37,22 @@ pub fn read_destination(argument: String, mut stdin: impl Read) -> Result<String
     } else {
         argument
     };
+    validate_destination(&destination)?;
+    Ok(destination)
+}
+
+/// Check one notification URL without echoing it.
+///
+/// # Errors
+/// Rejects empty, multiline or oversized input.
+pub fn validate_destination(destination: &str) -> Result<()> {
     if destination.trim().is_empty()
         || destination.chars().count() > 2048
         || destination.chars().any(char::is_control)
     {
         bail!("provide one notification URL of 1-2048 characters; use `gmcli notifications set --help`");
     }
-    Ok(destination)
+    Ok(())
 }
 
 /// Validate before authentication or sending a request; never echo the code.
@@ -85,6 +97,15 @@ async fn error_body(response: Response) -> Value {
     // A malformed error can itself contain the URL. Never attach its source.
     response.json().await.unwrap_or(Value::Null)
 }
+
+/// A failure that a fresh code from `set` resolves, rather than retrying `confirm`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NewCodeRequired(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct AlreadyVerified(String);
 
 fn channel_error(
     status: StatusCode,
@@ -140,7 +161,13 @@ fn channel_error(
     if !error.is_empty() {
         let _ = write!(message, ": {}", error_detail(body));
     }
-    anyhow::anyhow!(message)
+    match (status, error) {
+        (StatusCode::CONFLICT, "already_verified") => AlreadyVerified(message).into(),
+        (StatusCode::BAD_REQUEST, "code_expired" | "code_exhausted" | "channel_not_allowed")
+        | (StatusCode::CONFLICT, "subscription_changed") => NewCodeRequired(message).into(),
+        (StatusCode::NOT_FOUND, _) if no_subscription(body) => NewCodeRequired(message).into(),
+        _ => anyhow::anyhow!(message),
+    }
 }
 
 async fn response_error(response: Response, network: Network) -> anyhow::Error {
@@ -183,6 +210,31 @@ pub async fn set_channel(
 /// # Errors
 /// Reports registry/auth/transport errors; the CLI validates the code before authentication.
 pub async fn confirm_channel(client: &mut RegistryClient, code: &str) -> Result<String> {
+    submit_confirmation(client, code).await?;
+    let network = client.config.resolved_network();
+    Ok(format!("Notification channel verified on {network}.\n"))
+}
+
+/// Complete setup only when the registry reports a verified channel.
+///
+/// # Errors
+/// Reports an unsuccessful confirmation or an unreadable channel status.
+pub async fn confirm_for_setup(client: &mut RegistryClient, code: &str) -> Result<()> {
+    let status = match submit_confirmation(client, code).await {
+        Ok(response) => status_body(response).await?,
+        Err(error) if error.is::<AlreadyVerified>() => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if status.verified {
+        return Ok(());
+    }
+    if status.pending {
+        bail!("The notification channel is still awaiting confirmation.");
+    }
+    Err(NewCodeRequired("No confirmation code is pending.".to_owned()).into())
+}
+
+async fn submit_confirmation(client: &mut RegistryClient, code: &str) -> Result<Response> {
     let response = registry_response(
         client.post(CONFIRM_PATH, &json!({"code": code})).await,
         client,
@@ -191,7 +243,7 @@ pub async fn confirm_channel(client: &mut RegistryClient, code: &str) -> Result<
     if response.status() != StatusCode::OK {
         return Err(response_error(response, network).await);
     }
-    Ok(format!("Notification channel verified on {network}.\n"))
+    Ok(response)
 }
 
 fn yes_no(value: bool) -> &'static str {
@@ -202,24 +254,67 @@ fn yes_no(value: bool) -> &'static str {
     }
 }
 
-/// Read and render channel identity, verification state and delivery health.
-///
-/// # Errors
-/// Reports registry/auth/transport errors; an absent channel is normal.
-pub async fn channel_status(client: &mut RegistryClient) -> Result<String> {
+/// Whether the hotkey has a channel, and whether it is verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelState {
+    Absent,
+    Unverified,
+    Verified,
+}
+
+async fn fetch_status(client: &mut RegistryClient) -> Result<Option<ChannelStatus>> {
     let response = registry_response(client.get(CHANNEL_PATH).await, client)?;
     let network = client.config.resolved_network();
     if response.status() == StatusCode::NOT_FOUND {
         let body = error_body(response).await;
         if no_subscription(&body) {
-            return Ok(format!("No channel set on {network}. {SET_HINT}\n"));
+            return Ok(None);
         }
         return Err(channel_error(StatusCode::NOT_FOUND, &body, None, network));
     }
     if response.status() != StatusCode::OK {
         return Err(response_error(response, network).await);
     }
-    let status = status_body(response).await?;
+    status_body(response).await.map(Some)
+}
+
+/// Read whether a channel is set and verified.
+///
+/// # Errors
+/// Reports registry/auth/transport errors; an absent channel is [`ChannelState::Absent`].
+pub async fn channel_state(client: &mut RegistryClient) -> Result<ChannelState> {
+    Ok(match fetch_status(client).await? {
+        None => ChannelState::Absent,
+        Some(status) if status.verified => ChannelState::Verified,
+        Some(_) => ChannelState::Unverified,
+    })
+}
+
+/// The `gmcli status` line shown while no verified channel is set. A failed
+/// lookup shows nothing: the line is advice, and `status` must not fail on it.
+#[must_use]
+pub fn status_hint(state: &Result<ChannelState>) -> Option<String> {
+    match state {
+        Ok(ChannelState::Verified) => None,
+        Ok(ChannelState::Absent | ChannelState::Unverified) => Some(format!(
+            "Notify     : no verified channel — set one with `{SET_COMMAND}`"
+        )),
+        Err(error) => {
+            tracing::debug!("notification channel lookup failed: {error:#}");
+            None
+        }
+    }
+}
+
+/// Read and render channel identity, verification state and delivery health.
+///
+/// # Errors
+/// Reports registry/auth/transport errors; an absent channel is normal.
+pub async fn channel_status(client: &mut RegistryClient) -> Result<String> {
+    let network = client.config.resolved_network();
+    let Some(status) = fetch_status(client).await? else {
+        return Ok(format!("No channel set on {network}. {SET_HINT}\n"));
+    };
     Ok(format!(
         "Notification channel on {network}:\n  Channel: {}\n  Fingerprint: {}\n  Verified: {}\n  Pending: {}\n  Code expires (UTC): {}\n  Digest enabled: {}\n  Last success (UTC): {}\n  Consecutive failures: {}\n  Auto-disabled: {}\n",
         escape_controls(&status.channel), escape_controls(&status.destination_fingerprint),
@@ -249,4 +344,20 @@ pub async fn off_channel(client: &mut RegistryClient) -> Result<String> {
         return Err(channel_error(StatusCode::NOT_FOUND, &body, None, network));
     }
     Err(response_error(response, network).await)
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test assertions")]
+mod tests {
+    use super::{status_hint, ChannelState, SET_COMMAND};
+
+    #[test]
+    fn status_hints_at_notifications_only_without_a_verified_channel() {
+        for state in [ChannelState::Absent, ChannelState::Unverified] {
+            let hint = status_hint(&Ok(state)).expect("a hint");
+            assert!(hint.ends_with(&format!("`{SET_COMMAND}`")), "{hint}");
+        }
+        assert_eq!(status_hint(&Ok(ChannelState::Verified)), None);
+        assert_eq!(status_hint(&Err(anyhow::anyhow!("offline"))), None);
+    }
 }

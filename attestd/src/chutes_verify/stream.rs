@@ -12,7 +12,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
 use crate::chutes_verify::crypto::{ResponseKey, StreamKey};
-use crate::sse::{emit, require_billable, MAX_LINE_BYTES};
+use crate::sse::{emit, MAX_LINE_BYTES};
+use crate::usage::{require_billable, usage_total};
 
 pub struct StreamDecryptor {
     response_key: ResponseKey,
@@ -164,15 +165,6 @@ impl StreamDecryptor {
         }
         Ok(())
     }
-}
-
-fn usage_total(usage: &Value) -> u64 {
-    let count = |name: &str| usage.get(name).and_then(Value::as_u64);
-    count("total_tokens").unwrap_or_else(|| {
-        count("prompt_tokens")
-            .unwrap_or(0)
-            .saturating_add(count("completion_tokens").unwrap_or(0))
-    })
 }
 
 #[cfg(test)]

@@ -105,13 +105,12 @@ their presence here does not establish registry admission.
 | `claude-sonnet-4-6` | Anthropic API: `anthropic/claude-sonnet-4-6` (`--anthropic`); Microsoft Foundry: ARM-verified transport |
 | `claude-sonnet-5` | Anthropic API: `anthropic/claude-sonnet-5` (`--anthropic`); Microsoft Foundry: ARM-verified transport |
 | `claude-sonnet-5-5` | Anthropic API: `anthropic/claude-sonnet-5-5` (`--anthropic`) |
-| `DeepSeek V3.2 TEE` | Chutes: `chutes/deepseek-ai/DeepSeek-V3.2-TEE` (`--chutes`) |
-| `DeepSeek V4 Flash 0731` | Engy: `engy/deepseek-v4-flash-0731` (`--engy`); DeepInfra: `deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731` (`--deepinfra`); Chutes (TEE sibling): `chutes/deepseek-ai/DeepSeek-V4-Flash-0731-TEE` (`--chutes`) |
-| `DeepSeek V4 Flash 0731 TEE` | Chutes: `chutes/deepseek-ai/DeepSeek-V4-Flash-0731-TEE` (`--chutes`) |
+| `DeepSeek V4 Flash 0731` | Engy: `engy/deepseek-v4-flash-0731` (`--engy`); DeepInfra: `deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731` (`--deepinfra`) |
 | `DeepSeek V4.1 Flash` | DeepInfra: `deepinfra/deepseek-ai/DeepSeek-V4.1-Flash` (`--deepinfra`); Engy: `engy/deepseek-v4.1-flash` (`--engy`); KubeTEE (TEE sibling): `kubetee/deepseek/deepseek-v4.1-flash` (`--kubetee`) |
 | `DeepSeek V4.1 Flash TEE` | KubeTEE: `kubetee/deepseek/deepseek-v4.1-flash` (`--kubetee`) |
 | `DeepSeek V4.1 Flash 1017` | KubeTEE (TEE sibling): `kubetee/deepseek/deepseek-v4.1-flash-1017` (`--kubetee`) |
 | `DeepSeek V4.1 Flash 1017 TEE` | KubeTEE: `kubetee/deepseek/deepseek-v4.1-flash-1017` (`--kubetee`) |
+| `DeepSeek V4.1 Flash 1214 TEE` | Chutes: `chutes/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE` (`--chutes`) |
 | `Ergo 1.0` | Engy: `engy/ergo-1.0` (`--engy`) |
 | `Ergo 1.0 TEE` | Chutes: `chutes/Amazon-FMR/Ergo-TEE` (`--chutes`) |
 | `FLUX.2 klein 4B` | DeepInfra: `deepinfra/black-forest-labs/FLUX-2-klein-4b` (`--deepinfra`); NEAR confidential inference (**disabled in catalog**): `near/black-forest-labs/FLUX.2-klein-4B` (`--near`); KubeTEE (**disabled in catalog**): `kubetee/black-forest-labs/flux.2-klein-4b` (`--kubetee`) |
@@ -123,6 +122,7 @@ their presence here does not establish registry admission.
 | `Gemini 3.6 Flash` | Google: `gemini/gemini-3.6-flash` (`--google`) |
 | `Gemini 3.8 Flash` | Google: `gemini/gemini-3.8-flash` (`--google`) |
 | `Gemini 4 Carbon` | Google: `gemini/gemini-4-carbon` (`--google`) |
+| `Gemma 4 26B A4B TEE` | Chutes: `chutes/google/gemma-4-26B-A4B-it-TEE` (`--chutes`) |
 | `Gemma 4 31B Turbo TEE` | Chutes: `chutes/google/gemma-4-31B-turbo-TEE` (`--chutes`) |
 | `GLM-5.1 TEE` | Chutes: `chutes/zai-org/GLM-5.1-TEE` (`--chutes`) |
 | `GLM-5.2` | Z.ai API: `zai/glm-5.2` (`--zai`); DeepInfra: `deepinfra/zai-org/GLM-5.2` (`--deepinfra`); Engy: `engy/glm-5.2` (`--engy`); Moonmath ZRO: `moonmath/glm-5.2` (`--moonmath`); Chutes (TEE sibling): `chutes/zai-org/GLM-5.2-TEE` (`--chutes`); KubeTEE (TEE sibling): `kubetee/z-ai/glm-5.2` (`--kubetee`) |
@@ -145,7 +145,6 @@ their presence here does not establish registry admission.
 | `GPT-6.1 Sol` | OpenAI API: `openai/gpt-6.1-sol` (`--openai`); Azure OpenAI: ARM-verified transport |
 | `GPT-6.1 Terra` | OpenAI API: `openai/gpt-6.1-terra` (`--openai`); Azure OpenAI: ARM-verified transport |
 | `gpt-oss-20b` | DeepInfra: `deepinfra/openai/gpt-oss-20b` (`--deepinfra`); chat completions only |
-| `Kimi K2.6 TEE` | Chutes: `chutes/moonshotai/Kimi-K2.6-TEE` (`--chutes`) |
 | `Kimi K3` | Moonshot API: `moonshot/kimi-k3` (`--moonshot`); DeepInfra: `deepinfra/moonshotai/Kimi-K3` (`--deepinfra`); Engy: `engy/kimi-k3` (`--engy`); Moonmath ZRO: `moonmath/kimi-k3` (`--moonmath`); Chutes (TEE sibling): `chutes/moonshotai/Kimi-K3-TEE` (`--chutes`); KubeTEE (TEE sibling): `kubetee/moonshotai/kimi-k3` (`--kubetee`) |
 | `Kimi K3 TEE` | Chutes: `chutes/moonshotai/Kimi-K3-TEE` (`--chutes`); KubeTEE: `kubetee/moonshotai/kimi-k3` (`--kubetee`) |
 | `Kimi K3.1 Pro` | Moonshot API: `moonshot/kimi-k3.1-pro` (`--moonshot`); Engy: `engy/kimi-k3.1-pro` (`--engy`); KubeTEE (TEE sibling): `kubetee/moonshotai/kimi-k3.1-pro` (`--kubetee`) |
@@ -162,7 +161,7 @@ their presence here does not establish registry admission.
 | `o4-mini` | OpenAI API: `openai/o4-mini` (`--openai`); Azure OpenAI: ARM-verified transport |
 | `Qwen3 235B A22B Thinking 2507 TEE` | Chutes: `chutes/Qwen/Qwen3-235B-A22B-Thinking-2507-TEE` (`--chutes`) |
 | `Qwen3 32B TEE` | Chutes: `chutes/Qwen/Qwen3-32B-TEE` (`--chutes`) |
-| `Qwen3.5 397B A17B TEE` | Chutes: `chutes/Qwen/Qwen3.5-397B-A17B-TEE` (`--chutes`) |
+| `Qwen3.5 27B TEE` | Chutes: `chutes/Qwen/Qwen3.5-27B-TEE` (`--chutes`) |
 | `Qwen3.6 27B TEE` | Chutes: `chutes/Qwen/Qwen3.6-27B-TEE` (`--chutes`) |
 | `Qwen3.6 35B A3B` | Engy: `engy/qwen3.6-35b-a3b` (`--engy`); DeepInfra: `deepinfra/Qwen/Qwen3.6-35B-A3B` (`--deepinfra`) |
 | `Qwen3.8 27B` | Engy: `engy/qwen3.8-27b` (`--engy`); DeepInfra: `deepinfra/Qwen/Qwen3.8-27B` (`--deepinfra`) |
