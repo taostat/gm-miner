@@ -127,6 +127,9 @@ struct Fake {
     lingering_drivers: bool,
     /// The task of every connection opened.
     drivers: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// The challenge of every attestation, in order, from the production
+    /// nonce source.
+    nonces: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -172,7 +175,9 @@ impl Upstream for Fake {
     ) -> Result<FakeGrant, ProxyError> {
         let attesting = self.attesting.fetch_add(1, Ordering::SeqCst) + 1;
         self.most_attesting.fetch_max(attesting, Ordering::SeqCst);
-        let fetched = fetch_unauthenticated(sender, &format!("{ATTESTATION}?nonce=00")).await;
+        let nonce = hex::encode(crate::tee_evidence::random_nonce());
+        self.nonces.lock().unwrap().push(nonce.clone());
+        let fetched = fetch_unauthenticated(sender, &format!("{ATTESTATION}?nonce={nonce}")).await;
         self.attesting.fetch_sub(1, Ordering::SeqCst);
         fetched.map_err(|error| ProxyError::unavailable(format_args!("report: {error}")))?;
         let now = self.clock.now()?;
@@ -311,6 +316,7 @@ impl Setup {
             session_cached: std::sync::atomic::AtomicBool::new(false),
             lingering_drivers: false,
             drivers: Mutex::new(Vec::new()),
+            nonces: Mutex::new(Vec::new()),
         };
         PhalaProxy::with_clock(
             fake,
@@ -867,6 +873,31 @@ async fn a_stream_that_outlives_its_attestation_re_attests_the_connection_then_f
         1,
         "the re-attested connection is reused"
     );
+}
+
+#[tokio::test]
+async fn each_attestation_of_a_connection_sends_a_fresh_challenge() {
+    let proxy = proxy(Verdict::Verified, completed()).await;
+    proxy
+        .upstream()
+        .before_receipt
+        .store(TTL + 100, Ordering::SeqCst);
+    let response = proxy.forward(request(&chat(false))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(proxy.upstream().opened(), 1);
+    let mut sent = Vec::new();
+    for attestation in proxy.upstream().received(ATTESTATION).await {
+        let (_, nonce) = attestation
+            .url
+            .query_pairs()
+            .find(|(name, _)| name == "nonce")
+            .unwrap();
+        sent.push(nonce.into_owned());
+    }
+    assert_eq!(sent, *proxy.upstream().nonces.lock().unwrap());
+    assert_eq!(sent.len(), 2, "the initial attestation and its renewal");
+    assert_eq!(sent[0].len(), 64);
+    assert_ne!(sent[0], sent[1]);
 }
 
 #[tokio::test]
