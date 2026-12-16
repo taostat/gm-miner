@@ -186,6 +186,11 @@ impl<U: Upstream> PhalaProxy<U> {
     }
 
     #[cfg(test)]
+    pub(crate) fn hold_cold_open(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.cold_opens.try_acquire().ok()
+    }
+
+    #[cfg(test)]
     pub(crate) fn give_back(&self, connection: Attested<U::Grant>) {
         self.idle.give_back(connection);
     }
@@ -292,6 +297,10 @@ impl<U: Upstream> PhalaProxy<U> {
     }
 
     async fn acquire(&self) -> Result<Attested<U::Grant>, ProxyError> {
+        // One slot wait for the whole checkout, so a request woken by a
+        // give-back that another takes keeps its place in the queue.
+        let slot = self.cold_opens.acquire();
+        tokio::pin!(slot);
         loop {
             // Listen before searching, so a give-back between the search and
             // the wait is not missed.
@@ -302,7 +311,7 @@ impl<U: Upstream> PhalaProxy<U> {
                 return Ok(connection);
             }
             tokio::select! {
-                permit = self.cold_opens.acquire() => {
+                permit = &mut slot => {
                     let _permit = permit
                         .map_err(|_| ProxyError::unavailable("the proxy is shutting down"))?;
                     if let Some(connection) = self.pooled().await {

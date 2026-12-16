@@ -872,6 +872,44 @@ async fn a_connection_given_back_wakes_a_request_waiting_for_an_open_slot() {
 }
 
 #[tokio::test]
+async fn a_queued_request_keeps_its_place_when_another_takes_the_returned_connection() {
+    let mut setup = Setup::new(Verdict::Verified, completed());
+    setup.cold_opens = 1;
+    let proxy = setup.build().await;
+    let held = proxy.checkout().await.unwrap();
+    let slot = proxy.hold_cold_open().unwrap();
+    let older = proxy.forward(request(&chat(false)));
+    tokio::pin!(older);
+    assert!(futures_util::poll!(&mut older).is_pending());
+    let younger = proxy.forward(request(&chat(false)));
+    tokio::pin!(younger);
+    assert!(futures_util::poll!(&mut younger).is_pending());
+
+    proxy.give_back(held);
+    let taken = proxy.checkout().await.unwrap();
+    assert!(futures_util::poll!(&mut older).is_pending());
+    drop(slot);
+    for _ in 0..10 {
+        assert!(futures_util::poll!(&mut younger).is_pending());
+    }
+    assert_eq!(
+        proxy.upstream().opened(),
+        1,
+        "the younger request took the slot ahead of the older one"
+    );
+
+    let both = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(older, younger)
+    })
+    .await;
+    assert!(both.is_ok(), "a queued request did not finish");
+    let (older, younger) = both.unwrap();
+    assert_eq!(older.status(), StatusCode::OK);
+    assert_eq!(younger.status(), StatusCode::OK);
+    drop(taken);
+}
+
+#[tokio::test]
 async fn a_request_queued_for_an_open_takes_a_connection_returned_meanwhile() {
     let mut setup = Setup::new(Verdict::Verified, completed());
     setup.cold_opens = 1;
