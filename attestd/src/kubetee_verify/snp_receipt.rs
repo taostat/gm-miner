@@ -118,10 +118,19 @@ impl AppraisalReplay {
 /// signed release document and its admission of the chip, release, policy and
 /// TCB, or the ARK-issued CRL.
 pub fn verify(receipt: &[u8]) -> Result<Replayed> {
-    verify_under(receipt, &reference::pinned_verifying_key()?)
+    verify_under(
+        receipt,
+        &reference::pinned_verifying_key()?,
+        #[cfg(test)]
+        None,
+    )
 }
 
-pub(crate) fn verify_under(receipt: &[u8], document_key: &VerifyingKey) -> Result<Replayed> {
+pub(crate) fn verify_under(
+    receipt: &[u8],
+    document_key: &VerifyingKey,
+    #[cfg(test)] test_release_pair: Option<([u8; 48], [u8; 32])>,
+) -> Result<Replayed> {
     let receipt: AppraisalReplay = serde_json::from_value(
         crate::strict_json::parse_unique_json(receipt)
             .context("parse the SNP appraisal receipt as duplicate-free JSON")?,
@@ -144,6 +153,8 @@ pub(crate) fn verify_under(receipt: &[u8], document_key: &VerifyingKey) -> Resul
         serde_json::from_slice(body).context("decode the receipt's attestation response")?;
     let snp = evidence::verify_attestation_snp(&payload, &root, nonce, &binding, now)
         .context("kubetee.attestation.v2 SNP evidence")?;
+    #[cfg(test)]
+    let snp = super::tests::with_release_pair(snp, test_release_pair);
 
     let document = reference::AuthenticatedDocument::parse_at(
         &receipt.reference.original_document,

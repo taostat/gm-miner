@@ -471,8 +471,8 @@ Refreshing the same version requires the same canonical digest.
   sync, and rename. The image provisions the directory for the `envoy` user.
   State survives process restarts within the same container. A fresh container
   starts from the pinned head unless it retains the directory. The initial pinned
-  head is supplier-signed version 147 with digest
-  `706f71346ffd3a6806dde12d3db48b8fe9a321b6483c6441c69d1a0ae70c0a7c`; this
+  head is supplier-signed version 163 with digest
+  `617025a5f744d8891157fb1fd187677a4099de3404f6545aec64501bb4dc0fef`. This
   bounds first boot as well as later restarts. A document below the stored
   version is refused, and the same version must have the same canonical
   digest. Signed withdrawals and expired documents also advance the stored

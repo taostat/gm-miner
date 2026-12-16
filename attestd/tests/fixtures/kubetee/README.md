@@ -33,17 +33,19 @@ openssl req -x509 -new -key custody_leaf_key.pk8 -keyform DER -subj "/CN=llm.kub
   response on AMD SEV-SNP, captured verbatim 2026-12-08T10:34:54Z (pod
   `litellm-b7b8c4497-f8p85`), and `custody-session-leaf.der`, the leaf of the
   same TLS connection. The leaf's key is the statement's per-boot key.
-- `tee-measurements-v74.json`: the signed release document at
-  `https://kubetee.ai/.well-known/tee-measurements.json` (version 74) that lists
-  that capture's `(measurement, host_data)` pair.
+- `tee-measurements-v163.json`: the unmodified signed release document at
+  `https://kubetee.ai/.well-known/tee-measurements.json` (version 163), fetched
+  2026-12-17. The compiled initial signed head and GM-reviewed production
+  release pairs are pinned to this document.
+- `tee-measurements-v74.json`: the earlier signed release document (version 74)
+  that lists the captured 2026-12-08 response's `(measurement, host_data)` pair;
+  the historical capture test uses this snapshot.
 - `collateral/amd-genoa-crl.der`: AMD's ARK-issued CRL for that capture's
   processor generation, `https://kdsintf.amd.com/vcek/v1/Genoa/crl`, fetched
   2026-12-11 (`lastUpdate` 2026-11-24, `nextUpdate` 2027-01-09). The other
   files in `collateral/` are a synthetic issuer and its CRLs.
-- `appraisal-receipt-v1.json`: the receipt the verifier writes when it admits
-  that capture at 2026-12-08T11:00:00Z with the document and CRL above. A test
-  regenerates it and compares; to record a new one after a format change, run
-  `GM_WRITE_SNP_RECEIPT_FIXTURE=1 cargo test -p gm-miner-attestd an_admitted_snp_connection_yields`
-  twice.
+- `appraisal-receipt-v1.json`: a historical receipt issued for that capture
+  under the v74 document. Tests confirm it is rejected after GM withdraws that
+  release from the current approved list.
 - `v2-snp-live.json` and `session-leaf.der`: an earlier capture served under a
   TLS key that is not its per-boot key. It fails TLS-key custody.
