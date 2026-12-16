@@ -262,7 +262,7 @@ impl Session {
         if self.gpus.evidence_list.is_empty() {
             return Err(rejected("GPU evidence is empty"));
         }
-        nras::nras_request(
+        nras::v4_request(
             &self.gpus.evidence_list,
             &self.attestation.request_nonce,
             GPU_ARCH,
