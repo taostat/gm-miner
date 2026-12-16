@@ -83,6 +83,8 @@ serde-saphyr = { version = "=1.3.0", default-features = false, features = ["dese
 textwrap     = { version = "=0.16.1", default-features = false, features = ["unicode-width"] }
 # textwrap 0.16.1's optional terminal_size 0.2 would duplicate rustix.
 terminal_size = "0.4"
+# Already in the tree through terminal_size; reads the notification URL without echo.
+rustix       = { version = "=1.1.6", features = ["termios"] }
 
 [dev-dependencies]
 gm-miner-attestd = { path = "../attestd" }
