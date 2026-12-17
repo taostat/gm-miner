@@ -72,9 +72,9 @@ pub const STATE_FILE: &str = "tee-measurements-version";
 pub const REQUIRE_NOT_AFTER_ENV: &str = "KUBETEE_TEE_MEASUREMENTS_REQUIRE_NOT_AFTER";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ReferenceMeasurement {
-    measurement: [u8; 48],
-    host_data: [u8; 32],
+pub(crate) struct ReferenceMeasurement {
+    pub(crate) measurement: [u8; 48],
+    pub(crate) host_data: [u8; 32],
 }
 
 const fn hex_nibble(byte: u8) -> u8 {
@@ -127,7 +127,7 @@ const APPROVED_MEASUREMENT: [u8; 48] = decode_const_hex(
 
 /// Production releases reviewed by GM. Keep the release source behind this
 /// list so a registry-served policy can supply the same pair shape later.
-const GM_APPROVED_RELEASES: [ReferenceMeasurement; 4] = [
+pub(crate) const GM_APPROVED_RELEASES: [ReferenceMeasurement; 4] = [
     ReferenceMeasurement {
         measurement: APPROVED_MEASUREMENT,
         host_data: decode_const_hex(
@@ -208,6 +208,7 @@ pub(crate) struct AuthenticatedDocument {
     canonical_sha256: [u8; 32],
     original: Vec<u8>,
     measurements: std::collections::BTreeSet<ReferenceMeasurement>,
+    approved: &'static [ReferenceMeasurement],
     machine_identities: MachineIdentities,
     policy: SnpPolicy,
     tcb: SnpTcbFloor,
@@ -465,9 +466,14 @@ impl AuthenticatedDocument {
         bytes: &[u8],
         verifying_key: &VerifyingKey,
         now: chrono::DateTime<chrono::Utc>,
+        approved: &'static [ReferenceMeasurement],
     ) -> Result<Self> {
-        Self::validate(SignedDocument::authenticate(bytes, verifying_key)?, now)
-            .map_err(|rejected| rejected.error)
+        Self::validate(
+            SignedDocument::authenticate(bytes, verifying_key)?,
+            now,
+            approved,
+        )
+        .map_err(|rejected| rejected.error)
     }
 
     /// Every check on a document whose signature already verified. A
@@ -475,6 +481,7 @@ impl AuthenticatedDocument {
     fn validate(
         signed: SignedDocument,
         now: chrono::DateTime<chrono::Utc>,
+        approved: &'static [ReferenceMeasurement],
     ) -> Result<Self, Rejected> {
         let SignedDocument {
             document,
@@ -508,14 +515,19 @@ impl AuthenticatedDocument {
                 "KubeTEE measurement document is not yet valid"
             )));
         }
-        let validated =
-            Self::content(&document, canonical_sha256, original).map_err(Rejected::withdrawn)?;
+        let validated = Self::content(&document, canonical_sha256, original, approved)
+            .map_err(Rejected::withdrawn)?;
         ensure_unexpired(validated.not_after, now).map_err(Rejected::superseded)?;
         Ok(validated)
     }
 
     /// The checks that do not depend on the clock or on local settings.
-    fn content(document: &Value, canonical_sha256: [u8; 32], original: Vec<u8>) -> Result<Self> {
+    fn content(
+        document: &Value,
+        canonical_sha256: [u8; 32],
+        original: Vec<u8>,
+        approved: &'static [ReferenceMeasurement],
+    ) -> Result<Self> {
         ensure!(
             document.get("status").and_then(Value::as_str) == Some("active"),
             "KubeTEE measurement document status is not active"
@@ -579,6 +591,7 @@ impl AuthenticatedDocument {
             canonical_sha256,
             original,
             measurements,
+            approved,
             machine_identities,
             policy,
             tcb,
@@ -625,7 +638,7 @@ impl AuthenticatedDocument {
             "SNP measurement and host_data are not in KubeTEE's signed release allowlist",
         )?;
         ensure!(
-            GM_APPROVED_RELEASES.contains(&pair),
+            self.approved.contains(&pair),
             "SNP measurement and host_data are not in GM's reviewed release allowlist"
         );
         let policy = &candidate.policy;
@@ -1306,6 +1319,7 @@ struct Settings {
     require_not_after: bool,
     state_dir: Option<PathBuf>,
     bootstrap_head: Option<SignedHead>,
+    approved_releases: &'static [ReferenceMeasurement],
 }
 
 impl Default for Settings {
@@ -1315,6 +1329,7 @@ impl Default for Settings {
             require_not_after: false,
             state_dir: None,
             bootstrap_head: None,
+            approved_releases: &GM_APPROVED_RELEASES,
         }
     }
 }
@@ -1327,6 +1342,7 @@ struct ReferenceInner {
     verifying_key: VerifyingKey,
     max_staleness: Duration,
     require_not_after: bool,
+    approved_releases: &'static [ReferenceMeasurement],
     high_water: HighWater,
     clock: Clock,
 }
@@ -1362,7 +1378,8 @@ impl ReferenceInner {
     }
 
     fn validate(&self, signed: SignedDocument) -> Result<AuthenticatedDocument, Rejected> {
-        let document = AuthenticatedDocument::validate(signed, (self.clock)())?;
+        let document =
+            AuthenticatedDocument::validate(signed, (self.clock)(), self.approved_releases)?;
         if self.require_not_after && document.not_after.is_none() {
             let current = self.document.read().unwrap_or_else(PoisonError::into_inner);
             let withdraws = match &*current {
@@ -1519,6 +1536,7 @@ impl ReferenceCache {
             )?,
             state_dir: Some(state_dir),
             bootstrap_head: Some(INITIAL_SIGNED_HEAD),
+            approved_releases: &GM_APPROVED_RELEASES,
         };
         let cache = Self::with_settings(
             Arc::new(HttpsDocumentFetch::new(&url)?),
@@ -1569,6 +1587,7 @@ impl ReferenceCache {
                 verifying_key,
                 max_staleness: settings.max_staleness,
                 require_not_after: settings.require_not_after,
+                approved_releases: settings.approved_releases,
                 high_water: HighWater::new(settings.state_dir, settings.bootstrap_head),
                 clock,
             }),
@@ -1931,10 +1950,28 @@ impl ReferenceCache {
         verifying_key: &VerifyingKey,
         clock: Clock,
     ) -> Result<Self> {
-        let cache = Self::with_parts(
+        Self::from_signed_snapshot_for_test_with_approved(
+            bytes,
+            verifying_key,
+            clock,
+            &GM_APPROVED_RELEASES,
+        )
+        .await
+    }
+
+    pub(crate) async fn from_signed_snapshot_for_test_with_approved(
+        bytes: &[u8],
+        verifying_key: &VerifyingKey,
+        clock: Clock,
+        approved_releases: &'static [ReferenceMeasurement],
+    ) -> Result<Self> {
+        let cache = Self::with_settings(
             Arc::new(OfflineDocumentFetch),
             *verifying_key,
-            DEFAULT_MAX_STALENESS,
+            Settings {
+                approved_releases,
+                ..Settings::default()
+            },
             clock,
         );
         cache.publish_for_test(bytes).await?;
@@ -3003,6 +3040,7 @@ mod tests {
             &document,
             &signing_key().verifying_key(),
             "2026-12-02T00:00:00Z".parse().unwrap(),
+            &GM_APPROVED_RELEASES,
         )
         .unwrap();
         assert!(parsed.contains(&first_measurement, &host_data));
@@ -3547,6 +3585,7 @@ mod tests {
             &signed_document(document),
             &signing_key().verifying_key(),
             "2026-12-02T00:00:00Z".parse().unwrap(),
+            &GM_APPROVED_RELEASES,
         )
     }
 
@@ -3556,6 +3595,7 @@ mod tests {
             PUBLIC_V17,
             &pinned_verifying_key().unwrap(),
             "2026-12-02T00:00:00Z".parse().unwrap(),
+            &GM_APPROVED_RELEASES,
         )
         .unwrap();
         assert_eq!(document.version, 17);
@@ -3665,6 +3705,7 @@ mod tests {
             &signed_document(public_value()),
             &signing_key().verifying_key(),
             "2026-12-02T00:00:00Z".parse().unwrap(),
+            &GM_APPROVED_RELEASES,
         )
         .unwrap()
     }
@@ -3702,6 +3743,7 @@ mod tests {
             &signed_document(value),
             &signing_key().verifying_key(),
             "2026-12-02T00:00:00Z".parse().unwrap(),
+            &GM_APPROVED_RELEASES,
         )
         .unwrap()
     }
@@ -3709,9 +3751,13 @@ mod tests {
     #[test]
     fn the_signed_v163_document_admits_only_production_pairs() {
         let now = "2026-12-16T19:11:00Z".parse().unwrap();
-        let document =
-            AuthenticatedDocument::parse_at(PUBLIC_V163, &pinned_verifying_key().unwrap(), now)
-                .unwrap();
+        let document = AuthenticatedDocument::parse_at(
+            PUBLIC_V163,
+            &pinned_verifying_key().unwrap(),
+            now,
+            &GM_APPROVED_RELEASES,
+        )
+        .unwrap();
         let mut report = reviewed_report();
         report.chip_id = *document.machine_identities.active.iter().next().unwrap();
         let matched = document.appraise_snp(&report).unwrap();
@@ -3958,6 +4004,7 @@ mod tests {
             br#"{"version":1,"version":2}"#,
             &signing_key().verifying_key(),
             "2026-12-02T00:00:00Z".parse().unwrap(),
+            &GM_APPROVED_RELEASES,
         )
         .is_err());
     }

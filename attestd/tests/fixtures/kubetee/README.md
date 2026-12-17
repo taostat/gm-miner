@@ -44,8 +44,9 @@ openssl req -x509 -new -key custody_leaf_key.pk8 -keyform DER -subj "/CN=llm.kub
   processor generation, `https://kdsintf.amd.com/vcek/v1/Genoa/crl`, fetched
   2026-12-11 (`lastUpdate` 2026-11-24, `nextUpdate` 2027-01-09). The other
   files in `collateral/` are a synthetic issuer and its CRLs.
-- `appraisal-receipt-v1.json`: a historical receipt issued for that capture
-  under the v74 document. Tests confirm it is rejected after GM withdraws that
+- `appraisal-receipt-v1.json`: the golden receipt issued for that capture
+  under the v74 document. Integration tests replay it with an injected approval
+  for the captured pair; production defaults refuse it because GM withdrew that
   release from the current approved list.
 - `v2-snp-live.json` and `session-leaf.der`: an earlier capture served under a
   TLS key that is not its per-boot key. It fails TLS-key custody.

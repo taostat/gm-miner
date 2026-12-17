@@ -121,15 +121,14 @@ pub fn verify(receipt: &[u8]) -> Result<Replayed> {
     verify_under(
         receipt,
         &reference::pinned_verifying_key()?,
-        #[cfg(test)]
-        None,
+        &reference::GM_APPROVED_RELEASES,
     )
 }
 
 pub(crate) fn verify_under(
     receipt: &[u8],
     document_key: &VerifyingKey,
-    #[cfg(test)] test_release_pair: Option<([u8; 48], [u8; 32])>,
+    approved: &'static [reference::ReferenceMeasurement],
 ) -> Result<Replayed> {
     let receipt: AppraisalReplay = serde_json::from_value(
         crate::strict_json::parse_unique_json(receipt)
@@ -153,13 +152,12 @@ pub(crate) fn verify_under(
         serde_json::from_slice(body).context("decode the receipt's attestation response")?;
     let snp = evidence::verify_attestation_snp(&payload, &root, nonce, &binding, now)
         .context("kubetee.attestation.v2 SNP evidence")?;
-    #[cfg(test)]
-    let snp = super::tests::with_release_pair(snp, test_release_pair);
 
     let document = reference::AuthenticatedDocument::parse_at(
         &receipt.reference.original_document,
         document_key,
         now,
+        approved,
     )
     .context("the receipt's signed release document")?;
     let matched = document

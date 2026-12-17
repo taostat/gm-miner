@@ -185,11 +185,6 @@ pub struct KubeteeVerifier {
     /// possession still uses the actual local test connection's leaf.
     #[cfg(test)]
     tls_binding_leaf: Option<Vec<u8>>,
-    /// The captured SNP report predates the currently approved release. Proxy
-    /// integration tests can substitute the release pair after evidence
-    /// verification so they keep exercising current-reference behavior.
-    #[cfg(test)]
-    test_release_pair: Option<([u8; 48], [u8; 32])>,
 }
 
 impl fmt::Debug for KubeteeVerifier {
@@ -249,8 +244,6 @@ impl KubeteeVerifier {
             clock,
             #[cfg(test)]
             tls_binding_leaf: None,
-            #[cfg(test)]
-            test_release_pair: None,
         }
     }
 
@@ -503,8 +496,6 @@ impl KubeteeVerifier {
             })
             .await?
         };
-        #[cfg(test)]
-        let measurements = tests::with_release_pair(measurements, self.test_release_pair);
         let (replay, approval) = self
             .appraise_snp_replay(&measurements, &body, &nonce, binding_leaf, slot)
             .await?;
