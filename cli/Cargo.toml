@@ -72,7 +72,7 @@ chrono       = { version = "0.4", features = ["serde"] }
 dirs         = "7"
 open         = "5"
 base64       = "0.23"
-fd-lock      = "4"
+fd-lock      = { workspace = true }
 data-encoding = "=2.11.1"
 percent-encoding = "=2.3.2"
 hmac         = "=0.13.0"

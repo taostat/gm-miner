@@ -129,7 +129,7 @@ COPY --from=builder /build/target/release/gm-near-verify-proxy /usr/local/bin/gm
 COPY --from=builder /build/target/release/gm-chutes-verify-proxy /usr/local/bin/gm-chutes-verify-proxy
 
 ## Copy the KubeTEE verifier. It attests each connection to llm.kubetee.ai
-## before sending chat requests on it.
+## before sending chat, media or model discovery requests on it.
 COPY --from=builder /build/target/release/gm-kubetee-verify-proxy /usr/local/bin/gm-kubetee-verify-proxy
 
 ## Copy the fixed Bedrock Mantle adapter; start.sh runs it only for the
@@ -160,11 +160,15 @@ EXPOSE 9901
 ## reach it; the EXPOSE itself is informational.
 EXPOSE 9902
 
+## The KubeTEE verifier stores its signed document head here.
+RUN install -d -m 0700 -o envoy -g envoy /var/lib/gm-miner/kubetee
+
 ## Drop to non-root. The envoy base image has the envoy user (uid 100).
 ## The RA-TLS provisioner and the attestation server run as the same
 ## user; they need read access to the bind-mounted /var/run/dstack.sock
 ## and write access to /tmp (world-writable) for the RA-TLS PEM files.
 USER envoy
+RUN test -w /var/lib/gm-miner/kubetee && test -x /var/lib/gm-miner/kubetee
 
 ## gmcli start-env checks every compose variable against its value rule and
 ## runs start.sh with only those and the image's own, so bash never starts

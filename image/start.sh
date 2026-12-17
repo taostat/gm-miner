@@ -23,9 +23,9 @@
 #      carries confidential Chutes requests end to end encrypted to the
 #      admitted instance key.
 #   5. gm-kubetee-verify-proxy (when KUBETEE_API_KEY is configured) —
-#      attests each upstream connection to KubeTEE (nonce-bound TDX quote,
-#      event-log replay, TLS-possession proof) before sending chat
-#      requests on it, and renews it every 10 minutes.
+#      checks nonce-bound SNP evidence, TLS key possession and release
+#      approval before sending chat, media or model-list requests on each
+#      upstream connection.
 #   6. gm-bedrock-mantle-proxy (when ANTHROPIC_UPSTREAM=bedrock) —
 #      accepts registry-bound Anthropic Messages models on 127.0.0.1:8085
 #      and constructs the fixed Mantle request.
@@ -560,7 +560,7 @@ if [[ -n "${CHUTES_API_KEY:-}" ]]; then
 fi
 
 # ── Launch the KubeTEE verification proxy ─────────────────────────────
-# Envoy sends KubeTEE chat and model-list requests to this proxy on
+# Envoy sends KubeTEE chat, media and model-list requests to this proxy on
 # 127.0.0.1:8084. It attests each upstream connection when it opens it, so
 # it has no startup dependency on KubeTEE; supervision below brings the container
 # down if it exits.

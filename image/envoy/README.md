@@ -35,7 +35,7 @@ Docker after changing anything here.
    `x-gm-provider`, `x-gm-upstream-slot`, `x-gm-session-id`) and
    `x-forwarded-proto` appended to its `request_headers_to_remove`. The exact KubeTEE chat route keeps
    `x-gm-session-id` for the loopback verifier; every other route removes it.
-   Lua also strips `x-gm-session-id` for every provider except KubeTEE. The
+   Lua also strips `x-gm-session-id` except on the KubeTEE chat path. The
    verifier maps one chat value of exactly 64 lowercase hexadecimal characters
    (`[0-9a-f]{64}`) to `x-litellm-session-id` after stripping all caller-supplied
    `x-litellm-*` headers. Upstream files list only the extra headers a route
@@ -110,9 +110,9 @@ These apply to every provider route unless its file says otherwise.
   requests can be billable even when no response reaches the buyer. The route
   also strips caller-supplied retry headers, and the adapter disables its HTTP
   transport retry policy.
-- **No retry** on non-idempotent paths (DeepInfra `/v1/inference/`, KubeTEE
-  image generation, Engy `/v2/video_generation`, and DeepInfra's `/v1/videos`
-  and `/v1/videos/` routes),
+- **No retry** on non-idempotent paths (DeepInfra `/v1/inference/` and its
+  `/v1/videos` routes, KubeTEE `/v1/images/generations` and `/v1/videos`, and
+  Engy `/v2/video_generation`),
   on the loopback NEAR, Chutes-verifier, KubeTEE-verifier
   and attestation routes (a retry would mask a local failure), or on
   benchmark (it would distort the measurement). Caller-supplied `x-envoy-retry-*`

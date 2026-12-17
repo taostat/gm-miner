@@ -28,7 +28,7 @@ handles the full operator lifecycle from your laptop.
 
 | Path | Description |
 |---|---|
-| `image/` | Miner container image with eleven provider routes (Anthropic / OpenAI / Gemini / Chutes / Z.ai / Moonshot / DeepInfra / KubeTEE / Engy / Moonmath / NEAR) and an optional `benchmark` route to a synthetic upstream. Anthropic can target direct Anthropic, AWS Bedrock, or Microsoft Foundry; OpenAI can target direct OpenAI or Azure OpenAI. NEAR requests pass through an in-image verifier which attests the NEAR AI Cloud gateway and the model replicas behind it, then end-to-end encrypts each request to the attested model key. Chutes `-TEE` requests pass through an in-image verifier which admits the Chutes instance on verified TDX, GPU and measurement evidence and encrypts each request end to end to its attested key. KubeTEE chat requests pass through an in-image verifier which attests each upstream TLS connection before forwarding on it. Pinned to digest. At startup the entrypoint mints the data-plane RA-TLS certificate (one-shot), then runs the attestation server, optional NEAR, Chutes, KubeTEE and Bedrock Mantle adapters, and the Envoy data plane. |
+| `image/` | Miner container image with eleven provider routes (Anthropic / OpenAI / Gemini / Chutes / Z.ai / Moonshot / DeepInfra / KubeTEE / Engy / Moonmath / NEAR) and an optional `benchmark` route to a synthetic upstream. Anthropic can target direct Anthropic, AWS Bedrock, or Microsoft Foundry; OpenAI can target direct OpenAI or Azure OpenAI. NEAR requests pass through an in-image verifier which attests the NEAR AI Cloud gateway and the model replicas behind it, then end-to-end encrypts each request to the attested model key. Chutes `-TEE` requests pass through an in-image verifier which admits the Chutes instance on verified TDX, GPU and measurement evidence and encrypts each request end to end to its attested key. KubeTEE chat and media requests pass through an in-image verifier which attests each upstream TLS connection before forwarding. Pinned to digest. At startup the entrypoint mints the data-plane RA-TLS certificate (one-shot), then runs the attestation server, optional NEAR, Chutes, KubeTEE and Bedrock Mantle adapters, and the Envoy data plane. |
 | `cli/` | `gmcli` CLI (Rust + clap). Operator commands handle login, image registration, products, and prices. The image also uses its hidden `slot-env` command to derive upstream key slots inside the TEE. |
 | `dstack/` | Docker Compose template for the miner workload; `gmcli deploy` renders it and submits it to Phala Cloud. |
 | `docs/` | Operator-facing docs including reproducibility caveats. |
@@ -166,21 +166,19 @@ DeepInfra, Engy's GLM/Kimi routes, Moonmath, NEAR and KubeTEE are *sourcing*
 upstreams: they serve buyer products under existing names rather than appearing
 in the catalog under their own names. Engy's Qwen3.6 35B-A3B and Qwen3.8 27B are
 instead buyer-visible products. Engy's `deepseek-v4.1-flash` is a source route for
-the canonical `deepseek-v4.1-flash` buyer product. KubeTEE's chat routes serve the
-`-tee` buyer products `zai/glm-5.2-tee`, `zai/glm-5.3-tee`, `zai/glm-5.3-flash-tee`,
-`deepseek/deepseek-v4.1-flash-tee`, `deepseek/deepseek-v4.1-flash-1017-tee`,
-`moonshot/kimi-k3-tee`, `moonshot/kimi-k3.1-pro-tee` and
-`xiaomi/mimo-v2.6-pro-ultraspeed-tee`, and their ordinary siblings through the
-catalog's explicit links. The precise model ids are listed in the
+the canonical `deepseek-v4.1-flash` buyer product. KubeTEE's verifier serves the
+chat selector `moonshotai/kimi-k3.1-pro-tee` and the H3 image and video selectors
+`minimaxai/minimax-h3-image-tee` and `minimaxai/minimax-h3-tee`. The precise model ids are listed in the
 [miner model sourcing matrix](docs/provider-model-support.md). One model can have several such
-routes and none of them is canonical. Setting one of those keys is what makes the matching route
-available to you. A single worker can serve only one route per model, so run two workers to use
+routes and none of them is canonical. Setting a key configures the miner for that provider.
+The registry publishes routes and checks worker eligibility. A single worker can serve only one route per model, so run two workers to use
 two upstreams for the same model. Run `gmcli sources` to see the routes your registry currently
 publishes, and read [sourcing routes](docs/sourcing.md) for setup and settlement details.
 
-KubeTEE chat requests pass through an in-image verifier that attests each connection to
-`llm.kubetee.ai` before sending requests on it and serves only the chat models compiled into the
-image; see
+KubeTEE chat, image generation, and video requests pass through an in-image
+verifier that attests each upstream TLS connection to `llm.kubetee.ai` before
+sending requests on it. The verifier checks the selected model against its
+closed chat, image, or video list and streams video content responses; see
 [KubeTEE attestation verification](docs/sourcing.md#kubetee-attestation-verification).
 
 The Gemini image-generation products `gemini-3.1-flash-lite-image` and

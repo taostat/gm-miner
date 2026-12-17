@@ -690,6 +690,7 @@ impl NearVerifier {
             idle_since: None,
             expires_at: None,
             requests: 0,
+            approval: None,
         };
         let live_spki = blocking(move || tee_evidence::spki_sha256(upstream.leaf.as_ref()))
             .await
