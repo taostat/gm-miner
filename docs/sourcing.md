@@ -74,6 +74,7 @@ explains the table and how to set each upstream up.
 | `moonshot/kimi-k3-tee` | `kubetee/moonshotai/kimi-k3` | retired by KubeTEE | `--kubetee` |
 | `moonshot/kimi-k3.1-pro-tee` | `kubetee/moonshotai/kimi-k3.1-pro-tee` | `llm.kubetee.ai` | `--kubetee` |
 | `moonshot/kimi-k3.1-pro-tee` | `kubetee/moonshotai/kimi-k3.1-pro` | renamed `kubetee/moonshotai/kimi-k3.1-pro-tee` (2026-12-09) | `--kubetee` |
+| `bfl/flux.2-klein-4b` | `kubetee/black-forest-labs/flux.2-klein-4b` | retired by KubeTEE | `--kubetee` |
 | `mistral/mistral-large-4-tee` | `kubetee/mistralai/mistral-large-4` | retired by KubeTEE (2026-11-03) | `--kubetee` |
 | `ornith/ornith-1.5-397b-tee` | `kubetee/ornith/ornith-1.5-397b` | retired by KubeTEE (2026-11-03) | `--kubetee` |
 | `xiaomi/mimo-v2.6-pro-ultraspeed-tee` | `kubetee/xiaomi/mimo-v2.6-pro-tee` | retired by KubeTEE (2026-12-10) | `--kubetee` |
