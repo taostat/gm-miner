@@ -59,7 +59,8 @@ pub trait ComposeAllowList: Sync {
 ///
 /// # Errors
 ///
-/// Rejects a hash the contract does not allow, and any lookup failure.
+/// Rejects a hash the contract does not allow; a failed lookup is
+/// [`PhalaError::Unavailable`].
 pub(crate) async fn require_allowed(
     allow_list: &dyn ComposeAllowList,
     app: &App,
@@ -77,7 +78,7 @@ pub(crate) async fn require_allowed(
             "app {} does not allow compose hash {compose}",
             app.id
         ))),
-        Err(error) => Err(rejected(format_args!(
+        Err(error) => Err(PhalaError::Unavailable(format!(
             "compose allow-list lookup for app {} failed: {error:#}",
             app.id
         ))),

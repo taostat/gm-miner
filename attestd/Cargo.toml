@@ -50,6 +50,10 @@ name = "gm-kubetee-verify-proxy"
 path = "src/bin/kubetee_verify_proxy.rs"
 
 [[bin]]
+name = "gm-phala-verify-proxy"
+path = "src/bin/phala_verify_proxy.rs"
+
+[[bin]]
 name = "gm-bedrock-mantle-proxy"
 path = "src/bin/bedrock_mantle_proxy.rs"
 
@@ -96,3 +100,4 @@ webpki-roots = { workspace = true }
 [dev-dependencies]
 curve25519-dalek = "=5.1.0"
 tokio = { workspace = true, features = ["test-util"] }
+wiremock = "=0.6.5"

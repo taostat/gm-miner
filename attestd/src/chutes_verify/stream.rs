@@ -12,9 +12,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
 use crate::chutes_verify::crypto::{ResponseKey, StreamKey};
+use crate::sse::{emit, MAX_LINE_BYTES};
 use crate::usage::{require_billable, usage_total};
-
-const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct StreamDecryptor {
     response_key: ResponseKey,
@@ -166,12 +165,6 @@ impl StreamDecryptor {
         }
         Ok(())
     }
-}
-
-fn emit(output: &mut Vec<u8>, data: &str) {
-    output.extend_from_slice(b"data: ");
-    output.extend_from_slice(data.as_bytes());
-    output.extend_from_slice(b"\n\n");
 }
 
 #[cfg(test)]

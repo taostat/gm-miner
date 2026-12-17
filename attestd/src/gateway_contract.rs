@@ -21,6 +21,17 @@ pub(crate) const DRAIN_SIGNALS: &[&str] = &[
     "exceeded_current_quota_error",
 ];
 
+/// The drain phrase an adapter adds to its own error body for an upstream
+/// account status, so the gateway reroutes instead of failing the buyer.
+pub(crate) fn account_marker(status: axum::http::StatusCode) -> Option<&'static str> {
+    use axum::http::StatusCode;
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Some("invalid_api_key"),
+        StatusCode::PAYMENT_REQUIRED => Some("insufficient_quota"),
+        _ => None,
+    }
+}
+
 pub(crate) fn signals_drain(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     DRAIN_SIGNALS.iter().any(|signal| lower.contains(signal))

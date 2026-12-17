@@ -925,7 +925,7 @@ fn near_images_gate_admits_flux_klein_and_still_rejects_unknown_models() {
                 .get::<Option<String>>("x-gm-upstream-model")
                 .expect("selector"),
             Some(FLUX_KLEIN_MODEL.to_owned()),
-            "the validated selector must survive to the loopback verifier"
+            "the selector must reach the loopback verifier unchanged"
         );
         assert_eq!(
             headers.get::<String>("authorization").expect("auth"),
@@ -1063,6 +1063,121 @@ fn kubetee_chat_gate_admits_exactly_the_verifier_targets() {
 }
 
 #[test]
+fn redpill_chat_and_models_reach_only_the_measured_verifier() {
+    let (status, _, stderr, rendered) = render_envoy([("REDPILL_API_KEY", "rp-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    let parsed = config(&rendered);
+    for path in ["/v1/chat/completions?trace=1", "/v1/models"] {
+        let selected = route(&parsed, "redpill", path);
+        assert_eq!(
+            selected["route"]["cluster"], "redpill_verify_proxy",
+            "{path}"
+        );
+        assert_eq!(selected["route"]["timeout"], "1800s");
+        assert!(selected["route"].get("retry_policy").is_none(), "{path}");
+        assert!(selected["route"].get("host_rewrite_literal").is_none());
+    }
+    for path in [
+        "/v1/images/generations",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/videos",
+        "/v1/chat/completions/extra",
+    ] {
+        let selected = route(&parsed, "redpill", path);
+        assert!(
+            selected.get("route").is_none() && selected.get("direct_response").is_some(),
+            "{path} must not reach any Redpill cluster"
+        );
+    }
+    let redpill_clusters: Vec<&str> = parsed["static_resources"]["clusters"]
+        .as_array()
+        .expect("clusters")
+        .iter()
+        .filter_map(|cluster| cluster["name"].as_str())
+        .filter(|name| name.contains("redpill"))
+        .collect();
+    assert_eq!(redpill_clusters, ["redpill_verify_proxy"]);
+    let proxy = cluster(&parsed, "redpill_verify_proxy");
+    assert_eq!(proxy["type"], "STATIC");
+    assert!(proxy.get("transport_socket").is_none());
+    let endpoint = &proxy["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]
+        ["address"]["socket_address"];
+    assert_eq!(endpoint["address"], "127.0.0.1");
+    assert_eq!(endpoint["port_value"], 8086);
+}
+
+fn redpill_request(rendered: &str, path: &str, selector: Option<&str>) -> Lua {
+    let mut headers = vec![
+        (":path", path),
+        ("x-gm-provider", "redpill"),
+        ("x-gm-node-key", "test-node-secret-0001"),
+        ("authorization", "caller-secret"),
+    ];
+    if let Some(selector) = selector {
+        headers.push(("x-gm-upstream-model", selector));
+    }
+    run_request(rendered, &headers, &[("GM_REDPILL_KEY_SLOT_1", "rp-key")])
+}
+
+#[test]
+fn redpill_chat_gate_forwards_any_selector_to_the_verifier_and_refuses_none() {
+    let (status, _, stderr, rendered) = render_envoy([("REDPILL_API_KEY", "rp-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    let parsed = config(&rendered);
+    for model in ["phala/glm-5.3-uncensored", "phala/glm-5.3", "z-ai/glm-5.3"] {
+        let lua = redpill_request(&rendered, "/v1/chat/completions", Some(model));
+        let headers = forwarded(&lua).expect("the verifier checks the selector");
+        assert_eq!(
+            headers
+                .get::<Option<String>>("x-gm-upstream-model")
+                .expect("selector"),
+            Some(model.to_owned()),
+            "the validated selector must survive to the loopback verifier"
+        );
+        assert_eq!(
+            headers.get::<String>("authorization").expect("auth"),
+            "Bearer rp-key"
+        );
+        let routed_path = headers.get::<String>(":path").expect("path");
+        assert_eq!(
+            route(&parsed, "redpill", &routed_path)["route"]["cluster"],
+            "redpill_verify_proxy"
+        );
+    }
+    for model in [Some(""), None] {
+        let lua = redpill_request(&rendered, "/v1/chat/completions", model);
+        assert_eq!(
+            lua.globals()
+                .get::<Option<String>>("response_status")
+                .expect("status")
+                .as_deref(),
+            Some("400"),
+            "{model:?}"
+        );
+        assert!(
+            lua.globals()
+                .get::<Option<String>>("response_body_text")
+                .expect("body")
+                .is_some_and(|body| body.contains("missing Redpill source model")),
+            "{model:?}"
+        );
+    }
+    for selector in [Some("phala/glm-5.3-uncensored"), None] {
+        let lua = redpill_request(&rendered, "/v1/models", selector);
+        let headers = forwarded(&lua).expect("the model list needs no selector");
+        assert_eq!(
+            headers
+                .get::<Option<String>>("x-gm-upstream-model")
+                .expect("selector"),
+            None
+        );
+    }
+}
+
+#[test]
 fn internal_headers_are_stripped_without_changing_provider_or_near_routing() {
     let (status, _, stderr, rendered) = render_envoy([
         ("GOOGLE_API_KEY", "google-key"),
@@ -1082,12 +1197,13 @@ fn internal_headers_are_stripped_without_changing_provider_or_near_routing() {
         "engy",
         "moonmath",
         "near",
+        "redpill",
         "benchmark",
     ] {
-        let selector = if provider == "kubetee" {
-            "z-ai/glm-5.3"
-        } else {
-            "Qwen/Qwen3.8-27B"
+        let selector = match provider {
+            "kubetee" => "z-ai/glm-5.3",
+            "redpill" => "phala/glm-5.3-uncensored",
+            _ => "Qwen/Qwen3.8-27B",
         };
         for path in ["/v1/chat/completions?trace=1", "/v1/models"] {
             let lua = run_request(
@@ -1126,6 +1242,7 @@ fn internal_headers_are_stripped_without_changing_provider_or_near_routing() {
                 match provider {
                     "near" => "near_verify_proxy",
                     "kubetee" => "kubetee_verify_proxy",
+                    "redpill" => "redpill_verify_proxy",
                     _ => provider,
                 }
             );
@@ -1133,9 +1250,10 @@ fn internal_headers_are_stripped_without_changing_provider_or_near_routing() {
                 .as_array()
                 .expect("removed headers")
                 .contains(&json!("x-gm-provider")));
-            let routed_selector = ((provider == "near" || provider == "kubetee")
-                && path != "/v1/models")
-                || provider == "chutes";
+            let routed_selector =
+                ((provider == "near" || provider == "kubetee" || provider == "redpill")
+                    && path != "/v1/models")
+                    || provider == "chutes";
             assert_eq!(
                 headers
                     .get::<Option<String>>("x-gm-upstream-model")

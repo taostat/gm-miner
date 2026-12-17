@@ -75,7 +75,9 @@ pub(super) fn appraise(claims: &QuoteClaims, now: u64) -> Result<VerifiedQuote, 
 }
 
 /// What a CVM's measurements establish.
-pub struct Workload {
+pub struct Workload<'a> {
+    /// The approved app the CVM measured.
+    pub app: &'a App,
     /// The compiled reference the boot matched.
     pub reference: &'static Reference,
     /// The measured compose hash.
@@ -85,31 +87,35 @@ pub struct Workload {
 const REGISTERS: [&str; 4] = ["MRTD", "RTMR0", "RTMR1", "RTMR2"];
 
 /// Require the log to replay to the quote's RTMR0-3, the quote's MRTD and
-/// RTMR0-2 to match a compiled reference, and the log to measure `app`'s id
-/// and KMS.
+/// RTMR0-2 to match a compiled reference, and the log to measure the id of
+/// one of `apps` and that app's KMS.
 ///
 /// # Errors
 ///
-/// Rejects a log that does not replay, unknown measurements, and another app
-/// or KMS.
-pub fn check_workload(
+/// Rejects a log that does not replay, unknown measurements, an app not in
+/// `apps` (so always when `apps` is empty), and another KMS.
+pub fn check_workload<'a>(
     td: &TDReport10,
     log: &MeasuredLog,
-    app: &App,
-) -> Result<Workload, PhalaError> {
+    apps: &'a [App],
+) -> Result<Workload<'a>, PhalaError> {
     if log.registers() != [td.rt_mr0, td.rt_mr1, td.rt_mr2, td.rt_mr3] {
         return Err(rejected("event log does not replay to the quoted RTMRs"));
     }
     let reference = match_reference(&[td.mr_td, td.rt_mr0, td.rt_mr1, td.rt_mr2])?;
-    if hex::encode(log.runtime_event("app-id")?) != app.id {
-        return Err(rejected(format_args!("measured app-id is not {}", app.id)));
-    }
+    let measured = hex::encode(log.runtime_event("app-id")?);
+    let Some(app) = apps.iter().find(|app| app.id == measured) else {
+        return Err(rejected(format_args!(
+            "measured app-id {measured} is not an approved app"
+        )));
+    };
     require_key_provider(log.runtime_event("key-provider")?, &app.kms)?;
     let compose_hash = log
         .runtime_event("compose-hash")?
         .try_into()
         .map_err(|_| malformed("compose-hash is not 32 bytes"))?;
     Ok(Workload {
+        app,
         reference,
         compose_hash,
     })

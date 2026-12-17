@@ -344,11 +344,7 @@ impl NrasClient {
         nonce_hex: &str,
         gpu_count: usize,
     ) -> Result<u64> {
-        let builder = self.http.post(NRAS_V4_ATTEST);
-        let post = tokio::task::spawn_blocking(move || builder.json(&request))
-            .await
-            .context("join NRAS request encoding")?;
-        let body = self.get_bounded(post).await?;
+        let body = self.post_v4(request).await?;
         let jwks = jwks.clone();
         let nonce = nonce_hex.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -357,6 +353,29 @@ impl NrasClient {
         })
         .await
         .context("join NRAS verification")?
+    }
+
+    /// Submit GPU evidence to NRAS v4 and return its raw response, for a
+    /// caller that appraises it with [`appraise_v4`] itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when NRAS cannot be reached or answers non-JSON.
+    pub async fn attest_v4(&self, request: Value) -> Result<Value> {
+        let body = self.post_v4(request).await?;
+        tokio::task::spawn_blocking(move || {
+            serde_json::from_slice(&body).context("decode NVIDIA NRAS response")
+        })
+        .await
+        .context("join NRAS response decoding")?
+    }
+
+    async fn post_v4(&self, request: Value) -> Result<Vec<u8>> {
+        let builder = self.http.post(NRAS_V4_ATTEST);
+        let post = tokio::task::spawn_blocking(move || builder.json(&request))
+            .await
+            .context("join NRAS request encoding")?;
+        self.get_bounded(post).await
     }
 
     async fn get_bounded(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>> {

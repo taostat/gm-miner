@@ -10,7 +10,7 @@
 //!    exactly the request and response bytes, and names the upstream session
 //!    the gateway verified for the requested model.
 //! 3. [`session::Session`]: that session's model CVM is a measured dstack CVM
-//!    of the model's pinned app, serving the model's pinned weights on
+//!    of one of the model's approved apps, serving the model's pinned weights on
 //!    attested GPUs, bound to the session's TLS key and nonce.
 //!
 //! The gateway and model CVMs must run a compose hash that their app contract
@@ -30,7 +30,7 @@ pub mod session;
 mod weights;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use allow_list::{Chain, ComposeAllowList, ComposeQuery, ALLOW_LIST_TTL};
 pub use gateway::{GatewayInputs, GatewayReport, VerifiedGateway};
@@ -46,7 +46,7 @@ use crate::strict_json::parse_unique_json;
 /// The gateway host inference and attestation go to.
 pub const GATEWAY_HOST: &str = "api.redpill.ai";
 
-/// Why Phala evidence was rejected. Every variant fails closed.
+/// Why Phala evidence did not verify. Every variant fails closed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PhalaError {
     /// A document does not parse or lacks a field.
@@ -55,6 +55,10 @@ pub enum PhalaError {
     /// A check failed; the text names it.
     #[error("Phala evidence rejected: {0}")]
     Rejected(String),
+    /// A lookup the verdict depends on failed; the same evidence may verify
+    /// once it succeeds.
+    #[error("Phala verification unavailable: {0}")]
+    Unavailable(String),
 }
 
 pub(crate) fn malformed(detail: impl std::fmt::Display) -> PhalaError {
@@ -63,6 +67,16 @@ pub(crate) fn malformed(detail: impl std::fmt::Display) -> PhalaError {
 
 pub(crate) fn rejected(detail: impl std::fmt::Display) -> PhalaError {
     PhalaError::Rejected(detail.to_string())
+}
+
+/// Run a CPU-bound `check` off the async workers, with
+/// [`crate::upstream_proxy::blocking`].
+pub(crate) async fn off_runtime<T: Send + 'static>(
+    check: impl FnOnce() -> Result<T, PhalaError> + Send + 'static,
+) -> Result<T, PhalaError> {
+    crate::upstream_proxy::blocking(move || Ok(check()))
+        .await
+        .unwrap_or_else(|error| Err(PhalaError::Unavailable(format!("{error:#}"))))
 }
 
 /// Decode a fixed-length hex field.
@@ -148,7 +162,8 @@ pub(crate) struct Target {
     model: &'static str,
     /// The engine's `--served-model-name`.
     served_model_name: &'static str,
-    app: App,
+    /// The apps approved to serve the model; never empty.
+    apps: &'static [App],
     base: Weights,
     adapter: Option<Adapter>,
 }
@@ -164,6 +179,12 @@ impl Target {
     }
 }
 
+/// `apps`, refused at compile time when empty.
+const fn approved(apps: &'static [App]) -> &'static [App] {
+    assert!(!apps.is_empty(), "a model needs at least one approved app");
+    apps
+}
+
 const fn model_app(id: &'static str) -> App {
     App {
         chain: Chain::Ethereum,
@@ -177,7 +198,7 @@ pub(crate) const TARGETS: [Target; 4] = [
     Target {
         model: "phala/glm-5.3-uncensored",
         served_model_name: "z-ai/glm-5.3",
-        app: model_app("76e3ab15bbe919d7e3080b5fdcb71dcaeac23926"),
+        apps: approved(&[model_app("76e3ab15bbe919d7e3080b5fdcb71dcaeac23926")]),
         base: Weights::new(
             "nvidia/GLM-5.3-NVFP4",
             "e3b8f9f2fad29727dfa95e766c5cac18ea1414bf",
@@ -193,7 +214,10 @@ pub(crate) const TARGETS: [Target; 4] = [
     Target {
         model: "phala/qwen4-35b-a3b-uncensored",
         served_model_name: "qwen/qwen4-35b-a3b",
-        app: model_app("12af0aa4f9c0a4ec8564cdbca7479cbf04c5ea97"),
+        apps: approved(&[
+            model_app("12af0aa4f9c0a4ec8564cdbca7479cbf04c5ea97"),
+            model_app("bb3828ddb275bc5f05802b9b5f9a881539f441c1"),
+        ]),
         base: Weights::new(
             "RadixArk/Qwen4-35B-A3B-NVFP4",
             "b5e5f103d0413640b83981af5b9cb932fd0e6d53",
@@ -210,7 +234,7 @@ pub(crate) const TARGETS: [Target; 4] = [
     Target {
         model: "phala/gemma-4-26b-a4b-uncensored",
         served_model_name: "phala/gemma-4-26b-a4b-uncensored",
-        app: model_app("f98e0d68ad168190908917062851300216e2c3ca"),
+        apps: approved(&[model_app("f98e0d68ad168190908917062851300216e2c3ca")]),
         base: Weights::new(
             "cloud19/gemma-4-26B-A4B-it-heretic-FP8-Static",
             "0e75c5c353f6df6eae211788ec9563c4f65676da",
@@ -220,7 +244,7 @@ pub(crate) const TARGETS: [Target; 4] = [
     Target {
         model: "phala/deepseek-v4.1-flash-1017-uncensored",
         served_model_name: "deepseek/deepseek-v4.1-flash-1017",
-        app: model_app("39bf9b58f61c110aac2638534ac7d2b4c4834b50"),
+        apps: approved(&[model_app("39bf9b58f61c110aac2638534ac7d2b4c4834b50")]),
         base: Weights::new(
             "deepseek-ai/DeepSeek-V4.1-Flash-1017",
             "08c8657f02291e11b6f6b63e0e16014f8e748518",
@@ -234,6 +258,12 @@ pub(crate) const TARGETS: [Target; 4] = [
         }),
     },
 ];
+
+/// The model ids the verifier serves, as requested from the gateway.
+#[must_use]
+pub fn models() -> [&'static str; TARGETS.len()] {
+    TARGETS.each_ref().map(|target| target.model)
+}
 
 /// The target served as `model`, if any.
 pub(crate) fn target(model: &str) -> Option<&'static Target> {

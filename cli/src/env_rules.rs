@@ -123,7 +123,7 @@ const SECRET_MAX: usize = 1024;
 const BEDROCK_KEY_MAX: usize = 8192;
 
 /// Every variable the deploy env file can carry, and what its value may be.
-pub const ENV_VALUE_RULES: [EnvValueRule; 33] = [
+pub const ENV_VALUE_RULES: [EnvValueRule; 34] = [
     rule("ANTHROPIC_API_KEY", Charset::CredentialList, KEYS_MAX),
     rule("ANTHROPIC_UPSTREAM", Charset::Selector, 16),
     rule("BEDROCK_REGION", Charset::Region, 32),
@@ -153,6 +153,7 @@ pub const ENV_VALUE_RULES: [EnvValueRule; 33] = [
     rule("ENGY_API_KEY", Charset::CredentialList, KEYS_MAX),
     rule("MOONMATH_API_KEY", Charset::CredentialList, KEYS_MAX),
     rule("NEAR_API_KEY", Charset::CredentialList, KEYS_MAX),
+    rule("REDPILL_API_KEY", Charset::CredentialList, KEYS_MAX),
     // The registry bounds node secrets to 16–128 characters.
     EnvValueRule {
         name: "GM_NODE_SECRET",
@@ -267,6 +268,8 @@ mod tests {
             // KubeTEE and NEAR: alphanumerics with `-` in the observed shape.
             ("KUBETEE_API_KEY", "kt-AbCdEf0123456789"),
             ("NEAR_API_KEY", "sk-AbCdEf0123456789"),
+            // Redpill: OpenAI-style bearer tokens.
+            ("REDPILL_API_KEY", "sk-AbCdEf0123456789"),
             // Engy and Moonmath: OpenAI-style bearer tokens.
             ("ENGY_API_KEY", "sk-AbCdEf0123456789"),
             ("MOONMATH_API_KEY", "sk-AbCdEf0123456789"),

@@ -292,6 +292,7 @@ impl KubeteeVerifier {
             idle_since: None,
             expires_at: Some(attestation.keyset_not_after),
             requests: 0,
+            grant: (),
         };
         // Fresh connections need the same final check as pooled ones: the
         // keyset may have expired while attestation was being completed.

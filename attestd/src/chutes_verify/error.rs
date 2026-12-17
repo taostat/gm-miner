@@ -2,6 +2,8 @@ use axum::body::Body;
 use axum::http::{header, HeaderValue, Response, StatusCode};
 use tracing::warn;
 
+use crate::gateway_contract::account_marker;
+
 /// Why a Chutes request did not complete. Every variant fails closed: no
 /// request is sent upstream unencrypted and no unauthenticated byte is
 /// forwarded to the caller.
@@ -70,11 +72,7 @@ impl ChutesError {
     fn account_marker(&self) -> Option<&'static str> {
         match self {
             Self::MissingCredential => Some("invalid_api_key"),
-            Self::Upstream { status, .. } => match *status {
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Some("invalid_api_key"),
-                StatusCode::PAYMENT_REQUIRED => Some("insufficient_quota"),
-                _ => None,
-            },
+            Self::Upstream { status, .. } => account_marker(*status),
             _ => None,
         }
     }

@@ -22,7 +22,8 @@ use crate::phala_verify::event_log::{JsonEvent, MeasuredLog};
 use crate::phala_verify::receipt::VerifiedReceipt;
 use crate::phala_verify::weights::check_served_weights;
 use crate::phala_verify::{
-    from_json, hex_array, malformed, parse_json, rejected, ComposeAllowList, PhalaError, Target,
+    from_json, hex_array, malformed, off_runtime, parse_json, rejected, App, ComposeAllowList,
+    PhalaError, Target,
 };
 use crate::tee_evidence::nras::{self, Jwks};
 
@@ -130,7 +131,9 @@ pub struct VerifiedSession {
     pub(super) deadline: u64,
     pub(super) evidence_expires_at: u64,
     pub(super) compose_hash: [u8; 32],
-    /// When the app contract last allowed the compose hash.
+    /// The approved app the session's CVM measured.
+    app: &'static App,
+    /// When that app's contract last allowed the compose hash.
     allowed_at: u64,
 }
 
@@ -175,8 +178,9 @@ impl VerifiedSession {
     ///
     /// # Errors
     ///
-    /// Rejects a compose the contract no longer allows, and any lookup
-    /// failure; the previous answer then stays as old as it was.
+    /// Rejects a compose the contract no longer allows; a failed lookup is
+    /// [`PhalaError::Unavailable`]. Either way the previous answer stays as
+    /// old as it was.
     pub async fn refresh_allow_list(
         &mut self,
         allow_list: &dyn ComposeAllowList,
@@ -185,7 +189,7 @@ impl VerifiedSession {
         if self.allow_list_fresh(now) {
             return Ok(());
         }
-        require_allowed(allow_list, &self.target.app, self.compose_hash).await?;
+        require_allowed(allow_list, self.app, self.compose_hash).await?;
         self.allowed_at = now;
         Ok(())
     }
@@ -195,6 +199,10 @@ impl VerifiedSession {
 impl VerifiedSession {
     pub(super) fn set_target(&mut self, target: &'static Target) {
         self.target = target;
+    }
+
+    pub(super) fn set_app(&mut self, app: &'static App) {
+        self.app = app;
     }
 }
 
@@ -290,25 +298,26 @@ impl Session {
         } = inputs;
         let target = receipt.target;
         self.nras_request()?;
-        let quote = cvm::verify_quote(&self.attestation.quote, collateral, now)?;
+        let quote_hex = self.attestation.quote.clone();
+        let quote = off_runtime(move || cvm::verify_quote(&quote_hex, collateral, now)).await?;
         self.check_binding(&quote.td.report_data)?;
         let workload = self.check_workload(&quote.td, target)?;
         let count = self.gpus.evidence_list.len();
         if count == 0 || count != workload.reference.gpu_count {
             return Err(rejected("GPU evidence does not cover the measured GPUs"));
         }
-        let gpus_expire = nras::appraise_v4(
-            nras_response,
-            jwks,
-            &self.attestation.request_nonce,
-            count,
-            now,
-        )
-        .map_err(|error| rejected(format_args!("NVIDIA NRAS: {error:#}")))?;
+        let (response, jwks) = (nras_response.clone(), jwks.clone());
+        let nonce = self.attestation.request_nonce.clone();
+        let gpus_expire = off_runtime(move || {
+            nras::appraise_v4(&response, &jwks, &nonce, count, now)
+                .map_err(|error| rejected(format_args!("NVIDIA NRAS: {error:#}")))
+        })
+        .await?;
         let established_at = self.record.established_at;
         let reusable = cached.filter(|cached| {
             cached.session_id == self.id
                 && cached.target == target
+                && cached.app == workload.app
                 && cached.compose_hash == workload.compose_hash
                 && cached.allow_list_fresh(now)
         });
@@ -322,19 +331,24 @@ impl Session {
                 .min(established_at.saturating_add(MAX_SESSION_AGE)),
             evidence_expires_at: quote.collateral_expires.min(gpus_expire),
             compose_hash: workload.compose_hash,
+            app: workload.app,
             allowed_at: reusable.map_or(now, |cached| cached.allowed_at),
         };
         verified.covers(receipt, now)?;
         if reusable.is_none() {
-            require_allowed(allow_list, &target.app, workload.compose_hash).await?;
+            require_allowed(allow_list, workload.app, workload.compose_hash).await?;
         }
         Ok(verified)
     }
 
-    fn check_workload(&self, td: &TDReport10, target: &Target) -> Result<Workload, PhalaError> {
+    fn check_workload(
+        &self,
+        td: &TDReport10,
+        target: &'static Target,
+    ) -> Result<Workload<'static>, PhalaError> {
         let tcb_info = &self.attestation.info.tcb_info;
         let log = MeasuredLog::new(&tcb_info.event_log)?;
-        let workload = cvm::check_workload(td, &log, &target.app)?;
+        let workload = cvm::check_workload(td, &log, target.apps)?;
         check_served_weights(&tcb_info.app_compose, &workload.compose_hash, target)?;
         Ok(workload)
     }

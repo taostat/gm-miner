@@ -394,6 +394,8 @@ pub struct ProviderKeys {
     pub moonmath: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub near: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redpill: Option<String>,
 }
 
 impl std::fmt::Debug for ProviderKeys {
@@ -569,6 +571,7 @@ impl ProviderKeys {
             Provider::Engy => Some(("ENGY_API_KEY", self.engy.as_deref())),
             Provider::Moonmath => Some(("MOONMATH_API_KEY", self.moonmath.as_deref())),
             Provider::Near => Some(("NEAR_API_KEY", self.near.as_deref())),
+            Provider::Redpill => Some(("REDPILL_API_KEY", self.redpill.as_deref())),
             Provider::Benchmark => None,
         }
     }
@@ -1170,6 +1173,7 @@ mod tests {
             engy: Some("eng".to_owned()),
             moonmath: Some("moon".to_owned()),
             near: Some("near".to_owned()),
+            redpill: Some("red".to_owned()),
             ..ProviderKeys::default()
         };
 
@@ -1185,6 +1189,10 @@ mod tests {
         assert_eq!(
             keys.direct_key(&Provider::Near),
             Some(("NEAR_API_KEY", Some("near")))
+        );
+        assert_eq!(
+            keys.direct_key(&Provider::Redpill),
+            Some(("REDPILL_API_KEY", Some("red")))
         );
 
         // Every non-Benchmark variant is set above, so the derived iterator
@@ -1204,6 +1212,7 @@ mod tests {
                 "ENGY_API_KEY",
                 "MOONMATH_API_KEY",
                 "NEAR_API_KEY",
+                "REDPILL_API_KEY",
             ]
         );
     }

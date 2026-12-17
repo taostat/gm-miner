@@ -809,7 +809,7 @@ async fn deploy_preflight<'a>(
     let keys = cfg.provider_keys.as_ref().filter(|keys| keys.any_set()).ok_or_else(|| {
         anyhow::anyhow!(
             "no provider keys; run `gmcli set-api-keys \
-             --anthropic <key>` (and/or --openai / --google / --chutes / --zai / --moonshot / --deepinfra / --kubetee / --engy / --moonmath, \
+             --anthropic <key>` (and/or --openai / --google / --chutes / --zai / --moonshot / --deepinfra / --kubetee / --engy / --moonmath / --near / --redpill, \
              or configure --anthropic-upstream bedrock / --openai-upstream azure) first"
         )
     })?;

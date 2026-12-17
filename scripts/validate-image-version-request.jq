@@ -44,6 +44,7 @@ def valid_app_compose($image_ref; $network; $compose_template; $pre_launch_scrip
           "ENGY_API_KEY",
           "MOONMATH_API_KEY",
           "NEAR_API_KEY",
+          "REDPILL_API_KEY",
           "GM_NODE_SECRET"
         ],
         "docker_compose_file": (

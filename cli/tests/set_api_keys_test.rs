@@ -59,6 +59,7 @@ fn cli_persists_every_key_group_and_preserves_omitted_values() {
         ("engy", "engy-key"),
         ("moonmath", "moonmath-key"),
         ("near", "near-key"),
+        ("redpill", "redpill-key"),
     ];
     let args = fields
         .iter()
@@ -295,6 +296,15 @@ fn any_set_true_when_kubetee_set() {
         google: None,
         chutes: None,
         kubetee: Some("k".to_owned()),
+        ..ProviderKeys::default()
+    };
+    assert!(keys.any_set());
+}
+
+#[test]
+fn any_set_true_when_redpill_set() {
+    let keys = ProviderKeys {
+        redpill: Some("r".to_owned()),
         ..ProviderKeys::default()
     };
     assert!(keys.any_set());

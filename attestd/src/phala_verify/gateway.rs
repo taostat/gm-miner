@@ -19,8 +19,8 @@ use crate::phala_verify::allow_list::require_allowed;
 use crate::phala_verify::cvm;
 use crate::phala_verify::event_log::{JsonEvent, MeasuredLog};
 use crate::phala_verify::{
-    hex_array, malformed, parse_json, rejected, ComposeAllowList, PhalaError, GATEWAY_APP,
-    GATEWAY_HOST,
+    hex_array, malformed, off_runtime, parse_json, rejected, ComposeAllowList, PhalaError,
+    GATEWAY_APP, GATEWAY_HOST,
 };
 
 const PURPOSE: &str = "aci.report_data.v1";
@@ -62,6 +62,12 @@ impl VerifiedGateway {
     #[must_use]
     pub fn valid_until(&self) -> u64 {
         self.valid_until
+    }
+
+    /// Whether `other` attests the same receipt keyset as this result.
+    #[must_use]
+    pub fn same_keyset(&self, other: &Self) -> bool {
+        self.receipt_keys == other.receipt_keys && self.keyset_not_after == other.keyset_not_after
     }
 
     /// Check that a request sent at `sent_at` on a connection with
@@ -176,20 +182,21 @@ impl GatewayReport {
             now,
         } = inputs;
         let keyset = &self.keyset;
-        let quote = cvm::verify_quote(&self.quote, collateral, now)?;
+        let quote_hex = self.quote.clone();
+        let quote = off_runtime(move || cvm::verify_quote(&quote_hex, collateral, now)).await?;
         if quote.td.report_data != report_data(&self.keyset_digest, nonce) {
             return Err(rejected(
                 "gateway report_data does not bind the keyset and nonce",
             ));
         }
         let log = MeasuredLog::new(&self.events)?;
-        let workload = cvm::check_workload(&quote.td, &log, &GATEWAY_APP)?;
+        let workload = cvm::check_workload(&quote.td, &log, std::slice::from_ref(&GATEWAY_APP))?;
         check_tls(keyset, &connection_spki_sha256)?;
         if keyset.not_after <= now {
             return Err(rejected("gateway keyset expired"));
         }
         let receipt_keys = receipt_keys(keyset)?;
-        require_allowed(allow_list, &GATEWAY_APP, workload.compose_hash).await?;
+        require_allowed(allow_list, workload.app, workload.compose_hash).await?;
         Ok(VerifiedGateway {
             receipt_keys,
             connection_spki_sha256,

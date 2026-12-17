@@ -296,8 +296,8 @@ static_resources:
                           local function strip_internal_headers(headers, provider, bare)
                             -- Envoy forbids header mutation during iteration. Keep the
                             -- route discriminator until route actions remove it,
-                            -- NEAR's and KubeTEE's validated selectors until their
-                            -- loopback verifiers, KubeTEE's session id for chat,
+                            -- NEAR's, KubeTEE's and Redpill's validated selectors until
+                            -- their loopback verifiers, KubeTEE's session id for chat,
                             -- Chutes' selector and ordinary marker,
                             -- and the execution policy plus model-binding revision only
                             -- on the exact guarded loopback adapter route. The adapter
@@ -316,7 +316,7 @@ static_resources:
                                 and not (keep_execution_policy
                                   and name == "x-gm-model-binding-revision")
                                 and not ((provider == "near" or provider == "chutes"
-                                    or provider == "kubetee")
+                                    or provider == "kubetee" or provider == "redpill")
                                   and name == "x-gm-upstream-model")
                                 and not (provider == "kubetee"
                                   and name == "x-gm-session-id")
@@ -499,9 +499,22 @@ static_resources:
                             return false
                           end
 
+                          -- The Redpill verifier checks the selector against its own model list.
+                          local function redpill_selector_accepted(handle, headers)
+                            local model = headers:get("x-gm-upstream-model")
+                            if model ~= nil and model ~= "" then
+                              return true
+                            end
+                            reject(handle, "400", "missing Redpill source model")
+                            return false
+                          end
+
                           local function upstream_selector_accepted(handle, headers, provider, bare)
                             if provider == "chutes" then
                               return chutes_selector_accepted(handle, headers, bare)
+                            end
+                            if provider == "redpill" and bare == "/v1/chat/completions" then
+                              return redpill_selector_accepted(handle, headers)
                             end
                             local needs_verified_selector = provider == "near"
                               and bare ~= "/v1/models"

@@ -20,7 +20,7 @@ const KEY_PROVIDER: &str = "kms";
 const FEATURES: [&str; 2] = ["kms", "tproxy-net"];
 
 /// The env-var names a release declares, in deploy order.
-pub const CANONICAL_ALLOWED_ENVS: [&str; 30] = [
+pub const CANONICAL_ALLOWED_ENVS: [&str; 31] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_UPSTREAM",
     "BEDROCK_REGION",
@@ -50,6 +50,7 @@ pub const CANONICAL_ALLOWED_ENVS: [&str; 30] = [
     "ENGY_API_KEY",
     "MOONMATH_API_KEY",
     "NEAR_API_KEY",
+    "REDPILL_API_KEY",
     "GM_NODE_SECRET",
 ];
 
@@ -357,7 +358,7 @@ mod tests {
     const LIVE_DSTACK_065_HASH: &str =
         "0d75dcd1311506ec717f9bac9628e4edfed8023115ea7e78aa0a1086a8b67a79";
     const CANDIDATE_TESTNET_HASH: &str =
-        "d7ed295417f1b1a9bf4dc1e532f68b070464eb83c178069f16ebf86062b56a20";
+        "8a59f297a53a9dc15768459a486647c84c5afe5908114a2704d04ed0222a2193";
     const OBSERVED_FROM_PHALA_MAINNET_HASH: &str =
         "700517daccc1d02698a7ab4000b9e3ea882aecad2692ff1e817d74c99d8643dc";
     const OBSERVED_FROM_PHALA_TESTNET_HASH: &str =
@@ -365,6 +366,40 @@ mod tests {
 
     fn decode_fixture(encoded: &str) -> Vec<u8> {
         hex::decode(encoded.trim()).expect("fixture bytes must decode")
+    }
+
+    fn live_compose() -> BTreeMap<String, Value> {
+        let bytes = decode_fixture(include_str!(
+            "../tests/fixtures/live-dstack-065-app-compose.json.hex"
+        ));
+        serde_json::from_slice(&bytes).expect("live compose fixture must parse")
+    }
+
+    /// The allowed envs the live and observed-from-Phala CVMs were deployed
+    /// with, before `REDPILL_API_KEY` joined the list.
+    fn deployed_allowed_envs() -> Value {
+        live_compose()
+            .remove("allowed_envs")
+            .expect("live compose records its allowed envs")
+    }
+
+    /// Rebuild the observed v0.6.0 compose from the template and allowed envs
+    /// it was deployed with.
+    fn observed_v060_hash(network: Network) -> String {
+        let docker_compose_file = render_compose(
+            include_str!("../tests/fixtures/observed-compose-v060.yaml"),
+            OBSERVED_FROM_PHALA_IMAGE_REF,
+            network.as_str(),
+        )
+        .expect("observed compose template must render");
+        let mut compose = build_app_compose_from_parts(
+            &docker_compose_file,
+            PRELAUNCH_SCRIPT,
+            LIVE_KEY_PROVIDER_ID,
+        )
+        .expect("observed compose must build");
+        compose.insert("allowed_envs".to_owned(), deployed_allowed_envs());
+        hash_app_compose(&compose).expect("observed compose hash must compute")
     }
 
     #[test]
@@ -380,11 +415,7 @@ mod tests {
 
     #[test]
     fn live_v3_compose_matches_its_fields_and_hash() {
-        let bytes = decode_fixture(include_str!(
-            "../tests/fixtures/live-dstack-065-app-compose.json.hex"
-        ));
-        let live: BTreeMap<String, Value> =
-            serde_json::from_slice(&bytes).expect("live compose fixture must parse");
+        let live = live_compose();
         let docker_compose_file = live
             .get("docker_compose_file")
             .and_then(Value::as_str)
@@ -404,6 +435,7 @@ mod tests {
         // Phala's normalization drops for historical compose hashes.
         assert_eq!(live.get("port_policy"), Some(&Value::Null));
         built.insert("port_policy".to_owned(), Value::Null);
+        built.insert("allowed_envs".to_owned(), deployed_allowed_envs());
 
         assert_eq!(built, live, "the v3 fields must match the live compose");
         assert_eq!(
@@ -459,37 +491,43 @@ mod tests {
     }
 
     #[test]
-    fn observed_from_phala_v060_hashes_match_both_networks() {
-        let mainnet = compute_compose_hash(
-            OBSERVED_FROM_PHALA_IMAGE_REF,
-            Network::Mainnet,
-            LIVE_KEY_PROVIDER_ID,
-        )
-        .expect("observed mainnet compose hash must compute");
-        let testnet = compute_compose_hash(
-            OBSERVED_FROM_PHALA_IMAGE_REF,
-            Network::Testnet,
-            LIVE_KEY_PROVIDER_ID,
-        )
-        .expect("observed testnet compose hash must compute");
+    fn canonical_allowed_envs_keep_the_deployed_order_and_end_with_the_node_secret() {
+        let deployed = deployed_allowed_envs();
+        let deployed: Vec<&str> = deployed
+            .as_array()
+            .expect("allowed envs are a list")
+            .iter()
+            .map(|name| name.as_str().expect("env names are strings"))
+            .collect();
+        let mut canonical = CANONICAL_ALLOWED_ENVS.iter();
+        for name in &deployed {
+            assert!(
+                canonical.any(|candidate| candidate == name),
+                "{name} is missing or out of its deployed order"
+            );
+        }
+        assert_eq!(CANONICAL_ALLOWED_ENVS.last(), Some(&"GM_NODE_SECRET"));
+    }
 
-        assert_eq!(mainnet, OBSERVED_FROM_PHALA_MAINNET_HASH);
-        assert_eq!(testnet, OBSERVED_FROM_PHALA_TESTNET_HASH);
+    #[test]
+    fn observed_from_phala_v060_hashes_match_both_networks() {
+        assert_eq!(
+            observed_v060_hash(Network::Mainnet),
+            OBSERVED_FROM_PHALA_MAINNET_HASH
+        );
+        assert_eq!(
+            observed_v060_hash(Network::Testnet),
+            OBSERVED_FROM_PHALA_TESTNET_HASH
+        );
     }
 
     #[test]
     fn rendered_app_compose_is_the_hashed_string() {
-        let app_compose = render_app_compose(
-            OBSERVED_FROM_PHALA_IMAGE_REF,
-            Network::Testnet,
-            LIVE_KEY_PROVIDER_ID,
-        )
-        .expect("observed testnet compose must render");
+        let app_compose =
+            render_app_compose(TESTNET_IMAGE_REF, Network::Testnet, LIVE_KEY_PROVIDER_ID)
+                .expect("candidate testnet compose must render");
 
-        assert_eq!(
-            app_compose_hash(&app_compose),
-            OBSERVED_FROM_PHALA_TESTNET_HASH
-        );
+        assert_eq!(app_compose_hash(&app_compose), CANDIDATE_TESTNET_HASH);
         let parsed: Value = serde_json::from_str(&app_compose).expect("app compose is JSON");
         assert_eq!(
             parsed.pointer("/requirements/ephemeral_data_disk"),

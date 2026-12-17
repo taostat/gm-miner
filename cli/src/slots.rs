@@ -436,6 +436,16 @@ mod tests {
     }
 
     #[test]
+    fn redpill_direct_multikey_is_advertised() {
+        let keys = ProviderKeys {
+            redpill: Some("rp-key-a;rp-key-b".to_owned()),
+            ..ProviderKeys::default()
+        };
+        let slots = provider_slots_for_keys(&keys, SECRET).expect("slots");
+        assert_eq!(slots["redpill"].len(), 2);
+    }
+
+    #[test]
     fn deepinfra_direct_multikey_is_advertised() {
         let keys = ProviderKeys {
             deepinfra: Some("di-key-a;di-key-b".to_owned()),

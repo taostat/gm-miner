@@ -1687,6 +1687,7 @@ async fn connection_with_stalled_shutdown(
         idle_since: None,
         expires_at: None,
         requests: 0,
+        grant: (),
     };
     (connection, peer, started)
 }

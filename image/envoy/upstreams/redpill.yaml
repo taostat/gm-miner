@@ -1,0 +1,44 @@
+slots:
+  direct_env: REDPILL_API_KEY
+  auth_header: authorization
+  auth_prefix: "Bearer "
+
+routes:
+  ##  Chat and the model list terminate only at the co-located
+  ##  measured phala-verify-proxy. It owns the closed selector
+  ##  allowlist and forwards only on upstream connections it has
+  ##  attested. No retry: a retry would mask a local failure.
+  ##  There is no direct api.redpill.ai route or cluster, so no
+  ##  other Redpill path reaches anything.
+  - match:
+      path: "/v1/models"
+      headers:
+        - name: "x-gm-provider"
+          string_match:
+            exact: "redpill"
+    route:
+      cluster: redpill_verify_proxy
+      timeout: 1800s
+  - match:
+      path: "/v1/chat/completions"
+      headers:
+        - name: "x-gm-provider"
+          string_match:
+            exact: "redpill"
+    route:
+      cluster: redpill_verify_proxy
+      timeout: 1800s
+
+clusters:
+  - name: redpill_verify_proxy
+    type: STATIC
+    connect_timeout: 5s
+    load_assignment:
+      cluster_name: redpill_verify_proxy
+      endpoints:
+        - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: 127.0.0.1
+                    port_value: 8086

@@ -3099,6 +3099,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "webpki-roots",
+ "wiremock",
  "x509-parser 0.18.1",
 ]
 

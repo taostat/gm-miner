@@ -152,6 +152,7 @@ fn provider_envs(env_vars: &ProviderKeys) -> Vec<(&'static str, Option<&str>)> {
         ("ENGY_API_KEY", env_vars.engy.as_deref()),
         ("MOONMATH_API_KEY", env_vars.moonmath.as_deref()),
         ("NEAR_API_KEY", env_vars.near.as_deref()),
+        ("REDPILL_API_KEY", env_vars.redpill.as_deref()),
     ]
 }
 
@@ -411,6 +412,7 @@ mod tests {
                 "ENGY_API_KEY",
                 "MOONMATH_API_KEY",
                 "NEAR_API_KEY",
+                "REDPILL_API_KEY",
                 "GM_NODE_SECRET",
             ],
             "the env file must declare every canonical name in CANONICAL_ALLOWED_ENVS order"
