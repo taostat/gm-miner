@@ -10,7 +10,6 @@ const AZURE_OPENAI_MODEL_IDS: &[&str] = &[
     "gpt-5.6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
-    "o3",
     "o4-mini",
 ];
 
