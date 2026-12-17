@@ -18,7 +18,7 @@
 ## be at least the highest `rust-version` in the workspace's Cargo.toml
 ## files.
 ## Update the pin via: docker buildx imagetools inspect rust:1.96-slim-bookworm
-FROM rust:1.96-slim-bookworm@sha256:b5f842fac1e3b4ff718a652a8e0173b62d9403ec826ef4998880b9347db30684 AS builder
+FROM rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
 
 ## Reproducibility: fixed build timestamp, single codegen unit.
 ENV SOURCE_DATE_EPOCH=1700000000
