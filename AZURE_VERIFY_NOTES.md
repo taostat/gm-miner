@@ -30,15 +30,16 @@ The gate fails closed if:
 - `properties.endpoint` does not use HTTPS or its account label differs from the bound custom subdomain. Azure may advertise its classic endpoint suffix while serving Foundry on `services.ai.azure.com`.
 - `properties.raiMonitorConfig` is non-null.
 - `properties.userOwnedStorage` is non-null and non-empty.
-- Every deployment whose **name** is one of the adapter's known catalog ids must
-  have `properties.model.name` equal to that deployment name and
-  `properties.model.format` equal to `OpenAI` (Azure OpenAI) or `Anthropic`
-  (Foundry), using exact ASCII comparison. Name deployments exactly the canonical
-  gm model id, such as `gpt-5.4` or `claude-opus-4-6`. A catalog-named mismatch is
-  definitive: boot refuses to serve and a periodic observation takes the worker
-  offline. Non-catalog names are ignored by this binding check. A missing
-  deployment is not attestd's concern: registry per-offer probes and the gateway
-  handle the upstream 404. `version` is retained as observed ARM evidence.
+- Every deployment on the bound account must have `properties.model.name` equal to
+  its deployment `name` byte for byte, including case, and a present
+  `properties.model.format`. An exact `OpenAI` format is servable by Azure OpenAI;
+  an exact `Anthropic` format is servable by Foundry. Other present formats (for
+  example, Meta on Foundry) are allowed but are not served through that adapter.
+  An alias, missing model name, or missing format is definitive: boot refuses to
+  serve and a periodic observation takes the worker offline. Azure cannot rename a
+  deployment; delete and recreate it under the model's name, or delete it if gm
+  does not need it. Use an account dedicated to gm. A new model needs no miner
+  release: deploy it under its gm id. `version` is retained as observed ARM evidence.
 - For Azure OpenAI, a non-Anthropic-format deployment references a Responsible AI policy whose `properties.mode` is not `Asynchronous_filter` or legacy `Deferred`. `Blocking`, `Default`, an absent mode, or a deployment with no `properties.raiPolicyName` fails verification. Anthropic-format deployments are excluded because Azure's RAI filter does not govern them.
 - Each Azure OpenAI RAI policy must use the field allowlist described below. Policy checks include the returned ARM resource envelope, `properties.mode`, `basePolicyName`, `type`, and `contentFilters`. If `properties.format` is present, it must be `ContentFilters`; other values fail. Content filters may contain the four standard harm categories (`Hate`, `Sexual`, `Violence`, `Selfharm`) with `Prompt` or `Completion` source, a `Low`/`Medium`/`High` severity, and boolean `enabled` and `blocking` values. The `Jailbreak` filter is allowed when enabled on `Prompt`, with either `blocking` value. Enabled completion-side `Protected Material Text` is allowed with `blocking: true`; enabled completion-side `Protected Material Code` is allowed annotate-only with `blocking: false`. Other filters and policy fields fail verification.
 
@@ -47,7 +48,7 @@ The streaming check uses the same scoped Entra credentials as the account bindin
 - List deployments: `GET https://management.azure.com/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.CognitiveServices/accounts/{name}/deployments?api-version=2026-05-01`
 - Read each distinct referenced RAI policy: `GET https://management.azure.com/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.CognitiveServices/accounts/{name}/raiPolicies/{raiPolicyName}?api-version=2026-11-01`
 
-For Azure OpenAI, the verifier reads `value[].properties.raiPolicyName` from non-Anthropic-format deployments, then reads the full referenced RAI policy object. Streaming is considered enabled only when the mode is `Asynchronous_filter` or `Deferred`; every policy field and filter row is checked against the allowlist. The same deployment-list read checks the identity of every catalog-named deployment.
+For Azure OpenAI, the verifier reads `value[].properties.raiPolicyName` from non-Anthropic-format deployments, then reads the full referenced RAI policy object. Streaming is considered enabled only when the mode is `Asynchronous_filter` or `Deferred`; every policy field and filter row is checked against the allowlist. The same deployment-list read checks the identity of every deployment on the account.
 The deployment-only poll checks each page before requesting the next, so a known
 binding violation cannot be delayed by a later stalled page. Doctor retains the
 full audit to collect findings across all readable pages. An empty account passes the binding check. Foundry has no ARM streaming-policy check.
@@ -112,7 +113,7 @@ Azure deployments must use a content-filter RAI policy configured for asynchrono
 
 ## Security boundary
 
-The owner-capture checks bind the Azure account to the configured endpoint by ARM identity, require every catalog-named deployment to serve its exact canonical model in the adapter's format, and reject secondary storage or monitoring sinks (`userOwnedStorage`, `raiMonitorConfig`). For Azure OpenAI, they also require the ARM-reported RAI policy mode to be `Asynchronous_filter` or `Deferred` and the policy to pass the field allowlist for each Azure-governed deployment. This verifies configuration; it does not prove that inference responses are never buffered server-side. The direct account checks run every 15 seconds by default, the full sweep every 240 seconds, and deployment binding every 60 seconds. `/readyz` requires fresh binding, direct account, and complete full-sweep evidence. A policy finding detected after startup terminates `attestd` and restarts the container.
+The owner-capture checks bind the Azure account to the configured endpoint by ARM identity, require every deployment to have its own exact model name and a present format, and reject secondary storage or monitoring sinks (`userOwnedStorage`, `raiMonitorConfig`). Deployments in another model format are allowed but are not served through the selected adapter. For Azure OpenAI, the verifier also requires the ARM-reported RAI policy mode to be `Asynchronous_filter` or `Deferred` and the policy to pass the field allowlist for each Azure-governed deployment. This verifies configuration; it does not prove that inference responses are never buffered server-side. The direct account checks run every 15 seconds by default, the full sweep every 240 seconds, and deployment binding every 60 seconds. `/readyz` requires fresh binding, direct account, and complete full-sweep evidence. A policy finding detected after startup terminates `attestd` and restarts the container.
 
 Network operators on the path between the miner CVM and Azure observe only TLS-encrypted ciphertext. Prompt content stays confidential end-to-end through Envoy: the RA-TLS data plane is terminated inside the TEE, and the Azure OpenAI and Foundry upstream connections are validated against the system CA bundle with their configured DNS SAN suffix rules. Bedrock is tighter: its SAN is matched exactly against the constructed `bedrock-mantle.<region>.api.aws` host. The ARM account binding checks verify that the Azure endpoint belongs to the miner's own resource, not a third-party account.
 
@@ -189,14 +190,17 @@ plus a read-only Entra service principal for ARM: `AZURE_FOUNDRY_TENANT_ID`,
 the `AZURE_*` Azure `OpenAI` variables on purpose: a worker may hold the two
 accounts in different tenants, subscriptions, or resource groups.
 
-Name each Foundry deployment exactly the canonical gm model id. The request
-body passes unchanged through Envoy. ARM must report format `Anthropic` and a
-model name equal to each catalog-named deployment's name. A mismatch blocks
-boot or takes the worker offline on the 60-second deployment poll. Other names
-are ignored by the binding check; missing deployments are left to registry probes
-and the gateway. `gmcli doctor` lists name, format, model and version for the bound
-account, flags every catalog-named violation, and sends one 1-token request per
-honestly named catalog deployment, printing its echoed `model` against its name.
+Name every Foundry deployment after the model it serves. The request body passes
+unchanged through Envoy. ARM must report a present model name equal to each
+deployment name byte for byte, including case, and a present format. Exact
+`Anthropic` deployments are servable through Foundry; other formats are allowed on
+the account but are not served through this adapter. An alias or missing model
+name or format refuses boot or takes the worker offline on the 60-second deployment poll. Azure
+cannot rename a deployment: delete and recreate it under the model's name, or
+delete it if gm does not need it. Use an account dedicated to gm. A new model needs
+no miner release; deploy it under its gm id. `gmcli doctor` lists every deployment,
+flags each one that would take the worker offline, and echo-probes each servable
+deployment with a 1-token request.
 
 Deployment creation prerequisites, the creation API version, and the replacement
 procedure are documented in [Foundry setup](docs/foundry-setup.md). These operator

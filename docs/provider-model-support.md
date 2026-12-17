@@ -65,18 +65,19 @@ immediately before dispatch.
 Requests already dispatched finish against the binding captured for that request;
 a later mapping change does not replay or retarget them.
 
-Name each Azure OpenAI or Foundry deployment **exactly the canonical gm model id**.
-The image enumerates the bound account's deployments through ARM. Each deployment
-named X in that adapter's catalog must serve model X with format `OpenAI` (Azure
-OpenAI) or `Anthropic` (Foundry), using exact ASCII comparison. A mismatch blocks
-boot or takes the worker offline on the 60-second deployment poll. Non-catalog
-names are ignored by this binding check; absent deployments are the registry's
-per-offer probe and gateway's concern. The gateway's per-response echo check and
-registry contract remain unchanged.
+Every deployment on the bound Azure account must serve the model it is named after:
+ARM `properties.model.name` must equal the deployment `name` byte for byte, including
+case. A deployment in another present model format (for example, Meta on Foundry) is
+allowed but is not served through that adapter. An alias, missing model name, or missing
+format refuses boot or takes the worker offline when the 60-second deployment poll
+observes it. Azure cannot rename deployments; delete and recreate one under the model's
+name, or delete it if gm does not need it. Use an account dedicated to gm. A new model
+needs no miner release: deploy it under its gm id. The gateway's per-response echo check
+and registry contract remain unchanged.
 
-`gmcli doctor` lists ARM name, format, model and version, flags every catalog-named
-violation and sends one 1-token probe per honestly named catalog deployment,
-printing the echoed `model` against its name. Offers use canonical `provider/model`.
+`gmcli doctor` lists every deployment on the bound account, flags each one that would
+take the worker offline, and sends one echo probe per servable deployment.
+Offers use canonical `provider/model`.
 
 See [Foundry setup](foundry-setup.md) for deployment creation prerequisites,
 the creation API version, and the replacement procedure. The verifier reads

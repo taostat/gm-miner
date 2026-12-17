@@ -11,7 +11,7 @@ snapshot in `us-east-1` and requires the `bedrock-mantle-model-bindings-v1`
 approved image feature and the selected binding's row revision.
 
 The rest of this guide prepares the Azure resource, endpoint, credentials, and
-canonical deployment names. It covers the Azure side — the resource, the connections and
+model-matched deployment names. It covers the Azure side — the resource, the connections and
 settings that must not exist on it, the read-only service principal, and the
 deployment name — then the `gmcli` command that consumes the result.
 
@@ -189,17 +189,18 @@ These credentials are separate from the `AZURE_*` variables used by the Azure
 OpenAI upstream on purpose — a worker may hold the two accounts in different
 tenants, subscriptions or resource groups.
 
-## 6. Create a deployment with the canonical gm model name
+## 6. Create a deployment named after its model
 
-**Name the deployment exactly the canonical gm model id**, for example
-`claude-opus-4-6`. Foundry routes by deployment name, so the gateway's `model`
-value reaches Azure unchanged. The image enumerates deployments through ARM and
-requires every name in its Foundry catalog to have `properties.model.format:
-Anthropic` and `properties.model.name` equal to that deployment name, exact ASCII.
-A catalog-named mismatch refuses boot or takes the worker offline when the
-60-second poll observes it. Non-catalog names are ignored by the binding check.
-A missing deployment is handled by the registry's per-offer probe and the gateway;
-it does not take attestd offline.
+Foundry routes by deployment name, so the gateway's `model` value reaches Azure
+unchanged. Every deployment on the bound account must serve the model it is named
+after: ARM `properties.model.name` must equal the deployment `name` byte for byte,
+including case. A deployment in another present model format (for example, Meta on
+Foundry) is allowed on the account but is not served through the Foundry adapter.
+An alias, missing model name, or missing format refuses boot or takes the worker
+offline when the 60-second poll observes it. Azure cannot rename a deployment, so
+delete it and recreate it named exactly after the model it serves, or delete it if
+gm does not need it. Use an account dedicated to gm. A new model needs no miner
+release: deploy it under its gm id.
 
 As of September 2026, Anthropic deployments require `modelProviderData` containing
 `organizationName`, `countryCode`, and lowercase `industry`. Only
@@ -223,8 +224,8 @@ az rest --method put \
   }'
 ```
 
-Azure cannot re-point a deployment to another model in place. Delete and recreate
-it with the correct model and name. Read back the resulting identities:
+Azure cannot rename a deployment. Delete and recreate it with the correct model and
+name. Read back the resulting identities:
 
 ```sh
 az cognitiveservices account deployment list -n <ACCOUNT> -g <RG> \
@@ -260,8 +261,8 @@ disagree — against your account and every project on it. If a connection,
 capability host or diagnostic setting is still attached, doctor names it and
 prints the `az` command that clears it, here rather than after you have paid for
 a CVM that crashloops. It also lists every ARM deployment with name, format, model
-and version, flags each catalog-named mismatch, and sends one 1-token request per
-honestly named catalog deployment, printing the echoed `model` against its name.
+and version, flags each one that would take the worker offline, and sends one 1-token
+echo probe per servable deployment.
 It also reads the Activity Log: the deletions from steps 3–4 fail the change-history
 check until they age out, and doctor names each one with the time it stops failing
 verification. Deploy once doctor passes.
@@ -323,4 +324,4 @@ that a deployment with that canonical name exists on the account.
 | Doctor or deploy rejects the endpoint | The endpoint must end in `.services.ai.azure.com`. The `cognitiveservices.azure.com` host ARM reports is not the Foundry passthrough (step 2) |
 | Verification fails on account kind | The resource is `kind=OpenAI` (classic Azure OpenAI), not `kind=AIServices`. Create a Foundry resource (step 1) |
 | ARM read fails at boot | The service principal cannot see the account or read its Activity Log. Confirm the account-scoped `Reader` assignment and the tenant/subscription/resource-group fields; if the Activity Log returns 403, grant `Reader` (or `Monitoring Reader`) on the resource group (step 5) |
-| Upstream 404s on a model gm lists | Create a deployment named exactly the canonical gm model id serving that same model, then run `gmcli doctor` (steps 6 and 8) |
+| Upstream 404s on a model gm lists | Create a deployment under that model's gm id, serving the same model, then run `gmcli doctor` (steps 6 and 8) |

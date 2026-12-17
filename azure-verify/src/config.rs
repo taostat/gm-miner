@@ -39,6 +39,15 @@ impl AzureProvider {
             Self::Foundry => "Microsoft Foundry",
         }
     }
+
+    /// ARM model format served by this adapter.
+    #[must_use]
+    pub(crate) fn model_format(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Foundry => "Anthropic",
+        }
+    }
 }
 
 /// One Azure account to verify: where its data plane lives, and the ARM

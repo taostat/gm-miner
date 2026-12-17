@@ -83,6 +83,7 @@ def valid_app_compose($image_ref; $network; $compose_template; $pre_launch_scrip
 
 def expected_features:
   [
+    "azure-honest-deployments-v1",
     "bedrock-mantle-model-bindings-v1",
     "chutes-verified-chat",
     "deepinfra-native-images",

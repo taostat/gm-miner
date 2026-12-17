@@ -3142,7 +3142,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catalog_named_model_drift_after_boot_stops_the_periodic_verifier() {
+    async fn deployment_model_drift_after_boot_stops_the_periodic_verifier() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(

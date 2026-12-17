@@ -16,7 +16,8 @@ pub(super) async fn cloud_identity_check(
     api_key: &str,
     deployment: &str,
 ) -> Check {
-    let label = format!("Cloud model echo ({}/{deployment})", provider.label());
+    let display_name = deployment.escape_debug();
+    let label = format!("Cloud model echo ({}/{display_name})", provider.label());
     let (path, body) = cloud_probe_body(provider, deployment);
     let url = match cloud_probe_url(endpoint, path) {
         Ok(url) => url,
@@ -60,10 +61,16 @@ pub(super) async fn cloud_identity_check(
     if !echo_matches(deployment, &echo) {
         return Check::fail(
             label,
-            format!("model substitution: deployment={deployment} echo={echo}"),
+            format!(
+                "model substitution: deployment={display_name} echo={}",
+                echo.escape_debug()
+            ),
         );
     }
-    Check::pass(label, format!("deployment={deployment} echo={echo}"))
+    Check::pass(
+        label,
+        format!("deployment={display_name} echo={}", echo.escape_debug()),
+    )
 }
 
 /// Recognize the known Azure output-limit error, which can occur when reasoning

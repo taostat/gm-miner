@@ -151,7 +151,7 @@ pub(crate) struct ArmDeploymentList {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ArmDeployment {
     pub(crate) name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub(crate) properties: ArmDeploymentProperties,
 }
 
@@ -159,8 +159,18 @@ pub(crate) struct ArmDeployment {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ArmDeploymentProperties {
     pub(crate) rai_policy_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub(crate) model: ArmDeploymentModel,
+}
+
+// ARM can represent absent deployment metadata by omitting the object or by
+// returning null. Both belong in the binding check for this deployment.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// `format` is the publisher of the deployed model — `OpenAI`, `Anthropic`, …
@@ -1265,7 +1275,7 @@ mod tests {
         );
 
         let foundry: ArmDeployment = serde_json::from_str(
-            r#"{"name":"claude","properties":{"model":{
+            r#"{"name":"claude-opus-4-6","properties":{"model":{
                 "format":"Anthropic","name":"claude-opus-4-6","version":"1"
             }}}"#,
         )
