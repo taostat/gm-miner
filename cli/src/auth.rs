@@ -82,7 +82,7 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
     Duration::from_secs(secs).min(MAX_RETRY_AFTER)
 }
 
-/// Build an HTTP client with no idle connection pooling.
+/// Build an OAuth client without redirects or idle connection pooling.
 ///
 /// `pool_max_idle_per_host(0)` ensures every request opens a fresh TCP
 /// connection. Without this the keep-alive connection used for the device-code
@@ -91,10 +91,21 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
 /// automatically.
 fn no_pool_client() -> Result<Client> {
     Client::builder()
+        // The registry supplies the final URLs for OAuth POSTs.
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(0)
         .build()
         .context("build http client")
+}
+
+fn ensure_no_redirect(status: reqwest::StatusCode, field: &str) -> Result<()> {
+    anyhow::ensure!(
+        !status.is_redirection(),
+        "OAuth endpoint returned a redirect ({status}). Check that the registry's \
+         /auth/config lists the final URL for {field}."
+    );
+    Ok(())
 }
 
 /// Run the device-code flow against the Taostats auth-gateway.
@@ -130,8 +141,9 @@ pub async fn device_login(
         .await
         .with_context(|| format!("POST {device_code_url}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
+    let status = resp.status();
+    ensure_no_redirect(status, "device_code_url")?;
+    if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         bail!("device code request failed ({status}): {body}");
     }
@@ -225,6 +237,8 @@ async fn poll_for_token(
         };
 
         let status = resp.status();
+        // A redirect body can contain a retryable OAuth error.
+        ensure_no_redirect(status, "token_url").inspect_err(|_| eprintln!())?;
 
         if status.is_success() {
             eprintln!();
@@ -273,8 +287,8 @@ async fn poll_for_token(
 /// A rejected refresh (the token was revoked, expired, or the client is not
 /// permitted the `refresh_token` grant) is [`RefreshOutcome::Rejected`] rather
 /// than an `Err`: the caller's correct response is to fall back to the full
-/// device flow, not to abort. An `Err` is reserved for transport failures
-/// where retrying the device flow would be no more likely to succeed.
+/// device flow, not to abort. A redirect is an error because device login
+/// would poll the same token endpoint.
 #[derive(Debug)]
 pub enum RefreshOutcome {
     /// The refresh succeeded; the new token bundle is ready to persist.
@@ -297,10 +311,8 @@ pub enum RefreshOutcome {
 /// [`MAX_RATE_LIMITED_REFRESH_ATTEMPTS`] times.
 ///
 /// # Errors
-/// Returns an error for transport-level failures (the request could not be
-/// sent or the success body could not be parsed) and when the gateway is still
-/// returning `429` after every attempt — never for an auth-gateway rejection,
-/// which is reported as [`RefreshOutcome::Rejected`].
+/// Returns an error if the request fails, the endpoint redirects, the success
+/// body cannot be parsed, or every attempt is rate-limited.
 pub async fn refresh_token(
     token_url: &str,
     client_id: &str,
@@ -321,6 +333,7 @@ pub async fn refresh_token(
             .with_context(|| format!("POST {token_url}"))?;
 
         let status = resp.status();
+        ensure_no_redirect(status, "token_url")?;
 
         if status.is_success() {
             let token: TokenResponse = resp.json().await.context("parse refresh token response")?;
@@ -353,7 +366,6 @@ pub async fn refresh_token(
             return Ok(RefreshOutcome::Rejected);
         }
 
-        // Any other status (1xx/3xx) is unexpected for an OAuth token endpoint.
         bail!("unexpected status from token endpoint: {status}");
     }
 

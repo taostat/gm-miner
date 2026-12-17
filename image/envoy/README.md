@@ -122,6 +122,11 @@ These apply to every provider route unless its file says otherwise.
   is retried only when the request was never processed. Gemini GETs keep the
   default policy. Engy video
   admission requires the `engy-video-v2` approved image feature.
+- **Direct Chutes inference retries only on `connect-failure,refused-stream`.**
+  Chutes may bill inference even after a reset or 5xx. This policy covers
+  ordinary `-TEE` and non-TEE models. The registry's read-only
+  `GET /v1/models` probe without a selector keeps the default retry policy.
+  The `-TEE` routes take precedence over the model-list route.
 - **HTTP/2 upstream clusters cap each connection at 32 streams and send a
   keepalive PING about every 30s** (10s timeout). A dropped connection then
   fails at most 32 in-flight streams, and a silently dead one is closed within
