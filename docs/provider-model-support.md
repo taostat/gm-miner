@@ -107,6 +107,7 @@ their presence here does not establish registry admission.
 | `claude-sonnet-5-5` | Anthropic API: `anthropic/claude-sonnet-5-5` (`--anthropic`) |
 | `DeepSeek V4 Flash 0731` | Engy: `engy/deepseek-v4-flash-0731` (`--engy`); DeepInfra: `deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731` (`--deepinfra`) |
 | `DeepSeek V4.1 Flash` | DeepInfra: `deepinfra/deepseek-ai/DeepSeek-V4.1-Flash` (`--deepinfra`); Engy: `engy/deepseek-v4.1-flash` (`--engy`) |
+| `DeepSeek V4.1 Flash 1214` | Engy: `engy/deepseek-v4.1-flash-1214` (`--engy`) |
 | `DeepSeek V4.1 Flash 1214 TEE` | Chutes: `chutes/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE` (`--chutes`) |
 | `Ergo 1.0` | Engy: `engy/ergo-1.0` (`--engy`) |
 | `Ergo 1.0 TEE` | Chutes: `chutes/Amazon-FMR/Ergo-TEE` (`--chutes`) |
