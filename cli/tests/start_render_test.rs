@@ -1846,6 +1846,7 @@ fn matching_route<'a>(config: &'a Value, path: &str, headers: &[(String, String)
 struct Forwarded {
     status: Option<String>,
     cluster: String,
+    retry_policy: Value,
     headers: Vec<(String, String)>,
 }
 
@@ -1886,6 +1887,7 @@ fn forward_chutes_with(
         return Forwarded {
             status,
             cluster: String::new(),
+            retry_policy: Value::Null,
             headers: Vec::new(),
         };
     }
@@ -1910,17 +1912,49 @@ fn forward_chutes_with(
         .collect::<Vec<_>>();
     let parsed = config(rendered);
     let selected = matching_route(&parsed, path, &headers);
+    assert!(selected["route"].get("hedge_policy").is_none());
     let removed = selected["request_headers_to_remove"]
         .as_array()
         .expect("removed headers");
     headers.retain(|(name, _)| !removed.contains(&json!(name)));
     Forwarded {
         status,
+        retry_policy: selected["route"]["retry_policy"].clone(),
         cluster: selected["route"]["cluster"]
             .as_str()
             .expect("cluster")
             .to_owned(),
         headers,
+    }
+}
+
+#[test]
+fn chutes_retries_follow_the_selected_route() {
+    let rendered = chutes_config();
+    let tee = ("x-gm-upstream-model", "zai-org/GLM-5.2-TEE");
+    let other = ("x-gm-upstream-model", "deepseek-ai/DeepSeek-V4");
+    let ordinary = ("x-gm-ordinary", "1");
+    let post = (":method", "POST");
+    let get = (":method", "GET");
+    let chat = "/v1/chat/completions";
+    let models = "/v1/models";
+    let direct = json!({"retry_on": "connect-failure,refused-stream", "num_retries": 1});
+    let probe = json!({"retry_on": "reset,connect-failure,refused-stream,5xx", "num_retries": 1});
+    for (path, headers, cluster, policy) in [
+        (chat, vec![post, tee, ordinary], "chutes", &direct),
+        (chat, vec![post, other], "chutes", &direct),
+        (chat, vec![post, tee], "chutes_verify_proxy", &Value::Null),
+        (models, vec![get, tee, ordinary], "chutes", &direct),
+        (models, vec![get, tee], "chutes_verify_proxy", &Value::Null),
+        (models, vec![get], "chutes", &probe),
+        (models, vec![get, other], "chutes", &probe),
+        (models, vec![post], "chutes", &direct),
+        (chat, vec![get, other], "chutes", &direct),
+    ] {
+        let forwarded = forward_chutes(&rendered, path, &headers);
+        assert_eq!(forwarded.status, None, "{path} {headers:?}");
+        assert_eq!(forwarded.cluster, cluster, "{path} {headers:?}");
+        assert_eq!(&forwarded.retry_policy, policy, "{path} {headers:?}");
     }
 }
 
