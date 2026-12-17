@@ -154,11 +154,14 @@ These apply to every provider route unless its file says otherwise.
   `x-gm-node-key`, before routing, except `/attestation/info`, which is
   public by contract. With `GM_NODE_SECRET` unset the check is skipped, which
   is the legacy open data plane.
-- **Load shedding.** A process-wide token bucket (500 requests per second)
-  returns a JSON 429, the saturation signal the gateway and registry act on.
-  `/attestation/info` has its own bucket instead (5 per second, burst 20),
-  so data-plane load never fails a probe and probes never take buyer
-  capacity. Every attestation request needs a fresh quote bound to its own
+- **Load shedding.** An empty process-wide token bucket (500 requests per
+  second) and a full upstream request pool both return a JSON 429 containing
+  `miner saturated`. The gateway reduces worker capacity without setting a
+  cooldown. Envoy also sets `UO` during cluster maintenance and when the
+  retry pool is full, so the mapper checks the reset reason too.
+  `/attestation/info` has its own bucket (5 per second, burst 20).
+  Data-plane requests do not consume probe capacity, and probes do not consume
+  buyer capacity. Every attestation request needs a fresh quote bound to its own
   nonce, so attestd also caps concurrent quotes at four and answers 503
   `attestation_busy` past that. The overload manager's 8192-connection cap
   guards against file-descriptor exhaustion and is sized to fire only in a
@@ -174,11 +177,11 @@ These apply to every provider route unless its file says otherwise.
   overall limit, so long streams and large uploads are not cut; only the
   1800s idle and route timeouts apply.
 - **Error bodies.** Local replies are JSON: 401 for the node key, 421 for an
-  unavailable key slot, 429 when rate limited, 501 for an unknown provider,
-  and 502 for an upstream that failed before responding. Provider error
-  responses pass through byte for byte. The 502 body must never contain a
-  provider-drain phrase (quota, credit, billing, account, api key), because
-  the gateway matches those substrings on any status.
+  unavailable key slot, 429 when rate limited or the upstream pool is full,
+  501 for an unknown provider, and 502 for an upstream that failed before
+  responding. Provider error responses pass through byte for byte. Keep
+  provider account, quota, credit, billing and API key errors out of the
+  local 502 body so it cannot signal an exhausted account.
 - **Bedrock Mantle errors.** The adapter keeps AWS's status but replaces the
   body with a fixed one, since AWS errors can name the account behind the key.
   429 stays 429 and relays a numeric `Retry-After` when AWS sent one. 401 and

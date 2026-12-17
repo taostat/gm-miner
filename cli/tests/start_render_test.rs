@@ -2421,6 +2421,31 @@ fn chutes_tee_with_an_empty_key_is_unavailable() {
     assert_eq!(forwarded.status.as_deref(), Some("503"));
 }
 
+fn has_flag(filter: &Value, flag: &str) -> bool {
+    filter["response_flag_filter"]["flags"]
+        .as_array()
+        .is_some_and(|flags| flags.iter().any(|f| f == flag))
+        || filter["and_filter"]["filters"]
+            .as_array()
+            .is_some_and(|filters| filters.iter().any(|f| has_flag(f, flag)))
+}
+
+#[test]
+fn circuit_breaker_overflow_answers_json_429() {
+    let parsed = config(&chutes_config());
+    let mapper = ingress(&parsed)["local_reply_config"]["mappers"]
+        .as_array()
+        .expect("mappers")
+        .iter()
+        .find(|mapper| has_flag(&mapper["filter"], "UO"))
+        .expect("overflow mapper");
+    assert_eq!(mapper["status_code"], 429);
+    assert_eq!(
+        mapper["body_format_override"]["json_format"]["error"],
+        "miner saturated: concurrent request limit reached"
+    );
+}
+
 #[test]
 fn an_unreachable_chutes_verifier_answers_503() {
     let rendered = chutes_config();
@@ -2451,17 +2476,7 @@ fn an_unreachable_chutes_verifier_answers_503() {
         .expect("mappers");
     let first_failure_mapper = mappers
         .iter()
-        .find(|mapper| {
-            let filter = &mapper["filter"];
-            filter["response_flag_filter"].is_object()
-                || filter["and_filter"]["filters"]
-                    .as_array()
-                    .is_some_and(|filters| {
-                        filters
-                            .iter()
-                            .any(|f| f["response_flag_filter"].is_object())
-                    })
-        })
+        .find(|mapper| has_flag(&mapper["filter"], "UF"))
         .expect("connection-failure mapper");
     assert_eq!(first_failure_mapper["status_code"], 503);
     let filters = first_failure_mapper["filter"]["and_filter"]["filters"]
