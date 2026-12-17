@@ -33,7 +33,6 @@ use axum::body::{Body, Bytes};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use chrono::{DateTime, Utc};
-use futures_util::stream;
 use http_body_util::{BodyExt as _, Limited};
 use hyper::body::Incoming;
 use rustls::{ClientConfig, RootCertStore};
@@ -47,7 +46,6 @@ use crate::tee_evidence;
 use crate::upstream_proxy::{
     self, retry_attestation, strip_hop_by_hop, UpstreamConnection, INFERENCE_TIMEOUT,
 };
-use evidence::AttestationPayload;
 use pool::{Lease, Limits, Pool};
 use upload::read_request_body;
 
@@ -78,7 +76,7 @@ pub const IMAGE_MODELS: [&str; 1] = ["minimaxai/minimax-h3-image-tee"];
 /// Video-generation models served on the attested upstream connection.
 pub const VIDEO_MODELS: [&str; 1] = ["minimaxai/minimax-h3-tee"];
 
-/// Header families the supplier sets that are removed in both directions.
+/// Header families removed from supplier responses and trailers.
 const SUPPLIER_HEADER_PREFIXES: [&str; 2] = ["x-kubetee-", "x-litellm-"];
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// The largest request body buffered for validation.
@@ -168,23 +166,41 @@ fn snp_admission_deadline(
         .min(crl_next_update))
 }
 
+// Keep transport setup outside appraisal. The leaf and nonce supplied by
+// this endpoint are used unchanged for both verification and the receipt.
+#[async_trait::async_trait]
+trait Endpoint: Send + Sync {
+    async fn open(&self, attempt: usize) -> Result<(UpstreamConnection, [u8; 32])>;
+}
+
+#[async_trait::async_trait]
+impl Endpoint for TlsConnector {
+    async fn open(&self, attempt: usize) -> Result<(UpstreamConnection, [u8; 32])> {
+        let connection = upstream_proxy::connect(self, PROVIDER, HOST_NAME, None, attempt).await?;
+        Ok((connection, tee_evidence::random_nonce()))
+    }
+}
+
+fn tls_connector(roots: RootCertStore) -> TlsConnector {
+    let mut config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.resumption = rustls::client::Resumption::disabled();
+    TlsConnector::from(Arc::new(config))
+}
+
 #[derive(Clone)]
 pub struct KubeteeVerifier {
-    tls: TlsConnector,
-    address: Option<SocketAddr>,
-    nonce: fn() -> [u8; 32],
+    endpoint: Arc<dyn Endpoint>,
     limits: Limits,
     pool: Arc<Pool>,
     appraisal_slots: Arc<Semaphore>,
     upload_budget: Arc<Semaphore>,
     parser_slots: Arc<Semaphore>,
-    references: Option<reference::ReferenceCache>,
-    crls: Option<Arc<dyn snp_collateral::IntermediateCrlFetch>>,
+    references: reference::ReferenceCache,
+    crls: Arc<dyn snp_collateral::IntermediateCrlFetch>,
     clock: Clock,
-    /// Test-only peer certificate for replaying a captured keyset. Local TLS
-    /// possession still uses the actual local test connection's leaf.
-    #[cfg(test)]
-    tls_binding_leaf: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for KubeteeVerifier {
@@ -205,45 +221,36 @@ impl KubeteeVerifier {
     pub fn new() -> Result<Self> {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut verifier =
-            Self::from_parts(roots, None, tee_evidence::random_nonce, Limits::default());
-        verifier.references = Some(
-            reference::ReferenceCache::production()
-                .context("configure KubeTEE signed SNP release membership")?,
-        );
-        verifier.crls = Some(Arc::new(
-            snp_collateral::HttpsIntermediateCrlFetch::new()
-                .context("configure mandatory AMD intermediate revocation collateral")?,
-        ));
-        Ok(verifier)
+        let references = reference::ReferenceCache::production()
+            .context("configure KubeTEE signed SNP release membership")?;
+        let crls = snp_collateral::HttpsIntermediateCrlFetch::new()
+            .context("configure mandatory AMD intermediate revocation collateral")?;
+        Ok(Self::from_parts(
+            Arc::new(tls_connector(roots)),
+            Limits::default(),
+            references,
+            Arc::new(crls),
+            system_clock(),
+        ))
     }
 
     fn from_parts(
-        roots: RootCertStore,
-        address: Option<SocketAddr>,
-        nonce: fn() -> [u8; 32],
+        endpoint: Arc<dyn Endpoint>,
         limits: Limits,
+        references: reference::ReferenceCache,
+        crls: Arc<dyn snp_collateral::IntermediateCrlFetch>,
+        clock: Clock,
     ) -> Self {
-        let mut config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        config.resumption = rustls::client::Resumption::disabled();
-        let clock = system_clock();
         Self {
-            tls: TlsConnector::from(Arc::new(config)),
-            address,
-            nonce,
+            endpoint,
             limits,
             pool: Arc::new(Pool::with_clock(limits.pool_limits(), Arc::clone(&clock))),
             appraisal_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_APPRAISALS)),
             upload_budget: Arc::new(Semaphore::new(upload::BUDGET_MIB)),
             parser_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_PARSERS)),
-            references: None,
-            crls: None,
+            references,
+            crls,
             clock,
-            #[cfg(test)]
-            tls_binding_leaf: None,
         }
     }
 
@@ -269,6 +276,7 @@ impl KubeteeVerifier {
     pub async fn forward(&self, request: Request<Body>) -> Result<Response<Body>> {
         let kind = validate_request(&request)?;
         let selector = validate_selector(&request, kind)?;
+        require_credential(request.headers())?;
         let request = timeout(
             self.limits.request_read_timeout,
             validate_request_body(
@@ -305,11 +313,8 @@ impl KubeteeVerifier {
         let (mut parts, body) = response.into_parts();
         strip_supplier_headers(&mut parts.headers);
         strip_hop_by_hop(&mut parts.headers);
-        let body = Lease::new(
-            Body::new(pool::SupplierBody(body)),
-            connection,
-            Arc::clone(&self.pool),
-        );
+        let pool = parts.status.is_success().then(|| Arc::clone(&self.pool));
+        let body = Lease::with_pool(Body::new(pool::SupplierBody(body)), connection, pool);
         Ok(Response::from_parts(parts, Body::new(body)))
     }
 
@@ -323,6 +328,7 @@ impl KubeteeVerifier {
     pub async fn models(&self, request: Request<Body>) -> Result<Response<Body>> {
         ensure_models_request(&request)?;
         let (parts, body) = request.into_parts();
+        let credential = require_credential(&parts.headers)?;
         timeout(self.limits.request_read_timeout, require_empty_body(body))
             .await
             .map_err(|_| {
@@ -331,14 +337,11 @@ impl KubeteeVerifier {
                     "KubeTEE model-list request body read timed out",
                 )
             })??;
-        let mut upstream = Request::builder()
+        let upstream = Request::builder()
             .method(Method::GET)
             .uri(MODELS)
-            .header(HOST, HOST_NAME);
-        if let Some(authorization) = parts.headers.get(AUTHORIZATION) {
-            upstream = upstream.header(AUTHORIZATION, authorization);
-        }
-        let upstream = upstream
+            .header(HOST, HOST_NAME)
+            .header(AUTHORIZATION, credential)
             .body(Body::empty())
             .context("build KubeTEE model list request")?;
         let mut connection = self.checkout().await?;
@@ -350,7 +353,10 @@ impl KubeteeVerifier {
         .await
         .context("KubeTEE model list fetch timed out")
         .and_then(|result| result);
-        if result.is_ok() {
+        if result
+            .as_ref()
+            .is_ok_and(|response| response.status().is_success())
+        {
             self.pool.give_back(connection);
         } else {
             connection.retire();
@@ -409,14 +415,14 @@ impl KubeteeVerifier {
         attempt: usize,
         slot: Arc<OwnedSemaphorePermit>,
     ) -> Result<(pool::Attested, Attestation)> {
-        let connection =
-            upstream_proxy::connect(&self.tls, PROVIDER, HOST_NAME, self.address, attempt).await?;
-        self.attest_connection(connection, slot).await
+        let (connection, nonce) = self.endpoint.open(attempt).await?;
+        self.attest_connection(connection, nonce, slot).await
     }
 
     async fn attest_connection(
         &self,
         upstream: UpstreamConnection,
+        nonce: [u8; 32],
         slot: Arc<OwnedSemaphorePermit>,
     ) -> Result<(pool::Attested, Attestation)> {
         // Own the driver before the first await so cancellation and failure
@@ -432,7 +438,13 @@ impl KubeteeVerifier {
             approval: None,
         };
         let attestation = self
-            .attest(&mut connection.sender, upstream.leaf.as_ref(), peer, slot)
+            .attest(
+                &mut connection.sender,
+                upstream.leaf.as_ref(),
+                peer,
+                nonce,
+                slot,
+            )
             .await
             .with_context(|| format!("attest {HOST_NAME} via {peer}"))?;
         connection.expires_at = Some(attestation.expires_at);
@@ -445,9 +457,10 @@ impl KubeteeVerifier {
         sender: &mut hyper::client::conn::http1::SendRequest<Body>,
         binding_leaf: &[u8],
         peer: SocketAddr,
+        nonce: [u8; 32],
         slot: Arc<OwnedSemaphorePermit>,
     ) -> Result<Attestation> {
-        let nonce = hex::encode((self.nonce)());
+        let nonce = hex::encode(nonce);
         let uri: Uri = format!("/v1/attestation?nonce={nonce}")
             .parse()
             .context("build KubeTEE attestation URI")?;
@@ -463,16 +476,14 @@ impl KubeteeVerifier {
                 .await
                 .context("send KubeTEE attestation request")?;
             ensure!(
-                response.status() == StatusCode::OK,
-                "KubeTEE attestation endpoint returned {}",
+                complete_response(response.status(), response.headers()),
+                "KubeTEE attestation endpoint returned an incomplete or unsuccessful response ({})",
                 response.status()
             );
             read_body(response.into_body()).await
         })
         .await
         .context("KubeTEE attestation fetch timed out")??;
-        #[cfg(test)]
-        let binding_leaf = self.tls_binding_leaf.as_deref().unwrap_or(binding_leaf);
         let clock = Arc::clone(&self.clock);
         let leaf = binding_leaf.to_vec();
         let (pod, binding, measurements) = {
@@ -483,16 +494,8 @@ impl KubeteeVerifier {
                 // A cancelled async caller cannot stop an already running
                 // blocking job. Keep counting it against the appraisal cap.
                 let _slot = slot;
-                let binding = evidence::BindingGuard::run(&body, &nonce, &leaf, clock())
-                    .context("kubetee.attestation.v2 binding")?;
-                let payload: AttestationPayload =
-                    serde_json::from_slice(&body).context("decode KubeTEE attestation response")?;
-                let root: Value =
-                    serde_json::from_slice(&body).context("decode KubeTEE attestation response")?;
-                let measurements =
-                    evidence::verify_attestation_snp(&payload, &root, &nonce, &binding, clock())
-                        .context("kubetee.attestation.v2 SNP evidence")?;
-                Ok((payload.pod, binding, measurements))
+                evidence::verify_attestation_snp(&body, &nonce, &leaf, clock())
+                    .context("kubetee.attestation.v2 SNP evidence")
             })
             .await?
         };
@@ -529,19 +532,14 @@ impl KubeteeVerifier {
         leaf: &[u8],
         slot: Arc<OwnedSemaphorePermit>,
     ) -> Result<(snp_receipt::AppraisalReplay, Arc<dyn Approval>)> {
-        let references = self
-            .references
-            .as_ref()
-            .context("KubeTEE SNP reference membership is not configured")?;
+        let references = &self.references;
         references
             .ensure_snp(snp)
             .await
             .context("KubeTEE SNP authenticated reference appraisal")?;
         let (crl, verified_at) = snp_collateral::appraise_intermediate_crl(
             &snp.intermediate,
-            self.crls
-                .as_deref()
-                .context("KubeTEE SNP intermediate revocation is not configured")?,
+            self.crls.as_ref(),
             &self.clock,
             slot,
         )
@@ -573,6 +571,39 @@ impl KubeteeVerifier {
     }
 }
 
+// These are unconditional GETs. Even a parseable, signed body must not
+// turn a redirect, partial response or HTTP error into a successful fetch.
+fn complete_response(status: StatusCode, headers: &HeaderMap) -> bool {
+    // These parsers consume the response bytes directly. A body with any
+    // other coding cannot be checked or rewritten as plain JSON or DER.
+    status == StatusCode::OK
+        && !headers.contains_key("content-range")
+        && match single_header(headers, "content-encoding") {
+            Err(SingleHeaderError::Missing) => true,
+            Ok(coding) => coding.eq_ignore_ascii_case("identity"),
+            Err(_) => false,
+        }
+}
+
+async fn read_collateral(
+    response: reqwest::Response,
+    label: &'static str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    ensure!(
+        complete_response(response.status(), response.headers()),
+        "{label} endpoint returned an incomplete or unsuccessful response ({})",
+        response.status()
+    );
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|length| length <= limit as u64),
+        "{label} exceeds {limit} bytes"
+    );
+    upstream_proxy::read_bounded(response, limit, label, Some("read KubeTEE collateral")).await
+}
+
 async fn read_body(body: Incoming) -> Result<Bytes> {
     let mut body = Limited::new(body, BODY_LIMIT);
     let mut bytes = Vec::new();
@@ -588,7 +619,7 @@ async fn read_body(body: Incoming) -> Result<Bytes> {
 // Hyper does not follow redirects, but a downstream client could repeat a
 // submitted job if the verifier relayed the supplier's redirect response.
 fn reject_redirect(status: StatusCode) -> Result<()> {
-    if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
+    if status.is_redirection() {
         return Err(local_error(
             StatusCode::BAD_GATEWAY,
             "KubeTEE upstream returned a redirect",
@@ -606,12 +637,11 @@ async fn read_models(
         .send_request(request)
         .await
         .context("send KubeTEE model list request")?;
-    reject_redirect(response.status())?;
     let (mut parts, body) = response.into_parts();
     // This GET is unconditional and never requests a range. Only a complete
     // catalog can be narrowed. Preserve supplier error responses for callers.
     let supplier_error = parts.status.is_client_error() || parts.status.is_server_error();
-    if parts.status != StatusCode::OK && !supplier_error {
+    if !supplier_error && !complete_response(parts.status, &parts.headers) {
         return Err(invalid_model_list());
     }
     let body = read_body(body).await?;
@@ -625,29 +655,12 @@ async fn read_models(
         let _slot = slot;
         let list =
             crate::strict_json::parse_unique_json(&body).map_err(|_| invalid_model_list())?;
-        // Narrowing drops envelope metadata. Do not lose a supplier error
-        // or advertise the first page as the complete set of served models.
-        if !matches!(list.get("has_more"), None | Some(Value::Bool(false)))
-            || list.get("error").is_some_and(|error| !error.is_null())
-        {
-            return Err(invalid_model_list());
-        }
-        // Filtering an invalid entry would turn a supplier format error
-        // into a successful empty or incomplete catalog.
-        let models = list
-            .get("data")
-            .and_then(Value::as_array)
-            .ok_or_else(invalid_model_list)?;
-        if models.iter().any(|model| model_id(model).is_none()) {
-            return Err(invalid_model_list());
-        }
-        serde_json::to_vec(&served_targets(&list)).context("encode model list")
+        serde_json::to_vec(&served_targets(&list)?).context("encode model list")
     })
     .await?;
     // The filtered JSON has different bytes and changes with the miner image.
     for name in [
         "content-length",
-        "content-range",
         "accept-ranges",
         "etag",
         "last-modified",
@@ -680,19 +693,29 @@ pub fn is_served_model(id: &str) -> bool {
 
 /// The upstream model list with every entry outside the verified chat and
 /// media model lists removed.
-#[must_use]
-pub fn served_targets(list: &Value) -> Value {
-    let data = list
+///
+/// # Errors
+///
+/// Returns an error for incomplete catalogs, supplier errors or malformed
+/// entries, including entries that would otherwise be filtered out.
+pub fn served_targets(list: &Value) -> Result<Value> {
+    // Narrowing discards envelope metadata, so check it before filtering.
+    if !matches!(list.get("has_more"), None | Some(Value::Bool(false)))
+        || list.get("error").is_some_and(|error| !error.is_null())
+    {
+        return Err(invalid_model_list());
+    }
+    let models = list
         .get("data")
         .and_then(Value::as_array)
-        .map(|models| {
-            models
-                .iter()
-                .filter(|model| model_id(model).is_some_and(is_served_model))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    serde_json::json!({"object": "list", "data": data})
+        .ok_or_else(invalid_model_list)?;
+    let mut data = Vec::new();
+    for model in models {
+        if is_served_model(model_id(model).ok_or_else(invalid_model_list)?) {
+            data.push(model);
+        }
+    }
+    Ok(serde_json::json!({"object": "list", "data": data}))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -731,10 +754,8 @@ fn validate_request(request: &Request<Body>) -> Result<RequestKind> {
             .ok_or_else(|| bad_request("unsupported KubeTEE request method or path"))?,
         _ => return Err(bad_request("unsupported KubeTEE request method or path")),
     };
-    if kind != RequestKind::Chat && request.uri().query().is_some() {
-        return Err(bad_request(
-            "KubeTEE media paths do not accept query parameters",
-        ));
+    if request.uri().query().is_some() {
+        return Err(bad_request("KubeTEE paths do not accept query parameters"));
     }
     Ok(kind)
 }
@@ -810,25 +831,23 @@ async fn validate_request_body(
         require_empty_body(body).await?;
         return Ok(Request::from_parts(parts, Body::empty()));
     }
-    if kind == RequestKind::ImageGeneration {
-        require_json_content_type(&parts.headers)?;
-    }
+    let content_type = upload::content_type(&parts.headers)?;
+    let boundary = if kind == RequestKind::VideoCreate {
+        Some(upload::video_boundary(&content_type)?)
+    } else {
+        if content_type.essence_str() != "application/json" {
+            return Err(bad_request("KubeTEE request requires application/json"));
+        }
+        None
+    };
     let body = read_request_body(body, budget).await?;
     let slot = parser_slot(parser_slots).await?;
-    let multipart_copy = (kind == RequestKind::VideoCreate)
-        .then(|| upload::reserve_multipart_copy(budget, body.len()))
-        .transpose()?;
-    // Both parsers consume already-buffered bytes. Even multer's async
-    // stream is immediately ready, so it can spend a whole poll parsing
-    // 32 MiB. Keep the slot and buffers with the job through cancellation.
+    // Keep the reservation and parser slot with the blocking job even
+    // when the async request is cancelled.
     upstream_proxy::blocking(move || {
         let _slot = slot;
-        if let Some(_copy) = multipart_copy {
-            tokio::runtime::Handle::current().block_on(require_multipart_model(
-                &parts.headers,
-                body.clone(),
-                selector,
-            ))?;
+        if let Some(boundary) = boundary {
+            upload::require_multipart_model(&boundary, &body, selector)?;
         } else {
             require_json_model(&body, selector)?;
         }
@@ -843,7 +862,11 @@ fn require_json_model(body: &[u8], selector: &str) -> Result<()> {
     if !body.trim_ascii_start().starts_with(b"{") {
         return Err(bad_request("KubeTEE request body must be a JSON object"));
     }
-    let parsed: ModelField = serde_json::from_slice(body)
+    // Serde skips most strings when projecting the model. Validate UTF-8
+    // across the entire upload before passing the original bytes through.
+    let json =
+        std::str::from_utf8(body).map_err(|_| bad_request("KubeTEE request body must be UTF-8"))?;
+    let parsed: ModelField = serde_json::from_str(json)
         .map_err(|_| bad_request("KubeTEE request body must contain one JSON model field"))?;
     if parsed.model != selector {
         return Err(bad_request(
@@ -863,115 +886,59 @@ async fn require_empty_body(mut body: Body) -> Result<()> {
     Ok(())
 }
 
-fn require_json_content_type(headers: &HeaderMap) -> Result<()> {
-    let value = single_header(headers, CONTENT_TYPE.as_str()).map_err(|error| {
-        bad_request(match error {
-            SingleHeaderError::Missing => "KubeTEE image generation requires application/json",
-            SingleHeaderError::Multiple => {
-                "KubeTEE image generation requires one Content-Type header"
-            }
-            SingleHeaderError::NonAscii => "KubeTEE image Content-Type must be ASCII",
+// Envoy selects a single worker key. Mirror the credential alphabet in
+// cli/src/env_rules.rs without accepting a list of keys.
+fn require_credential(headers: &HeaderMap) -> Result<&str> {
+    single_header(headers, AUTHORIZATION.as_str())
+        .ok()
+        .filter(|value| {
+            value.strip_prefix("Bearer ").is_some_and(|key| {
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.~+/=".contains(&b))
+            })
         })
-    })?;
-    if !value
-        .split(';')
-        .next()
-        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
-    {
-        return Err(bad_request(
-            "KubeTEE image generation requires application/json",
-        ));
-    }
-    Ok(())
+        .ok_or_else(|| bad_request("KubeTEE requires one worker bearer credential"))
 }
 
-async fn require_multipart_model(headers: &HeaderMap, body: Bytes, selector: &str) -> Result<()> {
-    let content_type = single_header(headers, CONTENT_TYPE.as_str()).map_err(|error| {
-        bad_request(match error {
-            SingleHeaderError::Missing => "KubeTEE video creation requires multipart/form-data",
-            SingleHeaderError::Multiple => {
-                "KubeTEE video creation requires one Content-Type header"
-            }
-            SingleHeaderError::NonAscii => "KubeTEE video Content-Type must be ASCII",
-        })
-    })?;
-    let boundary = multer::parse_boundary(content_type)
-        .map_err(|_| bad_request("KubeTEE video creation requires a valid multipart boundary"))?;
-    let chunks = stream::once(std::future::ready(Ok::<Bytes, std::io::Error>(body)));
-    let limits = multer::SizeLimit::new().for_field("model", selector.len() as u64);
-    let mut multipart = multer::Multipart::with_constraints(
-        chunks,
-        boundary,
-        multer::Constraints::new().size_limit(limits),
-    );
-    let mut has_model = false;
-    let mut fields = 0;
-    loop {
-        let Some(mut field) = multipart
-            .next_field()
-            .await
-            .map_err(|_| bad_request("KubeTEE video multipart body is malformed"))?
-        else {
-            break;
-        };
-        fields += 1;
-        if fields > MAX_MULTIPART_FIELDS {
-            return Err(bad_request(
-                "KubeTEE video request has too many form fields",
-            ));
-        }
-        if field.name() == Some("model") {
-            if has_model || field.file_name().is_some() {
-                return Err(bad_request(
-                    "KubeTEE video request needs one text model field",
-                ));
-            }
-            let value = field
-                .bytes()
-                .await
-                .map_err(|_| bad_request("KubeTEE video model field is invalid"))?;
-            if value != selector.as_bytes() {
-                return Err(bad_request(
-                    "KubeTEE video body model does not match its admitted selector",
-                ));
-            }
-            has_model = true;
-        } else {
-            while field
-                .chunk()
-                .await
-                .map_err(|_| bad_request("KubeTEE video multipart body is malformed"))?
-                .is_some()
-            {}
+fn upstream_request(request: Request<Body>, kind: RequestKind) -> Result<Request<Body>> {
+    // Rebuild the HTTP/1 request from the validated target and body. Hyper
+    // generates framing from the buffered bytes. Never copy inbound framing.
+    let mut upstream = Request::builder()
+        .method(request.method())
+        .uri(request.uri().path())
+        .header(HOST, HOST_NAME);
+    for (name, value) in request.headers() {
+        if matches!(
+            name.as_str(),
+            "authorization"
+                | "content-type"
+                | "accept"
+                | "accept-encoding"
+                | "user-agent"
+                | "anthropic-version"
+                | "anthropic-beta"
+                | "traceparent"
+        ) {
+            upstream = upstream.header(name, value);
         }
     }
-    if !has_model {
-        return Err(bad_request(
-            "KubeTEE video request is missing its model field",
-        ));
+    if kind == RequestKind::Chat {
+        // Negotiate trailers explicitly on the new HTTP/1 hop. Do not copy
+        // the caller's Connection header or accept other transfer codings.
+        if single_header(request.headers(), "te")
+            .is_ok_and(|te| te.eq_ignore_ascii_case("trailers"))
+        {
+            upstream = upstream.header("connection", "TE").header("te", "trailers");
+        }
+        if let Some(id) = request_session_id(&request) {
+            upstream = upstream.header(LITELLM_SESSION_ID_HEADER, id);
+        }
     }
-    Ok(())
-}
-
-fn upstream_request(mut request: Request<Body>, kind: RequestKind) -> Result<Request<Body>> {
-    let session_id = (kind == RequestKind::Chat)
-        .then(|| request_session_id(&request))
-        .flatten();
-    let headers = request.headers_mut();
-    headers.remove(SELECTOR_HEADER);
-    strip_supplier_headers(headers);
-    headers.remove(SESSION_ID_HEADER);
-    if let Some(session_id) = session_id {
-        headers.insert(LITELLM_SESSION_ID_HEADER, session_id);
-    }
-    strip_hop_by_hop(headers);
-    headers.insert(HOST, HeaderValue::from_static(HOST_NAME));
-    let path = request
-        .uri()
-        .path_and_query()
-        .map_or(CHAT_COMPLETIONS, axum::http::uri::PathAndQuery::as_str);
-    *request.uri_mut() = path.parse().context("encode KubeTEE upstream URI")?;
-    Ok(request)
+    upstream
+        .body(request.into_body())
+        .context("build KubeTEE upstream request")
 }
 
 fn request_session_id(request: &Request<Body>) -> Option<HeaderValue> {
@@ -989,6 +956,8 @@ fn request_session_id(request: &Request<Body>) -> Option<HeaderValue> {
 
 /// Remove every `x-kubetee-*` and `x-litellm-*` header.
 pub(crate) fn strip_supplier_headers(headers: &mut HeaderMap) {
+    // The upstream declaration can name fields removed from the trailers.
+    headers.remove("trailer");
     let names = headers
         .keys()
         .filter(|name| {

@@ -16,18 +16,14 @@
 //! field (anti-downgrade — nothing is trusted as served) and recomputes the
 //! `report_data` from those fields, then the quote must carry it and a
 //! `key_possession` signature must verify over it under the bound key.
-//!
-//! This module is std-only (plus sha2/hex/base64) so its vectors pin the wire
-//! format without new dependencies.
-
-use std::collections::BTreeMap;
 
 use anyhow::{ensure, Result};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use sha2::{Digest as _, Sha256, Sha384};
+use serde_json::Value;
+use sha2::{Digest as _, Sha384};
 
-use crate::jcs::jcs_string;
+use crate::jcs;
 
 /// The only binding version this proxy accepts (domain separation).
 pub const PURPOSE: &str = "kubetee.attestation.v2";
@@ -54,40 +50,6 @@ pub fn keyset_context(keyset_digest: &str) -> String {
     format!("{CONTEXT_PREFIX}/{keyset_digest}")
 }
 
-/// The JSON tree a keyset and a statement are built from.
-#[derive(Clone, Debug)]
-enum Json {
-    String(String),
-    Array(Vec<Json>),
-    Object(BTreeMap<String, Json>),
-}
-
-/// RFC 8785 canonical JSON for the attestation input class.
-#[must_use]
-fn jcs(value: &Json) -> String {
-    match value {
-        Json::String(text) => jcs_string(text),
-        Json::Array(items) => {
-            let elements = items.iter().map(jcs).collect::<Vec<_>>();
-            format!("[{}]", elements.join(","))
-        }
-        Json::Object(fields) => {
-            // RFC 8785 orders names by UTF-16 code units. BTreeMap's UTF-8
-            // order differs for supplementary characters versus high BMP
-            // characters, so sort explicitly at every object level.
-            let mut fields = fields.iter().collect::<Vec<_>>();
-            fields.sort_unstable_by(|(left, _), (right, _)| {
-                left.encode_utf16().cmp(right.encode_utf16())
-            });
-            let entries = fields
-                .into_iter()
-                .map(|(key, value)| format!("{}:{}", jcs_string(key), jcs(value)))
-                .collect::<Vec<_>>();
-            format!("{{{}}}", entries.join(","))
-        }
-    }
-}
-
 /// Normalize + validate the caller nonce: 64 lowercase hex chars. ASCII-only
 /// (rejects control chars / Unicode whitespace that `trim()` alone would let
 /// through — zero-length-input bypass class).
@@ -112,29 +74,18 @@ pub fn normalize_nonce(nonce: &str) -> Result<String> {
 ///
 /// Returns an error when the keyset carries a value outside the attestation
 /// input class (numbers, booleans, null).
-pub fn keyset_digest(keyset: &serde_json::Value) -> Result<String> {
-    let tree = json_tree(keyset)?;
-    Ok(format!(
-        "{KEYSET_DIGEST_PREFIX}{}",
-        hex::encode(Sha256::digest(jcs(&tree).as_bytes()))
-    ))
+pub fn keyset_digest(keyset: &Value) -> Result<String> {
+    validate_keyset_values(keyset)?;
+    jcs::digest(keyset).map_err(anyhow::Error::msg)
 }
 
-fn json_tree(value: &serde_json::Value) -> Result<Json> {
+// The v2 keyset accepts fewer scalar types than the signed release document.
+fn validate_keyset_values(value: &Value) -> Result<()> {
     match value {
-        serde_json::Value::String(text) => Ok(Json::String(text.clone())),
-        serde_json::Value::Array(items) => {
-            let trees = items.iter().map(json_tree).collect::<Result<Vec<_>>>()?;
-            Ok(Json::Array(trees))
-        }
-        serde_json::Value::Object(fields) => {
-            let mut tree = BTreeMap::new();
-            for (key, value) in fields {
-                tree.insert(key.clone(), json_tree(value)?);
-            }
-            Ok(Json::Object(tree))
-        }
-        other => anyhow::bail!("keyset holds {other}, outside the attestation input class"),
+        Value::String(_) => Ok(()),
+        Value::Array(items) => items.iter().try_for_each(validate_keyset_values),
+        Value::Object(fields) => fields.values().try_for_each(validate_keyset_values),
+        _ => anyhow::bail!("keyset scalar is outside the attestation input class"),
     }
 }
 
@@ -214,19 +165,14 @@ pub fn report_data_statement_v2(
         "v2 pkix_pubkey_b64url must be non-empty"
     );
     ensure!(!context.is_empty(), "v2 context must be non-empty");
-    let mut fields = BTreeMap::new();
-    fields.insert("context".to_owned(), Json::String(context.to_owned()));
-    fields.insert(
-        "keyset_digest".to_owned(),
-        Json::String(keyset_digest.to_owned()),
-    );
-    fields.insert("nonce".to_owned(), Json::String(nonce));
-    fields.insert(
-        "pkix_pubkey_b64url".to_owned(),
-        Json::String(pkix_pubkey_b64url.to_owned()),
-    );
-    fields.insert("purpose".to_owned(), Json::String(PURPOSE.to_owned()));
-    Ok(jcs(&Json::Object(fields)))
+    jcs::canonical(&serde_json::json!({
+        "context": context,
+        "keyset_digest": keyset_digest,
+        "nonce": nonce,
+        "pkix_pubkey_b64url": pkix_pubkey_b64url,
+        "purpose": PURPOSE,
+    }))
+    .map_err(anyhow::Error::msg)
 }
 
 /// Decode the served `pkix_pubkey_b64url` (URL-safe, no pad — standard pad
@@ -240,14 +186,17 @@ pub fn decode_pkix_pubkey(pkix_pubkey_b64url: &str) -> Result<Vec<u8>> {
         !pkix_pubkey_b64url.is_empty(),
         "v2 pkix_pubkey_b64url is empty"
     );
-    let mut s = pkix_pubkey_b64url.trim().to_owned();
-    while !s.len().is_multiple_of(4) {
-        s.push('=');
-    }
-    URL_SAFE_NO_PAD
-        .decode(s.trim_end_matches('='))
-        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(&s))
+    decode_base64(pkix_pubkey_b64url)
         .map_err(|error| anyhow::anyhow!("v2 pkix_pubkey_b64url: {error}"))
+}
+
+// Padded and unpadded base64url are both used on the wire. Let the
+// decoder validate any padding supplied, including the final quantum.
+pub(super) fn decode_base64(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    URL_SAFE_NO_PAD
+        .decode(value)
+        .or_else(|_| URL_SAFE.decode(value))
+        .or_else(|_| STANDARD.decode(value))
 }
 
 /// Decode the statement's 64-hex nonce into its raw 32 bytes (the derivation
@@ -389,6 +338,13 @@ mod tests {
     }
 
     #[test]
+    fn malformed_key_encoding_is_refused() {
+        for encoded in ["AQ=", "AQ===", "AQ== ", "  ", "===="] {
+            assert!(decode_pkix_pubkey(encoded).is_err(), "{encoded:?}");
+        }
+    }
+
+    #[test]
     fn jcs_orders_object_names_by_utf16_at_every_depth() {
         let value = serde_json::json!({
             "\u{e000}": "bmp",
@@ -396,36 +352,31 @@ mod tests {
             "array": [{"\u{e000}": "bmp", "\u{1f600}": "supplementary"}]
         });
         assert_eq!(
-            jcs(&json_tree(&value).unwrap()),
+            jcs::canonical(&value).unwrap(),
             "{\"array\":[{\"😀\":\"supplementary\",\"\u{e000}\":\"bmp\"}],\"😀\":{\"😀\":\"supplementary\",\"\u{e000}\":\"bmp\"},\"\u{e000}\":\"bmp\"}"
         );
     }
 
     #[test]
     fn keyset_digest_reproduces_the_spec_vector() {
-        let mut tls_key = BTreeMap::new();
-        tls_key.insert(
-            "domain".to_owned(),
-            Json::String("llm.kubetee.ai".to_owned()),
-        );
-        tls_key.insert("spki_sha256".to_owned(), Json::String("0".repeat(64)));
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "not_after".to_owned(),
-            Json::String("2030-01-01T00:00:00Z".to_owned()),
-        );
-        fields.insert(
-            "subject".to_owned(),
-            Json::String("kubetee.attestation.v1/test-vector".to_owned()),
-        );
-        fields.insert(
-            "tls_public_keys".to_owned(),
-            Json::Array(vec![Json::Object(tls_key)]),
-        );
+        let keyset = serde_json::json!({
+            "not_after": "2030-01-01T00:00:00Z",
+            "subject": "kubetee.attestation.v1/test-vector",
+            "tls_public_keys": [{"domain": "llm.kubetee.ai", "spki_sha256": "0".repeat(64)}],
+        });
         assert_eq!(
-            jcs(&Json::Object(fields.clone())),
-            "{\"not_after\":\"2030-01-01T00:00:00Z\",\"subject\":\"kubetee.attestation.v1/test-vector\",\"tls_public_keys\":[{\"domain\":\"llm.kubetee.ai\",\"spki_sha256\":\"".to_owned() + &"0".repeat(64) + "\"}]}"
+            keyset_digest(&keyset).unwrap(),
+            "sha256:693868b5f94f4dad208e8e37fe93ebf1be212f3451462b079dc9ba828b8d33ea"
         );
+    }
+
+    #[test]
+    fn keysets_reject_non_string_scalars_even_when_jcs_can_encode_them() {
+        for scalar in [Value::Null, Value::Bool(false), Value::from(1)] {
+            let keyset = serde_json::json!({"entries": [{"value": scalar}]});
+            assert!(jcs::canonical(&keyset).is_ok());
+            assert!(keyset_digest(&keyset).is_err());
+        }
     }
 
     #[test]

@@ -273,7 +273,7 @@ pub(crate) fn ensure_vcek_issued_for(
 ///
 /// # Errors
 ///
-/// Returns an error when the launch or reported `TCB[SNP]` is below the
+/// Returns an error when the launch, current or reported `TCB[SNP]` is below the
 /// generation's level, the report predates the mitigation vectors, or the
 /// bulletin's bit is clear in the launch or current vector.
 pub(crate) fn ensure_firmware_floor(
@@ -284,6 +284,10 @@ pub(crate) fn ensure_firmware_floor(
     ensure!(
         report.launch_tcb.snp >= minimum,
         "SNP launch TCB is below AMD's {generation} minimum TCB[SNP] {minimum:#04x}"
+    );
+    ensure!(
+        report.current_tcb.snp >= minimum,
+        "SNP current TCB is below AMD's {generation} minimum TCB[SNP] {minimum:#04x}"
     );
     ensure!(
         report.reported_tcb.snp >= minimum,
@@ -570,6 +574,15 @@ mod tests {
     }
 
     #[test]
+    fn current_firmware_must_meet_the_amd_floor_independently() {
+        let mut report = recorded_report();
+        ensure_firmware_floor(&report, Generation::Genoa).unwrap();
+        report.current_tcb.snp = 0x1d;
+        let error = ensure_firmware_floor(&report, Generation::Genoa).unwrap_err();
+        assert!(error.to_string().contains("current TCB"), "{error}");
+    }
+
+    #[test]
     fn the_launch_and_the_reported_level_are_both_held_to_the_floor() {
         let mut report = recorded_report();
         report.launch_tcb.snp = 0x1d;
@@ -655,6 +668,7 @@ mod tests {
         ] {
             let mut report = recorded_report();
             report.launch_tcb.snp = floor;
+            report.current_tcb.snp = floor;
             report.reported_tcb.snp = floor;
             report.launch_mit_vector = Some(1_u64 << bit);
             report.current_mit_vector = Some(1_u64 << bit);

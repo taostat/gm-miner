@@ -408,14 +408,19 @@ whose signed evidence and release pair pass the configured admission checks.
 
 For each connection the verifier checks the following.
 
-- The response echoes the nonce. Its `kubetee.attestation.v2` keyset names
-  the serving key for `llm.kubetee.ai` and expires no later than the TLS leaf.
-  The leaf carries the per-boot key in the binding statement.
+- The response echoes the nonce and names a nonblank pod for logging.
+  Both `spec_version` and `report_data_input` must name `kubetee.attestation.v2`.
+  The keyset subject must be `kubetee.attestation.v2/llm.kubetee.ai`.
+  The keyset names the serving key and expires no later than the TLS leaf.
+  The leaf must be valid at appraisal time and carry the per-boot key in
+  the binding statement.
 - The signed report commits to the framed key, nonce and context, including
   the keyset digest. Its `report_data` equals the SHA-384 digest padded to
-  64 bytes with zeroes. The per-boot key signs that value.
+  64 bytes with zeroes. The per-boot key signs that value. The verifier
+  requires the base64 copy in `evidence.quote_report_data` to match it.
 - The VCEK chains to the AMD root for the processor generation and matches
-  the chip and reported TCB. The AMD-SB-3059 floor applies. The intermediate
+  the chip and reported TCB. The AMD-SB-3059 floor applies to launch, current
+  and reported SNP firmware levels. The intermediate
   must pass AMD's CRL check. Debugging and migration are disabled and VMPL is 0.
 - The [signed release document](https://kubetee.ai/.well-known/tee-measurements.json)
   lists the chip as active and the exact `(measurement, host_data)` pair.
@@ -426,6 +431,10 @@ For each connection the verifier checks the following.
   GM review and a new image. The signed and compiled release lists must name
   the same pair for the connection to be admitted.
 
+Attestation, release document, CRL and model discovery requests require
+complete HTTP 200 responses for success. A `Content-Range` header disqualifies
+even a 200 response. The verifier parses the response bytes directly, so
+`Content-Encoding` must be absent or a single `identity` value.
 The document client requires TLS 1.3 and follows no redirects. The CRL
 client also allows TLS 1.2 for `kdsintf.amd.com`. It connects only to that
 host, follows no redirects and uses no proxy. The verifier checks the CRL's
@@ -438,7 +447,8 @@ the release document, keyset, AMD certificates and CRL at the final appraisal
 time. A connection serves one request at a time and retires at the earliest of
 100 requests, ten minutes from the start of attestation, keyset expiry, AMD
 certificate expiry or the CRL's next update. The pool holds up to eight idle
-connections. Failed connections are retired. A verification failure returns
+connections. Transport failures and supplier HTTP errors retire the connection.
+The caller still receives the supplier's 4xx or 5xx response. A verification failure returns
 502. The verifier sends each chat or media request at most once. It returns
 502 for upstream redirects on chat, media and model discovery without
 following the redirect or passing it on to the caller. It removes
@@ -468,7 +478,9 @@ Refreshing the same version requires the same canonical digest.
   SHA-256 digest by default in
   `/var/lib/gm-miner/kubetee/tee-measurements-version`. The file is protected
   by an OS lock across processes and updated with a unique temporary file,
-  sync, and rename. The image provisions the directory for the `envoy` user.
+  sync, and rename. Before granting access the verifier syncs the directory
+  even if the expected file is already visible. The image provisions the
+  directory for the `envoy` user.
   State survives process restarts within the same container. A fresh container
   starts from the pinned head unless it retains the directory. The initial pinned
   head is supplier-signed version 163 with digest
@@ -479,13 +491,17 @@ Refreshing the same version requires the same canonical digest.
   head. A legacy decimal-only version file is read and upgraded when a signed
   document is next recorded.
 - `KUBETEE_TEE_MEASUREMENTS_STATE_DIR` overrides the default directory. It
-  must be an absolute path to an existing, writable directory that survives
+  must be an absolute path to an existing, readable and writable directory that survives
   a restart. An absent file starts at the pinned head. A malformed file or
-  failed write prevents admission of the fetched document.
+  failed read or write suspends admission. The running process retains the
+  signed head in memory and retries pending updates before the next fetch.
 - With `KUBETEE_TEE_MEASUREMENTS_REQUIRE_NOT_AFTER=true`, a document without
   `not_after` cannot grant access. If a newer signed document omits the deadline
-  and removes a chip or release, the verifier records its head and stops
-  admissions. Otherwise a missing deadline alone leaves the cache unchanged.
+  and removes a chip or release, changes the guest policy or raises any TCB
+  minimum, the verifier records its head and stops admissions. It does the
+  same when it lacks a cached document for comparison, including on restart.
+  A newer document that demonstrably preserves access leaves the current
+  grant unchanged. Same-version digest conflicts still stop admission.
 
 Each admitted AMD SEV-SNP connection has a receipt
 (`gm.kubetee.snp-appraisal-receipt/1`): the attestation response as served,
@@ -505,20 +521,30 @@ The verifier serves the following compiled model ids.
   `GET /v1/videos/{id}/content`. The id is one ASCII segment of 1–128 letters,
   digits, underscores, or hyphens.
 
-For chat and image generation, the body `model` must match the selected model.
+All paths are query-free and require a single worker bearer credential from
+Envoy. For chat and image generation, the request must have one
+`application/json` content type and the body `model` must match the selected model.
 Video creation requires exactly one text `model` field in the multipart body.
 The verifier returns a local 4xx for unsupported requests.
 The verifier allows 60 seconds to read and validate a request body of up
 to 32 MiB. Uploads and model lists share four parser slots on blocking workers.
 Waiting for a slot counts toward the upload or model-list deadline.
 Chat, image and video uploads share a 256 MiB budget for request buffers.
-Each upload reserves at least 1 MiB. The multipart parser also reserves
-space for its temporary copy of a video upload during validation. If either
-buffer cannot fit, the verifier returns 503 before dispatch. It releases
-each reservation when the corresponding bytes are dropped, including
-on cancellation.
-Video forms may contain up to 64 fields. Video status, video content and
-model discovery use an empty body. Media and discovery paths are query-free.
+Each upload reserves at least 1 MiB. If the buffer cannot fit, the verifier
+returns 503 before dispatch. Each reservation lasts until the bytes are
+dropped, including on cancellation. The verifier parses video forms in place.
+It accepts up to 64 parts with CRLF delimiters and at most 32 headers totalling
+16 KiB per part. Each part needs one `Content-Disposition: form-data` header
+with one `name` and an optional `filename` for files. The model must be text.
+Video status, video content and model discovery use an empty body.
+
+The verifier builds a new request with the upstream host and the selected
+credential. Chat and media can carry `content-type`, `accept`, `accept-encoding`,
+`user-agent`, `anthropic-version`, `anthropic-beta` and `traceparent` from Envoy.
+The HTTP client generates the message framing. Chat alone can map a valid
+`x-gm-session-id` to `x-litellm-session-id` and negotiate `TE: trailers` when
+explicitly requested. Supplier header filtering also applies to trailers.
+
 The verifier streams media responses, including video content. It reads each
 attestation and model-list response within 60 seconds, with a 2 MiB limit
 on each of those two response types. Every forwarded request uses

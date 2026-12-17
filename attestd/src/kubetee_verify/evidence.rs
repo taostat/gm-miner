@@ -30,14 +30,7 @@ use crate::tee_evidence;
 #[derive(Clone, Debug, Deserialize)]
 pub struct AttestationPayload {
     pub nonce: String,
-    #[cfg(test)]
-    /// The Intel TDX quote (base64). `None` on an AMD SEV-SNP gateway, whose
-    /// hardware evidence lives in `evidence.snp` instead.
-    pub quote: Option<String>,
-    #[cfg(test)]
-    pub cc_eventlog: Option<String>,
     pub key_possession: Option<KeyPossession>,
-    #[serde(default)]
     pub pod: String,
 }
 
@@ -115,14 +108,14 @@ impl BindingGuard {
         nonce: &str,
         leaf: &[u8],
         now: DateTime<Utc>,
-    ) -> Result<Binding> {
+    ) -> Result<(Binding, Value)> {
         let payload = crate::strict_json::parse_unique_json(body)
             .context("decode KubeTEE attestation response")?;
         let keyset_present = payload.get("keyset").is_some();
         let bindings_present = payload.get("bindings").is_some();
         match (keyset_present, bindings_present) {
             (true, true) => {
-                let fields: BindingFields = serde_json::from_value(payload)
+                let fields = BindingFields::deserialize(&payload)
                     .context("decode kubetee.attestation.v2 binding fields")?;
                 ensure!(
                     fields.bindings.version == binding::PURPOSE,
@@ -132,17 +125,31 @@ impl BindingGuard {
                 );
                 let served = &fields.bindings.report_data_statement;
                 let digest = &fields.bindings.keyset_digest;
-                let not_after = Self::verify_served_keyset(&fields.keyset, digest, leaf)?;
-                let (report_data, bound_key) =
-                    Self::report_data_and_key_of_statement(served, digest, nonce, &fields.keyset)?;
-                Self::verify_tls_key_custody(served, leaf)?;
+                let (rest, certificate) = parse_x509_certificate(leaf)
+                    .map_err(|error| anyhow!("parse KubeTEE TLS certificate: {error}"))?;
+                ensure!(
+                    rest.is_empty(),
+                    "KubeTEE TLS certificate has trailing bytes"
+                );
+                ensure!(
+                    now.timestamp() >= certificate.validity().not_before.timestamp(),
+                    "KubeTEE TLS certificate is not yet valid"
+                );
+                let not_after = Self::verify_served_keyset(&fields.keyset, digest, &certificate)?;
+                let (report_data, bound_key) = Self::report_data_and_key_of_statement(
+                    served,
+                    digest,
+                    nonce,
+                    &fields.keyset,
+                    certificate.public_key().raw,
+                )?;
                 let binding = Binding {
                     report_data,
                     bound_key,
                     not_after,
                 };
                 binding.ensure_current(now)?;
-                Ok(binding)
+                Ok((binding, payload))
             }
             (false, false) => {
                 bail!("KubeTEE attestation response has no kubetee.attestation.v2 binding")
@@ -167,6 +174,7 @@ impl BindingGuard {
         keyset_digest: &str,
         nonce: &str,
         keyset: &Value,
+        serving_key: &[u8],
     ) -> Result<([u8; 64], Vec<u8>)> {
         let fields: Value =
             serde_json::from_str(statement).context("v2 report_data_statement is not JSON")?;
@@ -185,7 +193,7 @@ impl BindingGuard {
             "v2 statement names a different keyset digest"
         );
         ensure!(
-            stated_nonce == binding::normalize_nonce(nonce)?,
+            stated_nonce == nonce,
             "v2 statement names a different nonce"
         );
         ensure!(
@@ -200,6 +208,7 @@ impl BindingGuard {
             "v2 report_data_statement is not the canonical JCS of its fields"
         );
         let pkix = binding::decode_pkix_pubkey(pkix_b64url)?;
+        Self::verify_tls_key_custody(serving_key, &pkix)?;
         let bound_key = p256_point(&pkix)?;
         let report_data =
             binding::report_data_v2(&pkix, &binding::bytes_from_hex32(&stated_nonce)?, context)?;
@@ -210,22 +219,12 @@ impl BindingGuard {
     /// key the statement binds, byte for byte. The guest generates that key
     /// and the hardware report commits it, so a serving key held anywhere
     /// outside the attested guest fails here even when the keyset names it.
-    fn verify_tls_key_custody(statement: &str, leaf: &[u8]) -> Result<()> {
-        let fields: Value =
-            serde_json::from_str(statement).context("v2 report_data_statement is not JSON")?;
-        let pkix_b64url = fields
-            .get("pkix_pubkey_b64url")
-            .and_then(Value::as_str)
-            .context("v2 statement missing pkix_pubkey_b64url")?;
-        let bound = binding::decode_pkix_pubkey(pkix_b64url)?;
-        let (_, certificate) = parse_x509_certificate(leaf)
-            .map_err(|error| anyhow!("parse KubeTEE TLS certificate: {error}"))?;
-        let served = certificate.public_key().raw;
+    fn verify_tls_key_custody(served: &[u8], bound: &[u8]) -> Result<()> {
         ensure!(
-            served == bound.as_slice(),
+            served == bound,
             "KubeTEE TLS key custody: the connection's TLS key {} is not the quote-bound per-boot key {}",
             hex::encode(sha2::Sha256::digest(served)),
-            hex::encode(sha2::Sha256::digest(&bound))
+            hex::encode(sha2::Sha256::digest(bound))
         );
         Ok(())
     }
@@ -263,15 +262,18 @@ impl BindingGuard {
     fn verify_served_keyset(
         keyset: &Value,
         stated_digest: &str,
-        leaf: &[u8],
+        certificate: &x509_parser::certificate::X509Certificate<'_>,
     ) -> Result<DateTime<Utc>> {
-        let (_, certificate) = parse_x509_certificate(leaf)
-            .map_err(|error| anyhow!("parse KubeTEE TLS certificate: {error}"))?;
         let spki = certificate.public_key().raw;
         let recomputed = binding::keyset_digest(keyset)?;
         ensure!(
             recomputed == stated_digest,
             "kubetee.attestation.v2 keyset digest does not match the served keyset"
+        );
+        let subject = format!("{}/{HOST_DOMAIN}", binding::PURPOSE);
+        ensure!(
+            keyset.get("subject").and_then(Value::as_str) == Some(subject.as_str()),
+            "kubetee.attestation.v2 keyset subject is not {subject}"
         );
         let spki_sha256 = hex::encode(sha2::Sha256::digest(spki));
         let matches = keyset
@@ -307,7 +309,18 @@ impl BindingGuard {
 }
 
 /// The domain the v2 keyset's serving key must name.
-const HOST_DOMAIN: &str = "llm.kubetee.ai";
+const HOST_DOMAIN: &str = super::HOST_NAME;
+
+// Keep legacy quote fields separate so SNP deserialization is identical
+// in the verifier and the fixture tests.
+#[cfg(test)]
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct TdxFixture {
+    pub nonce: String,
+    pub quote: String,
+    pub cc_eventlog: Option<String>,
+    pub key_possession: Option<KeyPossession>,
+}
 
 #[cfg(test)]
 /// The measured registers of the TD that minted a quote.
@@ -344,8 +357,8 @@ impl Measurements {
 /// Returns an error naming the first check that fails: the echoed nonce,
 /// the DCAP appraisal, the binding in `report_data`, the event log replay,
 /// or the key-possession proof.
-pub fn verify_attestation(
-    payload: &AttestationPayload,
+pub(super) fn verify_attestation(
+    payload: &TdxFixture,
     nonce: &str,
     claims: &QuoteClaims,
     now: u64,
@@ -377,7 +390,7 @@ pub fn verify_attestation(
 #[derive(Debug)]
 pub(crate) struct SnpFields<'a> {
     snp: &'a Value,
-    quote_report_data: Option<&'a str>,
+    quote_report_data: &'a str,
     vm_config: &'a Value,
 }
 
@@ -386,10 +399,12 @@ pub(crate) fn snp_fields(root: &Value) -> Result<SnpFields<'_>> {
     let object = root
         .as_object()
         .context("KubeTEE attestation is not an object")?;
-    ensure!(
-        object.get("spec_version").and_then(Value::as_str) == Some(binding::PURPOSE),
-        "KubeTEE attestation spec_version is not kubetee.attestation.v2"
-    );
+    for field in ["spec_version", "report_data_input"] {
+        ensure!(
+            object.get(field).and_then(Value::as_str) == Some(binding::PURPOSE),
+            "KubeTEE attestation {field} is not kubetee.attestation.v2"
+        );
+    }
     ensure!(
         object
             .get("bindings")
@@ -427,7 +442,10 @@ pub(crate) fn snp_fields(root: &Value) -> Result<SnpFields<'_>> {
             );
             Ok(SnpFields {
                 snp,
-                quote_report_data: evidence.get("quote_report_data").and_then(Value::as_str),
+                quote_report_data: evidence
+                    .get("quote_report_data")
+                    .and_then(Value::as_str)
+                    .context("KubeTEE SNP evidence requires a string quote_report_data")?,
                 vm_config: evidence
                     .get("vm_config")
                     .context("KubeTEE SNP evidence has no vm_config")?,
@@ -516,28 +534,23 @@ pub fn verify_snp_vm_config<'a>(
     Ok(VerifiedInitData { toml, digest })
 }
 
-/// Check an AMD SEV-SNP attestation against the nonce this proxy sent, the
-/// `report_data` its v2 binding statement requires, the key-possession proof
-/// under the quote-bound key, and the connection's `evidence.snp` hardware
-/// evidence.
-///
-/// Supply the [`Binding`] derived from the same response after checking the
-/// served keyset against the connection's certificate. [`evidence_snp::verify_snp`]
-/// checks the AMD certificate chain and report signature.
-///
-/// # Errors
-///
-/// Returns an error if the evidence shape, nonce, SNP chain or report,
-/// `report_data` binding, VM configuration or key-possession proof fails
-/// validation.
-pub fn verify_attestation_snp(
-    payload: &AttestationPayload,
-    root: &Value,
+/// Live admission and receipt replay use the same duplicate-free response
+/// for the keyset, possession proof and authenticated SNP report.
+pub(crate) fn verify_attestation_snp(
+    body: &[u8],
     nonce: &str,
-    binding: &Binding,
+    leaf: &[u8],
     now: DateTime<Utc>,
-) -> Result<Box<evidence_snp::SnpMeasurements>> {
-    let fields = snp_fields(root).context("kubetee.attestation.v2 evidence shape")?;
+) -> Result<(String, Binding, Box<evidence_snp::SnpMeasurements>)> {
+    let (binding, root) =
+        BindingGuard::run(body, nonce, leaf, now).context("kubetee.attestation.v2 binding")?;
+    let payload =
+        AttestationPayload::deserialize(&root).context("decode KubeTEE attestation response")?;
+    let fields = snp_fields(&root).context("kubetee.attestation.v2 evidence shape")?;
+    ensure!(
+        !payload.pod.trim().is_empty(),
+        "KubeTEE attestation has an empty pod"
+    );
     ensure!(
         payload.nonce.as_bytes() == nonce.as_bytes(),
         "KubeTEE echoed a different nonce"
@@ -550,12 +563,15 @@ pub fn verify_attestation_snp(
         "SNP report_data is not the kubetee.attestation.v2 binding for the nonce sent"
     );
     verify_snp_vm_config(fields.vm_config, &measurements)?;
+    // Serde also accepts positional arrays for structs. The wire proof
+    // must explicitly name its input, algorithm and signature.
     let possession = payload
         .key_possession
         .as_ref()
-        .context("KubeTEE attestation has no key_possession")?;
+        .filter(|_| root["key_possession"].is_object())
+        .context("KubeTEE attestation has no key_possession object")?;
     verify_key_possession(possession, &binding.report_data, &binding.bound_key)?;
-    Ok(Box::new(measurements))
+    Ok((payload.pod, binding, Box::new(measurements)))
 }
 
 #[cfg(test)]
@@ -683,7 +699,7 @@ mod snp_composition_tests {
         let snp = parse_snp(&root["evidence"]["snp"]).unwrap();
         verify_snp(
             &snp,
-            root["evidence"]["quote_report_data"].as_str(),
+            root["evidence"]["quote_report_data"].as_str().unwrap(),
             recorded_at(),
         )
         .unwrap()
@@ -697,6 +713,7 @@ mod snp_composition_tests {
             ("tee_type", "tdx"),
             ("runtime_class", "kata-qemu-tdx-runtime-rs"),
             ("spec_version", "kubetee.attestation.v1"),
+            ("report_data_input", "kubetee.attestation.v1"),
         ] {
             let mut changed = root();
             changed[field] = Value::from(value);
@@ -782,7 +799,7 @@ mod snp_composition_tests {
             if let Ok(snp) = parsed {
                 assert!(verify_snp(
                     &snp,
-                    root["evidence"]["quote_report_data"].as_str(),
+                    root["evidence"]["quote_report_data"].as_str().unwrap(),
                     recorded_at()
                 )
                 .is_err());
@@ -795,12 +812,8 @@ mod snp_composition_tests {
         let root: Value = serde_json::from_str(CUSTODY).unwrap();
         let bytes = serde_json::to_vec(&root).unwrap();
         let nonce = root["nonce"].as_str().unwrap();
-        let binding =
-            BindingGuard::run(&bytes, nonce, CUSTODY_LEAF, custody_recorded_at()).unwrap();
-        let payload: AttestationPayload = serde_json::from_value(root.clone()).unwrap();
-        let measurements =
-            verify_attestation_snp(&payload, &root, nonce, &binding, custody_recorded_at())
-                .unwrap();
+        let (_, _, measurements) =
+            verify_attestation_snp(&bytes, nonce, CUSTODY_LEAF, custody_recorded_at()).unwrap();
         assert_eq!(
             measurements.report,
             ByteParser::from_bytes(&measurements.evidence.raw_report).unwrap()

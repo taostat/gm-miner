@@ -4,10 +4,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use futures_util::StreamExt as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -174,31 +173,18 @@ impl IntermediateCrlFetch for HttpsIntermediateCrlFetch {
             .get(&source)
             .send()
             .await
-            .with_context(|| format!("fetch required AMD intermediate CRL from {source}"))?
-            .error_for_status()
-            .with_context(|| format!("AMD intermediate CRL endpoint {source} returned an error"))?;
-        ensure!(
-            response.url().as_str() == source,
-            "AMD intermediate CRL response changed its request URL"
-        );
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_CRL_BYTES as u64)
-        {
-            bail!("AMD intermediate CRL exceeds {MAX_CRL_BYTES} bytes");
-        }
-        let mut stream = response.bytes_stream();
-        let mut der = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("read AMD intermediate CRL body")?;
-            ensure!(
-                der.len() + chunk.len() <= MAX_CRL_BYTES,
-                "AMD intermediate CRL exceeds {MAX_CRL_BYTES} bytes"
-            );
-            der.extend_from_slice(&chunk);
-        }
-        Ok(RetrievedCrl { der, source })
+            .with_context(|| format!("fetch required AMD intermediate CRL from {source}"))?;
+        read_crl(response, source).await
     }
+}
+
+async fn read_crl(response: reqwest::Response, source: String) -> Result<RetrievedCrl> {
+    ensure!(
+        response.url().as_str() == source,
+        "AMD intermediate CRL response changed its request URL"
+    );
+    let der = super::read_collateral(response, "AMD intermediate CRL", MAX_CRL_BYTES).await?;
+    Ok(RetrievedCrl { der, source })
 }
 
 fn chrono_time(value: x509_parser::time::ASN1Time) -> Result<DateTime<Utc>> {
@@ -406,6 +392,31 @@ mod tests {
         roots
     }
 
+    #[tokio::test]
+    async fn crl_requires_a_complete_200_even_with_valid_der() {
+        use reqwest::ResponseBuilderExt as _;
+        let source = intermediate_url(Generation::Genoa);
+        let response = |status| {
+            axum::http::Response::builder()
+                .status(status)
+                .url(source.parse().unwrap())
+                .body(VALID)
+                .unwrap()
+                .into()
+        };
+        let control = read_crl(response(200), source.clone()).await.unwrap();
+        appraise_retrieved(ARK, ASK, Generation::Genoa, control, now()).unwrap();
+        for status in [302, 307, 206, 500] {
+            let error = read_crl(response(status), source.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains(&status.to_string()),
+                "{error:#}"
+            );
+        }
+    }
+
     #[test]
     fn every_crl_url_is_https_on_the_amd_kds() {
         for generation in [Generation::Milan, Generation::Genoa, Generation::Turin] {
@@ -579,7 +590,7 @@ mod tests {
         let root: Value = serde_json::from_str(LIVE).unwrap();
         let measurements = crate::kubetee_verify::evidence_snp::verify_snp(
             &crate::kubetee_verify::evidence_snp::parse_snp(&root["evidence"]["snp"]).unwrap(),
-            root["evidence"]["quote_report_data"].as_str(),
+            root["evidence"]["quote_report_data"].as_str().unwrap(),
             now(),
         )
         .unwrap();

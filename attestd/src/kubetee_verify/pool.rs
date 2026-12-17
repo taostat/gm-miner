@@ -39,6 +39,7 @@ impl Limits {
             idle_age: None,
             requests: self.max_requests,
             idle: self.max_idle,
+            require_expiring_approval: true,
         }
     }
 }

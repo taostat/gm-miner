@@ -36,8 +36,6 @@
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
-use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
-use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use ring::signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED};
 use sev::certs::snp::{Certificate, Chain, Verifiable};
@@ -123,14 +121,9 @@ pub struct SnpEvidence {
 }
 
 fn decode_b64(value: &str) -> Result<Vec<u8>> {
-    // Live captures wrap long values with interior whitespace; strip it, then
-    // accept padded/unpadded base64url or standard base64.
-    let cleaned: String = value.chars().filter(|c| !c.is_whitespace()).collect();
-    URL_SAFE_NO_PAD
-        .decode(cleaned.trim_end_matches('='))
-        .or_else(|_| URL_SAFE.decode(&cleaned))
-        .or_else(|_| STANDARD.decode(&cleaned))
-        .context("bad base64")
+    // Long evidence fields may be line-wrapped, unlike the statement key.
+    let cleaned: String = value.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    super::binding::decode_base64(&cleaned).context("bad base64")
 }
 
 fn cert_entry(node: &serde_json::Value) -> Result<CertEntry> {
@@ -493,7 +486,7 @@ fn check_report_mirror(
 /// against its reference.
 ///
 /// `quote_report_data` is the `evidence.quote_report_data` field (base64, 64
-/// bytes) — when present it must equal the report's `report_data` (anti-swap).
+/// bytes). It must equal the report's `report_data` (anti-swap).
 ///
 /// # Errors
 ///
@@ -509,7 +502,7 @@ fn check_report_mirror(
 /// untrusted and no measurements are returned.
 pub fn verify_snp(
     evidence: &SnpEvidence,
-    quote_report_data: Option<&str>,
+    quote_report_data: &str,
     now: DateTime<Utc>,
 ) -> Result<SnpMeasurements> {
     let bytes = evidence.raw_report.as_slice();
@@ -536,13 +529,11 @@ pub fn verify_snp(
     );
 
     // Cross-check: the committed report_data must equal evidence.quote_report_data.
-    if let Some(qrd) = quote_report_data {
-        let qrd = decode_b64(qrd).context("decode evidence.quote_report_data")?;
-        ensure!(
-            qrd.as_slice() == report_data,
-            "SNP report_data does not match evidence.quote_report_data"
-        );
-    }
+    let qrd = decode_b64(quote_report_data).context("decode evidence.quote_report_data")?;
+    ensure!(
+        qrd.as_slice() == report_data,
+        "SNP report_data does not match evidence.quote_report_data"
+    );
 
     Ok(SnpMeasurements {
         report_data,
@@ -565,6 +556,8 @@ mod tests {
         reason = "test fixtures intentionally fail hard on malformed local values"
     )]
 
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine as _;
     use sev::certs::snp::builtin;
 
     use super::*;
@@ -682,7 +675,7 @@ mod tests {
         .unwrap();
         let snp = parse_snp(&root["evidence"]["snp"]).unwrap();
         let quote_report_data = root["evidence"]["quote_report_data"].as_str().unwrap();
-        let error = verify_snp(&snp, Some(quote_report_data), recorded_at()).unwrap_err();
+        let error = verify_snp(&snp, quote_report_data, recorded_at()).unwrap_err();
         assert_eq!(
             error.to_string(),
             "SNP launch TCB is below AMD's Genoa minimum TCB[SNP] 0x1e"
@@ -691,10 +684,11 @@ mod tests {
 
     #[test]
     fn decode_b64_accepts_wrapped_urlsafe_and_standard() {
-        let raw = [7u8; 32];
+        let raw = [0xffu8; 32];
         for encode in [
             STANDARD.encode(raw),
             URL_SAFE_NO_PAD.encode(raw),
+            URL_SAFE.encode(raw),
             format!(
                 "{}\n{}\n",
                 &STANDARD.encode(raw)[..16],
@@ -794,7 +788,7 @@ mod tests {
         let nonce = binding::bytes_from_hex32(statement["nonce"].as_str().unwrap()).unwrap();
         let expected = binding::report_data_v2(&pkix, &nonce, context).unwrap();
         let snp = live_snp();
-        let m = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap();
+        let m = verify_snp(&snp, &live_qrd(), recorded_at()).unwrap();
         assert_eq!(
             m.report_data, expected,
             "AMD report_data must commit the v2 binding of the served key/nonce/context"
@@ -821,7 +815,7 @@ mod tests {
     #[test]
     fn the_live_snp_evidence_appraises_to_the_pinned_measurements() {
         let snp = live_snp();
-        let m = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap();
+        let m = verify_snp(&snp, &live_qrd(), recorded_at()).unwrap();
         assert_eq!(
             hex::encode(m.measurement),
             "20f0e183b7844cc835118d804699ab8b6cdab297414d8f54d70331378ff0d7fdd8a7548a0253ba561bec21e13a0dcc67"
@@ -865,7 +859,7 @@ mod tests {
             .find(|e| e.cert_type == "ARK")
             .unwrap()
             .der = ask_der;
-        let error = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap_err();
+        let error = verify_snp(&snp, &live_qrd(), recorded_at()).unwrap_err();
         assert_eq!(error.to_string(), "SNP ARK is not AMD's Genoa root");
     }
 
@@ -879,7 +873,7 @@ mod tests {
             .unwrap()
             .der = milan_ark.to_der().unwrap();
         // A genuine AMD root, for a generation the report is not from.
-        let error = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap_err();
+        let error = verify_snp(&snp, &live_qrd(), recorded_at()).unwrap_err();
         assert_eq!(error.to_string(), "SNP ARK is not AMD's Genoa root");
     }
 
@@ -891,7 +885,7 @@ mod tests {
             ("2033-11-30T22:57:14Z", "VCEK"),
             ("2047-01-26T15:34:38Z", "ARK"),
         ] {
-            let error = verify_snp(&snp, Some(&live_qrd()), instant.parse().unwrap()).unwrap_err();
+            let error = verify_snp(&snp, &live_qrd(), instant.parse().unwrap()).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("SNP {certificate} certificate is not valid at {instant}")
@@ -907,7 +901,7 @@ mod tests {
         let mut snp = live_snp();
         let policy = u64::from_le_bytes(snp.raw_report[POLICY].try_into().unwrap());
         snp.raw_report[POLICY].copy_from_slice(&(policy | 0x80000).to_le_bytes());
-        let error = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap_err();
+        let error = verify_snp(&snp, &live_qrd(), recorded_at()).unwrap_err();
         assert_eq!(
             error.to_string(),
             "SNP report signature does NOT verify against the VCEK"
@@ -923,7 +917,7 @@ mod tests {
         // body, not the whole 1184 bytes.)
         let mut snp = live_snp();
         snp.raw_report[MEASUREMENT.start] ^= 0x01;
-        let error = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap_err();
+        let error = verify_snp(&snp, &live_qrd(), recorded_at()).unwrap_err();
         assert_eq!(
             error.to_string(),
             "SNP report signature does NOT verify against the VCEK"
@@ -935,8 +929,8 @@ mod tests {
         let mut tail = live_snp();
         let last = tail.raw_report.len() - 1;
         tail.raw_report[last] ^= 0x01;
-        let tail_m = verify_snp(&tail, Some(&live_qrd()), recorded_at()).unwrap();
-        let clean_m = verify_snp(&live_snp(), Some(&live_qrd()), recorded_at()).unwrap();
+        let tail_m = verify_snp(&tail, &live_qrd(), recorded_at()).unwrap();
+        let clean_m = verify_snp(&live_snp(), &live_qrd(), recorded_at()).unwrap();
         assert_eq!(
             tail_m.measurement, clean_m.measurement,
             "the unsigned tail is inert: only the signed body is appraised"
@@ -952,7 +946,7 @@ mod tests {
             let mut snp = live_snp();
             assert_eq!(snp.raw_report[offset], 0, "offset {offset:#x} is reserved");
             snp.raw_report[offset] = 0x01;
-            let error = verify_snp(&snp, Some(&live_qrd()), recorded_at()).unwrap_err();
+            let error = verify_snp(&snp, &live_qrd(), recorded_at()).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "SNP report signature does NOT verify against the VCEK",
@@ -968,13 +962,13 @@ mod tests {
         // impossible without the VCEK).
         let snp = live_snp();
         let other = STANDARD.encode([0u8; 64]);
-        assert!(verify_snp(&snp, Some(&other), recorded_at()).is_err());
+        assert!(verify_snp(&snp, &other, recorded_at()).is_err());
     }
 
     #[test]
     fn an_empty_cert_chain_fails_closed() {
         let mut snp = live_snp();
         snp.cert_chain.clear();
-        assert!(verify_snp(&snp, Some(&live_qrd()), recorded_at()).is_err());
+        assert!(verify_snp(&snp, &live_qrd(), recorded_at()).is_err());
     }
 }

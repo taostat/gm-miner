@@ -18,9 +18,8 @@ use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use super::evidence::{self, AttestationPayload};
+use super::evidence;
 use super::{reference, snp_collateral};
 
 /// The receipt format this module writes and the only one it reads.
@@ -130,11 +129,22 @@ pub(crate) fn verify_under(
     document_key: &VerifyingKey,
     approved: &'static [reference::ReferenceMeasurement],
 ) -> Result<Replayed> {
-    let receipt: AppraisalReplay = serde_json::from_value(
-        crate::strict_json::parse_unique_json(receipt)
-            .context("parse the SNP appraisal receipt as duplicate-free JSON")?,
-    )
-    .context("decode the SNP appraisal receipt")?;
+    let value = crate::strict_json::parse_unique_json(receipt)
+        .context("parse the SNP appraisal receipt as duplicate-free JSON")?;
+    // Serde also accepts positional arrays for structs. Receipts must name
+    // the inputs at all three levels, including both collateral records.
+    ensure!(value.is_object(), "SNP appraisal receipt must be an object");
+    for name in ["crl", "reference"] {
+        let field = value
+            .get(name)
+            .with_context(|| format!("SNP appraisal receipt missing field {name}"))?;
+        ensure!(
+            field.is_object(),
+            "SNP appraisal receipt {name} must be an object"
+        );
+    }
+    let receipt: AppraisalReplay =
+        serde_json::from_value(value).context("decode the SNP appraisal receipt")?;
     ensure!(
         receipt.schema == SCHEMA,
         "SNP appraisal receipt schema is {:?}, expected {SCHEMA:?}",
@@ -144,15 +154,6 @@ pub(crate) fn verify_under(
     let body = receipt.attestation_response.as_slice();
     let nonce = receipt.caller_nonce.as_str();
 
-    let binding = evidence::BindingGuard::run(body, nonce, &receipt.tls_leaf_der, now)
-        .context("kubetee.attestation.v2 binding")?;
-    let payload: AttestationPayload =
-        serde_json::from_slice(body).context("decode the receipt's attestation response")?;
-    let root: Value =
-        serde_json::from_slice(body).context("decode the receipt's attestation response")?;
-    let snp = evidence::verify_attestation_snp(&payload, &root, nonce, &binding, now)
-        .context("kubetee.attestation.v2 SNP evidence")?;
-
     let document = reference::AuthenticatedDocument::parse_at(
         &receipt.reference.original_document,
         document_key,
@@ -160,6 +161,10 @@ pub(crate) fn verify_under(
         approved,
     )
     .context("the receipt's signed release document")?;
+    let (pod, binding, snp) =
+        evidence::verify_attestation_snp(body, nonce, &receipt.tls_leaf_der, now)
+            .context("kubetee.attestation.v2 SNP evidence")?;
+
     let matched = document
         .appraise_snp(&snp)
         .context("KubeTEE SNP authenticated reference appraisal")?;
@@ -185,7 +190,7 @@ pub(crate) fn verify_under(
 
     Ok(Replayed {
         verified_at: now,
-        pod: payload.pod,
+        pod,
         measurement: snp.measurement,
         host_data: snp.host_data,
         chip_id: snp.chip_id,

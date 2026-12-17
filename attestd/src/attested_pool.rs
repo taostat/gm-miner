@@ -31,6 +31,8 @@ pub struct PoolLimits {
     pub idle_age: Option<Duration>,
     pub requests: usize,
     pub idle: usize,
+    /// Require both an absolute deadline and a standing approval at every use.
+    pub require_expiring_approval: bool,
 }
 
 impl Default for PoolLimits {
@@ -40,6 +42,7 @@ impl Default for PoolLimits {
             idle_age: Some(MAX_IDLE_AGE),
             requests: MAX_REQUESTS,
             idle: MAX_IDLE,
+            require_expiring_approval: false,
         }
     }
 }
@@ -64,6 +67,11 @@ pub struct Attested {
 
 impl Attested {
     fn usable_at(&self, limits: PoolLimits, now: DateTime<Utc>) -> bool {
+        if limits.require_expiring_approval
+            && (self.expires_at.is_none() || self.approval.is_none())
+        {
+            return false;
+        }
         self.expires_at.is_none_or(|deadline| now < deadline)
             && self.attested_at.elapsed() < limits.age
             && self.idle_since.is_none_or(|idle_since| {
@@ -207,12 +215,18 @@ impl fmt::Debug for Pool {
 pub struct Lease {
     body: Body,
     connection: Option<Attested>,
-    pool: Arc<Pool>,
+    pool: Option<Arc<Pool>>,
 }
 
 impl Lease {
     #[must_use]
     pub fn new(body: Body, connection: Attested, pool: Arc<Pool>) -> Self {
+        Self::with_pool(body, connection, Some(pool))
+    }
+
+    /// Keep the driver alive for the full body even when an HTTP error
+    /// makes the connection ineligible for reuse.
+    pub(crate) fn with_pool(body: Body, connection: Attested, pool: Option<Arc<Pool>>) -> Self {
         let mut lease = Self {
             body,
             connection: Some(connection),
@@ -226,9 +240,13 @@ impl Lease {
         // HTTP servers may stop polling after the final frame, without a
         // subsequent poll returning None.
         if self.body.is_end_stream() {
-            if let Some(connection) = self.connection.take() {
-                self.pool.give_back(connection);
-            }
+            self.finish();
+        }
+    }
+
+    fn finish(&mut self) {
+        if let (Some(connection), Some(pool)) = (self.connection.take(), &self.pool) {
+            pool.give_back(connection);
         }
     }
 }
@@ -244,11 +262,7 @@ impl HttpBody for Lease {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.body).poll_frame(context);
         match &polled {
-            Poll::Ready(None) => {
-                if let Some(connection) = this.connection.take() {
-                    this.pool.give_back(connection);
-                }
-            }
+            Poll::Ready(None) => this.finish(),
             Poll::Ready(Some(Err(_))) => {
                 if let Some(connection) = this.connection.take() {
                     connection.retire();
@@ -400,7 +414,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn kubetee_keeps_its_existing_idle_reuse_window() {
         let pool = Pool::new(crate::kubetee_verify::pool::Limits::default().pool_limits());
-        let (connection, peer) = connection(None).await;
+        // Keep both admission conditions valid so only monotonic age retires it.
+        let (mut connection, peer) = connection(Some(DateTime::<Utc>::MAX_UTC)).await;
+        connection.approval = Some(Arc::new(Switch(true.into())));
         pool.give_back(connection);
         tokio::time::advance(MAX_IDLE_AGE).await;
         let reused = pool.take().unwrap();
