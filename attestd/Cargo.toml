@@ -92,6 +92,7 @@ futures-util = { workspace = true }
 multer = { workspace = true }
 ml-kem = { workspace = true }
 ring = { workspace = true }
+serde_norway = { workspace = true }
 chacha20poly1305 = { workspace = true }
 fd-lock = { workspace = true }
 webpki-roots = { workspace = true }

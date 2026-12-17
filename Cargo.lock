@@ -3073,7 +3073,7 @@ checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
 
 [[package]]
 name = "gm-azure-verify"
-version = "0.6.13-dev"
+version = "0.6.14-dev"
 dependencies = [
  "anyhow",
  "hyper",
@@ -3088,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "gm-bedrock-verify"
-version = "0.6.13-dev"
+version = "0.6.14-dev"
 dependencies = [
  "anyhow",
  "aws-credential-types",
@@ -3107,7 +3107,7 @@ dependencies = [
 
 [[package]]
 name = "gm-miner-attestd"
-version = "0.6.13-dev"
+version = "0.6.14-dev"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3135,6 +3135,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "serde_norway",
  "sev",
  "sha2 0.11.0",
  "socket2",
@@ -3150,7 +3151,7 @@ dependencies = [
 
 [[package]]
 name = "gmcli"
-version = "0.6.13-dev"
+version = "0.6.14-dev"
 dependencies = [
  "anyhow",
  "axoupdater",
@@ -6089,6 +6090,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_norway"
+version = "0.9.42"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e408f29489b5fd500fab51ff1484fc859bb655f32c671f307dcd733b72e8168c"
+dependencies = [
+ "indexmap 2.14.0",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml-norway",
+]
+
+[[package]]
 name = "serde_path_to_error"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7314,6 +7328,12 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
 ]
+
+[[package]]
+name = "unsafe-libyaml-norway"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b39abd59bf32521c7f2301b52d05a6a2c975b6003521cbd0c6dc1582f0a22104"
 
 [[package]]
 name = "untrusted"

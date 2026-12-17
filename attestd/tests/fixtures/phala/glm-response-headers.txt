@@ -1,0 +1,13 @@
+HTTP/1.1 200 OK
+content-type: application/json
+x-receipt-id: rcpt-2fd2a77f9d2dfa4e8620c73a
+x-aci-keyset-digest: sha256:d9abe2187d6258e4a3e45bbcf3a39684bf015c5ca45af92d0f4a6452739eb14f
+x-e2ee-applied: false
+x-request-id: req_f8d46903720b4f84341299b028b329f2
+vary: origin, access-control-request-method, access-control-request-headers
+access-control-allow-origin: *
+access-control-expose-headers: *
+x-aci-version: aci/1
+content-length: 464
+date: Tue, 15 Dec 2026 12:14:25 GMT
+

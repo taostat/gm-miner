@@ -27,6 +27,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256, Sha384};
 
+use crate::jcs::jcs_string;
+
 /// The only binding version this proxy accepts (domain separation).
 pub const PURPOSE: &str = "kubetee.attestation.v2";
 /// Domain-separation tag for the v2 report-data derivation. Changing this
@@ -84,29 +86,6 @@ fn jcs(value: &Json) -> String {
             format!("{{{}}}", entries.join(","))
         }
     }
-}
-
-fn jcs_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c <= '\u{1f}' => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// Normalize + validate the caller nonce: 64 lowercase hex chars. ASCII-only

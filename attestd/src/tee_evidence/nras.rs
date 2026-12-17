@@ -165,6 +165,7 @@ pub fn v4_request(evidence: &[Value], nonce_hex: &str, arch: &str) -> Result<Val
             let field = |name| {
                 item.get(name)
                     .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
                     .context("GPU evidence item is incomplete")
             };
             ensure!(
@@ -395,6 +396,15 @@ pub(crate) mod tests {
             serde_json::json!({"evidence": "ZQ==", "certificate": "Yw=="})
         );
         assert_eq!(request["nonce"], "ab");
+        for field in ["arch", "evidence", "certificate"] {
+            let mut empty = item.clone();
+            empty[field] = Value::String(String::new());
+            let error = v4_request(&[empty], "ab", "HOPPER").unwrap_err();
+            assert!(
+                format!("{error:#}").contains("incomplete"),
+                "{field}: {error:#}"
+            );
+        }
         assert!(v4_request(&[item], "ab", "BLACKWELL").is_err());
         assert!(v4_request(&[serde_json::json!({"arch": "HOPPER"})], "ab", "HOPPER").is_err());
     }
