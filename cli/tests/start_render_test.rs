@@ -760,6 +760,44 @@ fn attestation_route_has_its_own_enforced_rate_limit() {
 }
 
 #[test]
+fn every_upstream_tls_cluster_allows_tls_1_3() {
+    let (status, _, stderr, rendered) = render_envoy([("GOOGLE_API_KEY", "google-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    assert_upstream_tls_versions(&rendered);
+    assert_upstream_tls_versions(&cloud_config("openai"));
+    assert_upstream_tls_versions(&cloud_config("anthropic"));
+}
+
+fn assert_upstream_tls_versions(rendered: &str) {
+    let parsed = config(rendered);
+    let tls_clusters = parsed["static_resources"]["clusters"]
+        .as_array()
+        .expect("clusters")
+        .iter()
+        .filter(|cluster| {
+            cluster["transport_socket"]["typed_config"]["@type"]
+                == "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext"
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        tls_clusters.len() >= 10,
+        "only {} TLS clusters rendered",
+        tls_clusters.len()
+    );
+    for cluster in tls_clusters {
+        assert_eq!(
+            cluster["transport_socket"]["typed_config"]["common_tls_context"]["tls_params"],
+            json!({
+                "tls_minimum_protocol_version": "TLSv1_2",
+                "tls_maximum_protocol_version": "TLSv1_3"
+            }),
+            "cluster {} keeps the TLS 1.2-only default",
+            cluster["name"]
+        );
+    }
+}
+
+#[test]
 fn direct_routes_preserve_native_paths_and_tls_pins() {
     let (status, _, stderr, rendered) = render_envoy([("GOOGLE_API_KEY", "google-key")]);
     assert!(status.success(), "render failed: {stderr}");
