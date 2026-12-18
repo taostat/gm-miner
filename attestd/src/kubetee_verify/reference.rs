@@ -3493,7 +3493,7 @@ mod tests {
 
     const PUBLIC_V17: &[u8] =
         include_bytes!("../../tests/fixtures/kubetee/snp/tee-measurements-v17.json");
-    const PUBLIC_V166: &[u8] =
+    const PINNED_HEAD_DOCUMENT: &[u8] =
         include_bytes!("../../tests/fixtures/kubetee/snp/tee-measurements-v166.json");
     const SYNTHETIC_CHIP: &str =
         "6675475b98dd9dd7d495c3177cbd867aec663ff1f1a0df9333349d54bbcc166f9bd3fd64d195e8ef553f587f6339ce0de26117386b7f23b819fb8de832e37f3f";
@@ -3510,7 +3510,8 @@ mod tests {
     #[test]
     fn gm_release_allowlist_matches_production_entries_from_the_latest_fixture() {
         let signed =
-            SignedDocument::authenticate(PUBLIC_V166, &pinned_verifying_key().unwrap()).unwrap();
+            SignedDocument::authenticate(PINNED_HEAD_DOCUMENT, &pinned_verifying_key().unwrap())
+                .unwrap();
         assert_eq!(signed.version, Some(INITIAL_SIGNED_HEAD.version));
         assert_eq!(signed.canonical_sha256, INITIAL_SIGNED_HEAD.digest.unwrap());
         let production: BTreeSet<_> = signed.document["release_measurements"]
@@ -3531,7 +3532,7 @@ mod tests {
             .collect();
         let reviewed: BTreeSet<_> = GM_APPROVED_RELEASES.into_iter().collect();
 
-        assert_eq!(production.len(), 3);
+        assert_eq!(production.len(), GM_APPROVED_RELEASES.len());
         assert_eq!(reviewed, production);
     }
 
@@ -3750,10 +3751,10 @@ mod tests {
     }
 
     #[test]
-    fn the_signed_v166_document_admits_only_production_pairs() {
+    fn the_pinned_head_document_admits_only_production_pairs() {
         let now = "2026-12-18T08:00:00Z".parse().unwrap();
         let document = AuthenticatedDocument::parse_at(
-            PUBLIC_V166,
+            PINNED_HEAD_DOCUMENT,
             &pinned_verifying_key().unwrap(),
             now,
             &GM_APPROVED_RELEASES,
@@ -3762,8 +3763,8 @@ mod tests {
         let mut report = reviewed_report();
         report.chip_id = *document.machine_identities.active.iter().next().unwrap();
         let matched = document.appraise_snp(&report).unwrap();
-        assert_eq!(matched.version, 166);
-        assert_eq!(matched.document, PUBLIC_V166);
+        assert_eq!(matched.version, INITIAL_SIGNED_HEAD.version);
+        assert_eq!(matched.document, PINNED_HEAD_DOCUMENT);
         assert_eq!(matched.measurement(), &report.measurement);
         assert_eq!(matched.host_data(), &report.host_data);
         assert_eq!(document.measurements.len(), 6);
