@@ -1359,17 +1359,10 @@ async fn post_add_worker(
 /// `gmcli worker list` — pretty-print the hotkey's live workers.
 pub(crate) async fn cmd_worker_list(client: &mut RegistryClient) -> Result<()> {
     let hotkey = fetch_hotkey(client).await?;
-    let path = format!("/miners/{hotkey}/workers");
-    let resp = client
-        .get(&path)
-        .await
-        .with_context(|| format!("GET {path}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("worker list failed ({status}): {body}");
-    }
-    let list: WorkerListResponse = resp.json().await.context("parse worker list response")?;
+    let fetched = fetch_worker_list(client, &hotkey).await?;
+    let Some(list) = fetched.workers else {
+        bail!("worker list failed ({}): {}", fetched.status, fetched.body);
+    };
 
     if list.workers.is_empty() {
         println!("No workers attached to {hotkey}.");
@@ -1392,8 +1385,13 @@ pub(crate) async fn cmd_worker_list(client: &mut RegistryClient) -> Result<()> {
     }
     println!("\n{} worker(s) total.", list.workers.len());
 
+    print_worker_details(&client.config.api_url(), &list).await;
+    Ok(())
+}
+
+async fn print_worker_details(api_url: &str, list: &WorkerListResponse) {
     // A display aid: the list is still worth printing when the roster is not.
-    let versions = match fetch_all_versions(&client.config.api_url()).await {
+    let versions = match fetch_all_versions(api_url).await {
         Ok(versions) => Some(versions),
         Err(err) => {
             eprintln!("warning: could not look up image versions: {err:#}");
@@ -1406,7 +1404,6 @@ pub(crate) async fn cmd_worker_list(client: &mut RegistryClient) -> Result<()> {
             println!("{line}");
         }
     }
-    Ok(())
 }
 
 /// What `worker remove` does with the worker's Phala CVM.
@@ -1416,6 +1413,39 @@ pub(crate) enum CvmTeardown {
     /// Delete the CVM with `phala cvms delete`, scoping this key onto the
     /// subprocess (`None` uses the `phala` CLI login session).
     Delete { phala_api_key: Option<String> },
+}
+
+struct FetchedWorkerList {
+    status: reqwest::StatusCode,
+    body: String,
+    workers: Option<WorkerListResponse>,
+}
+
+async fn fetch_worker_list(client: &mut RegistryClient, hotkey: &str) -> Result<FetchedWorkerList> {
+    let path = format!("/miners/{hotkey}/workers");
+    let response = client
+        .get(&path)
+        .await
+        .with_context(|| format!("GET {path}"))?;
+    let status = response.status();
+    let (body, workers) = if status.is_success() {
+        (
+            String::new(),
+            Some(
+                response
+                    .json()
+                    .await
+                    .context("parse worker list response")?,
+            ),
+        )
+    } else {
+        (response.text().await.unwrap_or_default(), None)
+    };
+    Ok(FetchedWorkerList {
+        status,
+        body,
+        workers,
+    })
 }
 
 /// `gmcli worker remove <id>` — deregister a worker, drop its local record,
@@ -1430,12 +1460,14 @@ pub(crate) enum CvmTeardown {
 ///
 /// When the CVM will be deleted, [`preflight_cvm_delete`] first checks for the
 /// `phala` CLI and a Phala credential, so a missing one fails before anything
-/// changes. The CVM is touched only after the registry DELETE succeeds. A CVM that
-/// cannot be deleted (or whose `app_id` is not tracked) is an error after the
+/// changes. The CVM is touched only after the registry DELETE succeeds. A CVM
+/// that cannot be deleted (or whose `app_id` is not tracked) is an error after
 /// deregistration has been recorded, so the command exits non-zero with the
 /// `phala cvms delete` to run.
+///
+/// A DELETE 404 for a worker absent from the list fetched before it drops only
+/// the local record and keeps the CVM.
 pub(crate) async fn cmd_worker_remove(cfg: Config, id: &str, cvm: CvmTeardown) -> Result<()> {
-    let network = cfg.active_network().to_owned();
     let tracked = cfg.active_network_entry().and_then(|n| {
         n.worker_by_id(id)
             .or_else(|| n.worker_by_app_id(id))
@@ -1448,7 +1480,7 @@ pub(crate) async fn cmd_worker_remove(cfg: Config, id: &str, cvm: CvmTeardown) -
     }
 
     if tracked.is_some_and(|w| w.worker_id.is_empty()) {
-        let Some(record) = remove_provisional_worker(&network, id)? else {
+        let Some(record) = remove_provisional_worker(cfg.active_network(), id)? else {
             bail!(
                 "worker record '{id}' changed during removal; its CVM was NOT deleted. \
                  Check `gmcli worker list` and retry removal."
@@ -1460,60 +1492,110 @@ pub(crate) async fn cmd_worker_remove(cfg: Config, id: &str, cvm: CvmTeardown) -
         );
         let done = format!("the record for '{}' is dropped", record.app_name);
         let app_id = non_empty_app_id(&record.app_id);
-        return tear_down_cvm(&cvm, app_id, &record.app_name, &done);
+        return tear_down_cvm(&cvm, app_id, &record.app_name, &done, KEEP_CVM_FLAG);
     }
 
     let app_id = tracked_app_id.map(str::to_owned);
     let worker_id = tracked.map_or_else(|| id.to_owned(), |w| w.worker_id.clone());
+    remove_registered_worker(cfg, &worker_id, app_id.as_deref(), &cvm).await
+}
 
+async fn remove_registered_worker(
+    cfg: Config,
+    worker_id: &str,
+    app_id: Option<&str>,
+    cvm: &CvmTeardown,
+) -> Result<()> {
+    let network = cfg.active_network().to_owned();
     let mut client = RegistryClient::new(cfg);
     let hotkey = fetch_hotkey(&mut client).await?;
-    if let Some(app_id) = app_id.as_deref() {
-        ensure_registered_worker_runs_on(&mut client, &hotkey, &worker_id, app_id).await?;
-    }
-    let path = format!("/miners/{hotkey}/workers/{worker_id}");
-    let resp = client
-        .delete(&path)
-        .await
-        .with_context(|| format!("DELETE {path}"))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("worker remove failed ({status}): {body}");
-    }
+    let worker_list =
+        fetch_worker_list_for_removal(&mut client, &hotkey, worker_id, app_id).await?;
+    let deregistration =
+        delete_registered_worker(&mut client, &hotkey, worker_id, worker_list.as_ref()).await?;
 
     // Drop the local record so `worker list`/re-deploy don't reference a
     // deregistered worker. Locked so a concurrent deploy save can't resurrect it.
     let dropped = config::with_config_lock(|| {
         let mut cfg = config::load().context("load gmcli config")?;
         cfg.active_network = Some(network);
-        let dropped = cfg.active_entry_mut().remove_worker_by_id(&worker_id);
+        let dropped = cfg.active_entry_mut().remove_worker_by_id(worker_id);
         config::save(&cfg).context("persist worker removal to gmcli config")?;
         Ok(dropped.is_some())
     });
 
-    println!("Worker {worker_id} deregistered from the registry.");
-    let done = format!("worker {worker_id} is deregistered");
+    // The 404 may come from a login other than the one that registered the
+    // worker, so the CVM is never deleted on that path.
+    let (cvm, keep_reason, done) = match deregistration {
+        Deregistration::Deleted => {
+            println!("Worker {worker_id} deregistered from the registry.");
+            (
+                cvm,
+                KEEP_CVM_FLAG,
+                format!("worker {worker_id} is deregistered"),
+            )
+        }
+        Deregistration::NotRegistered => {
+            println!("The registry does not list worker {worker_id} under hotkey {hotkey}.");
+            (
+                &CvmTeardown::Keep,
+                "the registry returned 404",
+                format!("worker {worker_id} is not registered"),
+            )
+        }
+    };
+    finish_worker_removal(dropped, cvm, app_id, &done, keep_reason)
+}
+
+fn finish_worker_removal(
+    dropped: Result<bool>,
+    cvm: &CvmTeardown,
+    app_id: Option<&str>,
+    done: &str,
+    keep_reason: &str,
+) -> Result<()> {
     match dropped {
         Ok(dropped) => {
             if dropped {
                 println!("Dropped its local worker record.");
             }
-            tear_down_cvm(&cvm, app_id.as_deref(), "<app_id>", &done)
+            tear_down_cvm(cvm, app_id, "<app_id>", done, keep_reason)
         }
-        // The registry no longer has the worker, so its CVM must still be
-        // torn down; then report both outcomes.
+        // Honor the selected CVM action even if saving failed, then report both outcomes.
         Err(persist_err) => {
             let stale = format!(
                 "its local record could not be dropped and stays in gmcli config: {persist_err:#}"
             );
-            match tear_down_cvm(&cvm, app_id.as_deref(), "<app_id>", &done) {
+            match tear_down_cvm(cvm, app_id, "<app_id>", done, keep_reason) {
                 Ok(()) => bail!("{done}, but {stale}"),
                 Err(teardown_err) => bail!("{teardown_err:#}\n  also, {stale}"),
             }
         }
     }
+}
+
+async fn fetch_worker_list_for_removal(
+    client: &mut RegistryClient,
+    hotkey: &str,
+    worker_id: &str,
+    app_id: Option<&str>,
+) -> Result<Option<FetchedWorkerList>> {
+    let fetched = match fetch_worker_list(client, hotkey).await {
+        Ok(fetched) => Some(fetched),
+        Err(error) => {
+            if let Some(app_id) = app_id {
+                bail!(
+                    "could not read your registered workers to confirm worker {worker_id} still runs \
+                     on CVM {app_id}; nothing was deregistered or deleted. Retry shortly.\n  {error:#}"
+                );
+            }
+            None
+        }
+    };
+    if let (Some(app_id), Some(list)) = (app_id, fetched.as_ref()) {
+        ensure_registered_worker_runs_on(list, worker_id, app_id)?;
+    }
+    Ok(fetched)
 }
 
 /// Refuse to remove `worker_id` when the registry now serves it from a CVM
@@ -1525,29 +1607,22 @@ pub(crate) async fn cmd_worker_remove(cfg: Config, id: &str, cvm: CvmTeardown) -
 /// Acting on the stale pairing would deregister the worker that is serving
 /// now and delete the idle CVM, leaving the serving CVM running unregistered.
 /// A worker the registry no longer lists has nothing to compare and is left
-/// to the DELETE, as before.
-async fn ensure_registered_worker_runs_on(
-    client: &mut RegistryClient,
-    hotkey: &str,
+/// to the DELETE.
+fn ensure_registered_worker_runs_on(
+    fetched: &FetchedWorkerList,
     worker_id: &str,
     app_id: &str,
 ) -> Result<()> {
-    let path = format!("/miners/{hotkey}/workers");
-    let resp = client
-        .get(&path)
-        .await
-        .with_context(|| format!("GET {path}"))?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
+    if fetched.status == reqwest::StatusCode::NOT_FOUND {
         return Ok(());
     }
-    if !status.is_success() {
+    let Some(list) = fetched.workers.as_ref() else {
         bail!(
-            "could not read your registered workers ({status}) to confirm worker {worker_id} \
-             still runs on CVM {app_id}; nothing was deregistered or deleted. Retry shortly."
+            "could not read your registered workers ({}) to confirm worker {worker_id} \
+             still runs on CVM {app_id}; nothing was deregistered or deleted. Retry shortly.",
+            fetched.status
         );
-    }
-    let list: WorkerListResponse = resp.json().await.context("parse worker list response")?;
+    };
     let Some(entry) = list.workers.iter().find(|w| w.worker_id == worker_id) else {
         return Ok(());
     };
@@ -1561,6 +1636,39 @@ async fn ensure_registered_worker_runs_on(
          `phala cvms delete {app_id}`.",
         gm_miner_cli::workers::endpoint_mismatch(worker_id, &entry.endpoint, app_id)
     )
+}
+
+fn worker_is_absent_from_list(fetched: Option<&FetchedWorkerList>, worker_id: &str) -> bool {
+    fetched
+        .and_then(|fetched| fetched.workers.as_ref())
+        .is_some_and(|list| !list.workers.iter().any(|w| w.worker_id == worker_id))
+}
+
+enum Deregistration {
+    Deleted,
+    NotRegistered,
+}
+
+async fn delete_registered_worker(
+    client: &mut RegistryClient,
+    hotkey: &str,
+    worker_id: &str,
+    fetched: Option<&FetchedWorkerList>,
+) -> Result<Deregistration> {
+    let path = format!("/miners/{hotkey}/workers/{worker_id}");
+    let response = client
+        .delete(&path)
+        .await
+        .with_context(|| format!("DELETE {path}"))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(Deregistration::Deleted);
+    }
+    let body = response.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::NOT_FOUND && worker_is_absent_from_list(fetched, worker_id) {
+        return Ok(Deregistration::NotRegistered);
+    }
+    bail!("worker remove failed ({status}): {body}");
 }
 
 /// Fail before anything changes when the CVM delete could not run: no `phala`
@@ -1594,23 +1702,26 @@ fn non_empty_app_id(app_id: &str) -> Option<&str> {
 /// `fallback_id` is what to tell the operator to delete when no `app_id` is
 /// tracked: `<app_id>`, or a provisional record's CVM name (`phala cvms
 /// delete` accepts either).
+const KEEP_CVM_FLAG: &str = "--keep-cvm";
+
 fn tear_down_cvm(
     cvm: &CvmTeardown,
     app_id: Option<&str>,
     fallback_id: &str,
     done: &str,
+    keep_reason: &str,
 ) -> Result<()> {
     let (phala_api_key, app_id) = match (cvm, app_id) {
         (CvmTeardown::Keep, Some(app_id)) => {
             println!(
-                "Kept its Phala CVM (--keep-cvm). Delete it when ready:\n  \
+                "Kept its Phala CVM ({keep_reason}). Delete it when ready:\n  \
                  phala cvms delete {app_id}"
             );
             return Ok(());
         }
         (CvmTeardown::Keep, None) => {
             println!(
-                "No CVM deleted (--keep-cvm). Its app_id is not tracked locally, so gmcli \
+                "No CVM deleted ({keep_reason}). Its app_id is not tracked locally, so gmcli \
                  cannot tell which CVM it ran on; if `phala cvms list` shows one, delete \
                  it:\n  phala cvms delete {fallback_id}"
             );
