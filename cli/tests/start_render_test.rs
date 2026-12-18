@@ -781,7 +781,7 @@ fn direct_routes_preserve_native_paths_and_tls_pins() {
         assert!(selected["route"].get("regex_rewrite").is_none());
         assert_tls(&parsed, provider, host);
     }
-    for provider in ["anthropic", "openai", "gemini", "engy", "moonmath"] {
+    for provider in ["openai", "gemini", "engy", "moonmath"] {
         assert_eq!(
             cluster(&parsed, provider)["typed_extension_protocol_options"]
                 ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]["explicit_http_config"]
@@ -1237,8 +1237,12 @@ fn internal_headers_are_stripped_without_changing_provider_or_near_routing() {
     ]);
     assert!(status.success(), "render failed: {stderr}");
     let parsed = config(&rendered);
+    assert_eq!(
+        cluster(&parsed, "anthropic")["typed_extension_protocol_options"]
+            ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]["explicit_http_config"],
+        json!({"http_protocol_options": {}})
+    );
     for provider in [
-        "anthropic",
         "openai",
         "gemini",
         "chutes",
