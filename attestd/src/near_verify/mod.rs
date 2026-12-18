@@ -14,6 +14,7 @@ mod deployment;
 mod e2ee;
 mod error;
 mod evidence;
+mod lease;
 mod receipt;
 mod request;
 mod response;
@@ -179,6 +180,7 @@ pub struct NearVerifier {
     revoked: RevokedKeys,
     model_keys: &'static [(&'static str, &'static str)],
     checkpoints: Arc<checkpoint::Reader>,
+    leases: Arc<lease::Client>,
     survey: Option<Arc<survey::Survey>>,
     audits: Arc<Semaphore>,
     /// MiB of buffered request bodies, sealing buffers and complete responses
@@ -210,6 +212,12 @@ struct Sent {
 enum Review {
     Serving(Arc<checkpoint::Approval>),
     Survey(Arc<survey::Survey>),
+}
+
+struct Authenticated {
+    replica: ModelAttestation,
+    verified: VerifiedReplica,
+    boot: String,
 }
 
 struct DeploymentPolicy {
@@ -271,6 +279,10 @@ impl NearVerifier {
         let tls_config = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
+        let checkpoints = checkpoint::Reader::new(
+            std::env::var_os("GM_NEAR_SIGNED_CHECKPOINT_DIR").map(Into::into),
+        )?;
+        let leases = lease::Client::new(checkpoints.registry())?;
         Ok(Self {
             tls: TlsConnector::from(Arc::new(tls_config)),
             collateral: tee_evidence::collateral_client()?,
@@ -278,9 +290,8 @@ impl NearVerifier {
             targets: Arc::default(),
             revoked: Arc::default(),
             model_keys: &[],
-            checkpoints: Arc::new(checkpoint::Reader::new(
-                std::env::var_os("GM_NEAR_SIGNED_CHECKPOINT_DIR").map(Into::into),
-            )?),
+            checkpoints: Arc::new(checkpoints),
+            leases: Arc::new(leases),
             survey: None,
             audits: Arc::new(Semaphore::new(MAX_RECEIPT_AUDITS)),
             budget: Arc::new(Semaphore::new(BUDGET_MIB)),
@@ -822,12 +833,13 @@ impl NearVerifier {
             .as_ref()
             .err()
             .map(|error| (Instant::now(), format!("{error:#}")));
-        let (key, checkpoint_issued_at, expires_at) = verified?;
+        let (key, checkpoint_issued_at, expires_at, lease_until) = verified?;
         let evidence_left =
             Duration::from_secs(expires_at.saturating_sub(tee_evidence::unix_now()?));
+        let usable_until = Instant::now() + evidence_left.min(MAX_AGE);
         let cached = CachedKey {
             key,
-            usable_until: Instant::now() + evidence_left.min(MAX_AGE),
+            usable_until: lease_until.map_or(usable_until, |until| usable_until.min(until)),
             checkpoint_issued_at,
             evidence_expires_at: expires_at,
             generation: self
@@ -845,15 +857,30 @@ impl NearVerifier {
         target: NearTarget,
         report: Report,
         nonce: &[u8; 32],
-    ) -> Result<(ModelKey, u64, u64)> {
+    ) -> Result<(ModelKey, u64, u64, Option<Instant>)> {
         let raw = report.model_attestations;
         let replicas = blocking(move || evidence::replicas(raw.as_deref())).await?;
         // A rollout must apply one policy revision to the entire report.
-        let review = match &self.survey {
+        let mut review = match &self.survey {
             Some(survey) => Review::Survey(survey.clone()),
             None => Review::Serving(self.checkpoints.current(target).await?),
         };
         let jwks = self.nras_keys().await?;
+        let replicas =
+            futures_util::future::join_all(replicas.into_iter().map(|(key, replica)| {
+                let auth = self.authenticate_replica(target, replica, nonce, review.clone());
+                async move { (key, auth.await) }
+            }))
+            .await;
+        let pinned = self.pinned_key(target);
+        let (replicas, lease_until) = match &mut review {
+            Review::Serving(approval) => {
+                self.leases
+                    .extend(target.model, pinned, approval, replicas)
+                    .await?
+            }
+            Review::Survey(_) => (replicas, None),
+        };
         let outcomes =
             futures_util::future::join_all(replicas.into_iter().map(|(presented, replica)| {
                 let jwks = jwks.as_ref();
@@ -861,7 +888,7 @@ impl NearVerifier {
                 async move {
                     let (instance, outcome) = match replica {
                         Ok(replica) => {
-                            let instance = replica.info.instance_id.clone();
+                            let instance = replica.verified.instance_id.clone();
                             (
                                 instance,
                                 self.verify_replica(target, replica, nonce, jwks, review)
@@ -882,7 +909,6 @@ impl NearVerifier {
                 .filter(|(_, outcome)| outcome.is_ok())
                 .count(),
         };
-        let pinned = self.pinned_key(target);
         let (key, expires_at) = evidence::select_key(&outcomes, pinned)?;
         ensure!(
             !self.is_revoked(&key),
@@ -892,7 +918,7 @@ impl NearVerifier {
             Review::Serving(approval) => approval.doc.issued,
             Review::Survey(_) => 0,
         };
-        Ok((key, checkpoint_issued_at, expires_at))
+        Ok((key, checkpoint_issued_at, expires_at, lease_until))
     }
 
     /// A replica verification that failed within the backoff fails again
@@ -926,14 +952,14 @@ impl NearVerifier {
             .map(|(_, why)| why.clone())
     }
 
-    async fn verify_replica(
+    async fn authenticate_replica(
         &self,
         target: NearTarget,
-        mut replica: ModelAttestation,
+        replica: Result<ModelAttestation>,
         nonce: &[u8; 32],
-        jwks: Option<&nras::Jwks>,
         review: Review,
-    ) -> Result<VerifiedReplica> {
+    ) -> Result<Authenticated> {
+        let mut replica = replica?;
         let ((quote, quote_expiry), (manager, manager_expiry)) = tokio::try_join!(
             self.quote_fields(std::mem::take(&mut replica.intel_quote)),
             async {
@@ -944,9 +970,49 @@ impl NearVerifier {
                 .context("compose-manager quote")
             },
         )?;
-        let (mut verified, policy, request, gpus) = self
-            .replica_evidence(target, replica, nonce, &(quote, manager), review)
-            .await?;
+        let nonce = *nonce;
+        let pinned_key = self.pinned_key(target);
+        blocking(move || {
+            let mut verified = evidence::verify_identity(
+                &replica,
+                target.model,
+                pinned_key,
+                &nonce,
+                &quote,
+                &manager,
+            )?;
+            verified.expires_at = quote_expiry.min(manager_expiry);
+            let boot = checkpoint::boot(&quote, &manager);
+            if let Review::Serving(approval) = review {
+                let actions = &mut replica.compose_manager_attestation.actions;
+                *actions = Self::checkpoint_actions(
+                    &approval,
+                    target,
+                    &verified,
+                    &boot,
+                    actions,
+                    tee_evidence::unix_now()?,
+                )?;
+            }
+            Ok(Authenticated {
+                replica,
+                verified,
+                boot,
+            })
+        })
+        .await
+    }
+
+    async fn verify_replica(
+        &self,
+        target: NearTarget,
+        authenticated: Authenticated,
+        nonce: &[u8; 32],
+        jwks: Option<&nras::Jwks>,
+        review: Review,
+    ) -> Result<VerifiedReplica> {
+        let (mut verified, policy, request, gpus) =
+            Self::replica_evidence(target, authenticated, nonce, review).await?;
         let DeploymentPolicy {
             deployed,
             revision,
@@ -958,10 +1024,7 @@ impl NearVerifier {
             .await
             .context("replica GPU evidence")?;
         verified.deployed = format!("{deployed} (allow-list revision {revision})");
-        verified.expires_at = quote_expiry
-            .min(manager_expiry)
-            .min(gpu_expiry)
-            .min(policy_expiry);
+        verified.expires_at = verified.expires_at.min(gpu_expiry).min(policy_expiry);
         ensure!(
             verified.expires_at > tee_evidence::unix_now()?,
             "NEAR evidence expired during verification"
@@ -973,35 +1036,30 @@ impl NearVerifier {
     }
 
     async fn replica_evidence(
-        &self,
         target: NearTarget,
-        replica: ModelAttestation,
+        authenticated: Authenticated,
         nonce: &[u8; 32],
-        quotes: &(QuoteFields, QuoteFields),
         review: Review,
     ) -> Result<(VerifiedReplica, DeploymentPolicy, Value, usize)> {
-        let (quote, manager) = *quotes;
         let nonce = *nonce;
-        let pinned_key = self.pinned_key(target);
         blocking(move || {
-            let verified = evidence::verify_identity(
-                &replica,
-                target.model,
-                pinned_key,
-                &nonce,
-                &quote,
-                &manager,
-            )?;
+            let Authenticated {
+                replica,
+                verified,
+                boot,
+            } = authenticated;
             let actions = &replica.compose_manager_attestation.actions;
-            let boot = checkpoint::boot(&quote, &manager);
             let now = tee_evidence::unix_now()?;
             let policy = match review {
                 Review::Survey(survey) => {
                     Self::verify_survey(&survey, target, &verified, &boot, actions, now)?
                 }
-                Review::Serving(approval) => {
-                    Self::verify_checkpoint(&approval, target, &verified, &boot, actions, now)?
-                }
+                Review::Serving(approval) => DeploymentPolicy {
+                    deployed: approval.deployments.check_live(actions, target.model)?,
+                    revision: approval.deployments.revision(),
+                    expires_at: approval.doc.expires,
+                    observed: None,
+                },
             };
             let (request, gpus) = evidence::gpu_request(&replica, &nonce)?;
             Ok((verified, policy, request, gpus))
@@ -1035,16 +1093,15 @@ impl NearVerifier {
         })
     }
 
-    fn verify_checkpoint(
+    fn checkpoint_actions(
         approval: &checkpoint::Approval,
         target: NearTarget,
         verified: &VerifiedReplica,
         boot: &str,
         actions: &[Value],
         now: u64,
-    ) -> Result<DeploymentPolicy> {
+    ) -> Result<Vec<Value>> {
         let doc = &approval.doc;
-        let deployments = &approval.deployments;
         let key = verified.key.hex();
         let live = checkpoint::project(actions)?;
         let (_, start) =
@@ -1056,18 +1113,11 @@ impl NearVerifier {
             .filter(|view| {
                 deployment::lifetime_start(&view.history).is_some_and(|(_, old)| old == start)
             });
-        let deployed = if let Some(prior) = prior {
-            let updated = prior.advance(&live, now)?;
-            deployments.check_live(&updated.history, target.model)?
+        if let Some(prior) = prior {
+            Ok(prior.advance(&live, now)?.history)
         } else {
-            deployments.check_live(actions, target.model)?
-        };
-        Ok(DeploymentPolicy {
-            deployed,
-            revision: deployments.revision(),
-            expires_at: doc.expires,
-            observed: None,
-        })
+            Ok(live)
+        }
     }
 
     async fn nras_keys(&self) -> Result<Option<nras::Jwks>> {
