@@ -33,9 +33,9 @@ openssl req -x509 -new -key custody_leaf_key.pk8 -keyform DER -subj "/CN=llm.kub
   response on AMD SEV-SNP, captured verbatim 2026-12-08T10:34:54Z (pod
   `litellm-b7b8c4497-f8p85`), and `custody-session-leaf.der`, the leaf of the
   same TLS connection. The leaf's key is the statement's per-boot key.
-- `tee-measurements-v163.json`: the unmodified signed release document at
-  `https://kubetee.ai/.well-known/tee-measurements.json` (version 163), fetched
-  2026-12-17. The compiled initial signed head and GM-reviewed production
+- `tee-measurements-v166.json`: the unmodified signed release document at
+  `https://kubetee.ai/.well-known/tee-measurements.json` (version 166), fetched
+  2026-12-18. The compiled initial signed head and GM-reviewed production
   release pairs are pinned to this document.
 - `tee-measurements-v74.json`: the earlier signed release document (version 74)
   that lists the captured 2026-12-08 response's `(measurement, host_data)` pair;
