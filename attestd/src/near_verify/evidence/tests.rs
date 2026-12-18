@@ -375,7 +375,8 @@ fn serving_preserves_the_checkpoint_order_within_one_manager_lifetime() {
         },
     };
     let check = |live: &[Value]| {
-        NearVerifier::verify_checkpoint(&approval, target, &verified, "boot", live, observed + 60)
+        NearVerifier::checkpoint_actions(&approval, target, &verified, "boot", live, observed + 60)
+            .and_then(|actions| approval.deployments.check_live(&actions, MODEL))
     };
     check(&actions).unwrap();
     let earlier = &actions[..actions.len() - 1];
@@ -402,9 +403,10 @@ fn a_replica_reporting_another_instance_than_its_rtmr3_fails() {
 
 #[test]
 fn the_verified_instance_id_is_the_one_rtmr3_records() {
-    let replica = &replicas()[1];
+    let mut replica = replicas().remove(1);
+    replica.info.instance_id.make_ascii_uppercase();
     assert_eq!(
-        verify(replica).unwrap().instance_id,
+        verify(&replica).unwrap().instance_id,
         "0e37e762461970e8e40eb0eaddbb180588524827"
     );
 }

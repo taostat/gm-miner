@@ -304,7 +304,7 @@ the fresh nonce. The verifier checks the launcher identity, compose and
 OS measurements, verifies the same instance's quoted compose-manager log,
 and requires signed NVIDIA NRAS verdicts for the reported GPUs. Verified
 keys last up to ten minutes, bounded by the earliest expiry of the Intel
-collateral, NVIDIA verdicts and deployment checkpoint.
+collateral, NVIDIA verdicts, deployment checkpoint and any registry lease.
 
 #### Deployment checkpoints and rollout
 
@@ -347,6 +347,25 @@ the resulting history.
    require review and approval of a new miner image. Model keys live in
    `TARGETS` in `attestd/src/near_verify/mod.rs`, and gateway and launcher
    measurements in `attestd/src/near_verify/evidence.rs`.
+
+#### Registry leases
+
+After authenticating a replica's log and reconciling its checkpoint
+history, the verifier checks for staged or started compose versions
+missing from the signed policy. It requests leases from
+`GET /attestations/tee/lease` on the checkpoint's origin. Each lease
+describes the version's services and serving chains. The verifier adds
+leased versions to a private copy of the policy for that report. The
+key expires by the earliest lease deadline and at most ten minutes
+after lookup begins.
+
+A lease is used only within seven days of the version's earliest quoted
+staging or start, in the live log or the signed history. The verifier
+skips all lookups if the report has more than 16 unknown versions.
+Otherwise it queries eligible versions concurrently, retrying once on
+transport errors or a status other than 200 or 404. A refusal, failed
+lookup or mismatched answer leaves the version unreviewed. Clients
+require wire version 1 and ignore unknown fields.
 
 #### Requests, responses and billing
 
