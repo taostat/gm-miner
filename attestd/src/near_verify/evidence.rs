@@ -378,6 +378,13 @@ pub fn gpu_request(replica: &ModelAttestation, nonce: &[u8; 32]) -> Result<(Valu
     Ok((request, evidence.len()))
 }
 
+pub(super) fn presents_pinned(presented: &str, pinned: &str) -> bool {
+    presented
+        .strip_prefix("0x")
+        .unwrap_or(presented)
+        .eq_ignore_ascii_case(pinned)
+}
+
 /// The model's pinned key, if at least one listed replica presents it and
 /// every listed replica presenting it passed. Returns it with the earliest
 /// evidence expiry among those replicas. A replica presenting another key
@@ -395,17 +402,13 @@ pub fn select_key(
     let mut pinned_failed = false;
     let mut failures = Vec::new();
     for (presented, outcome) in outcomes {
-        let presents_pinned = presented
-            .strip_prefix("0x")
-            .unwrap_or(presented)
-            .eq_ignore_ascii_case(pinned);
         match outcome {
             Ok(replica) => {
                 key = Some(replica.key);
                 expires_at = expires_at.min(replica.expires_at);
             }
             Err(error) => {
-                pinned_failed |= presents_pinned;
+                pinned_failed |= presents_pinned(presented, pinned);
                 failures.push(format!("{error:#}"));
             }
         }

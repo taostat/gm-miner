@@ -66,6 +66,18 @@ struct Version {
     serving: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// A version described by a registry lease.
+pub(super) struct LeasedVersion(Version);
+
+impl LeasedVersion {
+    pub(super) fn parse(scope: Value) -> Result<Self> {
+        let version: Version =
+            serde_json::from_value(scope).context("decode leased compose scope")?;
+        version.validate()?;
+        Ok(Self(version))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Target {
@@ -284,6 +296,27 @@ impl Allowlist {
 
     fn version(&self, path: &str, sha: &str) -> Option<&Version> {
         self.versions.get(path)?.get(sha)
+    }
+
+    pub(super) fn reviews(&self, path: &str, sha: &str) -> bool {
+        self.version(path, sha).is_some()
+    }
+
+    /// A private copy that also accepts the leased versions; reviewed ones are kept as signed.
+    pub(super) fn with_leases(
+        &self,
+        leases: impl IntoIterator<Item = (String, String, LeasedVersion)>,
+    ) -> Self {
+        let mut merged = self.clone();
+        for (path, sha, LeasedVersion(version)) in leases {
+            merged
+                .versions
+                .entry(path)
+                .or_default()
+                .entry(sha)
+                .or_insert(version);
+        }
+        merged
     }
 
     /// The reviewed version `action` brought up; a stop or unknown version fails.
