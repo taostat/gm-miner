@@ -26,10 +26,13 @@ explains the table and how to set each upstream up.
 | `qwen/qwen3.5-397b-a17b-tee` | `chutes/Qwen/Qwen3.5-397B-A17B-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
 | `qwen/qwen3.5-27b-tee` | `chutes/Qwen/Qwen3.5-27B-TEE` | `llm.chutes.ai` | `--chutes` |
 | `qwen/qwen3.6-27b-tee` | `chutes/Qwen/Qwen3.6-27B-TEE` | `llm.chutes.ai` | `--chutes` |
+| `qwen/qwen3.8-27b-uncensored-tee` | `chutes/orcarouter/Qwen3.8-27B-Uncensored-TEE` | `llm.chutes.ai` | `--chutes` |
 | `deepseek/deepseek-v3.2-tee` | `chutes/deepseek-ai/DeepSeek-V3.2-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
 | `deepseek/deepseek-v4-flash-0731-tee` | `chutes/deepseek-ai/DeepSeek-V4-Flash-0731-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
 | `deepseek/deepseek-v4.1-flash-1214-tee` | `chutes/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE` | `llm.chutes.ai` | `--chutes` |
+| `deepseek/deepseek-v4.1-flash-1214-uncensored-tee` | `chutes/dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE` | `llm.chutes.ai` | `--chutes` |
 | `google/gemma-4-26b-a4b-it-tee` | `chutes/google/gemma-4-26B-A4B-it-TEE` | `llm.chutes.ai` | `--chutes` |
+| `google/gemma-4-31b-heretic-tee` | `chutes/coder3101/gemma-4-31B-it-heretic-TEE` | `llm.chutes.ai` | `--chutes` |
 | `google/gemma-4-31b-turbo-tee` | `chutes/google/gemma-4-31B-turbo-TEE` | `llm.chutes.ai` | `--chutes` |
 | `moonshot/kimi-k2.6-tee` | `chutes/moonshotai/Kimi-K2.6-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
 | `moonshot/kimi-k3-tee` | `chutes/moonshotai/Kimi-K3-TEE` | `llm.chutes.ai` | `--chutes` |
@@ -37,6 +40,7 @@ explains the table and how to set each upstream up.
 | `mistral/mistral-nemo-instruct-2407-tee` | `chutes/unsloth/Mistral-Nemo-Instruct-2407-TEE` | retired by Chutes (2026-10-28) | `--chutes` |
 | `zai/glm-5.1-tee` | `chutes/zai-org/GLM-5.1-TEE` | `llm.chutes.ai` | `--chutes` |
 | `zai/glm-5.2-tee` | `chutes/zai-org/GLM-5.2-TEE` | `llm.chutes.ai` | `--chutes` |
+| `zai/glm-5.3-flash-uncensored-tee` | `chutes/dealignai/GLM-5.3-Flash-UNCENSORED-TEE` | `llm.chutes.ai` | `--chutes` |
 | `zai/glm-5.2` | `deepinfra/zai-org/GLM-5.2` | `api.deepinfra.com` | `--deepinfra` |
 | `zai/glm-5.3` | `deepinfra/zai-org/GLM-5.3` | `api.deepinfra.com` | `--deepinfra` |
 | `zai/glm-5.3-flash` | `deepinfra/zai-org/GLM-5.3-Flash` | `api.deepinfra.com` | `--deepinfra` |
