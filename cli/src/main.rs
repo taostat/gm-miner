@@ -1704,7 +1704,7 @@ mod tests {
     async fn worker_add_rejects_missing_release_and_template_mismatch_before_cvm_creation() {
         use super::{cmd_deploy, DeployArgs, RegistryClient, WorkerRegistration};
         use gm_miner_cli::config::ProviderKeys;
-        use gm_miner_cli::deploy::{DeployOutcome, PhalaClient, RegistryCredentials};
+        use gm_miner_cli::deploy::{DeployOutcome, PhalaClient, PhalaDeployOptions};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1718,9 +1718,7 @@ mod tests {
                 _kms_contract_id: &str,
                 _: &str,
                 _: &ProviderKeys,
-                _: &str,
-                _: Option<&RegistryCredentials>,
-                _: u64,
+                _: PhalaDeployOptions<'_>,
             ) -> anyhow::Result<DeployOutcome> {
                 self.deploy_calls.fetch_add(1, Ordering::Relaxed);
                 anyhow::bail!("unexpected CVM creation attempt");
@@ -1807,7 +1805,7 @@ mod tests {
     async fn deploy_rejects_a_secondary_worker_app_name() {
         use super::{cmd_deploy, DeployArgs, RegistryClient, WorkerRegistration};
         use gm_miner_cli::config::ProviderKeys;
-        use gm_miner_cli::deploy::{DeployOutcome, PhalaClient, RegistryCredentials};
+        use gm_miner_cli::deploy::{DeployOutcome, PhalaClient, PhalaDeployOptions};
 
         struct UnusedPhala;
         impl PhalaClient for UnusedPhala {
@@ -1816,9 +1814,7 @@ mod tests {
                 _kms_contract_id: &str,
                 _compose: &str,
                 _keys: &ProviderKeys,
-                _node_secret: &str,
-                _registry_creds: Option<&RegistryCredentials>,
-                _boot_timeout_secs: u64,
+                _options: PhalaDeployOptions<'_>,
             ) -> anyhow::Result<DeployOutcome> {
                 anyhow::bail!("the worker-#1 guard must bail before any CVM work")
             }

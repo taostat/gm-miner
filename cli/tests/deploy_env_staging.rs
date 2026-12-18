@@ -10,12 +10,12 @@
 use std::os::unix::fs::PermissionsExt as _;
 
 use gm_miner_cli::config::ProviderKeys;
-use gm_miner_cli::deploy::{PhalaClient as _, RealPhalaClient};
+use gm_miner_cli::deploy::{PhalaClient as _, PhalaDeployOptions, RealPhalaClient};
 
 /// The fake `phala`: on `deploy`, logs the `--env` path, a marker if the file
 /// holds the node secret, and the file's and its directory's permissions,
-/// then succeeds or fails as `$TEST_DEPLOY` says. Every `cvms` call answers
-/// with a CVM detail document that has hashes and an endpoint.
+/// then succeeds or fails as `$TEST_DEPLOY` says. The name lookup returns the
+/// created app ID, and the subsequent `cvms get` returns its hashes/endpoint.
 const FAKE_PHALA: &str = r#"#!/bin/sh
 case "$1" in
   deploy)
@@ -31,7 +31,10 @@ case "$1" in
     [ "$TEST_DEPLOY" = ok ] || { echo 'deploy refused' >&2; exit 1; }
     exit 0;;
   cvms)
-    printf '%s\n' '{"app_id":"abc","compose_hash":"aa","os":{"os_image_hash":"bb"},"endpoints":[{"app":"https://abc-8080.dstack-prod5.phala.network"}]}';;
+    case "$2" in
+      list) printf '%s\n' '{"success":true,"page":1,"totalPages":1,"items":[{"name":"gm-miner-1","app_id":"abc"}]}';;
+      get) printf '%s\n' '{"app_id":"abc","compose_hash":"aa","os":{"os_image_hash":"bb"},"endpoints":[{"app":"https://abc-8080.dstack-prod5.phala.network"}]}';;
+    esac;;
 esac
 "#;
 
@@ -63,15 +66,34 @@ fn the_env_file_is_private_while_phala_reads_it_and_gone_afterwards() {
             "40G",
             "dstack-0.6.5",
         );
+        let mut saved_app_id = None;
+        let mut on_cvm_created = |app_id: &str| {
+            saved_app_id = Some(app_id.to_owned());
+            Ok(())
+        };
         let result = client.deploy(
             "kms",
             "services: {}\n",
             &keys,
-            "staged-node-secret",
-            None,
-            5,
+            PhalaDeployOptions {
+                node_secret: "staged-node-secret",
+                registry_creds: None,
+                boot_timeout_secs: 5,
+                on_cvm_created: &mut on_cvm_created,
+            },
         );
         assert_eq!(result.is_ok(), outcome == "ok", "{outcome}: {result:?}");
+        let expected_saved = (outcome == "ok").then_some("abc");
+        assert_eq!(saved_app_id.as_deref(), expected_saved, "{outcome}");
+        if outcome == "fail" {
+            assert!(
+                result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| error.to_string().contains("deploy refused")),
+                "a failed deploy keeps phala's error"
+            );
+        }
 
         let logged = std::fs::read_to_string(&log).expect("phala deploy ran");
         let lines: Vec<&str> = logged.lines().collect();

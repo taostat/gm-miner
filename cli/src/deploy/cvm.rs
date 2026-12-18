@@ -13,6 +13,18 @@ use crate::deploy::registry_auth::RegistryCredentials;
 /// Default poll interval when waiting for the CVM to boot (seconds).
 pub const POLL_INTERVAL_SECS: u64 = 5;
 
+/// Options for a [`PhalaClient::deploy`] call.
+pub struct PhalaDeployOptions<'a> {
+    /// The worker's node secret, encrypted as `GM_NODE_SECRET` alongside the provider keys.
+    pub node_secret: &'a str,
+    /// Private-registry pull credentials encrypted into the CVM environment.
+    pub registry_creds: Option<&'a RegistryCredentials>,
+    /// Maximum time to poll for the measured hashes and endpoint.
+    pub boot_timeout_secs: u64,
+    /// Persist the app ID after Phala returns from creation and before polling.
+    pub on_cvm_created: &'a mut dyn FnMut(&str) -> Result<()>,
+}
+
 /// Abstraction over the `phala` CLI, injectable for tests.
 ///
 /// The real implementation ([`RealPhalaClient`]) shells out to
@@ -24,14 +36,7 @@ pub trait PhalaClient {
     ///
     /// `compose_yaml` is the rendered compose file content; `env_vars` are
     /// the operator's provider API keys, encrypted client-side to the CVM
-    /// key by `phala deploy`. `node_secret` is the miner's node secret
-    /// (Mechanism 1 of `docs/plans/attestation-and-identity.md`), passed in
-    /// the same encrypted env as `GM_NODE_SECRET`. `registry_creds`, when
-    /// present, are private-registry pull credentials written into the
-    /// same encrypted env so the CVM's pre-launch script can `docker login`
-    /// and pull the (private) miner image. `boot_timeout_secs` controls
-    /// how long to poll for the measured hashes before giving up.
-    /// `kms_contract_id` comes from the registry's default or a validated
+    /// key by `phala deploy`. `kms_contract_id` comes from the registry's default or a validated
     /// explicit override.
     ///
     /// # Errors
@@ -42,9 +47,7 @@ pub trait PhalaClient {
         kms_contract_id: &str,
         compose_yaml: &str,
         env_vars: &ProviderKeys,
-        node_secret: &str,
-        registry_creds: Option<&RegistryCredentials>,
-        boot_timeout_secs: u64,
+        options: PhalaDeployOptions<'_>,
     ) -> Result<DeployOutcome>;
 
     /// The Phala Cloud `app_id` of a CVM already deployed under this client's
@@ -108,6 +111,30 @@ impl RealPhalaClient {
     pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
         self.api_key = api_key;
         self
+    }
+
+    fn record_created_cvm(
+        &self,
+        on_cvm_created: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<String> {
+        // `phala deploy --json` does not print clean JSON on success, so the new
+        // CVM is resolved by name; preflight refused a name that already existed.
+        let app_id = self
+            .existing_cvm_app_id()
+            .with_context(|| format!("resolve the app_id for CVM '{}' after phala deploy", self.app_name))?
+            .with_context(|| {
+                format!(
+                    "phala deploy succeeded, but no CVM named '{}' was found to save before boot polling",
+                    self.app_name
+                )
+            })?;
+        on_cvm_created(&app_id).with_context(|| {
+            format!(
+                "CVM '{}' was created with app_id {app_id}, but its ID could not be saved to the local worker record",
+                self.app_name
+            )
+        })?;
+        Ok(app_id)
     }
 }
 
@@ -548,8 +575,8 @@ pub struct PhalaDeployArgs<'a> {
 /// and request JSON output plus `--wait` so the call returns only once the
 /// CVM is up. The deployed CVM's identity is *not* scraped from
 /// `phala deploy`'s stdout (its success output mixes a human-readable
-/// `Provisioning CVM ...` line with the JSON); it is resolved afterwards
-/// via `phala cvms get <name>`, keyed on the `--name` set here.
+/// `Provisioning CVM ...` line with the JSON); its `app_id` is looked up
+/// afterwards by the `--name` set here.
 ///
 /// Extracted from [`RealPhalaClient::deploy`] so the wiring can be asserted
 /// without spawning a subprocess.
@@ -587,8 +614,7 @@ pub fn build_phala_deploy_args(args: &PhalaDeployArgs<'_>) -> Vec<String> {
 /// endpoint — from the single CVM-detail document.
 ///
 /// `cvm_id` is any identifier `phala cvms get` accepts: an `app_id`, a
-/// UUID, or the CVM *name*. `gmcli deploy` passes the name it set with
-/// `phala deploy --name`.
+/// UUID, or the CVM *name*. `gmcli deploy` passes the created CVM's `app_id`.
 ///
 /// Returns `Ok(None)` when the command exited non-zero (the CVM is not
 /// ready) or when either hash or the endpoint is still absent/empty.
@@ -731,11 +757,16 @@ impl PhalaClient for RealPhalaClient {
         kms_contract_id: &str,
         compose_yaml: &str,
         env_vars: &ProviderKeys,
-        node_secret: &str,
-        registry_creds: Option<&RegistryCredentials>,
-        boot_timeout_secs: u64,
+        options: PhalaDeployOptions<'_>,
     ) -> Result<DeployOutcome> {
         use std::fs;
+
+        let PhalaDeployOptions {
+            node_secret,
+            registry_creds,
+            boot_timeout_secs,
+            on_cvm_created,
+        } = options;
 
         fs::create_dir_all(&self.project_dir)
             .with_context(|| format!("create project dir {}", self.project_dir.display()))?;
@@ -799,16 +830,21 @@ impl PhalaClient for RealPhalaClient {
             );
         }
 
-        // `phala deploy --json` succeeded. Its success-path stdout is not
-        // a clean JSON object (see `build_phala_deploy_args`), so the
-        // deployed CVM is resolved by name via the poll loop below rather
-        // than by scraping this output.
+        let app_id = self.record_created_cvm(on_cvm_created)?;
+
         println!(
-            "phala deploy succeeded for CVM {}; waiting for the CVM to report hashes ...",
-            self.app_name
+            "phala deploy succeeded for CVM {} (app_id {}); waiting for the CVM to report hashes ...",
+            self.app_name, app_id
         );
 
-        poll_phala_cvm_outcome(&self.app_name, self.api_key.as_deref(), boot_timeout_secs)
+        poll_phala_cvm_outcome(&app_id, self.api_key.as_deref(), boot_timeout_secs).with_context(
+            || {
+                format!(
+                    "boot poll failed for CVM '{}' (app_id {app_id})",
+                    self.app_name
+                )
+            },
+        )
     }
 
     fn existing_cvm_app_id(&self) -> Result<Option<String>> {
@@ -838,7 +874,7 @@ fn remove_env_dir(env_dir: tempfile::TempDir) {
 /// non-empty, or until `timeout_secs` elapses.
 ///
 /// `cvm_id` is any identifier `phala cvms get` accepts — `gmcli deploy`
-/// passes the CVM name it set with `phala deploy --name`.
+/// passes the created CVM's `app_id`.
 ///
 /// # Errors
 /// Returns an error if `phala` cannot be spawned, emits unparseable JSON,

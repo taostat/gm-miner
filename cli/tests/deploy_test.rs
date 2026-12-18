@@ -18,7 +18,7 @@ use gm_miner_cli::{
     deploy::{
         fetch_supported_versions, prepare_deploy_target, render_compose, resolve_image_source,
         select_version, verify_hashes, DeployOutcome, DstackDeployResult, ImageProvisioner,
-        ImageSource, ImageVersion, PhalaClient, RegistryCredentials, COMPOSE_TEMPLATE,
+        ImageSource, ImageVersion, PhalaClient, PhalaDeployOptions, COMPOSE_TEMPLATE,
     },
 };
 use std::collections::HashMap;
@@ -54,11 +54,10 @@ impl PhalaClient for StubPhala {
         _kms_contract_id: &str,
         _compose_yaml: &str,
         _env_vars: &ProviderKeys,
-        _node_secret: &str,
-        _registry_creds: Option<&RegistryCredentials>,
-        _boot_timeout_secs: u64,
+        options: PhalaDeployOptions<'_>,
     ) -> anyhow::Result<DeployOutcome> {
         self.deploy_called.set(true);
+        (options.on_cvm_created)("app_x")?;
         Ok(DeployOutcome {
             hashes: DstackDeployResult {
                 compose_sha256: self.compose_sha256.clone(),
@@ -83,10 +82,9 @@ impl PhalaClient for TimedOutPhala {
         _kms_contract_id: &str,
         _compose_yaml: &str,
         _env_vars: &ProviderKeys,
-        _node_secret: &str,
-        _registry_creds: Option<&RegistryCredentials>,
-        _boot_timeout_secs: u64,
+        options: PhalaDeployOptions<'_>,
     ) -> anyhow::Result<DeployOutcome> {
+        (options.on_cvm_created)("app_x")?;
         anyhow::bail!(
             "timed out after 0s waiting for the CVM to report hashes \
              (compose_hash/os_image_hash never appeared in \
@@ -109,9 +107,7 @@ impl PhalaClient for FailingPhala {
         _kms_contract_id: &str,
         _compose_yaml: &str,
         _env_vars: &ProviderKeys,
-        _node_secret: &str,
-        _registry_creds: Option<&RegistryCredentials>,
-        _boot_timeout_secs: u64,
+        _options: PhalaDeployOptions<'_>,
     ) -> anyhow::Result<DeployOutcome> {
         anyhow::bail!("phala deploy exited with status 1");
     }
@@ -288,14 +284,18 @@ async fn deploy_flow_matched_hashes_calls_verify_ok() {
         ..ProviderKeys::default()
     };
     let rendered = render_compose(COMPOSE_TEMPLATE, "ghcr.io/o/app@sha256:abc", "testnet").unwrap();
+    let mut on_cvm_created = |_: &str| -> anyhow::Result<()> { Ok(()) };
     let actual = stub
         .deploy(
             "registry-selected-contract",
             &rendered,
             &keys,
-            "test-node-secret-1234",
-            None,
-            300,
+            PhalaDeployOptions {
+                node_secret: "test-node-secret-1234",
+                registry_creds: None,
+                boot_timeout_secs: 300,
+                on_cvm_created: &mut on_cvm_created,
+            },
         )
         .unwrap();
 
@@ -332,14 +332,18 @@ async fn deploy_flow_mismatched_hashes_causes_verify_error() {
         ..ProviderKeys::default()
     };
     let rendered = render_compose(COMPOSE_TEMPLATE, "ghcr.io/o/app@sha256:abc", "testnet").unwrap();
+    let mut on_cvm_created = |_: &str| -> anyhow::Result<()> { Ok(()) };
     let actual = stub
         .deploy(
             "registry-selected-contract",
             &rendered,
             &keys,
-            "test-node-secret-1234",
-            None,
-            300,
+            PhalaDeployOptions {
+                node_secret: "test-node-secret-1234",
+                registry_creds: None,
+                boot_timeout_secs: 300,
+                on_cvm_created: &mut on_cvm_created,
+            },
         )
         .unwrap();
 
@@ -447,14 +451,18 @@ fn phala_failure_surfaces_as_error() {
         chutes: None,
         ..ProviderKeys::default()
     };
+    let mut on_cvm_created = |_: &str| -> anyhow::Result<()> { Ok(()) };
     let err = FailingPhala
         .deploy(
             "registry-selected-contract",
             "compose-content",
             &keys,
-            "test-node-secret-1234",
-            None,
-            300,
+            PhalaDeployOptions {
+                node_secret: "test-node-secret-1234",
+                registry_creds: None,
+                boot_timeout_secs: 300,
+                on_cvm_created: &mut on_cvm_created,
+            },
         )
         .expect_err("failing phala must produce an error");
     assert!(err.to_string().contains("phala deploy exited"));
@@ -473,14 +481,18 @@ fn timeout_error_is_actionable() {
         chutes: None,
         ..ProviderKeys::default()
     };
+    let mut on_cvm_created = |_: &str| -> anyhow::Result<()> { Ok(()) };
     let err = TimedOutPhala
         .deploy(
             "registry-selected-contract",
             "compose",
             &keys,
-            "test-node-secret-1234",
-            None,
-            0,
+            PhalaDeployOptions {
+                node_secret: "test-node-secret-1234",
+                registry_creds: None,
+                boot_timeout_secs: 0,
+                on_cvm_created: &mut on_cvm_created,
+            },
         )
         .expect_err("timed-out deploy must produce an error");
     let msg = err.to_string();
