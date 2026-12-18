@@ -77,6 +77,25 @@ fn image_versions(image_ref: &str) -> Value {
     ]})
 }
 
+const FAKE_PHALA: &str = "#!/bin/sh\n\
+    printf '%s\\n' \"$*\" >> \"$TEST_CALLS\"\n\
+    [ ! -f phala.toml ] || exit 41\n\
+    if [ \"$TEST_REQUIRE_CREDENTIALS\" = 1 ]; then\n\
+      [ -f \"$PHALA_CLOUD_DIR/credentials.json\" ] || exit 42\n\
+    fi\n\
+    case \"$1\" in\n\
+      --version) printf '1.2.1\\n';;\n\
+      whoami) exit 0;;\n\
+      cvms)\n\
+        case \"$2\" in\n\
+          list) if [ -f \"$TEST_DEPLOY_ARGS\" ]; then printf '{\"items\":[{\"name\":\"gm-miner-1\",\"app_id\":\"app-created\"}],\"page\":1,\"totalPages\":1}\\n'; else printf '{\"items\":[],\"page\":1,\"totalPages\":0}\\n'; fi;;\n\
+          get) printf '{\"app_id\":\"app-created\",\"compose_hash\":\"%s\",\"os\":{\"os_image_hash\":\"%s\"},\"endpoints\":[{\"app\":\"%s\"}]}\\n' \"$TEST_COMPOSE_HASH\" \"$TEST_OS_IMAGE_HASH\" \"$TEST_ENDPOINT\";;\n\
+          *) exit 58;;\n\
+        esac;;\n\
+      deploy) printf '%s\\n' \"$@\" > \"$TEST_DEPLOY_ARGS\"; exit \"${TEST_DEPLOY_EXIT:-57}\";;\n\
+      *) exit 58;;\n\
+    esac\n";
+
 struct Fixture {
     dir: tempfile::TempDir,
     server: MockServer,
@@ -121,27 +140,7 @@ impl Fixture {
         std::fs::write(dir.path().join("phala.toml"), "id = 'existing-cvm'\n")
             .expect("write ambient caller project");
         for (name, script) in [
-            (
-                "phala",
-                "#!/bin/sh\n\
-                printf '%s\\n' \"$*\" >> \"$TEST_CALLS\"\n\
-                [ ! -f phala.toml ] || exit 41\n\
-                if [ \"$TEST_REQUIRE_CREDENTIALS\" = 1 ]; then\n\
-                  [ -f \"$PHALA_CLOUD_DIR/credentials.json\" ] || exit 42\n\
-                fi\n\
-                case \"$1\" in\n\
-                  --version) printf '1.2.1\\n';;\n\
-                  whoami) exit 0;;\n\
-                  cvms)\n\
-                    case \"$2\" in\n\
-                      list) printf '{\"items\":[],\"page\":1,\"totalPages\":0}\\n';;\n\
-                      get) printf '{\"app_id\":\"app-created\",\"compose_hash\":\"%s\",\"os\":{\"os_image_hash\":\"%s\"},\"endpoints\":[{\"app\":\"%s\"}]}\\n' \"$TEST_COMPOSE_HASH\" \"$TEST_OS_IMAGE_HASH\" \"$TEST_ENDPOINT\";;\n\
-                      *) exit 58;;\n\
-                    esac;;\n\
-                  deploy) printf '%s\\n' \"$@\" > \"$TEST_DEPLOY_ARGS\"; exit \"${TEST_DEPLOY_EXIT:-57}\";;\n\
-                  *) exit 58;;\n\
-                esac\n",
-            ),
+            ("phala", FAKE_PHALA),
             (
                 "docker",
                 "#!/bin/sh\nprintf 'docker %s\\n' \"$*\" >> \"$TEST_CALLS\"\nexit 58\n",

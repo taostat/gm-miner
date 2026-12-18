@@ -20,7 +20,7 @@ use gm_miner_cli::{
         prepare_deploy_target, resolve_image_source, resolve_kms_root,
         resolve_registry_credentials, select_version, to_ratls_passthrough_endpoint, verify_hashes,
         CvmDeletion, ImageProvisioner, ImageSource, ImageVersion, KmsRoot, PhalaClient,
-        PHALA_ENDPOINT_FIELD,
+        PhalaDeployOptions, RegistryCredentials, PHALA_ENDPOINT_FIELD,
     },
     node_secret, slots, terms,
     types::{
@@ -155,7 +155,11 @@ pub(crate) async fn cmd_deploy_subcommand(
         gm_miner_cli::deploy::DEFAULT_OS_IMAGE.to_owned(),
     )
     .with_api_key(phala_api_key);
-    cmd_deploy_with_kms(&cfg, &mut client, &phala, &args, &registration, kms_root).await
+    let plan = DeployPlan {
+        args: &args,
+        kms_root,
+    };
+    cmd_deploy_with_kms(&cfg, &mut client, &phala, &registration, plan).await
 }
 
 /// `gmcli worker add` — attach a new CVM to the existing hotkey.
@@ -615,17 +619,95 @@ pub(crate) async fn cmd_deploy(
     registration: &WorkerRegistration,
 ) -> Result<()> {
     let kms_root = resolve_kms_root(client, args.kms_contract_id.as_deref()).await?;
-    cmd_deploy_with_kms(cfg, client, phala, args, registration, kms_root).await
+    let plan = DeployPlan { args, kms_root };
+    cmd_deploy_with_kms(cfg, client, phala, registration, plan).await
+}
+
+struct TrackedPhalaDeploy<'a> {
+    record: &'a mut WorkerRecord,
+    kms_contract_id: &'a str,
+    compose_yaml: &'a str,
+    keys: &'a gm_miner_cli::config::ProviderKeys,
+    registry_creds: Option<&'a RegistryCredentials>,
+    boot_timeout_secs: u64,
+    persist_worker: &'a mut dyn FnMut(WorkerRecord) -> Result<()>,
+}
+
+fn deploy_and_persist_cvm_id(
+    phala: &dyn PhalaClient,
+    deploy: TrackedPhalaDeploy<'_>,
+) -> Result<gm_miner_cli::deploy::DeployOutcome> {
+    let TrackedPhalaDeploy {
+        record,
+        kms_contract_id,
+        compose_yaml,
+        keys,
+        registry_creds,
+        boot_timeout_secs,
+        persist_worker,
+    } = deploy;
+    let node_secret = record.node_secret.clone();
+    let mut on_cvm_created = |app_id: &str| {
+        app_id.clone_into(&mut record.app_id);
+        persist_worker(record.clone())
+    };
+    phala.deploy(
+        kms_contract_id,
+        compose_yaml,
+        keys,
+        PhalaDeployOptions {
+            node_secret: &node_secret,
+            registry_creds,
+            boot_timeout_secs,
+            on_cvm_created: &mut on_cvm_created,
+        },
+    )
+}
+
+struct DeployPlan<'a> {
+    args: &'a DeployArgs,
+    kms_root: KmsRoot,
+}
+
+fn approved_deploy_image<'a>(
+    cfg: &Config,
+    plan: &DeployPlan<'_>,
+    versions: &'a [ImageVersion],
+    image_ref: &str,
+    worker_backends: &std::collections::BTreeMap<String, String>,
+) -> Result<&'a ImageVersion> {
+    // Reject incompatible templates/images before creating a billable CVM.
+    let expected = gm_miner_cli::deploy::DstackDeployResult {
+        compose_sha256: gm_miner_cli::compose_hash::compute_compose_hash(
+            image_ref,
+            cfg.resolved_network(),
+            plan.kms_root.key_provider_id()?,
+        )?,
+        os_image_hash: gm_miner_cli::compose_hash::PINNED_OS_IMAGE_HASH.to_owned(),
+    };
+    // Feature stamps are bound to measured hashes, so use the row for this
+    // image and KMS root before making capability decisions.
+    let root_approved = approved_version_for_root(versions, &expected, image_ref)?;
+    if !worker_backends.is_empty() && !image_is_cloud_binding_capable(plan.args, root_approved) {
+        anyhow::bail!(
+            "cloud upstreams require a registry-approved image with the `upstream-model-hop` \
+             feature; select an image with cloud model binding or wait for this image to be admitted"
+        );
+    }
+    require_bedrock_policy_image(worker_backends, plan.args, root_approved)?;
+    verify_hashes(&expected, root_approved)
+        .context("bundled deployment template does not match the selected KMS root approval; no CVM was created. Use the matching gmcli release")?;
+    Ok(root_approved)
 }
 
 async fn cmd_deploy_with_kms(
     cfg: &Config,
     client: &mut RegistryClient,
     phala: &dyn PhalaClient,
-    args: &DeployArgs,
     registration: &WorkerRegistration,
-    kms_root: KmsRoot,
+    plan: DeployPlan<'_>,
 ) -> Result<()> {
+    let args = plan.args;
     let keys = deploy_preflight(cfg, client, phala, args, registration).await?;
     let worker_backends = keys.worker_backends();
     require_cloud_registration_capability_for_worker(
@@ -646,27 +728,8 @@ async fn cmd_deploy_with_kms(
         format_created_at(&release.created_at)
     );
     let target = resolve_and_render_target(cfg, args, release.image_ref.as_deref())?;
-    // Reject incompatible templates/images before creating a billable CVM.
-    let expected = gm_miner_cli::deploy::DstackDeployResult {
-        compose_sha256: gm_miner_cli::compose_hash::compute_compose_hash(
-            &target.image_ref,
-            cfg.resolved_network(),
-            kms_root.key_provider_id()?,
-        )?,
-        os_image_hash: gm_miner_cli::compose_hash::PINNED_OS_IMAGE_HASH.to_owned(),
-    };
-    // Feature stamps are bound to measured hashes, so use the row for this
-    // image and KMS root before making capability decisions.
-    let root_approved = approved_version_for_root(&versions, &expected, &target.image_ref)?;
-    if !worker_backends.is_empty() && !image_is_cloud_binding_capable(args, root_approved) {
-        anyhow::bail!(
-            "cloud upstreams require a registry-approved image with the `upstream-model-hop` \
-             feature; select an image with cloud model binding or wait for this image to be admitted"
-        );
-    }
-    require_bedrock_policy_image(&worker_backends, args, root_approved)?;
-    verify_hashes(&expected, root_approved)
-        .context("bundled deployment template does not match the selected KMS root approval; no CVM was created. Use the matching gmcli release")?;
+    let root_approved =
+        approved_deploy_image(cfg, &plan, &versions, &target.image_ref, &worker_backends)?;
     let mut record = prepare_worker_record(
         cfg,
         args,
@@ -683,17 +746,20 @@ async fn cmd_deploy_with_kms(
         "Deploying to Phala Cloud (boot timeout: {}s) ...",
         args.boot_timeout_secs
     );
-    let actual = phala.deploy(
-        kms_root.contract_id()?,
-        &target.rendered_compose,
-        keys,
-        &record.node_secret,
-        registry_creds.as_ref(),
-        args.boot_timeout_secs,
+    let network = cfg.active_network();
+    let mut persist_worker = |record: WorkerRecord| persist_worker_record(network, record);
+    let actual = deploy_and_persist_cvm_id(
+        phala,
+        TrackedPhalaDeploy {
+            record: &mut record,
+            kms_contract_id: plan.kms_root.contract_id()?,
+            compose_yaml: &target.rendered_compose,
+            keys,
+            registry_creds: registry_creds.as_ref(),
+            boot_timeout_secs: args.boot_timeout_secs,
+            persist_worker: &mut persist_worker,
+        },
     )?;
-    // Persist the app id before fallible hash checks so failed deploys remain recoverable.
-    record.app_id.clone_from(&actual.app_id);
-    persist_worker_record(cfg.active_network(), record.clone())?;
     println!("Verifying hashes against registry approval ...");
     let verified = verify_hashes(&actual.hashes, root_approved)?;
     println!("  compose_hash  : OK ({})", verified.compose_sha256);
@@ -1756,7 +1822,7 @@ fn tear_down_cvm(
 )]
 mod tests {
     use super::*;
-    use gm_miner_cli::config::{NetworkEntry, ProviderKeys};
+    use gm_miner_cli::config::{NetworkEntry, ProviderKeys, WorkerRecord};
     use serde_json::json;
     use std::collections::HashMap;
     use wiremock::matchers::{method, path};
@@ -1867,9 +1933,7 @@ mod tests {
             _kms_contract_id: &str,
             _compose_yaml: &str,
             _env_vars: &ProviderKeys,
-            _node_secret: &str,
-            _registry_creds: Option<&gm_miner_cli::deploy::RegistryCredentials>,
-            _boot_timeout_secs: u64,
+            _options: gm_miner_cli::deploy::PhalaDeployOptions<'_>,
         ) -> Result<gm_miner_cli::deploy::DeployOutcome> {
             self.deploy_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1879,6 +1943,97 @@ mod tests {
         fn existing_cvm_app_id(&self) -> Result<Option<String>> {
             Ok(None)
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum CreatedCvmResult {
+        BootTimeout,
+        Success,
+    }
+
+    struct CreatedCvmPhala(CreatedCvmResult);
+
+    fn created_outcome() -> gm_miner_cli::deploy::DeployOutcome {
+        gm_miner_cli::deploy::DeployOutcome {
+            hashes: gm_miner_cli::deploy::DstackDeployResult {
+                compose_sha256: "measured-compose".to_owned(),
+                os_image_hash: "measured-os".to_owned(),
+            },
+            endpoint: "https://app_created-8080s.node.phala.network".to_owned(),
+            app_id: "app_created".to_owned(),
+        }
+    }
+
+    impl PhalaClient for CreatedCvmPhala {
+        fn deploy(
+            &self,
+            _kms_contract_id: &str,
+            _compose_yaml: &str,
+            _env_vars: &ProviderKeys,
+            options: gm_miner_cli::deploy::PhalaDeployOptions<'_>,
+        ) -> Result<gm_miner_cli::deploy::DeployOutcome> {
+            (options.on_cvm_created)("app_created")?;
+            match self.0 {
+                CreatedCvmResult::BootTimeout => {
+                    bail!("timed out waiting for CVM hashes")
+                }
+                CreatedCvmResult::Success => Ok(created_outcome()),
+            }
+        }
+
+        fn existing_cvm_app_id(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    fn run_created_cvm_deploy(
+        result: CreatedCvmResult,
+    ) -> (Result<gm_miner_cli::deploy::DeployOutcome>, WorkerRecord) {
+        let mut record = WorkerRecord {
+            app_name: "gm-miner-1".to_owned(),
+            node_secret: "node-secret-for-test".to_owned(),
+            ..WorkerRecord::default()
+        };
+        let keys = ProviderKeys {
+            anthropic: Some("test-key".to_owned()),
+            ..ProviderKeys::default()
+        };
+        let phala = CreatedCvmPhala(result);
+        let mut persisted = record.clone();
+        let mut persist_worker = |updated: WorkerRecord| {
+            persisted = updated;
+            Ok(())
+        };
+        let outcome = deploy_and_persist_cvm_id(
+            &phala,
+            TrackedPhalaDeploy {
+                record: &mut record,
+                kms_contract_id: "root",
+                compose_yaml: "compose",
+                keys: &keys,
+                registry_creds: None,
+                boot_timeout_secs: 0,
+                persist_worker: &mut persist_worker,
+            },
+        );
+        (outcome, persisted)
+    }
+
+    #[test]
+    fn boot_timeout_after_creation_keeps_the_app_id_in_the_worker_record() {
+        let (result, record) = run_created_cvm_deploy(CreatedCvmResult::BootTimeout);
+        let error = result.expect_err("boot timeout must remain an error");
+        assert_eq!(record.app_id, "app_created");
+        let message = format!("{error:#}");
+        assert!(message.contains("timed out"), "{message}");
+    }
+
+    #[test]
+    fn successful_deploy_returns_the_same_outcome_and_persists_the_app_id() {
+        let (result, record) = run_created_cvm_deploy(CreatedCvmResult::Success);
+        let outcome = result.expect("successful deploy outcome");
+        assert_eq!(outcome, created_outcome());
+        assert_eq!(record.app_id, "app_created");
     }
 
     fn bedrock_version_rows(
@@ -2183,9 +2338,7 @@ mod tests {
                 _kms_contract_id: &str,
                 _compose_yaml: &str,
                 _env_vars: &ProviderKeys,
-                _node_secret: &str,
-                _registry_creds: Option<&gm_miner_cli::deploy::RegistryCredentials>,
-                _boot_timeout_secs: u64,
+                _options: gm_miner_cli::deploy::PhalaDeployOptions<'_>,
             ) -> Result<gm_miner_cli::deploy::DeployOutcome> {
                 bail!("CVM creation must not be reached after a KMS roots lookup failure")
             }
@@ -2644,9 +2797,7 @@ mod tests {
             _kms_contract_id: &str,
             _compose_yaml: &str,
             _env_vars: &ProviderKeys,
-            _node_secret: &str,
-            _registry_creds: Option<&gm_miner_cli::deploy::RegistryCredentials>,
-            _boot_timeout_secs: u64,
+            _options: gm_miner_cli::deploy::PhalaDeployOptions<'_>,
         ) -> Result<gm_miner_cli::deploy::DeployOutcome> {
             anyhow::bail!("the name-collision preflight must bail before `phala deploy`")
         }
@@ -2665,9 +2816,7 @@ mod tests {
             _kms_contract_id: &str,
             _compose_yaml: &str,
             _env_vars: &ProviderKeys,
-            _node_secret: &str,
-            _registry_creds: Option<&gm_miner_cli::deploy::RegistryCredentials>,
-            _boot_timeout_secs: u64,
+            _options: gm_miner_cli::deploy::PhalaDeployOptions<'_>,
         ) -> Result<gm_miner_cli::deploy::DeployOutcome> {
             anyhow::bail!("not exercised")
         }
