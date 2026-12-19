@@ -239,10 +239,26 @@ impl Allowlist {
         Ok(deployed.into_iter().collect::<Vec<_>>().join(", "))
     }
 
+    #[cfg(test)]
     pub(super) fn check_live(&self, actions: &[Value], model: &str) -> Result<String> {
+        self.check_live_with_denylist(actions, model, &BTreeSet::new())
+    }
+
+    pub(super) fn check_live_with_denylist(
+        &self,
+        actions: &[Value],
+        model: &str,
+        denied: &BTreeSet<(String, String)>,
+    ) -> Result<String> {
         let parsed = parse_actions(actions)?;
         self.check_actions(&parsed)?;
         let (start, _) = lifetime_start(actions).context("no deployment manager start")?;
+        for (path, sha) in actions.iter().filter_map(super::lease::version) {
+            ensure!(
+                !denied.contains(&(super::lease::KIND.to_owned(), format!("{path}@{sha}"))),
+                "NEAR compose version is on the provider denylist"
+            );
+        }
         self.check_parsed(&parsed[start..], model)
     }
 
@@ -478,6 +494,20 @@ mod tests {
 
     fn check(actions: &[Value]) -> Result<String> {
         list().check(actions, MODEL)
+    }
+
+    #[test]
+    fn a_denied_utility_version_is_not_admitted_with_a_signed_serving_version() {
+        let actions = vec![
+            json!({"action":"compose_manager_started"}),
+            up("prod/util.yaml", "u1", None),
+            up(PACK, "a1", None),
+        ];
+        let denied =
+            BTreeSet::from([("near.compose.v1".to_owned(), "prod/util.yaml@u1".to_owned())]);
+        assert!(list()
+            .check_live_with_denylist(&actions, MODEL, &denied)
+            .is_err());
     }
 
     fn fails_with(actions: &[Value], expected: &str) {

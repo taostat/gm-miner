@@ -160,8 +160,8 @@ EXPOSE 9901
 ## reach it; the EXPOSE itself is informational.
 EXPOSE 9902
 
-## The KubeTEE verifier stores its signed document head here.
-RUN install -d -m 0700 -o envoy -g envoy /var/lib/gm-miner/kubetee
+## The verifiers persist document heads and lease observation times here.
+RUN install -d -m 0700 -o envoy -g envoy /var/lib/gm-miner/kubetee /var/lib/gm-miner/tee-leases
 
 ## Drop to non-root. The envoy base image has the envoy user (uid 100).
 ## The RA-TLS provisioner and the attestation server run as the same
@@ -169,6 +169,7 @@ RUN install -d -m 0700 -o envoy -g envoy /var/lib/gm-miner/kubetee
 ## and write access to /tmp (world-writable) for the RA-TLS PEM files.
 USER envoy
 RUN test -w /var/lib/gm-miner/kubetee && test -x /var/lib/gm-miner/kubetee
+RUN test -w /var/lib/gm-miner/tee-leases && test -x /var/lib/gm-miner/tee-leases
 
 ## gmcli start-env checks every compose variable against its value rule and
 ## runs start.sh with only those and the image's own, so bash never starts

@@ -14,7 +14,7 @@ mod deployment;
 mod e2ee;
 mod error;
 mod evidence;
-mod lease;
+pub(crate) mod lease;
 mod receipt;
 mod request;
 mod response;
@@ -135,8 +135,9 @@ pub fn target_for_model(model: &str) -> Option<NearTarget> {
 /// Keys a model-signed receipt contradicted, kept for the process lifetime.
 type RevokedKeys = Arc<Mutex<HashSet<[u8; 32]>>>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CachedKey {
+    coverage: Arc<lease::Coverage>,
     key: ModelKey,
     /// Ten minutes after verification, or the evidence's earliest expiry.
     usable_until: Instant,
@@ -210,7 +211,10 @@ struct Sent {
 
 #[derive(Clone)]
 enum Review {
-    Serving(Arc<checkpoint::Approval>),
+    Serving {
+        approval: Arc<checkpoint::Approval>,
+        denylist: Arc<lease::Denylist>,
+    },
     Survey(Arc<survey::Survey>),
 }
 
@@ -282,7 +286,10 @@ impl NearVerifier {
         let checkpoints = checkpoint::Reader::new(
             std::env::var_os("GM_NEAR_SIGNED_CHECKPOINT_DIR").map(Into::into),
         )?;
-        let leases = lease::Client::new(checkpoints.registry())?;
+        #[cfg(test)]
+        let leases = lease::Client::with_empty_denylist()?;
+        #[cfg(not(test))]
+        let leases = lease::Client::for_network("near")?;
         Ok(Self {
             tls: TlsConnector::from(Arc::new(tls_config)),
             collateral: tee_evidence::collateral_client()?,
@@ -589,6 +596,7 @@ impl NearVerifier {
     /// A ready pooled connection with a current key, refreshing the key over
     /// that connection when it has expired, else a freshly attested one.
     async fn checkout(&self, target: NearTarget, fresh: &str) -> Result<(Attested, CachedKey)> {
+        self.leases.denylist().await?;
         let pool = &self.state(target).pool;
         let current = self.current_key(target).await;
         if current.is_none() {
@@ -804,7 +812,11 @@ impl NearVerifier {
         sender: &mut SendRequest<Body>,
     ) -> Result<CachedKey> {
         let mut slot = self.state(target).key.lock().await;
-        if let Some(cached) = slot.filter(|cached| self.usable_key(target, cached)) {
+        if let Some(cached) = slot
+            .as_ref()
+            .filter(|cached| self.usable_key(target, cached))
+            .cloned()
+        {
             return Ok(cached);
         }
         self.known_failure(target)?;
@@ -833,13 +845,16 @@ impl NearVerifier {
             .as_ref()
             .err()
             .map(|error| (Instant::now(), format!("{error:#}")));
-        let (key, checkpoint_issued_at, expires_at, lease_until) = verified?;
+        let (key, checkpoint_issued_at, expires_at, coverage) = verified?;
         let evidence_left =
             Duration::from_secs(expires_at.saturating_sub(tee_evidence::unix_now()?));
         let usable_until = Instant::now() + evidence_left.min(MAX_AGE);
         let cached = CachedKey {
             key,
-            usable_until: lease_until.map_or(usable_until, |until| usable_until.min(until)),
+            usable_until: coverage
+                .until
+                .map_or(usable_until, |until| usable_until.min(until)),
+            coverage: Arc::new(coverage),
             checkpoint_issued_at,
             evidence_expires_at: expires_at,
             generation: self
@@ -848,7 +863,7 @@ impl NearVerifier {
                 .fetch_add(1, Ordering::SeqCst)
                 .wrapping_add(1),
         };
-        *slot = Some(cached);
+        *slot = Some(cached.clone());
         Ok(cached)
     }
 
@@ -857,13 +872,17 @@ impl NearVerifier {
         target: NearTarget,
         report: Report,
         nonce: &[u8; 32],
-    ) -> Result<(ModelKey, u64, u64, Option<Instant>)> {
+    ) -> Result<(ModelKey, u64, u64, lease::Coverage)> {
         let raw = report.model_attestations;
         let replicas = blocking(move || evidence::replicas(raw.as_deref())).await?;
+        let denylist = self.leases.denylist().await?;
         // A rollout must apply one policy revision to the entire report.
         let mut review = match &self.survey {
             Some(survey) => Review::Survey(survey.clone()),
-            None => Review::Serving(self.checkpoints.current(target).await?),
+            None => Review::Serving {
+                approval: self.checkpoints.current(target).await?,
+                denylist,
+            },
         };
         let jwks = self.nras_keys().await?;
         let replicas =
@@ -873,13 +892,16 @@ impl NearVerifier {
             }))
             .await;
         let pinned = self.pinned_key(target);
-        let (replicas, lease_until) = match &mut review {
-            Review::Serving(approval) => {
-                self.leases
+        let (replicas, coverage) = match &mut review {
+            Review::Serving { approval, denylist } => {
+                let (replicas, coverage) = self
+                    .leases
                     .extend(target.model, pinned, approval, replicas)
-                    .await?
+                    .await?;
+                *denylist = self.leases.cached_denylist()?;
+                (replicas, coverage)
             }
-            Review::Survey(_) => (replicas, None),
+            Review::Survey(_) => (replicas, lease::Coverage::default()),
         };
         let outcomes =
             futures_util::future::join_all(replicas.into_iter().map(|(presented, replica)| {
@@ -915,10 +937,10 @@ impl NearVerifier {
             "NEAR model key {pinned} was revoked"
         );
         let checkpoint_issued_at = match review {
-            Review::Serving(approval) => approval.doc.issued,
+            Review::Serving { approval, .. } => approval.doc.issued,
             Review::Survey(_) => 0,
         };
-        Ok((key, checkpoint_issued_at, expires_at, lease_until))
+        Ok((key, checkpoint_issued_at, expires_at, coverage))
     }
 
     /// A replica verification that failed within the backoff fails again
@@ -983,7 +1005,7 @@ impl NearVerifier {
             )?;
             verified.expires_at = quote_expiry.min(manager_expiry);
             let boot = checkpoint::boot(&quote, &manager);
-            if let Review::Serving(approval) = review {
+            if let Review::Serving { approval, .. } = review {
                 let actions = &mut replica.compose_manager_attestation.actions;
                 *actions = Self::checkpoint_actions(
                     &approval,
@@ -1054,8 +1076,12 @@ impl NearVerifier {
                 Review::Survey(survey) => {
                     Self::verify_survey(&survey, target, &verified, &boot, actions, now)?
                 }
-                Review::Serving(approval) => DeploymentPolicy {
-                    deployed: approval.deployments.check_live(actions, target.model)?,
+                Review::Serving { approval, denylist } => DeploymentPolicy {
+                    deployed: approval.deployments.check_live_with_denylist(
+                        actions,
+                        target.model,
+                        &denylist,
+                    )?,
                     revision: approval.deployments.revision(),
                     expires_at: approval.doc.expires,
                     observed: None,
@@ -1176,17 +1202,21 @@ impl NearVerifier {
     // The wall clock checks the evidence itself; the monotonic clock bounds
     // the key's age even if the wall clock steps back.
     fn usable_key(&self, target: NearTarget, cached: &CachedKey) -> bool {
+        let now = chrono::Utc::now();
         cached.generation == self.state(target).generation.load(Ordering::SeqCst)
             && Instant::now() < cached.usable_until
-            && tee_evidence::unix_now().is_ok_and(|now| {
-                (cached.checkpoint_issued_at..cached.evidence_expires_at).contains(&now)
+            && u64::try_from(now.timestamp()).is_ok_and(|seconds| {
+                (cached.checkpoint_issued_at..cached.evidence_expires_at).contains(&seconds)
             })
+            && cached.coverage.current(&self.leases)
             && !self.is_revoked(&cached.key)
     }
 
     async fn current_key(&self, target: NearTarget) -> Option<CachedKey> {
         let slot = self.state(target).key.lock().await;
-        slot.filter(|cached| self.usable_key(target, cached))
+        slot.as_ref()
+            .filter(|cached| self.usable_key(target, cached))
+            .cloned()
     }
 
     // A delayed 421 belongs to the generation in flight when it was sent.

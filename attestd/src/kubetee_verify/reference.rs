@@ -17,10 +17,11 @@
 //!   disk by default, so process restarts cannot be served older signed
 //!   documents. A pinned initial head also bounds first boot.
 
+use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -40,6 +41,9 @@ use tracing::warn;
 
 use crate::attested_pool::{system_clock, Approval, Clock};
 use crate::kubetee_verify::evidence_snp::SnpMeasurements;
+use crate::near_verify::lease::{
+    Client as LeaseClient, Denylist, KUBETEE_KIND as KUBETEE_LEASE_KIND,
+};
 use crate::upstream_proxy::blocking;
 
 /// The authenticated `KubeTEE` release-measurement document.
@@ -110,6 +114,45 @@ struct SignedHead {
     digest: Option<[u8; 32]>,
 }
 
+#[derive(Clone)]
+struct AdmissionPolicy {
+    document_keys: Vec<VerifyingKey>,
+    floor: Option<SignedHead>,
+    releases: std::collections::BTreeSet<ReferenceMeasurement>,
+    root_expires: Option<u64>,
+}
+
+impl AdmissionPolicy {
+    fn check_document(
+        &self,
+        document: &AuthenticatedDocument,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        ensure!(
+            self.document_keys
+                .iter()
+                .any(|key| key.as_bytes() == &document.signing_key),
+            "KubeTEE measurement document key is not in the active root"
+        );
+        if let Some(floor) = self.floor {
+            check_signed_head(
+                floor,
+                SignedHead {
+                    version: document.version,
+                    digest: Some(document.canonical_sha256),
+                },
+            )?;
+        }
+        if let Some(expires) = self.root_expires {
+            ensure!(
+                u64::try_from(now.timestamp()).is_ok_and(|at| at < expires),
+                "KubeTEE root has expired"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// The live, supplier-signed document head pinned for initial boot.
 /// Later documents may advance this version and replace its digest.
 const INITIAL_SIGNED_HEAD: SignedHead = SignedHead {
@@ -123,8 +166,7 @@ const APPROVED_MEASUREMENT: [u8; 48] = decode_const_hex(
     "364450991cf112515a0a77883e46daa33bfa28b19a1af6398bc7288981abea80a37ca4fd2052f1519cfec0c5ef5f65e6",
 );
 
-/// Production releases reviewed by GM. Keep the release source behind this
-/// list so a registry-served policy can supply the same pair shape later.
+/// Compiled releases used until the first signed root.
 pub(crate) const GM_APPROVED_RELEASES: [ReferenceMeasurement; 3] = [
     ReferenceMeasurement {
         measurement: APPROVED_MEASUREMENT,
@@ -155,6 +197,13 @@ pub struct ReferenceMatch {
     pub document: Vec<u8>,
     pub canonical_sha256: [u8; 32],
     measurement: ReferenceMeasurement,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KubeteeLeaseScope {
+    measurement: String,
+    host_data: String,
 }
 
 impl ReferenceMatch {
@@ -196,29 +245,17 @@ struct MachineIdentities {
 #[derive(Debug)]
 pub(crate) struct AuthenticatedDocument {
     version: u64,
+    not_before: chrono::DateTime<chrono::Utc>,
     not_after: Option<chrono::DateTime<chrono::Utc>>,
     canonical_sha256: [u8; 32],
     original: Vec<u8>,
-    measurements: std::collections::BTreeSet<ReferenceMeasurement>,
-    approved: &'static [ReferenceMeasurement],
+    signing_key: [u8; 32],
+    measurements: std::collections::BTreeMap<ReferenceMeasurement, chrono::DateTime<chrono::Utc>>,
+    latest_measurement: Option<chrono::DateTime<chrono::Utc>>,
+    approved: std::collections::BTreeSet<ReferenceMeasurement>,
     machine_identities: MachineIdentities,
     policy: SnpPolicy,
     tcb: SnpTcbFloor,
-}
-
-fn exact_keys<'a>(
-    value: &'a Value,
-    expected: &[&str],
-    name: &str,
-) -> Result<&'a serde_json::Map<String, Value>> {
-    let object = value
-        .as_object()
-        .with_context(|| format!("{name} is not an object"))?;
-    ensure!(
-        object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key)),
-        "{name} does not have exactly the required fields"
-    );
-    Ok(object)
 }
 
 fn required_string<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
@@ -247,11 +284,54 @@ fn parse_rfc3339(value: &Value, name: &str) -> Result<chrono::DateTime<chrono::U
         .map(|instant| instant.with_timezone(&chrono::Utc))
 }
 
+fn kubetee_lease_value(pair: &ReferenceMeasurement) -> String {
+    let identity = format!(
+        "{}:{}",
+        hex::encode(pair.measurement),
+        hex::encode(pair.host_data)
+    );
+    hex::encode(sha2::Sha256::digest(identity.as_bytes()))
+}
+
+fn check_kubetee_denylist(denylist: &Denylist, value: &str) -> Result<()> {
+    ensure!(
+        !denylist.contains(&(KUBETEE_LEASE_KIND.to_owned(), value.to_owned())),
+        "KubeTEE release pair is on the provider denylist"
+    );
+    Ok(())
+}
+
+fn verify_kubetee_lease_scope(
+    scope: Value,
+    requested_value: &str,
+    expected: ReferenceMeasurement,
+) -> Result<()> {
+    let scope: KubeteeLeaseScope =
+        serde_json::from_value(scope).context("decode KubeTEE release lease scope")?;
+    let measurement_value = Value::String(scope.measurement);
+    let host_data_value = Value::String(scope.host_data);
+    let measurement = decode_hex::<48>(Some(&measurement_value), "lease measurement")?;
+    let host_data = decode_hex::<32>(Some(&host_data_value), "lease host_data")?;
+    ensure!(
+        measurement == expected.measurement && host_data == expected.host_data,
+        "KubeTEE release lease scope names another pair"
+    );
+    let pair = ReferenceMeasurement {
+        measurement,
+        host_data,
+    };
+    ensure!(
+        kubetee_lease_value(&pair) == requested_value,
+        "KubeTEE release lease value does not match its scope"
+    );
+    Ok(())
+}
+
 fn document_policy(document: &Value) -> Result<(SnpPolicy, SnpTcbFloor)> {
     let snp = document
         .get("snp")
         .context("KubeTEE measurement document has no snp object")?;
-    let policy_node = exact_keys(
+    let policy_node = crate::tee_root::exact_fields(
         snp.get("policy")
             .context("KubeTEE document has no snp.policy")?,
         &[
@@ -290,7 +370,7 @@ fn document_policy(document: &Value) -> Result<(SnpPolicy, SnpTcbFloor)> {
         )?,
         raw: u64::from_str_radix(&raw_policy[2..], 16).context("decode snp.policy.guest_policy")?,
     };
-    let tcb_node = exact_keys(
+    let tcb_node = crate::tee_root::exact_fields(
         snp.get("tcb").context("KubeTEE document has no snp.tcb")?,
         &["bootloader", "tee", "snp", "microcode", "source"],
         "snp.tcb",
@@ -311,12 +391,12 @@ fn document_machine_identities(document: &Value) -> Result<MachineIdentities> {
         .and_then(Value::as_object)
         .and_then(|attestation| attestation.get("machine_identity"))
         .context("KubeTEE document has no attestation.machine_identity")?;
-    let identity = exact_keys(
+    let identity = crate::tee_root::exact_fields(
         identity_value,
         &["schema", "policy", "active", "revoked", "capture"],
         "attestation.machine_identity",
     )?;
-    let capture = exact_keys(
+    let capture = crate::tee_root::exact_fields(
         &identity["capture"],
         &["captured_at", "report_sha256", "source"],
         "attestation.machine_identity.capture",
@@ -356,7 +436,7 @@ fn document_machine_identities(document: &Value) -> Result<MachineIdentities> {
             .as_array()
             .with_context(|| format!("machine_identity.{field} is not an array"))?;
         for entry in entries {
-            let entry = exact_keys(
+            let entry = crate::tee_root::exact_fields(
                 entry,
                 &["type", "chip_id"],
                 &format!("machine_identity.{field} entry"),
@@ -390,14 +470,15 @@ struct SignedDocument {
     document: Value,
     canonical_sha256: [u8; 32],
     original: Vec<u8>,
+    signing_key: [u8; 32],
 }
 
 impl SignedDocument {
-    fn authenticate(bytes: &[u8], verifying_key: &VerifyingKey) -> Result<Self> {
+    fn authenticate(bytes: &[u8], verifying_keys: &[VerifyingKey]) -> Result<Self> {
         validate_document_number_lexemes(bytes)?;
         let mut document = crate::strict_json::parse_unique_json(bytes)
             .context("parse KubeTEE measurement document as duplicate-free JSON")?;
-        let canonical = authenticated_canonical(&mut document, verifying_key)?;
+        let (canonical, signing_key) = authenticated_canonical(&mut document, verifying_keys)?;
         Ok(Self {
             version: document
                 .get("version")
@@ -406,6 +487,7 @@ impl SignedDocument {
             document,
             canonical_sha256: sha2::Sha256::digest(&canonical).into(),
             original: bytes.to_vec(),
+            signing_key,
         })
     }
 }
@@ -448,12 +530,28 @@ impl AuthenticatedDocument {
         now: chrono::DateTime<chrono::Utc>,
         approved: &'static [ReferenceMeasurement],
     ) -> Result<Self> {
-        Self::validate(
-            SignedDocument::authenticate(bytes, verifying_key)?,
+        let policy = AdmissionPolicy {
+            document_keys: vec![*verifying_key],
+            floor: None,
+            releases: approved.iter().copied().collect(),
+            root_expires: None,
+        };
+        let document = Self::validate(
+            SignedDocument::authenticate(bytes, &policy.document_keys)?,
             now,
-            approved,
+            &policy,
         )
-        .map_err(|rejected| rejected.error)
+        .map_err(|rejected| rejected.error)?;
+        document.check_measurement_dates(now)?;
+        Ok(document)
+    }
+
+    fn check_measurement_dates(&self, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
+        ensure!(
+            self.latest_measurement.is_none_or(|at| at <= now),
+            "KubeTEE release first-seen time is in the future"
+        );
+        Ok(())
     }
 
     /// Every check on a document whose signature already verified. A
@@ -461,12 +559,13 @@ impl AuthenticatedDocument {
     fn validate(
         signed: SignedDocument,
         now: chrono::DateTime<chrono::Utc>,
-        approved: &'static [ReferenceMeasurement],
+        policy: &AdmissionPolicy,
     ) -> Result<Self, Rejected> {
         let SignedDocument {
             document,
             canonical_sha256,
             original,
+            signing_key,
             ..
         } = signed;
         // The pinned key may sign documents for other verifiers. Only one
@@ -495,7 +594,17 @@ impl AuthenticatedDocument {
                 "KubeTEE measurement document is not yet valid"
             )));
         }
-        let validated = Self::content(&document, canonical_sha256, original, approved)
+        let validated = Self::content(
+            &document,
+            canonical_sha256,
+            original,
+            signing_key,
+            not_before,
+            policy,
+        )
+        .map_err(Rejected::withdrawn)?;
+        policy
+            .check_document(&validated, now)
             .map_err(Rejected::withdrawn)?;
         ensure_unexpired(validated.not_after, now).map_err(Rejected::withdrawn)?;
         Ok(validated)
@@ -506,7 +615,9 @@ impl AuthenticatedDocument {
         document: &Value,
         canonical_sha256: [u8; 32],
         original: Vec<u8>,
-        approved: &'static [ReferenceMeasurement],
+        signing_key: [u8; 32],
+        not_before: chrono::DateTime<chrono::Utc>,
+        policy: &AdmissionPolicy,
     ) -> Result<Self> {
         ensure!(
             document.get("status").and_then(Value::as_str) == Some("active"),
@@ -527,7 +638,7 @@ impl AuthenticatedDocument {
             .get("not_after")
             .map(|not_after| parse_rfc3339(not_after, "KubeTEE document not_after"))
             .transpose()?;
-        let (policy, tcb) = document_policy(document)?;
+        let (snp_policy, tcb) = document_policy(document)?;
         let machine_identities = document_machine_identities(document)?;
 
         let entries = document
@@ -535,7 +646,7 @@ impl AuthenticatedDocument {
             .and_then(Value::as_array)
             .context("KubeTEE release_measurements is not an array")?;
         // An empty release list is the signed withdrawal of every release.
-        let mut measurements = std::collections::BTreeSet::new();
+        let mut measurements = std::collections::BTreeMap::new();
         for entry in entries {
             let image_ref = entry
                 .get("image_ref")
@@ -545,13 +656,12 @@ impl AuthenticatedDocument {
                 !image_ref.is_empty(),
                 "release measurement has an empty image_ref"
             );
-            ensure!(
+            let measured_at = parse_rfc3339(
                 entry
                     .get("measured_at")
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| !value.is_empty()),
-                "release measurement has no measured_at"
-            );
+                    .context("release measurement has no measured_at")?,
+                "release measurement measured_at",
+            )?;
             ensure!(
                 entry.get("pods").and_then(Value::as_array).is_some(),
                 "release measurement has no pods array"
@@ -561,19 +671,22 @@ impl AuthenticatedDocument {
                 host_data: decode_hex(entry.get("host_data"), "host_data")?,
             };
             ensure!(
-                measurements.insert(pair),
+                measurements.insert(pair, measured_at).is_none(),
                 "release_measurements contains a duplicate measurement/host_data pair"
             );
         }
         Ok(Self {
             version,
+            not_before,
             not_after,
             canonical_sha256,
             original,
+            signing_key,
+            latest_measurement: measurements.values().max().copied(),
             measurements,
-            approved,
+            approved: policy.releases.clone(),
             machine_identities,
-            policy,
+            policy: snp_policy,
             tcb,
         })
     }
@@ -584,24 +697,70 @@ impl AuthenticatedDocument {
             measurement: *measurement,
             host_data: *host_data,
         };
-        !self.machine_identities.active.is_empty() && self.measurements.contains(&key)
+        !self.machine_identities.active.is_empty() && self.measurements.contains_key(&key)
     }
 
     pub(crate) fn appraise_snp(&self, candidate: &SnpMeasurements) -> Result<ReferenceMatch> {
         let admission = SnpAdmissionCandidate::from(candidate);
         let measurement = *self.admits(&admission)?;
-        Ok(ReferenceMatch {
+        Ok(self.reference_match(&measurement))
+    }
+
+    fn appraise_snp_with_policy(
+        &self,
+        candidate: &SnpAdmissionCandidate,
+        policy: &AdmissionPolicy,
+        leased: bool,
+    ) -> Result<ReferenceMatch> {
+        let measurement = *self.admits_with_policy(candidate, policy, leased)?;
+        Ok(self.reference_match(&measurement))
+    }
+
+    fn reference_match(&self, measurement: &ReferenceMeasurement) -> ReferenceMatch {
+        ReferenceMatch {
             version: self.version,
             document: self.original.clone(),
             canonical_sha256: self.canonical_sha256,
-            measurement,
-        })
+            measurement: *measurement,
+        }
     }
 
     /// Every admission condition this document sets for `candidate`: an
     /// active, unrevoked chip, a listed release pair, the exact guest policy
     /// and the TCB floor.
     fn admits(&self, candidate: &SnpAdmissionCandidate) -> Result<&ReferenceMeasurement> {
+        let pair = self.admits_base(candidate)?;
+        ensure!(
+            self.approved.contains(pair),
+            "SNP measurement and host_data are not in the compiled release set"
+        );
+        Ok(pair)
+    }
+
+    fn admits_with_policy(
+        &self,
+        candidate: &SnpAdmissionCandidate,
+        policy: &AdmissionPolicy,
+        leased: bool,
+    ) -> Result<&ReferenceMeasurement> {
+        let pair = candidate.pair();
+        ensure!(
+            policy.releases.contains(&pair) || (policy.root_expires.is_some() && leased),
+            "SNP measurement and host_data are not in the active release set or lease"
+        );
+        if leased {
+            ensure!(
+                policy
+                    .releases
+                    .iter()
+                    .any(|release| release.measurement == pair.measurement),
+                "leased KubeTEE pair has an unlisted measurement"
+            );
+        }
+        self.admits_base(candidate)
+    }
+
+    fn admits_base(&self, candidate: &SnpAdmissionCandidate) -> Result<&ReferenceMeasurement> {
         ensure!(
             !self.machine_identities.revoked.contains(&candidate.chip_id),
             "SNP chip is revoked in KubeTEE's signed machine-identity document"
@@ -610,17 +769,10 @@ impl AuthenticatedDocument {
             self.machine_identities.active.contains(&candidate.chip_id),
             "SNP chip is not active in KubeTEE's signed machine-identity document"
         );
-        let pair = ReferenceMeasurement {
-            measurement: candidate.measurement,
-            host_data: candidate.host_data,
-        };
-        let measurement = self.measurements.get(&pair).context(
+        let pair = candidate.pair();
+        let (listed, _) = self.measurements.get_key_value(&pair).context(
             "SNP measurement and host_data are not in KubeTEE's signed release allowlist",
         )?;
-        ensure!(
-            self.approved.contains(&pair),
-            "SNP measurement and host_data are not in GM's reviewed release allowlist"
-        );
         let policy = &candidate.policy;
         for (field, actual, expected) in [
             (
@@ -671,7 +823,7 @@ impl AuthenticatedDocument {
                 );
             }
         }
-        Ok(measurement)
+        Ok(listed)
     }
 
     // A strict cache can ignore an absent deadline only when the new
@@ -684,7 +836,10 @@ impl AuthenticatedDocument {
                 .machine_identities
                 .active
                 .is_superset(&current.machine_identities.active)
-            && self.measurements.is_superset(&current.measurements)
+            && current
+                .measurements
+                .keys()
+                .all(|pair| self.measurements.contains_key(pair))
             && self.policy == current.policy
             && self.tcb.bootloader <= current.tcb.bootloader
             && self.tcb.tee <= current.tcb.tee
@@ -764,7 +919,10 @@ fn validate_document_number_lexemes(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn authenticated_canonical(document: &mut Value, verifying_key: &VerifyingKey) -> Result<Vec<u8>> {
+fn authenticated_canonical(
+    document: &mut Value,
+    verifying_keys: &[VerifyingKey],
+) -> Result<(Vec<u8>, [u8; 32])> {
     let signature = document
         .get("signature")
         .and_then(Value::as_object)
@@ -792,10 +950,12 @@ fn authenticated_canonical(document: &mut Value, verifying_key: &VerifyingKey) -
         .context("KubeTEE measurement document is not an object")?
         .remove("signature");
     let canonical = canonicalize(document)?;
-    verifying_key
-        .verify_strict(&canonical, &signature)
-        .map_err(|_| anyhow::anyhow!("KubeTEE measurement document signature does not verify"))?;
-    Ok(canonical)
+    for verifying_key in verifying_keys {
+        if verifying_key.verify_strict(&canonical, &signature).is_ok() {
+            return Ok((canonical, verifying_key.to_bytes()));
+        }
+    }
+    bail!("KubeTEE measurement document signature does not verify")
 }
 
 fn decode_hex<const N: usize>(value: Option<&Value>, name: &str) -> Result<[u8; N]> {
@@ -905,7 +1065,7 @@ struct Cached {
 enum Head {
     /// No signed document has been seen.
     Empty,
-    Admitting(Cached),
+    Admitting(Box<Cached>),
     /// A signed document at `version` superseded whatever was cached and then
     /// failed validation. Nothing is admitted until a valid document at that
     /// version or later arrives.
@@ -964,6 +1124,26 @@ fn check_signed_head(current: SignedHead, candidate: SignedHead) -> Result<(), H
         });
     }
     Ok(())
+}
+
+fn combine_floor(compiled: Option<SignedHead>, root: SignedHead) -> Result<SignedHead> {
+    let Some(compiled) = compiled else {
+        return Ok(root);
+    };
+    if root.version > compiled.version {
+        return Ok(root);
+    }
+    if root.version < compiled.version {
+        return Ok(compiled);
+    }
+    ensure!(
+        compiled.digest.is_none() || root.digest.is_none() || compiled.digest == root.digest,
+        "KubeTEE root document floor conflicts with the compiled floor"
+    );
+    Ok(SignedHead {
+        version: compiled.version,
+        digest: compiled.digest.or(root.digest),
+    })
 }
 
 const MAX_STATE_FILE_BYTES: u64 = 86;
@@ -1069,11 +1249,14 @@ impl HighWater {
         action()
     }
 
-    fn raise(&self, version: u64, digest: [u8; 32]) -> Result<()> {
-        self.record(SignedHead {
-            version,
-            digest: Some(digest),
-        })
+    fn raise(&self, version: u64, digest: [u8; 32], floor: Option<SignedHead>) -> Result<()> {
+        self.record(
+            SignedHead {
+                version,
+                digest: Some(digest),
+            },
+            floor,
+        )
     }
 
     /// Retry a pending write even if the next fetch returns no document.
@@ -1084,28 +1267,32 @@ impl HighWater {
             .unwrap_or_else(PoisonError::into_inner)
             .pending;
         if let Some(candidate) = pending {
-            self.record(candidate)?;
+            self.record(candidate, None)?;
         }
         Ok(())
     }
 
     /// Compare and persist under the same file lock. A storage error must
     /// retain an applicable signed update for retry, even if the read failed.
-    fn record(&self, candidate: SignedHead) -> Result<()> {
+    fn record(&self, candidate: SignedHead, floor: Option<SignedHead>) -> Result<()> {
+        // Compare with the latest saved head first, including when a stale
+        // document has a different digest at the floor version.
+        let check = |known: Option<SignedHead>| -> Result<(), HeadConflict> {
+            for head in known.into_iter().chain(floor) {
+                check_signed_head(head, candidate)?;
+            }
+            Ok(())
+        };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(path) = self.path.as_deref() else {
-            if let Some(known) = state.known {
-                check_signed_head(known, candidate)?;
-            }
+            check(state.known)?;
             state.known = Some(candidate);
             return Ok(());
         };
         let result = Self::with_lock(path, || {
             let stored = Self::read(path)?;
             state.known = Self::combine(state.known, stored)?;
-            if let Some(known) = state.known {
-                check_signed_head(known, candidate)?;
-            }
+            check(state.known)?;
             if stored != Some(candidate) {
                 Self::write(path, candidate)?;
             }
@@ -1119,12 +1306,7 @@ impl HighWater {
             Ok(())
         });
         state.pending = match &result {
-            Err(error)
-                if !error.is::<HeadConflict>()
-                    && state
-                        .known
-                        .is_none_or(|known| check_signed_head(known, candidate).is_ok()) =>
-            {
+            Err(error) if !error.is::<HeadConflict>() && check(state.known).is_ok() => {
                 Some(candidate)
             }
             _ => None,
@@ -1185,13 +1367,15 @@ impl HighWater {
 }
 
 /// Operator settings of the document cache.
-#[derive(Clone, Debug)]
 struct Settings {
     max_staleness: Duration,
     require_not_after: bool,
     state_dir: Option<PathBuf>,
     bootstrap_head: Option<SignedHead>,
     approved_releases: &'static [ReferenceMeasurement],
+    compiled_floor: Option<SignedHead>,
+    roots: Option<Arc<crate::tee_root::Reader>>,
+    leases: Option<Arc<LeaseClient>>,
 }
 
 #[cfg(test)]
@@ -1203,6 +1387,9 @@ impl Default for Settings {
             state_dir: None,
             bootstrap_head: None,
             approved_releases: &GM_APPROVED_RELEASES,
+            compiled_floor: None,
+            roots: None,
+            leases: None,
         }
     }
 }
@@ -1218,21 +1405,55 @@ struct ReferenceInner {
     approved_releases: &'static [ReferenceMeasurement],
     high_water: HighWater,
     clock: Clock,
+    compiled_floor: Option<SignedHead>,
+    roots: Option<Arc<crate::tee_root::Reader>>,
+    leases: Option<Arc<LeaseClient>>,
+    lease_expiries: StdMutex<BTreeMap<ReferenceMeasurement, (Instant, u64)>>,
 }
 
 impl ReferenceInner {
+    async fn load_denylist(&self) -> Result<Arc<Denylist>> {
+        if let Some(client) = &self.leases {
+            return client.denylist().await;
+        }
+        #[cfg(test)]
+        {
+            Ok(Arc::new(Denylist::new()))
+        }
+        #[cfg(not(test))]
+        {
+            bail!("KubeTEE denylist client is unavailable")
+        }
+    }
+
+    fn cached_denylist(&self) -> Result<Arc<Denylist>> {
+        if let Some(client) = &self.leases {
+            return client.cached_denylist();
+        }
+        #[cfg(test)]
+        {
+            Ok(Arc::new(Denylist::new()))
+        }
+        #[cfg(not(test))]
+        {
+            bail!("KubeTEE denylist client is unavailable")
+        }
+    }
+
     /// Run `admit` on the cached document, but only while that document is
     /// fresh: inside its own `not_after` and within `max_staleness` of the
     /// last authenticated refresh. Reads the cache only; no network.
+    #[cfg(test)]
     fn with_fresh<T>(&self, admit: impl FnOnce(&AuthenticatedDocument) -> Result<T>) -> Result<T> {
-        self.with_fresh_at((self.clock)(), admit)
+        self.with_fresh_policy((self.clock)(), |document, _| admit(document))
     }
 
-    fn with_fresh_at<T>(
+    fn with_fresh_policy<T>(
         &self,
         now: chrono::DateTime<chrono::Utc>,
-        admit: impl FnOnce(&AuthenticatedDocument) -> Result<T>,
+        admit: impl FnOnce(&AuthenticatedDocument, &AdmissionPolicy) -> Result<T>,
     ) -> Result<T> {
+        let policy = self.admission_policy_at(now)?;
         let head = self.document.read().unwrap_or_else(PoisonError::into_inner);
         let cached = match &*head {
             Head::Empty => bail!("KubeTEE has no authenticated SNP reference document"),
@@ -1247,12 +1468,109 @@ impl ReferenceInner {
             self.max_staleness.as_secs()
         );
         ensure_unexpired(cached.document.not_after, now)?;
-        admit(&cached.document)
+        ensure!(
+            cached.document.not_before <= now,
+            "KubeTEE measurement document is not yet valid"
+        );
+        cached.document.check_measurement_dates(now)?;
+        policy.check_document(&cached.document, now)?;
+        admit(&cached.document, &policy)
     }
 
-    fn validate(&self, signed: SignedDocument) -> Result<AuthenticatedDocument, Rejected> {
-        let document =
-            AuthenticatedDocument::validate(signed, (self.clock)(), self.approved_releases)?;
+    fn admission_policy_at(&self, now: chrono::DateTime<chrono::Utc>) -> Result<AdmissionPolicy> {
+        let now_seconds = u64::try_from(now.timestamp()).context("negative root clock")?;
+        if let Some(root) = &self.roots {
+            if let Some(block) = root.kubetee_block_at(now_seconds)? {
+                let document_keys = block
+                    .document_keys
+                    .iter()
+                    .filter_map(|key| VerifyingKey::from_bytes(key).ok())
+                    .collect::<Vec<_>>();
+                ensure!(
+                    !document_keys.is_empty(),
+                    "KubeTEE root has no usable document key"
+                );
+                let releases = block
+                    .releases
+                    .iter()
+                    .map(|pair| ReferenceMeasurement {
+                        measurement: pair.measurement,
+                        host_data: pair.host_data,
+                    })
+                    .collect();
+                let root_floor = SignedHead {
+                    version: block.document_floor.version,
+                    digest: Some(block.document_floor.sha256),
+                };
+                return Ok(AdmissionPolicy {
+                    document_keys,
+                    floor: Some(combine_floor(self.compiled_floor, root_floor)?),
+                    releases,
+                    root_expires: block.root_expires,
+                });
+            }
+        }
+        Ok(AdmissionPolicy {
+            document_keys: vec![self.verifying_key],
+            floor: self.compiled_floor,
+            releases: self.approved_releases.iter().copied().collect(),
+            root_expires: None,
+        })
+    }
+
+    fn authorize_candidate(
+        document: &AuthenticatedDocument,
+        policy: &AdmissionPolicy,
+        candidate: &SnpAdmissionCandidate,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        policy.check_document(document, now)?;
+        ensure!(
+            policy
+                .releases
+                .iter()
+                .any(|release| release.measurement == candidate.measurement),
+            "SNP measurement is not in the active release set"
+        );
+        document.admits_base(candidate)?;
+        Ok(())
+    }
+
+    fn admit_candidate(
+        &self,
+        document: &AuthenticatedDocument,
+        policy: &AdmissionPolicy,
+        candidate: &SnpAdmissionCandidate,
+    ) -> Result<()> {
+        let pair = candidate.pair();
+        let leased = self.lease_active(&pair);
+        document
+            .admits_with_policy(candidate, policy, leased)
+            .map(|_| ())
+    }
+
+    fn lease_active(&self, pair: &ReferenceMeasurement) -> bool {
+        let Some(client) = &self.leases else {
+            return false;
+        };
+        let Ok(now) = u64::try_from((self.clock)().timestamp()) else {
+            return false;
+        };
+        self.lease_expiries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(pair)
+            .is_some_and(|(until, expires)| Instant::now() < *until && now < *expires)
+            && client.within_window(KUBETEE_LEASE_KIND, &kubetee_lease_value(pair), now)
+    }
+
+    fn validate(
+        &self,
+        signed: SignedDocument,
+        policy: &AdmissionPolicy,
+    ) -> Result<AuthenticatedDocument, Rejected> {
+        let now = (self.clock)();
+        let document = AuthenticatedDocument::validate(signed, now, policy)?;
         if self.require_not_after && document.not_after.is_none() {
             let current = self.document.read().unwrap_or_else(PoisonError::into_inner);
             // Without the old document (including after restart), a digest
@@ -1293,6 +1611,15 @@ struct SnpAdmissionCandidate {
     reported_tcb: TcbVersion,
 }
 
+impl SnpAdmissionCandidate {
+    fn pair(&self) -> ReferenceMeasurement {
+        ReferenceMeasurement {
+            measurement: self.measurement,
+            host_data: self.host_data,
+        }
+    }
+}
+
 impl From<&SnpMeasurements> for SnpAdmissionCandidate {
     fn from(candidate: &SnpMeasurements) -> Self {
         Self {
@@ -1326,10 +1653,7 @@ impl std::fmt::Debug for SnpApproval {
 
 impl Approval for SnpApproval {
     fn holds(&self) -> bool {
-        self.cache
-            .inner
-            .with_fresh(|document| document.admits(&self.candidate).map(|_| ()))
-            .is_ok()
+        self.cache.admit_cached_snp(&self.candidate).is_ok()
     }
 }
 
@@ -1404,6 +1728,8 @@ impl ReferenceCache {
                 )
             })?;
         }
+        let roots = crate::tee_root::Reader::production("kubetee", &state_dir)?;
+        let leases = Arc::new(LeaseClient::for_network("kubetee")?);
         let settings = Settings {
             max_staleness: max_staleness_from(env_value(MAX_STALENESS_ENV)?.as_deref())?,
             require_not_after: require_not_after_from(
@@ -1412,6 +1738,9 @@ impl ReferenceCache {
             state_dir: Some(state_dir),
             bootstrap_head: Some(INITIAL_SIGNED_HEAD),
             approved_releases: &GM_APPROVED_RELEASES,
+            compiled_floor: Some(INITIAL_SIGNED_HEAD),
+            roots: Some(roots),
+            leases: Some(leases),
         };
         let cache = Self::with_settings(
             Arc::new(HttpsDocumentFetch::new(&url)?),
@@ -1465,6 +1794,10 @@ impl ReferenceCache {
                 approved_releases: settings.approved_releases,
                 high_water: HighWater::new(settings.state_dir, settings.bootstrap_head),
                 clock,
+                compiled_floor: settings.compiled_floor,
+                roots: settings.roots,
+                leases: settings.leases,
+                lease_expiries: StdMutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -1509,8 +1842,14 @@ impl ReferenceCache {
         // Staleness counts from before the fetch.
         let refreshed_at = Instant::now();
         let fetched = match flushed {
-            Ok(()) => self.inner.fetcher.fetch().await,
             Err(error) => Err(error),
+            Ok(()) => match &self.inner.roots {
+                Some(roots) => match roots.kubetee_block().await {
+                    Ok(_) => self.inner.fetcher.fetch().await,
+                    Err(error) => Err(error),
+                },
+                None => self.inner.fetcher.fetch().await,
+            },
         };
         self.apply_refresh(refresh, fetched, refreshed_at).await
     }
@@ -1540,10 +1879,11 @@ impl ReferenceCache {
     /// A signed withdrawal or invalid update advances it just like a grant.
     fn adopt(&self, bytes: &[u8], refreshed_at: Instant) -> Result<()> {
         let inner = &self.inner;
-        let signed = SignedDocument::authenticate(bytes, &inner.verifying_key)?;
+        let policy = inner.admission_policy_at((inner.clock)())?;
+        let signed = SignedDocument::authenticate(bytes, &policy.document_keys)?;
         let digest = signed.canonical_sha256;
         let version = signed.version;
-        let candidate = match inner.validate(signed) {
+        let candidate = match inner.validate(signed, &policy) {
             Err(rejected) if rejected.effect == Effect::Ignored => return Err(rejected.error),
             result => result.map_err(|rejected| rejected.error),
         };
@@ -1563,17 +1903,40 @@ impl ReferenceCache {
                 };
             }
         }
-        let result = inner.high_water.raise(version, digest).and(candidate);
+        let recorded = inner.high_water.raise(version, digest, policy.floor);
+        let candidate = candidate.and_then(|document| {
+            if recorded
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<HeadConflict>)
+            {
+                return Ok(document);
+            }
+            let now = (inner.clock)();
+            if let Some(client) = &inner.leases {
+                // Record valid dates even when another release is future-dated.
+                client.record_releases(
+                    document
+                        .measurements
+                        .iter()
+                        .map(|(pair, at)| (kubetee_lease_value(pair), *at)),
+                    now,
+                )?;
+            } else {
+                document.check_measurement_dates(now)?;
+            }
+            Ok(document)
+        });
+        let result = recorded.and(candidate);
         let mut head = inner
             .document
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         match result {
             Ok(document) => {
-                *head = Head::Admitting(Cached {
+                *head = Head::Admitting(Box::new(Cached {
                     document,
                     refreshed_at,
-                });
+                }));
                 Ok(())
             }
             Err(error) => {
@@ -1620,15 +1983,94 @@ impl ReferenceCache {
         .await
     }
 
+    pub(super) async fn refresh_denylist(&self) -> Result<()> {
+        self.inner.load_denylist().await.map(|_| ())
+    }
+
     /// Check membership before fetching collateral. Only the final check
     /// copies the signed document into the receipt.
     pub(crate) async fn ensure_snp(&self, candidate: &SnpMeasurements) -> Result<()> {
         let candidate = SnpAdmissionCandidate::from(candidate);
+        let denylist = self.inner.load_denylist().await?;
+        let pair = candidate.pair();
+        let value = kubetee_lease_value(&pair);
+        check_kubetee_denylist(&denylist, &value)?;
         self.check_with_refresh(|| {
             self.inner
-                .with_fresh(|document| document.admits(&candidate).map(|_| ()))
+                .with_fresh_policy((self.inner.clock)(), |document, policy| {
+                    ReferenceInner::authorize_candidate(
+                        document,
+                        policy,
+                        &candidate,
+                        (self.inner.clock)(),
+                    )
+                })
         })
-        .await
+        .await?;
+        let policy = self.inner.admission_policy_at((self.inner.clock)())?;
+        if !policy.releases.contains(&pair) {
+            self.lease_kubetee_pair(&candidate, pair, &value).await?;
+        }
+        self.admit_cached_snp(&candidate)
+    }
+
+    async fn lease_kubetee_pair(
+        &self,
+        candidate: &SnpAdmissionCandidate,
+        pair: ReferenceMeasurement,
+        value: &str,
+    ) -> Result<()> {
+        let client = self
+            .inner
+            .leases
+            .as_ref()
+            .context("KubeTEE release lease client is unavailable")?;
+        let now = (self.inner.clock)();
+        self.inner.with_fresh_policy(now, |document, policy| {
+            ensure!(
+                policy.root_expires.is_some(),
+                "KubeTEE leases require a verified root"
+            );
+            ReferenceInner::authorize_candidate(document, policy, candidate, now)
+        })?;
+        let first_seen = client.first_seen(KUBETEE_LEASE_KIND, value)?;
+        let grant = client
+            .lookup_identity(KUBETEE_LEASE_KIND, value, first_seen, || {
+                (self.inner.clock)()
+            })
+            .await?
+            .context("KubeTEE release pair has no current lease")?;
+        verify_kubetee_lease_scope(grant.scope, value, pair)?;
+        self.store_lease_deadline(pair, grant.until, grant.expires_at)
+    }
+
+    fn store_lease_deadline(
+        &self,
+        pair: ReferenceMeasurement,
+        until: Instant,
+        expires_at: u64,
+    ) -> Result<()> {
+        ensure!(
+            Instant::now() < until && u64::try_from((self.inner.clock)().timestamp())? < expires_at,
+            "KubeTEE release lease has expired"
+        );
+        self.inner
+            .lease_expiries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(pair, (until, expires_at));
+        Ok(())
+    }
+
+    fn admit_cached_snp(&self, candidate: &SnpAdmissionCandidate) -> Result<()> {
+        let pair = candidate.pair();
+        let value = kubetee_lease_value(&pair);
+        let denylist = self.inner.cached_denylist()?;
+        check_kubetee_denylist(&denylist, &value)?;
+        self.inner
+            .with_fresh_policy((self.inner.clock)(), |document, policy| {
+                self.inner.admit_candidate(document, policy, candidate)
+            })
     }
 
     async fn check_with_refresh(&self, check: impl Fn() -> Result<()>) -> Result<()> {
@@ -1652,8 +2094,19 @@ impl ReferenceCache {
         candidate: &SnpMeasurements,
         verified_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<ReferenceMatch> {
+        let candidate = SnpAdmissionCandidate::from(candidate);
+        let pair = candidate.pair();
+        let value = kubetee_lease_value(&pair);
+        let denylist = self.inner.cached_denylist()?;
+        check_kubetee_denylist(&denylist, &value)?;
         self.inner
-            .with_fresh_at(verified_at, |document| document.appraise_snp(candidate))
+            .with_fresh_policy(verified_at, |document, policy| {
+                document.appraise_snp_with_policy(
+                    &candidate,
+                    policy,
+                    self.inner.lease_active(&pair),
+                )
+            })
     }
 
     /// The standing approval a pooled connection admitted for `candidate`
@@ -1695,6 +2148,18 @@ pub(crate) fn synthetic_signed_snapshot_for_test(
 
 #[cfg(test)]
 impl ReferenceCache {
+    pub(super) async fn deny_after_refresh(&mut self, pair: &ReferenceMeasurement) -> Result<()> {
+        let client = crate::near_verify::lease::tests::denying_after_refresh(
+            "kubetee",
+            kubetee_lease_value(pair),
+        )
+        .await;
+        Arc::get_mut(&mut self.inner)
+            .context("shared test cache")?
+            .leases = Some(Arc::new(client));
+        Ok(())
+    }
+
     pub(crate) fn offline(clock: Clock) -> Result<Self> {
         Ok(Self::with_settings(
             Arc::new(OfflineDocumentFetch),
@@ -1755,7 +2220,7 @@ mod tests {
     type TcbMutation = fn(&mut sev::firmware::host::TcbVersion, u8);
 
     use std::collections::{BTreeSet, VecDeque};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1881,7 +2346,11 @@ mod tests {
     }
 
     fn signed_document(mut document: serde_json::Value) -> Vec<u8> {
-        let signature = signing_key().sign(&canonicalize(&document).unwrap());
+        signed_document_with(&signing_key(), &mut document)
+    }
+
+    fn signed_document_with(key: &SigningKey, document: &mut Value) -> Vec<u8> {
+        let signature = key.sign(&canonicalize(document).unwrap());
         document["signature"] = serde_json::json!({
             "alg": "ed25519",
             "key_id": "synthetic-reference-test-key",
@@ -1889,6 +2358,58 @@ mod tests {
             "sig": URL_SAFE_NO_PAD.encode(signature.to_bytes()),
         });
         serde_json::to_vec(&document).unwrap()
+    }
+
+    struct RootQueueFetch(Mutex<Option<Vec<u8>>>);
+
+    #[async_trait::async_trait]
+    impl crate::tee_root::RootFetch for RootQueueFetch {
+        async fn fetch(&self) -> Result<Vec<u8>> {
+            self.0
+                .lock()
+                .unwrap()
+                .take()
+                .context("root test response was already consumed")
+        }
+    }
+
+    fn signed_root(
+        root_key: &SigningKey,
+        document_keys: &[[u8; 32]],
+        pair: ReferenceMeasurement,
+        floor: [u8; 32],
+    ) -> Vec<u8> {
+        let host_data = hex::encode(pair.host_data);
+        let mut payload = serde_json::json!({
+            "format": "gm-tee-root-v1",
+            "provider": "kubetee",
+            "gm_network": "testnet",
+            "revision": 1,
+            "issued": 1_800_000_000u64,
+            "expires": 1_800_000_000u64 + 30 * 24 * 60 * 60,
+            "kubetee": {
+                "document_keys": document_keys.iter().map(hex::encode).collect::<Vec<_>>(),
+                "document_floor": {"version": 17, "sha256": hex::encode(floor)},
+                "releases": [{
+                    "measurement": hex::encode(pair.measurement),
+                    "host_data": host_data,
+                    "image_ref": "example.invalid/root-test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "initdata_sha384": format!("{host_data}{}", "b".repeat(32)),
+                    "published_at": "2026-12-17T00:00:00Z"
+                }]
+            }
+        });
+        payload.sort_all_objects();
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let signature = root_key.sign(&payload_bytes);
+        serde_json::to_vec(&serde_json::json!({
+            "payload": String::from_utf8(payload_bytes).unwrap(),
+            "signatures": [{
+                "key": hex::encode(root_key.verifying_key().as_bytes()),
+                "sig": hex::encode(signature.to_bytes())
+            }]
+        }))
+        .unwrap()
     }
 
     fn release(measurement: [u8; 48], host_data: [u8; 32]) -> serde_json::Value {
@@ -2301,10 +2822,10 @@ mod tests {
         );
         let high_water = HighWater::new(Some(state.0.clone()), Some(INITIAL_SIGNED_HEAD));
         assert!(high_water
-            .raise(INITIAL_SIGNED_HEAD.version - 1, [0; 32])
+            .raise(INITIAL_SIGNED_HEAD.version - 1, [0; 32], None)
             .is_err());
         assert!(high_water
-            .raise(INITIAL_SIGNED_HEAD.version, [0; 32])
+            .raise(INITIAL_SIGNED_HEAD.version, [0; 32], None)
             .is_err());
     }
 
@@ -2318,7 +2839,7 @@ mod tests {
                 std::fs::write(state.file(), format!("{}\n", bootstrap.version)).unwrap();
             }
             let mark = HighWater::new(Some(state.0.clone()), Some(bootstrap));
-            mark.raise(bootstrap.version, digest).unwrap();
+            mark.raise(bootstrap.version, digest, None).unwrap();
             assert_eq!(HighWater::read(&state.file()).unwrap(), Some(bootstrap));
         }
     }
@@ -2442,8 +2963,8 @@ mod tests {
         let current = HighWater::new(Some(state.0.clone()), None);
         assert!(!state.file().exists());
 
-        current.raise(3, [3; 32]).unwrap();
-        let error = stale.raise(2, [2; 32]).unwrap_err();
+        current.raise(3, [3; 32], None).unwrap();
+        let error = stale.raise(2, [2; 32], None).unwrap_err();
         assert!(
             format!("{error:#}").contains("below the highest version 3"),
             "{error:#}"
@@ -3510,7 +4031,7 @@ mod tests {
     #[test]
     fn gm_release_allowlist_matches_production_entries_from_the_latest_fixture() {
         let signed =
-            SignedDocument::authenticate(PINNED_HEAD_DOCUMENT, &pinned_verifying_key().unwrap())
+            SignedDocument::authenticate(PINNED_HEAD_DOCUMENT, &[pinned_verifying_key().unwrap()])
                 .unwrap();
         assert_eq!(signed.version, Some(INITIAL_SIGNED_HEAD.version));
         assert_eq!(signed.canonical_sha256, INITIAL_SIGNED_HEAD.digest.unwrap());
@@ -3582,6 +4103,634 @@ mod tests {
         document
     }
 
+    #[test]
+    fn root_document_floor_never_lowers_or_equivocates_with_the_compiled_floor() {
+        let digest = [0x41; 32];
+        let compiled_head = SignedHead {
+            version: 10,
+            digest: Some(digest),
+        };
+        let compiled = Some(compiled_head);
+        assert_eq!(
+            combine_floor(
+                compiled,
+                SignedHead {
+                    version: 9,
+                    digest: None
+                }
+            )
+            .unwrap(),
+            compiled_head
+        );
+        assert_eq!(
+            combine_floor(
+                compiled,
+                SignedHead {
+                    version: 11,
+                    digest: None
+                }
+            )
+            .unwrap(),
+            SignedHead {
+                version: 11,
+                digest: None
+            }
+        );
+        assert_eq!(
+            combine_floor(
+                compiled,
+                SignedHead {
+                    version: 10,
+                    digest: Some(digest)
+                }
+            )
+            .unwrap(),
+            SignedHead {
+                version: 10,
+                digest: Some(digest)
+            }
+        );
+        assert!(combine_floor(
+            compiled,
+            SignedHead {
+                version: 10,
+                digest: Some([0x42; 32])
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_future_release_first_seen_time_is_refused() {
+        let mut document = cache_document(1, vec![release([0x51; 48], [0x52; 32])]);
+        document["release_measurements"][0]["measured_at"] = "2026-12-02T00:00:01Z".into();
+        let error = parse_strict(document).unwrap_err();
+        assert!(format!("{error:#}").contains("first-seen time is in the future"));
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_document_cannot_replace_the_root_floor_digest_on_disk() {
+        let state = StateDir::new();
+        let signer = SigningKey::from_bytes(&[0x27; 32]);
+        let mut document = public_value();
+        document["not_after"] = "2099-01-01T00:00:00Z".into();
+        let digest = sha2::Sha256::digest(canonicalize(&document).unwrap()).into();
+        let bytes = signed_root(
+            &signer,
+            &[signing_key().verifying_key().to_bytes()],
+            GM_APPROVED_RELEASES[0],
+            digest,
+        );
+        let roots = Arc::new(
+            crate::tee_root::Reader::with_parts(
+                "kubetee",
+                "testnet",
+                Arc::new(RootQueueFetch(Mutex::new(Some(bytes)))),
+                vec![signer.verifying_key()],
+                None,
+                Arc::new(|| 1_800_000_000),
+            )
+            .unwrap(),
+        );
+        roots.kubetee_block().await.unwrap().unwrap();
+        let start = || {
+            ReferenceCache::with_settings(
+                QueueFetch::new(vec![]),
+                signing_key().verifying_key(),
+                Settings {
+                    state_dir: Some(state.0.clone()),
+                    roots: Some(roots.clone()),
+                    ..Settings::default()
+                },
+                Arc::new(|| chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap()),
+            )
+        };
+        let cache = start();
+        let wrong = signed_document(cache_document(17, vec![]));
+        assert!(cache.publish_for_test(&wrong).await.is_err());
+        assert!(!cache.approval(&reviewed_report()).holds());
+        drop(cache);
+
+        let restarted = start();
+        restarted
+            .publish_for_test(&signed_document(document.clone()))
+            .await
+            .unwrap();
+        assert!(restarted.approval(&reviewed_report()).holds());
+        assert_eq!(state.digest(), Some(hex::encode(digest)));
+
+        document["version"] = 18.into();
+        restarted
+            .publish_for_test(&signed_document(document))
+            .await
+            .unwrap();
+        assert!(restarted.publish_for_test(&wrong).await.is_err());
+        assert!(restarted.approval(&reviewed_report()).holds());
+    }
+
+    #[test]
+    fn kubetee_lease_value_and_scope_bind_the_exact_release_pair() {
+        let pair = ReferenceMeasurement {
+            measurement: [0xab; 48],
+            host_data: [0xcd; 32],
+        };
+        let value = kubetee_lease_value(&pair);
+        let preimage = format!(
+            "{}:{}",
+            hex::encode(pair.measurement),
+            hex::encode(pair.host_data)
+        );
+        assert_eq!(
+            value,
+            hex::encode(sha2::Sha256::digest(preimage.as_bytes()))
+        );
+        let scope = serde_json::json!({
+            "measurement": hex::encode(pair.measurement),
+            "host_data": hex::encode(pair.host_data),
+        });
+        verify_kubetee_lease_scope(scope.clone(), &value, pair).unwrap();
+        let other_value = kubetee_lease_value(&ReferenceMeasurement {
+            host_data: [0x63; 32],
+            ..pair
+        });
+        assert!(verify_kubetee_lease_scope(scope.clone(), &other_value, pair).is_err());
+        let mut changed_scope = scope;
+        changed_scope["measurement"] = hex::encode([0x64; 48]).into();
+        assert!(verify_kubetee_lease_scope(changed_scope, &value, pair).is_err());
+
+        let mut extra_field = serde_json::json!({
+            "measurement": hex::encode(pair.measurement),
+            "host_data": hex::encode(pair.host_data),
+            "extra": true,
+        });
+        assert!(verify_kubetee_lease_scope(extra_field.take(), &value, pair).is_err());
+
+        let mut uppercase = serde_json::json!({
+            "measurement": hex::encode(pair.measurement).to_uppercase(),
+            "host_data": hex::encode(pair.host_data),
+        });
+        assert!(verify_kubetee_lease_scope(uppercase.take(), &value, pair).is_err());
+    }
+
+    #[test]
+    fn the_provider_denylist_vetoes_a_root_release_pair() {
+        let pair = GM_APPROVED_RELEASES[0];
+        let value = kubetee_lease_value(&pair);
+        let denied = BTreeSet::from([(KUBETEE_LEASE_KIND.to_owned(), value.clone())]);
+        assert!(check_kubetee_denylist(&denied, &value).is_err());
+        assert!(check_kubetee_denylist(&Denylist::new(), &value).is_ok());
+    }
+
+    #[test]
+    fn a_leased_pair_needs_a_root_release_measurement_and_signed_membership() {
+        let root_pair = GM_APPROVED_RELEASES[0];
+        let leased_pair = GM_APPROVED_RELEASES[1];
+        assert_eq!(root_pair.measurement, leased_pair.measurement);
+        assert_ne!(root_pair.host_data, leased_pair.host_data);
+        let policy = AdmissionPolicy {
+            document_keys: vec![signing_key().verifying_key()],
+            floor: None,
+            releases: BTreeSet::from([root_pair]),
+            root_expires: None,
+        };
+
+        let document = parse_strict(public_value()).unwrap();
+        let mut report = reviewed_report();
+        report.host_data = leased_pair.host_data;
+        report.report.host_data = leased_pair.host_data;
+        let candidate = SnpAdmissionCandidate::from(&report);
+        assert!(document
+            .admits_with_policy(&candidate, &policy, false)
+            .is_err());
+        assert!(document
+            .admits_with_policy(&candidate, &policy, true)
+            .is_err());
+        let policy = AdmissionPolicy {
+            root_expires: Some(1_800_000_000),
+            ..policy
+        };
+        document
+            .admits_with_policy(&candidate, &policy, true)
+            .unwrap();
+
+        let unknown = ReferenceMeasurement {
+            measurement: [0x73; 48],
+            host_data: leased_pair.host_data,
+        };
+        let mut unknown_document = public_value();
+        unknown_document["release_measurements"]
+            .as_array_mut()
+            .unwrap()
+            .push(release(unknown.measurement, unknown.host_data));
+        let unknown_document = parse_strict(unknown_document).unwrap();
+        report.measurement = unknown.measurement;
+        report.report.measurement = unknown.measurement;
+        let unknown_candidate = SnpAdmissionCandidate::from(&report);
+        assert!(unknown_document
+            .admits_with_policy(&unknown_candidate, &policy, true)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn cached_admission_respects_the_signed_document_start_after_a_clock_change() {
+        let (clock, offset) = moving_clock("2026-12-02T00:01:00Z");
+        let mut document = public_value();
+        document["not_before"] = clock().to_rfc3339().into();
+        let cache = ReferenceCache::with_parts(
+            QueueFetch::new(vec![]),
+            signing_key().verifying_key(),
+            DEFAULT_MAX_STALENESS,
+            clock.clone(),
+        );
+        cache
+            .publish_for_test(&signed_document(document))
+            .await
+            .unwrap();
+        let report = reviewed_report();
+        let approval = cache.approval(&report);
+        assert!(approval.holds());
+        offset.store(-1, Ordering::SeqCst);
+        assert!(!approval.holds());
+        assert!(cache.appraise_at(&report, clock()).is_err());
+    }
+
+    #[tokio::test]
+    async fn cached_signed_releases_require_their_measurement_time_to_have_arrived() {
+        let seconds = Arc::new(AtomicI64::new(1_800_000_000));
+        let clock = seconds.clone();
+        let cache = ReferenceCache::with_settings(
+            QueueFetch::new(vec![]),
+            signing_key().verifying_key(),
+            Settings::default(),
+            Arc::new(move || {
+                chrono::DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()
+            }),
+        );
+        let mut document = public_value();
+        document["not_after"] = "2099-01-01T00:00:00Z".into();
+        document["release_measurements"][0]["measured_at"] = "2027-01-15T08:00:00Z".into();
+        cache
+            .publish_for_test(&signed_document(document))
+            .await
+            .unwrap();
+        let approval = cache.approval(&reviewed_report());
+        assert!(approval.holds());
+        seconds.store(1_799_999_999, Ordering::SeqCst);
+        assert!(!approval.holds());
+    }
+
+    #[tokio::test]
+    async fn a_future_release_does_not_discard_other_signed_measurement_dates() {
+        let pair = GM_APPROVED_RELEASES[0];
+        let leases = Arc::new(granting_client(pair, Arc::default()).await);
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let cache = ReferenceCache::with_settings(
+            QueueFetch::new(vec![]),
+            signing_key().verifying_key(),
+            Settings {
+                leases: Some(leases.clone()),
+                ..Settings::default()
+            },
+            Arc::new(move || now),
+        );
+        let mut document = cache_document(
+            1,
+            vec![
+                release(pair.measurement, pair.host_data),
+                release(pair.measurement, [0x55; 32]),
+            ],
+        );
+        document["release_measurements"][1]["measured_at"] = "2098-01-01T00:00:00Z".into();
+        assert!(cache
+            .publish_for_test(&signed_document(document.clone()))
+            .await
+            .is_err());
+        document["version"] = 2.into();
+        document["release_measurements"][0]["measured_at"] = now.to_rfc3339().into();
+        document["release_measurements"][1]["measured_at"] = now.to_rfc3339().into();
+        cache
+            .publish_for_test(&signed_document(document))
+            .await
+            .unwrap();
+        assert!(!leases.within_window(
+            KUBETEE_LEASE_KIND,
+            &kubetee_lease_value(&pair),
+            1_800_000_000
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_document_write_keeps_the_first_release_date() {
+        let state = StateDir::new();
+        let missing = state.0.join("absent");
+        let leases = Arc::new(
+            crate::near_verify::lease::tests::lease_client_for_provider(
+                "kubetee",
+                || async { "" },
+                Value::Null,
+            )
+            .await,
+        );
+        let cache = ReferenceCache::with_settings(
+            QueueFetch::new(vec![]),
+            signing_key().verifying_key(),
+            Settings {
+                state_dir: Some(missing.clone()),
+                leases: Some(leases.clone()),
+                ..Settings::default()
+            },
+            system_clock(),
+        );
+        assert!(cache.publish_for_test(&state_document(1)).await.is_err());
+        std::fs::create_dir(missing).unwrap();
+        let mut later = release(STATE_MEASUREMENT, STATE_HOST_DATA);
+        later["measured_at"] = "2026-12-12T00:00:00Z".into();
+        cache
+            .publish_for_test(&signed_document(cache_document(2, vec![later])))
+            .await
+            .unwrap();
+        let value = kubetee_lease_value(&ReferenceMeasurement {
+            measurement: STATE_MEASUREMENT,
+            host_data: STATE_HOST_DATA,
+        });
+        let first = leases.first_seen(KUBETEE_LEASE_KIND, &value).unwrap();
+        assert_eq!(
+            first,
+            "2026-12-02T00:00:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+                .timestamp()
+                .cast_unsigned()
+        );
+    }
+
+    async fn granting_client(pair: ReferenceMeasurement, hits: Arc<AtomicUsize>) -> LeaseClient {
+        crate::near_verify::lease::tests::lease_client_for_provider(
+            "kubetee",
+            move || async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::Json(serde_json::json!({
+                    "version": 1, "provider": "kubetee", "kind": KUBETEE_LEASE_KIND,
+                    "value": kubetee_lease_value(&pair),
+                    "scope": {
+                        "measurement": hex::encode(pair.measurement),
+                        "host_data": hex::encode(pair.host_data),
+                    },
+                    "expires_at": "2099-01-01T00:00:00Z",
+                }))
+            },
+            serde_json::json!({
+                "version": 1, "provider": "kubetee",
+                "generated_at": "2026-12-01T00:00:00Z", "entries": [],
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_clock_change_after_the_lease_read_cannot_extend_approval() {
+        let pair = GM_APPROVED_RELEASES[0];
+        let value = kubetee_lease_value(&pair);
+        let read_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let client = granting_client(pair, Arc::default()).await;
+        client
+            .record_releases(
+                [(value.clone(), read_at - Duration::from_secs(120))],
+                read_at,
+            )
+            .unwrap();
+        let first = client.first_seen(KUBETEE_LEASE_KIND, &value).unwrap();
+        let grant = client
+            .lookup_identity(KUBETEE_LEASE_KIND, &value, first, || read_at)
+            .await
+            .unwrap()
+            .unwrap();
+        let cache = ReferenceCache::with_settings(
+            QueueFetch::new(vec![]),
+            signing_key().verifying_key(),
+            Settings {
+                leases: Some(Arc::new(client)),
+                ..Settings::default()
+            },
+            Arc::new(move || read_at - Duration::from_secs(60)),
+        );
+        tokio::time::pause();
+        cache
+            .store_lease_deadline(pair, grant.until, grant.expires_at)
+            .unwrap();
+        assert!(cache.inner.lease_active(&pair));
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert!(!cache.inner.lease_active(&pair));
+    }
+
+    #[tokio::test]
+    async fn leases_require_a_root_and_keep_the_first_document_date() {
+        let pair = GM_APPROVED_RELEASES[1];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let leases = granting_client(pair, calls.clone()).await;
+        let root_key = SigningKey::from_bytes(&[0x27; 32]);
+        let mut document = public_value();
+        document["not_after"] = "2099-01-01T00:00:00Z".into();
+        document["version"] = 18.into();
+        document["release_measurements"][1]["measured_at"] = "2027-01-15T07:59:00Z".into();
+        let bytes = signed_root(
+            &root_key,
+            &[signing_key().verifying_key().to_bytes()],
+            GM_APPROVED_RELEASES[0],
+            [0; 32],
+        );
+        let roots = Arc::new(
+            crate::tee_root::Reader::with_parts(
+                "kubetee",
+                "testnet",
+                Arc::new(RootQueueFetch(Mutex::new(Some(bytes)))),
+                vec![root_key.verifying_key()],
+                None,
+                Arc::new(|| 1_800_000_000),
+            )
+            .unwrap(),
+        );
+        let cache = ReferenceCache::with_settings(
+            QueueFetch::new(vec![]),
+            signing_key().verifying_key(),
+            Settings {
+                roots: Some(roots.clone()),
+                leases: Some(Arc::new(leases)),
+                approved_releases: &[GM_APPROVED_RELEASES[0]],
+                ..Settings::default()
+            },
+            Arc::new(|| chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap()),
+        );
+        let mut report = reviewed_report();
+        report.host_data = pair.host_data;
+        report.report.host_data = pair.host_data;
+        cache
+            .publish_for_test(&signed_document(document.clone()))
+            .await
+            .unwrap();
+        let before = cache.ensure_snp(&report).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(before.is_err());
+        roots.kubetee_block().await.unwrap();
+        cache.ensure_snp(&report).await.unwrap();
+        let approval = cache.approval(&report);
+        assert!(approval.holds());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for (version, date) in [(19, "2026-12-01T00:00:00Z"), (20, "2027-01-15T07:59:30Z")] {
+            document["version"] = version.into();
+            document["release_measurements"][1]["measured_at"] = date.into();
+            cache
+                .publish_for_test(&signed_document(document.clone()))
+                .await
+                .unwrap();
+            assert!(!approval.holds());
+            assert!(cache.ensure_snp(&report).await.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn any_usable_document_key_in_the_root_can_authenticate_the_document() {
+        let key = SigningKey::from_bytes(&[0x27; 32]);
+        let signer = signing_key();
+        let pair = GM_APPROVED_RELEASES[0];
+        let invalid = (0..=255u8)
+            .map(|n| [n; 32])
+            .find(|k| VerifyingKey::from_bytes(k).is_err())
+            .unwrap();
+        let mut keys = [invalid, signer.verifying_key().to_bytes()];
+        keys.sort_unstable();
+        let bytes = signed_root(&key, &keys, pair, [0; 32]);
+        let roots = Arc::new(
+            crate::tee_root::Reader::with_parts(
+                "kubetee",
+                "testnet",
+                Arc::new(RootQueueFetch(Mutex::new(Some(bytes)))),
+                vec![key.verifying_key()],
+                None,
+                Arc::new(|| 1_800_000_000),
+            )
+            .unwrap(),
+        );
+        roots.kubetee_block().await.unwrap().unwrap();
+        let cache = ReferenceCache::with_settings(
+            QueueFetch::new(vec![]),
+            key.verifying_key(),
+            Settings {
+                roots: Some(roots),
+                ..Settings::default()
+            },
+            Arc::new(|| chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap()),
+        );
+        cache.publish_for_test(&state_document(18)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_verified_root_replaces_compiled_releases_and_expiry_refuses_admission() {
+        let root_signer = SigningKey::from_bytes(&[0x6b; 32]);
+        let document_signer = SigningKey::from_bytes(&[0x7c; 32]);
+        let mut candidate_report = reviewed_report();
+        let pair = GM_APPROVED_RELEASES[0];
+        let mut document = public_value();
+        document["not_after"] = "2099-01-01T00:00:00Z".into();
+        let document_digest: [u8; 32] =
+            sha2::Sha256::digest(canonicalize(&document).unwrap()).into();
+        let root_bytes = signed_root(
+            &root_signer,
+            &[document_signer.verifying_key().to_bytes()],
+            pair,
+            document_digest,
+        );
+        let seconds = Arc::new(AtomicI64::new(0));
+        let root_seconds = Arc::clone(&seconds);
+        let roots = Arc::new(
+            crate::tee_root::Reader::with_parts(
+                "kubetee",
+                "testnet",
+                Arc::new(RootQueueFetch(Mutex::new(Some(root_bytes)))),
+                vec![root_signer.verifying_key()],
+                None,
+                Arc::new(move || {
+                    u64::try_from(1_800_000_000_i64 + root_seconds.load(Ordering::SeqCst)).unwrap()
+                }),
+            )
+            .unwrap(),
+        );
+        let clock_seconds = Arc::clone(&seconds);
+        let clock: Clock = Arc::new(move || {
+            chrono::DateTime::from_timestamp(
+                1_800_000_000_i64 + clock_seconds.load(Ordering::SeqCst),
+                0,
+            )
+            .unwrap()
+        });
+        let cache = ReferenceCache::with_settings(
+            QueueFetch::new(vec![]),
+            signing_key().verifying_key(),
+            Settings {
+                roots: Some(Arc::clone(&roots)),
+                ..Settings::default()
+            },
+            clock.clone(),
+        );
+        let now = clock();
+        let compiled = cache.inner.admission_policy_at(now).unwrap();
+        assert_eq!(compiled.releases.len(), GM_APPROVED_RELEASES.len());
+        assert_eq!(compiled.document_keys, vec![signing_key().verifying_key()]);
+
+        let signed_compiled = signed_document(document.clone());
+        cache.publish_for_test(&signed_compiled).await.unwrap();
+        let chip_id = document["attestation"]["machine_identity"]["active"][0]["chip_id"]
+            .as_str()
+            .unwrap();
+        candidate_report.chip_id =
+            decode_hex::<64>(Some(&Value::String(chip_id.to_owned())), "chip_id").unwrap();
+        let compiled_candidate = SnpAdmissionCandidate::from(&candidate_report);
+        cache
+            .inner
+            .with_fresh_policy(now, |cached, policy| {
+                ReferenceInner::authorize_candidate(cached, policy, &compiled_candidate, now)
+            })
+            .unwrap();
+
+        roots.kubetee_block().await.unwrap();
+        let root_policy = cache.inner.admission_policy_at(now).unwrap();
+        assert_eq!(root_policy.releases.len(), 1);
+        assert!(root_policy.releases.contains(&pair));
+        assert!(!root_policy.releases.contains(&GM_APPROVED_RELEASES[1]));
+        assert_eq!(
+            root_policy.document_keys,
+            vec![document_signer.verifying_key()]
+        );
+        assert!(cache
+            .inner
+            .with_fresh_policy(now, |cached, policy| {
+                ReferenceInner::authorize_candidate(cached, policy, &compiled_candidate, now)
+            })
+            .is_err());
+
+        let root_signed_document = signed_document_with(&document_signer, &mut document);
+        cache.publish_for_test(&root_signed_document).await.unwrap();
+        let root_candidate = SnpAdmissionCandidate::from(&candidate_report);
+        cache.admit_cached_snp(&root_candidate).unwrap();
+        let mut unlisted_report = candidate_report.clone();
+        unlisted_report.host_data = GM_APPROVED_RELEASES[1].host_data;
+        unlisted_report.report.host_data = GM_APPROVED_RELEASES[1].host_data;
+        assert!(cache
+            .admit_cached_snp(&SnpAdmissionCandidate::from(&unlisted_report))
+            .is_err());
+        let mut unknown_report = candidate_report;
+        unknown_report.measurement = [0x7d; 48];
+        unknown_report.report.measurement = [0x7d; 48];
+        assert!(cache
+            .admit_cached_snp(&SnpAdmissionCandidate::from(&unknown_report))
+            .is_err());
+
+        seconds.store(30 * 24 * 60 * 60, Ordering::SeqCst);
+        assert!(cache.inner.admission_policy_at(clock()).is_err());
+        assert!(cache.admit_cached_snp(&root_candidate).is_err());
+    }
+
     fn parse_strict(document: Value) -> Result<AuthenticatedDocument> {
         AuthenticatedDocument::parse_at(
             &signed_document(document),
@@ -3596,7 +4745,7 @@ mod tests {
         let document = AuthenticatedDocument::parse_at(
             PUBLIC_V17,
             &pinned_verifying_key().unwrap(),
-            "2026-12-02T00:00:00Z".parse().unwrap(),
+            "2026-12-18T23:59:59Z".parse().unwrap(),
             &GM_APPROVED_RELEASES,
         )
         .unwrap();
@@ -3713,6 +4862,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_denylist_change_during_document_refresh_applies_before_admission() {
+        let mut cache = ReferenceCache::with_parts(
+            QueueFetch::new(vec![Ok(signed_document(public_value()))]),
+            signing_key().verifying_key(),
+            DEFAULT_MAX_STALENESS,
+            Arc::new(|| "2026-12-02T00:00:00Z".parse().unwrap()),
+        );
+        let value = kubetee_lease_value(&GM_APPROVED_RELEASES[0]);
+        cache
+            .deny_after_refresh(&GM_APPROVED_RELEASES[0])
+            .await
+            .unwrap();
+        cache.refresh_denylist().await.unwrap();
+        let guard = cache.inner.refresh.lock().await;
+        let report = reviewed_report();
+        let admission = cache.ensure_snp(&report);
+        tokio::pin!(admission);
+        assert!(futures_util::poll!(&mut admission).is_pending());
+        let client = cache.inner.leases.as_ref().unwrap();
+        client.expire_denylist_for_test().await;
+        client.denylist().await.unwrap();
+        assert!(client
+            .cached_denylist()
+            .unwrap()
+            .contains(&(KUBETEE_LEASE_KIND.to_owned(), value)));
+        drop(guard);
+        let error = admission.await.unwrap_err();
+        assert!(error.to_string().contains("denylist"), "{error:#}");
+    }
+
+    #[test]
+    fn replay_reports_the_signed_document_refusal_before_the_compiled_set() {
+        let mut report = reviewed_report();
+        report.host_data = [0x19; 32];
+        report.report.host_data = report.host_data;
+        let error = reviewed_document().appraise_snp(&report).unwrap_err();
+        assert!(
+            error.to_string().contains("signed release allowlist"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
     async fn standing_snp_approval_retains_only_checkout_inputs() {
         let candidate = reviewed_report();
         let cache = ReferenceCache::from_signed_snapshot_for_test(
@@ -3769,7 +4961,7 @@ mod tests {
         assert_eq!(matched.host_data(), &report.host_data);
         assert_eq!(document.measurements.len(), 6);
         let mut admitted = BTreeSet::new();
-        for pair in &document.measurements {
+        for pair in document.measurements.keys() {
             let candidate = SnpAdmissionCandidate {
                 measurement: pair.measurement,
                 host_data: pair.host_data,
@@ -3781,9 +4973,7 @@ mod tests {
                     admitted.insert(*release);
                 }
                 Err(error) => assert!(
-                    error
-                        .to_string()
-                        .contains("GM's reviewed release allowlist"),
+                    error.to_string().contains("compiled release set"),
                     "{error:#}"
                 ),
             }

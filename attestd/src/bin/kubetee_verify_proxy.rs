@@ -34,7 +34,7 @@ async fn run() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("install rustls ring provider"))?;
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     let mode = mode(arguments.iter().map(String::as_str))?;
-    let verifier = Arc::new(KubeteeVerifier::new()?);
+    let verifier = Arc::new(build_on_blocking_thread(KubeteeVerifier::new).await?);
     if mode == Mode::VerifyOnce {
         return verify_once(&verifier).await;
     }
@@ -55,6 +55,14 @@ async fn run() -> Result<()> {
     axum::serve(listener, app)
         .await
         .context("serve KubeTEE verification proxy")
+}
+
+async fn build_on_blocking_thread<T: Send + 'static>(
+    build: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(build)
+        .await
+        .context("join KubeTEE verifier initialization")?
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,6 +144,20 @@ async fn proxy(
 mod tests {
     use super::*;
     use gm_miner_attestd::kubetee_verify::{IMAGE_MODELS, TARGETS, VIDEO_MODELS};
+
+    #[tokio::test]
+    async fn verifier_initialization_runs_off_the_async_thread() {
+        let reactor = std::thread::current().id();
+        let result = build_on_blocking_thread(move || -> Result<()> {
+            ensure!(std::thread::current().id() != reactor, "on async thread");
+            anyhow::bail!("off async thread")
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(error) if error.to_string().contains("off async thread")
+        ));
+    }
 
     #[test]
     fn preflight_checks_both_model_spellings() {

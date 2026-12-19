@@ -101,3 +101,15 @@ impl<'de> Visitor<'de> for UniqueValueVisitor {
         Ok(UniqueValue(Value::Object(values)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_unique_json;
+
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "parse failure fails the test")]
+    fn fractional_json_fields_remain_numbers() {
+        let value = parse_unique_json(br#"{"temperature":0.25}"#).unwrap();
+        assert_eq!(value["temperature"].as_f64(), Some(0.25));
+    }
+}

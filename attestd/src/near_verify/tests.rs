@@ -1632,6 +1632,28 @@ async fn a_gateway_certificate_outside_webpki_fails_before_any_request() {
 }
 
 #[tokio::test]
+async fn a_survey_can_preflight_with_a_cold_denylist() {
+    let (mut verifier, _state) = local_verifier();
+    verifier.leases =
+        Arc::new(lease::tests::lease_client(|| async { StatusCode::NOT_FOUND }).await);
+    let output = std::env::temp_dir().join(format!("gm-near-survey-{}.json", std::process::id()));
+    verifier
+        .checkpoint_candidate(
+            &["127.0.0.1".parse().unwrap()],
+            Collection {
+                target: TARGETS[0],
+                allowlist: deployment::ALLOWLIST,
+                previous: None,
+                output: &output,
+                directory: None,
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::remove_file(output).unwrap();
+}
+
+#[tokio::test]
 async fn a_gateway_certificate_for_another_host_fails_before_any_request() {
     const OTHER_ROOT: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_ca.der");
     const OTHER_LEAF: &[u8] = include_bytes!("../../tests/fixtures/kubetee/test_leaf.der");
@@ -2509,4 +2531,18 @@ async fn invalid_manager_logs_do_not_trigger_lookups() {
         assert!(body.contains(reason), "{body}");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "{fault:?}");
     }
+}
+
+#[tokio::test]
+async fn a_new_denylist_stops_dispatch_on_a_cached_signed_deployment() {
+    let (mut verifier, state) = local_verifier();
+    let value = format!("{}@{}", LEASED_FILE.0, LEASED_FILE.1);
+    verifier.leases = Arc::new(lease::tests::denying_after_refresh("near", value).await);
+    complete_inference(&verifier, CHAT).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    let response = verifier.forward(inference_request(CHAT)).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(state.inferences.load(Ordering::SeqCst), 1);
 }
