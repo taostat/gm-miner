@@ -3542,9 +3542,7 @@ async fn supplier_approval_alone_never_dispatches_chat_media_or_discovery() {
     .unwrap();
     let reason = verifier.references.appraise_at(&report, now).unwrap_err();
     assert!(
-        reason
-            .to_string()
-            .contains("GM's reviewed release allowlist"),
+        reason.to_string().contains("active release set"),
         "{reason:#}"
     );
 
@@ -3684,6 +3682,22 @@ async fn assert_pooled_connection_retired_by(change: impl FnOnce(&mut Value, &st
         upstream.attestations.load(Ordering::SeqCst) > 1,
         "the pooled connection was not replaced by a fresh attestation"
     );
+}
+
+#[tokio::test]
+async fn a_pooled_snp_connection_observes_a_new_denylist_before_sending() {
+    let (mut verifier, upstream) = serve_admitted_snp().await;
+    verifier
+        .references
+        .deny_after_refresh(&captured_release_approvals()[0])
+        .await
+        .unwrap();
+    pool_one_admitted_connection(&verifier).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    assert!(verifier.forward(chat(TARGETS[0])).await.is_err());
+    assert_eq!(counts(&upstream).2, 0);
 }
 
 #[tokio::test]
@@ -3839,7 +3853,7 @@ fn the_recorded_receipt_alone_repeats_the_whole_admission() {
 fn production_defaults_reject_the_historical_snp_receipt() {
     let error = snp_receipt::verify(SNP_RECEIPT).unwrap_err();
     assert!(
-        format!("{error:#}").contains("GM's reviewed release allowlist"),
+        format!("{error:#}").contains("compiled release set"),
         "{error:#}"
     );
 }
@@ -4111,14 +4125,19 @@ fn v2_replay_requires_report_input() {
 
 #[test]
 fn v2_replay_requires_a_current_tls_leaf() {
-    let mut receipt = receipt_value();
-    // The signed document and CRL are current on both sides of notBefore.
-    receipt["verified_at"] = "2026-12-08T09:30:40Z".into();
-    replay(&receipt).unwrap();
-    receipt["verified_at"] = "2026-12-08T09:30:39Z".into();
-    let result = replay(&receipt);
-    assert!(result.is_err(), "replayed before TLS certificate validity");
-    assert!(format!("{:#}", result.unwrap_err()).contains("TLS certificate is not yet valid"));
+    let receipt = receipt_value();
+    let response = STANDARD
+        .decode(receipt["attestation_response"].as_str().unwrap())
+        .unwrap();
+    let leaf = STANDARD
+        .decode(receipt["tls_leaf_der"].as_str().unwrap())
+        .unwrap();
+    let nonce = receipt["caller_nonce"].as_str().unwrap();
+    let before = "2026-12-08T09:30:39Z".parse().unwrap();
+    let error = BindingGuard::run(&response, nonce, &leaf, before).unwrap_err();
+    assert!(format!("{error:#}").contains("TLS certificate is not yet valid"));
+    let current = "2026-12-08T09:30:40Z".parse().unwrap();
+    BindingGuard::run(&response, nonce, &leaf, current).unwrap();
 }
 
 #[tokio::test]

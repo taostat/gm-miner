@@ -27,6 +27,7 @@ pub mod ratls;
 pub mod report_data;
 mod strict_json;
 pub mod tee_evidence;
+pub(crate) mod tee_root;
 pub mod upstream_proxy;
 mod usage;
 

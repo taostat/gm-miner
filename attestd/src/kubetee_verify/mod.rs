@@ -373,6 +373,7 @@ impl KubeteeVerifier {
     /// A pooled connection ready for its next request, or a newly attested
     /// one when none is.
     async fn checkout(&self) -> Result<pool::Attested> {
+        self.references.refresh_denylist().await?;
         while let Some(mut connection) = self.pool.take() {
             let ready = timeout(READY_TIMEOUT, connection.sender.ready()).await;
             if matches!(ready, Ok(Ok(()))) && self.pool.usable(&connection) {
