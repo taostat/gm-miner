@@ -3752,7 +3752,9 @@ mod tests {
 
     #[test]
     fn the_pinned_head_document_admits_only_production_pairs() {
-        let now = "2026-12-19T12:00:00Z".parse().unwrap();
+        let fixture: Value = serde_json::from_slice(PINNED_HEAD_DOCUMENT).unwrap();
+        let now = parse_rfc3339(&fixture["not_before"], "fixture not_before").unwrap()
+            + chrono::Duration::hours(1);
         let document = AuthenticatedDocument::parse_at(
             PINNED_HEAD_DOCUMENT,
             &pinned_verifying_key().unwrap(),
