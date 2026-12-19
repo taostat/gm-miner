@@ -113,9 +113,9 @@ struct SignedHead {
 /// The live, supplier-signed document head pinned for initial boot.
 /// Later documents may advance this version and replace its digest.
 const INITIAL_SIGNED_HEAD: SignedHead = SignedHead {
-    version: 166,
+    version: 170,
     digest: Some(decode_const_hex(
-        "f20c22084ae4097cacbc8f8e5292249eb543af076f382e1df219f4e58c7ac887",
+        "91abfcfb2d43b74a64b00374d792262dfd2f41945cc73a06711dec9e1602b511",
     )),
 };
 
@@ -129,6 +129,12 @@ pub(crate) const GM_APPROVED_RELEASES: [ReferenceMeasurement; 3] = [
     ReferenceMeasurement {
         measurement: APPROVED_MEASUREMENT,
         host_data: decode_const_hex(
+            "90b7a5b88880da73624a2f369eef7977a11d93946e754c26ab223dabd4a4a109",
+        ),
+    },
+    ReferenceMeasurement {
+        measurement: APPROVED_MEASUREMENT,
+        host_data: decode_const_hex(
             "a42e97edff3da5fbb09d706d7e9ab5c4b70b35f23d6342c6688880fd41e09798",
         ),
     },
@@ -136,12 +142,6 @@ pub(crate) const GM_APPROVED_RELEASES: [ReferenceMeasurement; 3] = [
         measurement: APPROVED_MEASUREMENT,
         host_data: decode_const_hex(
             "45d7db21d7972ad8354903ffbb3791759e391ba4883304babc86c091a61ef62d",
-        ),
-    },
-    ReferenceMeasurement {
-        measurement: APPROVED_MEASUREMENT,
-        host_data: decode_const_hex(
-            "23fa0590c60489c6709de7c6a03890f58cefc954c2a2e0d93a0bdab718288e73",
         ),
     },
 ];
@@ -3494,7 +3494,7 @@ mod tests {
     const PUBLIC_V17: &[u8] =
         include_bytes!("../../tests/fixtures/kubetee/snp/tee-measurements-v17.json");
     const PINNED_HEAD_DOCUMENT: &[u8] =
-        include_bytes!("../../tests/fixtures/kubetee/snp/tee-measurements-v166.json");
+        include_bytes!("../../tests/fixtures/kubetee/snp/tee-measurements-v170.json");
     const SYNTHETIC_CHIP: &str =
         "6675475b98dd9dd7d495c3177cbd867aec663ff1f1a0df9333349d54bbcc166f9bd3fd64d195e8ef553f587f6339ce0de26117386b7f23b819fb8de832e37f3f";
 
@@ -3752,7 +3752,9 @@ mod tests {
 
     #[test]
     fn the_pinned_head_document_admits_only_production_pairs() {
-        let now = "2026-12-18T08:00:00Z".parse().unwrap();
+        let fixture: Value = serde_json::from_slice(PINNED_HEAD_DOCUMENT).unwrap();
+        let now = parse_rfc3339(&fixture["not_before"], "fixture not_before").unwrap()
+            + chrono::Duration::hours(1);
         let document = AuthenticatedDocument::parse_at(
             PINNED_HEAD_DOCUMENT,
             &pinned_verifying_key().unwrap(),
