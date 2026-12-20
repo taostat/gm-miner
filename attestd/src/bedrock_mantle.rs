@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::{
     io,
+    ops::{Deref, DerefMut},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -30,24 +31,19 @@ use reqwest::{redirect::Policy, Client};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Map, Value};
 
-#[cfg(test)]
-use tokio::sync::watch;
 use tokio::{net::TcpListener, sync::RwLock};
 use tracing::info;
 
-#[cfg(test)]
 use crate::bedrock_bindings::{
-    next_delay, BindingRefreshStatus, BINDINGS_FRESHNESS_TTL, BINDINGS_ON_DEMAND_MIN_INTERVAL,
-    MAX_MODEL_BINDINGS,
-};
-use crate::bedrock_bindings::{
-    object_has_only_keys, registry_url_for_network, BindingCache as GenericBindingCache,
-    BindingLookupFailure, BindingRefreshControl, BindingRow,
-    BindingsSnapshot as GenericBindingsSnapshot, MAX_MODEL_ID_BYTES, MAX_SAFE_INTEGER,
+    read_bounded_body, registry_url_for_network, response_has_content_type, BindingCache,
+    BindingLookupFailure, BindingRefreshControl, BindingStore, BindingsSnapshot, BoundedBodyError,
 };
 use crate::mantle_rejection::{self, MantleRejection, PublicRejection};
 use crate::strict_json::parse_unique_json;
-use gm_bedrock_verify::valid_model_id;
+use crate::upstream_proxy;
+use gm_bedrock_verify::{
+    parse_bindings_v1, valid_model_id, BedrockBindingEndpoint, BEDROCK_MANTLE_BINDINGS_PATH,
+};
 
 pub const BEDROCK_MANTLE_FEATURE: &str = "bedrock-mantle-model-bindings-v1";
 pub const BEDROCK_MANTLE_BIND_ADDR: &str = "127.0.0.1:8085";
@@ -59,7 +55,7 @@ pub const EXACT_CANONICAL_NO_REPLAY_POLICY: &str = "exact-canonical-no-replay-v1
 pub const MODEL_BINDING_REVISION_HEADER: &str = "x-gm-model-binding-revision";
 
 const BEDROCK_MANTLE_URL: &str = "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages";
-const BEDROCK_BINDINGS_PATH: &str = "/model-bindings/bedrock";
+const BEDROCK_BINDINGS_PATH: &str = BEDROCK_MANTLE_BINDINGS_PATH;
 pub(crate) const MAX_REQUEST_BODY: usize = 20 * 1024 * 1024;
 const MAX_ANTHROPIC_BETA_HEADER_BYTES: usize = 1024;
 pub(crate) const MAX_RESPONSE_BODY: usize = 32 * 1024 * 1024;
@@ -71,32 +67,20 @@ pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
 pub(crate) const ERROR_BODY_WAIT: Duration = Duration::from_secs(5);
 const PROMPT_TOO_LONG: &[u8] = b"prompt is too long";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ModelBinding {
-    provider: String,
-    model: String,
-    upstream_model: String,
-    response_model: String,
-    revision: u64,
+#[derive(Clone, Copy)]
+pub(crate) struct ResponseIdentity<'a> {
+    pub response_model: &'a str,
+    pub canonical_model: &'a str,
+    pub revision: u64,
 }
-
-impl BindingRow for ModelBinding {
-    fn revision(&self) -> u64 {
-        self.revision
-    }
-}
-
-type BindingsSnapshot = GenericBindingsSnapshot<ModelBinding>;
-type BindingCache = GenericBindingCache<ModelBinding, Reject>;
 
 #[derive(Clone)]
 pub struct BedrockMantleState {
     client: Client,
     authorization: HeaderValue,
-    bindings: Arc<RwLock<BindingCache>>,
-    refresh: BindingRefreshControl<ModelBinding, Reject>,
     #[cfg(test)]
-    refresh_status: watch::Sender<BindingRefreshStatus>,
+    bindings: Arc<RwLock<MantleBindingStore>>,
+    refresh: BindingRefreshControl<MantleBindingStore>,
     #[cfg(test)]
     test_upstream_url: Option<String>,
 }
@@ -126,25 +110,20 @@ impl BedrockMantleState {
             .map_err(|_| "Bedrock API key is not a valid HTTP credential")?;
 
         let client = production_http_client()?;
-        let bindings = Arc::new(RwLock::new(BindingCache::default()));
-        let refresh = BindingRefreshControl::new(
+        let bindings = Arc::new(RwLock::new(MantleBindingStore::default()));
+        let refresh = BindingRefreshControl::new_with_parser(
             client.clone(),
             network,
-            registry_url,
-            BEDROCK_BINDINGS_PATH,
+            format!("{registry_url}{BEDROCK_BINDINGS_PATH}"),
             bindings.clone(),
-            parse_bindings_payload,
+            parse_bindings_v1,
         );
-        #[cfg(test)]
-        let refresh_status = refresh.refresh_status.clone();
-
         Ok(Self {
             client,
             authorization,
+            #[cfg(test)]
             bindings,
             refresh,
-            #[cfg(test)]
-            refresh_status,
             #[cfg(test)]
             test_upstream_url: None,
         })
@@ -165,27 +144,21 @@ impl BedrockMantleState {
             .timeout(Duration::from_secs(2))
             .build()
             .expect("test HTTP client");
-        let bindings = Arc::new(RwLock::new(BindingCache::with_snapshot(
-            test_bindings_payload(),
-            Instant::now(),
+        let bindings = Arc::new(RwLock::new(MantleBindingStore(
+            BindingCache::with_snapshot(tests::test_bindings_payload(), Instant::now()),
         )));
-        let refresh = BindingRefreshControl::new(
+        let refresh = BindingRefreshControl::new_with_parser(
             client.clone(),
             "mainnet".to_owned(),
-            "https://registry.saygm.com",
-            BEDROCK_BINDINGS_PATH,
+            format!("https://registry.saygm.com{BEDROCK_BINDINGS_PATH}"),
             bindings.clone(),
-            parse_bindings_payload,
+            parse_bindings_v1,
         );
-        #[cfg(test)]
-        let refresh_status = refresh.refresh_status.clone();
         Self {
             client,
             authorization: HeaderValue::from_str(authorization).expect("test credential"),
             bindings,
             refresh,
-            #[cfg(test)]
-            refresh_status,
             test_upstream_url: Some(url.to_owned()),
         }
     }
@@ -204,127 +177,39 @@ impl BedrockMantleState {
     fn start_binding_refresher(&self) {
         self.refresh.start_binding_refresher();
     }
+}
 
-    async fn wait_for_binding_refresh(&self) {
-        self.refresh.wait_for_binding_refresh().await;
+#[derive(Default)]
+struct MantleBindingStore(BindingCache);
+
+impl Deref for MantleBindingStore {
+    type Target = BindingCache;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-#[cfg(test)]
-const TEST_MODEL_A: &str = "test-model-a";
-#[cfg(test)]
-const TEST_SELECTOR_A: &str = "anthropic.test-model-a-v1";
-#[cfg(test)]
-const TEST_RESPONSE_MODEL_A: &str = "test-model-a-provider-echo";
-#[cfg(test)]
-const TEST_MODEL_REVISION_A: u64 = 7;
-
-#[cfg(test)]
-fn test_bindings_payload() -> BindingsSnapshot {
-    let binding = ModelBinding {
-        provider: "anthropic".to_owned(),
-        model: TEST_MODEL_A.to_owned(),
-        upstream_model: TEST_SELECTOR_A.to_owned(),
-        response_model: TEST_RESPONSE_MODEL_A.to_owned(),
-        revision: TEST_MODEL_REVISION_A,
-    };
-    BindingsSnapshot {
-        network: "mainnet".to_owned(),
-        revision: 10,
-        bindings: BTreeMap::from([(TEST_MODEL_A.to_owned(), binding)]),
+impl DerefMut for MantleBindingStore {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
-fn parse_bindings_payload(
-    bytes: &[u8],
-    expected_network: &str,
-) -> Result<BindingsSnapshot, &'static str> {
-    crate::bedrock_bindings::parse_bindings_envelope(
-        bytes,
-        expected_network,
-        1,
-        "registry model bindings contain a duplicate canonical model",
-        parse_mantle_binding_row,
-    )
-}
+impl BindingStore for MantleBindingStore {
+    fn cache(&self) -> &BindingCache {
+        &self.0
+    }
 
-fn parse_mantle_binding_row(
-    value: &Value,
-    snapshot_revision: u64,
-) -> Result<(String, ModelBinding), &'static str> {
-    let row = value
-        .as_object()
-        .filter(|row| {
-            object_has_only_keys(
-                row,
-                &[
-                    "provider",
-                    "model",
-                    "upstream_model",
-                    "response_model",
-                    "revision",
-                ],
-                &[
-                    "provider",
-                    "model",
-                    "upstream_model",
-                    "response_model",
-                    "revision",
-                ],
-            )
-        })
-        .ok_or("registry model binding has an invalid shape")?;
-    let provider = row
-        .get("provider")
-        .and_then(Value::as_str)
-        .filter(|provider| *provider == "anthropic")
-        .ok_or("registry model binding has an invalid provider")?;
-    let model = row
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|model| valid_model_id(model))
-        .ok_or("registry model binding has an invalid canonical model")?;
-    let upstream_model = row
-        .get("upstream_model")
-        .and_then(Value::as_str)
-        .filter(|selector| valid_bedrock_selector(selector))
-        .ok_or("registry model binding has an invalid Bedrock selector")?;
-    let response_model = row
-        .get("response_model")
-        .and_then(Value::as_str)
-        .filter(|model| valid_model_id(model))
-        .ok_or("registry model binding has an invalid response identity")?;
-    let revision = row
-        .get("revision")
-        .and_then(Value::as_u64)
-        .filter(|value| *value > 0 && *value <= MAX_SAFE_INTEGER && *value <= snapshot_revision)
-        .ok_or("registry model binding has an invalid revision")?;
+    fn apply_snapshot(
+        &mut self,
+        snapshot: BindingsSnapshot,
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        self.0.apply(snapshot, now)
+    }
 
-    Ok((
-        model.to_owned(),
-        ModelBinding {
-            provider: provider.to_owned(),
-            model: model.to_owned(),
-            upstream_model: upstream_model.to_owned(),
-            response_model: response_model.to_owned(),
-            revision,
-        },
-    ))
-}
-
-pub(crate) fn valid_bedrock_selector(value: &str) -> bool {
-    let Some(suffix) = value.strip_prefix("anthropic.") else {
-        return false;
-    };
-    !suffix.is_empty()
-        && value.len() <= MAX_MODEL_ID_BYTES
-        && suffix
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && suffix
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
+    fn rejected_payload(&mut self, _now: Instant) {}
 }
 
 /// Build the fixed production transport with an explicit TLS crypto provider.
@@ -337,6 +222,14 @@ fn production_http_client() -> Result<Client, &'static str> {
 pub(crate) fn production_http_client_with_user_agent(
     user_agent: &str,
 ) -> Result<Client, &'static str> {
+    fixed_http_client(user_agent, true)
+}
+
+pub(crate) fn mantle_loopback_client() -> Result<Client, &'static str> {
+    fixed_http_client("gm-bedrock-runtime-adapter/1", false)
+}
+
+fn fixed_http_client(user_agent: &str, https_only: bool) -> Result<Client, &'static str> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls =
@@ -351,7 +244,7 @@ pub(crate) fn production_http_client_with_user_agent(
     // pooled-connection cancellation retries.
     Client::builder()
         .no_proxy()
-        .https_only(true)
+        .https_only(https_only)
         .http1_only()
         .pool_max_idle_per_host(0)
         .retry(reqwest::retry::never())
@@ -394,7 +287,7 @@ async fn handle_request(State(state): State<AppState>, request: Request<Body>) -
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Reject {
+pub(crate) enum Reject {
     Method,
     Path,
     Header,
@@ -412,12 +305,6 @@ enum Reject {
     UpstreamInvalidRequest(Box<PublicRejection>),
     UpstreamTooLarge,
     ModelIdentityMismatch,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BoundedBodyError {
-    TooLarge,
-    Transport,
 }
 
 impl From<BoundedBodyError> for Reject {
@@ -540,7 +427,7 @@ impl Reject {
         }
     }
 
-    fn into_response(self) -> Response<Body> {
+    pub(crate) fn into_response(self) -> Response<Body> {
         if let Some((reason, upstream_status)) = self.upstream_diagnostic() {
             tracing::warn!(reason, upstream_status, "Bedrock Mantle request rejected");
         }
@@ -606,15 +493,13 @@ async fn forward_request(
     // read lock through the synchronous model rewrite and request build, then
     // start the provider request immediately; a refresh cannot interleave
     // between the current binding check and request construction.
-    let mut cache = state.bindings.read().await;
-    let mut lookup = cache.current_binding(&model, requested_binding_revision, Instant::now());
-    if lookup.needs_refresh() {
-        drop(cache);
-        state.wait_for_binding_refresh().await;
-        cache = state.bindings.read().await;
-        lookup = cache.current_binding(&model, requested_binding_revision, Instant::now());
+    let (binding, cache) = state
+        .refresh
+        .resolve_binding(&model, requested_binding_revision)
+        .await?;
+    if binding.endpoint != BedrockBindingEndpoint::Mantle {
+        return Err(Reject::UnsupportedModel);
     }
-    let binding = lookup.into_result()?;
     fields.insert(
         "model".to_owned(),
         Value::String(binding.upstream_model.clone()),
@@ -641,12 +526,22 @@ async fn forward_request(
         .await
         .map_err(|_| Reject::UpstreamTransport)?;
 
-    finish_upstream_response(upstream, &binding, stream_response, anthropic_beta.as_ref()).await
+    finish_anthropic_response(
+        upstream,
+        ResponseIdentity {
+            response_model: &binding.response_model,
+            canonical_model: &binding.model,
+            revision: binding.revision,
+        },
+        stream_response,
+        anthropic_beta.as_ref(),
+    )
+    .await
 }
 
-async fn finish_upstream_response(
+pub(crate) async fn finish_anthropic_response(
     upstream: reqwest::Response,
-    binding: &ModelBinding,
+    identity: ResponseIdentity<'_>,
     stream_response: bool,
     forwarded_beta: Option<&HeaderValue>,
 ) -> Result<Response<Body>, Reject> {
@@ -654,16 +549,7 @@ async fn finish_upstream_response(
         return Err(upstream_rejection(upstream, forwarded_beta).await);
     }
     if stream_response {
-        let content_type = upstream
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        if !content_type
-            .split(';')
-            .next()
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
-        {
+        if !response_has_content_type(&upstream, "text/event-stream") {
             return Err(Reject::Upstream);
         }
         let source = upstream
@@ -678,35 +564,31 @@ async fn finish_upstream_response(
             })
             .boxed();
         let (preamble, source) =
-            validate_stream_identity(source, &binding.response_model, &binding.model).await?;
+            validate_stream_identity(source, identity.response_model, identity.canonical_model)
+                .await?;
         let first = stream::once(async move { Ok::<Bytes, io::Error>(preamble) });
         let body = Body::from_stream(guard_stream(first.chain(source).boxed()));
         Ok(response_with_binding_revision(
             StatusCode::OK,
             "text/event-stream",
             body,
-            binding.revision,
+            identity.revision,
         ))
     } else {
-        let content_type = upstream
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        if !content_type
-            .split(';')
-            .next()
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-        {
+        if !response_has_content_type(&upstream, "application/json") {
             return Err(Reject::Upstream);
         }
         let body = read_bounded_body(upstream, MAX_RESPONSE_BODY).await?;
-        let body = canonicalize_response_identity(&body, &binding.response_model, &binding.model)?;
+        let body = canonicalize_response_identity(
+            &body,
+            identity.response_model,
+            identity.canonical_model,
+        )?;
         Ok(response_with_binding_revision(
             StatusCode::OK,
             "application/json",
             Body::from(body),
-            binding.revision,
+            identity.revision,
         ))
     }
 }
@@ -733,7 +615,7 @@ async fn upstream_rejection(
 ) -> Reject {
     match upstream.status() {
         StatusCode::TOO_MANY_REQUESTS => Reject::UpstreamThrottled {
-            retry_after_secs: retry_after_secs(upstream.headers()),
+            retry_after_secs: upstream_proxy::retry_after_secs(upstream.headers()),
         },
         StatusCode::UNAUTHORIZED => Reject::UpstreamUnauthorized,
         StatusCode::FORBIDDEN => Reject::UpstreamForbidden,
@@ -754,16 +636,6 @@ async fn upstream_rejection(
     }
 }
 
-/// Only the delay-seconds form is relayed; an HTTP-date or garbage value is
-/// dropped rather than replaced with a guess.
-pub(crate) fn retry_after_secs(headers: &HeaderMap) -> Option<u32> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok()
-}
-
 // Anthropic's context-window refusal; the gm gateway reroutes a 400 carrying
 // this phrase to a wider-window route when its capability retry is enabled.
 pub(crate) fn signals_prompt_too_long(body: &[u8]) -> bool {
@@ -772,8 +644,10 @@ pub(crate) fn signals_prompt_too_long(body: &[u8]) -> bool {
         .any(|window| window == PROMPT_TOO_LONG)
 }
 
-fn validate_inbound_headers(headers: &HeaderMap) -> Result<(u64, Option<HeaderValue>), Reject> {
-    let revision = validate_execution_headers(headers, ()).map_err(|()| Reject::Header)?;
+pub(crate) fn validate_inbound_headers(
+    headers: &HeaderMap,
+) -> Result<(u64, Option<HeaderValue>), Reject> {
+    let revision = validate_execution_headers(headers).ok_or(Reject::Header)?;
     let versions = headers
         .get_all("anthropic-version")
         .iter()
@@ -790,10 +664,7 @@ fn validate_inbound_headers(headers: &HeaderMap) -> Result<(u64, Option<HeaderVa
     Ok((revision, anthropic_beta))
 }
 
-pub(crate) fn validate_execution_headers<E: Copy>(
-    headers: &HeaderMap,
-    invalid: E,
-) -> Result<u64, E> {
+pub(crate) fn validate_execution_headers(headers: &HeaderMap) -> Option<u64> {
     let mut execution_policies = headers.get_all(EXECUTION_POLICY_HEADER).iter();
     if execution_policies
         .next()
@@ -801,7 +672,7 @@ pub(crate) fn validate_execution_headers<E: Copy>(
         != Some(EXACT_CANONICAL_NO_REPLAY_POLICY)
         || execution_policies.next().is_some()
     {
-        return Err(invalid);
+        return None;
     }
 
     let content_types = headers.get_all(CONTENT_TYPE).iter().collect::<Vec<_>>();
@@ -811,25 +682,24 @@ pub(crate) fn validate_execution_headers<E: Copy>(
             .ok()
             .is_none_or(|value| !value.eq_ignore_ascii_case("application/json"))
     {
-        return Err(invalid);
+        return None;
     }
     let revisions = headers
         .get_all(MODEL_BINDING_REVISION_HEADER)
         .iter()
         .collect::<Vec<_>>();
     if revisions.len() != 1 {
-        return Err(invalid);
+        return None;
     }
     let revision = revisions[0]
         .to_str()
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .filter(|revision| *revision > 0)
-        .ok_or(invalid)?;
+        .filter(|revision| *revision > 0)?;
     if revisions[0].as_bytes() != revision.to_string().as_bytes() {
-        return Err(invalid);
+        return None;
     }
-    Ok(revision)
+    Some(revision)
 }
 
 fn validate_anthropic_beta_header(headers: &HeaderMap) -> Result<Option<HeaderValue>, Reject> {
@@ -884,13 +754,13 @@ fn is_http_token_byte(byte: u8) -> bool {
 }
 
 #[derive(Debug, PartialEq)]
-struct PreparedRequestBody {
-    fields: Map<String, Value>,
-    model: String,
-    stream_response: bool,
+pub(crate) struct PreparedRequestBody {
+    pub(crate) fields: Map<String, Value>,
+    pub(crate) model: String,
+    pub(crate) stream_response: bool,
 }
 
-fn prepare_request_body(bytes: &[u8]) -> Result<PreparedRequestBody, Reject> {
+pub(crate) fn prepare_request_body(bytes: &[u8]) -> Result<PreparedRequestBody, Reject> {
     let value = parse_unique_json(bytes).map_err(|_| Reject::InvalidBody)?;
     let Value::Object(fields) = value else {
         return Err(Reject::InvalidBody);
@@ -915,35 +785,32 @@ fn prepare_request_body(bytes: &[u8]) -> Result<PreparedRequestBody, Reject> {
     })
 }
 
-pub(crate) async fn read_bounded_body(
-    response: reqwest::Response,
-    limit: usize,
-) -> Result<Vec<u8>, BoundedBodyError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err(BoundedBodyError::TooLarge);
-    }
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| BoundedBodyError::Transport)?;
-        if body.len().saturating_add(chunk.len()) > limit {
-            return Err(BoundedBodyError::TooLarge);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+pub(crate) fn is_upstream_error(object: &Map<String, Value>) -> bool {
+    object.get("error").is_some_and(|error| !error.is_null())
+        || object.get("type").and_then(Value::as_str) == Some("error")
 }
 
-fn canonicalize_response_identity(
+fn valid_anthropic_usage(usage: Option<&Value>, require_input: bool, require_output: bool) -> bool {
+    let Some(usage) = usage.and_then(Value::as_object) else {
+        return false;
+    };
+    let valid_count = |name: &str, required: bool| match usage.get(name) {
+        Some(value) => value.as_u64().is_some(),
+        None => !required,
+    };
+    valid_count("input_tokens", require_input) && valid_count("output_tokens", require_output)
+}
+
+pub(crate) fn canonicalize_response_identity(
     bytes: &[u8],
     expected_raw_model: &str,
     canonical_model: &str,
 ) -> Result<Vec<u8>, Reject> {
     let mut value = parse_unique_json(bytes).map_err(|_| Reject::Upstream)?;
     let object = value.as_object_mut().ok_or(Reject::Upstream)?;
+    if is_upstream_error(object) || !valid_anthropic_usage(object.get("usage"), true, true) {
+        return Err(Reject::Upstream);
+    }
     let raw_model = object
         .get("model")
         .and_then(Value::as_str)
@@ -958,9 +825,9 @@ fn canonicalize_response_identity(
     serde_json::to_vec(&value).map_err(|_| Reject::Upstream)
 }
 
-type BoxBodyStream = futures_util::stream::BoxStream<'static, Result<Bytes, io::Error>>;
+pub(crate) type BoxBodyStream = futures_util::stream::BoxStream<'static, Result<Bytes, io::Error>>;
 
-async fn validate_stream_identity(
+pub(crate) async fn validate_stream_identity(
     mut source: BoxBodyStream,
     expected_raw_model: &str,
     canonical_model: &str,
@@ -1013,105 +880,88 @@ async fn validate_stream_identity(
     }
 }
 
-/// Preserve the AWS event bytes while requiring a well-formed terminal event.
-/// The stream is deliberately not retried: an interrupted response becomes a
-/// body error after the already validated message-start event.
-fn guard_stream(source: BoxBodyStream) -> BoxBodyStream {
-    let guarded = stream::unfold(
-        (source, Vec::new(), 0usize, false, false, false),
-        |(mut source, mut pending, mut total, mut started, mut terminal, failed)| async move {
-            if failed {
-                return None;
+#[derive(Default)]
+struct MessageStream {
+    pending: bytes::BytesMut,
+    total: usize,
+    started: bool,
+    output_usage: bool,
+    terminal: bool,
+}
+
+impl MessageStream {
+    fn check_event(&mut self, event: &StreamEvent) -> Result<(), StreamEnd> {
+        match event {
+            StreamEvent::Empty | StreamEvent::Ping | StreamEvent::Unknown => {}
+            StreamEvent::MessageStart(_) if !self.started => self.started = true,
+            StreamEvent::Other if self.started => {}
+            StreamEvent::MessageDelta(value)
+                if self.started && valid_anthropic_usage(value.get("usage"), false, true) =>
+            {
+                self.output_usage = true;
             }
-            match source.next().await {
-                Some(Ok(chunk)) => {
-                    total = total.saturating_add(chunk.len());
-                    let early_end = if total > MAX_RESPONSE_BODY {
-                        Some(StreamEnd::ResponseBodyLimit)
-                    } else if terminal && !chunk.is_empty() {
-                        Some(StreamEnd::DataAfterTerminal)
-                    } else {
-                        None
-                    };
-                    if let Some(end) = early_end {
-                        return Some((
-                            Err(end.into_error()),
-                            (source, pending, total, started, terminal, true),
-                        ));
-                    }
-                    // `pending` holds no separator yet, so scan only the new
-                    // bytes (less a separator's overlap): a frame near the bound
-                    // must not be rescanned on every chunk.
-                    let scanned = pending.len().saturating_sub(3);
-                    pending.extend_from_slice(&chunk);
-                    let mut consumed = 0usize;
-                    while let Some((frame_end, separator_end)) =
-                        find_sse_frame(&pending[consumed.max(scanned)..])
-                    {
-                        let base = consumed.max(scanned);
-                        let start = consumed;
-                        let frame_end = base + frame_end;
-                        let after_frame = base + separator_end;
-                        if frame_end - start > MAX_STREAM_FRAME {
-                            return Some((
-                                Err(StreamEnd::FrameLimit.into_error()),
-                                (source, pending, total, started, terminal, true),
-                            ));
-                        }
-                        match parse_stream_event(&pending[start..frame_end]) {
-                            Ok(StreamEvent::Empty | StreamEvent::Ping | StreamEvent::Unknown)
-                                if !terminal => {}
-                            Ok(StreamEvent::MessageStart(_)) if !started && !terminal => {
-                                started = true;
-                            }
-                            Ok(StreamEvent::MessageStop | StreamEvent::Error)
-                                if started && !terminal =>
-                            {
-                                terminal = true;
-                            }
-                            Ok(StreamEvent::Other) if started && !terminal => {}
-                            _ => {
-                                return Some((
-                                    Err(StreamEnd::InvalidEvent.into_error()),
-                                    (source, pending, total, started, terminal, true),
-                                ));
-                            }
-                        }
-                        consumed = after_frame;
-                        if terminal && consumed < pending.len() {
-                            return Some((
-                                Err(StreamEnd::DataAfterTerminal.into_error()),
-                                (source, pending, total, started, terminal, true),
-                            ));
-                        }
-                    }
-                    if pending.len().saturating_sub(consumed) > MAX_STREAM_FRAME {
-                        return Some((
-                            Err(StreamEnd::FrameLimit.into_error()),
-                            (source, pending, total, started, terminal, true),
-                        ));
-                    }
-                    if consumed > 0 {
-                        pending.drain(..consumed);
-                    }
-                    Some((
-                        Ok(chunk),
-                        (source, pending, total, started, terminal, false),
-                    ))
+            StreamEvent::MessageStop if self.output_usage => self.terminal = true,
+            StreamEvent::Error if self.started => self.terminal = true,
+            _ => return Err(StreamEnd::InvalidEvent),
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, chunk: &[u8]) -> Result<Bytes, StreamEnd> {
+        self.total = self.total.saturating_add(chunk.len());
+        if self.total > MAX_RESPONSE_BODY {
+            return Err(StreamEnd::ResponseBodyLimit);
+        }
+        if self.terminal && !chunk.is_empty() {
+            return Err(StreamEnd::DataAfterTerminal);
+        }
+        let scanned = self.pending.len().saturating_sub(3);
+        self.pending.extend_from_slice(chunk);
+        let mut consumed = 0usize;
+        while let Some((frame_end, separator_end)) =
+            find_sse_frame(&self.pending[consumed.max(scanned)..])
+        {
+            let base = consumed.max(scanned);
+            let end = base + frame_end;
+            if end - consumed > MAX_STREAM_FRAME {
+                return Err(StreamEnd::FrameLimit);
+            }
+            let frame = &self.pending[consumed..end];
+            let event = parse_stream_event(frame).map_err(|_| StreamEnd::InvalidEvent)?;
+            self.check_event(&event)?;
+            consumed = base + separator_end;
+            if self.terminal && consumed < self.pending.len() {
+                return Err(StreamEnd::DataAfterTerminal);
+            }
+        }
+        if self.pending.len() - consumed > MAX_STREAM_FRAME {
+            return Err(StreamEnd::FrameLimit);
+        }
+        let validated = self.pending.split_to(consumed);
+        Ok(validated.freeze())
+    }
+}
+
+/// Release complete validated events and require output usage before success.
+fn guard_stream(source: BoxBodyStream) -> BoxBodyStream {
+    stream::try_unfold(
+        (source, MessageStream::default()),
+        |(mut source, mut state)| async move {
+            while let Some(chunk) = source.next().await {
+                let chunk = chunk.map_err(|_| StreamEnd::UpstreamInterrupted.into_error())?;
+                let validated = state.accept(&chunk).map_err(StreamEnd::into_error)?;
+                if !validated.is_empty() {
+                    return Ok(Some((validated, (source, state))));
                 }
-                Some(Err(_)) => Some((
-                    Err(StreamEnd::UpstreamInterrupted.into_error()),
-                    (source, pending, total, started, terminal, true),
-                )),
-                None if terminal && pending.is_empty() => None,
-                None => Some((
-                    Err(StreamEnd::MissingTerminal.into_error()),
-                    (source, pending, total, started, terminal, true),
-                )),
+            }
+            if state.terminal {
+                Ok(None)
+            } else {
+                Err(StreamEnd::MissingTerminal.into_error())
             }
         },
-    );
-    guarded.boxed()
+    )
+    .boxed()
 }
 
 /// Why [`guard_stream`] ended a response body early. Logged by name only:
@@ -1166,6 +1016,7 @@ enum StreamEvent {
     Empty,
     Ping,
     MessageStart(Value),
+    MessageDelta(Value),
     MessageStop,
     Error,
     Other,
@@ -1201,32 +1052,25 @@ fn parse_stream_event(frame: &[u8]) -> Result<StreamEvent, Reject> {
             Err(Reject::Upstream)
         };
     };
-    if event == "ping" {
-        if let Some(data) = data {
-            if !data.is_empty()
-                && parse_unique_json(&data)
-                    .ok()
-                    .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned))
-                    .as_deref()
-                    != Some("ping")
-            {
-                return Err(Reject::Upstream);
-            }
-        }
+    if event == "ping" && data.as_ref().is_none_or(Vec::is_empty) {
         return Ok(StreamEvent::Ping);
     }
-    let data = data
-        .filter(|data| !data.is_empty())
-        .ok_or(Reject::Upstream)?;
+    let data = data.ok_or(Reject::Upstream)?;
     let value = parse_unique_json(&data).map_err(|_| Reject::Upstream)?;
-    if event.is_empty() || value.get("type").and_then(Value::as_str) != Some(event) {
+    let object = value.as_object().ok_or(Reject::Upstream)?;
+    if event.is_empty()
+        || object.get("type").and_then(Value::as_str) != Some(event)
+        || (event != "error" && is_upstream_error(object))
+    {
         return Err(Reject::Upstream);
     }
     match event {
+        "ping" => Ok(StreamEvent::Ping),
         "message_start" => Ok(StreamEvent::MessageStart(value)),
         "message_stop" => Ok(StreamEvent::MessageStop),
         "error" => Ok(StreamEvent::Error),
-        "content_block_start" | "content_block_delta" | "content_block_stop" | "message_delta" => {
+        "message_delta" => Ok(StreamEvent::MessageDelta(value)),
+        "content_block_start" | "content_block_delta" | "content_block_stop" => {
             Ok(StreamEvent::Other)
         }
         _ => Ok(StreamEvent::Unknown),
@@ -1254,6 +1098,9 @@ fn parse_sse_preamble_frame(
         .get_mut("message")
         .and_then(Value::as_object_mut)
         .ok_or(Reject::Upstream)?;
+    if is_upstream_error(message) || !valid_anthropic_usage(message.get("usage"), true, false) {
+        return Err(Reject::Upstream);
+    }
     let raw_model = message
         .get("model")
         .and_then(Value::as_str)
@@ -1271,6 +1118,8 @@ fn parse_sse_preamble_frame(
     ))
 }
 
+/// Return the end of the first SSE frame and the offset after its blank line.
+#[must_use]
 pub(crate) fn find_sse_frame(bytes: &[u8]) -> Option<(usize, usize)> {
     let lf = bytes.windows(2).position(|window| window == b"\n\n");
     let crlf = bytes.windows(4).position(|window| window == b"\r\n\r\n");
@@ -1320,14 +1169,56 @@ fn upstream_url(test_override: Option<&str>) -> &str {
 )]
 mod tests {
     use super::*;
+    use crate::bedrock_bindings::{
+        next_delay, BindingRefreshStatus, BindingsSnapshot, ModelBinding, BINDINGS_FRESHNESS_TTL,
+        BINDINGS_ON_DEMAND_MIN_INTERVAL,
+    };
     use crate::gateway_contract::signals_drain;
     use crate::mantle_rejection::{FieldProblem, SUPPLIER_NAMES};
     use axum::{
         body::to_bytes,
         routing::{get, post},
     };
+    use gm_bedrock_verify::{
+        parse_bindings_v2, BedrockApiFormat, BEDROCK_BINDINGS_PATH as BEDROCK_RUNTIME_BINDINGS_PATH,
+    };
     use serde_json::json;
+    use tokio::sync::watch;
     use tokio::task::JoinHandle;
+
+    const TEST_MODEL_A: &str = "test-model-a";
+    const TEST_SELECTOR_A: &str = "anthropic.test-model-a-v1";
+    const TEST_RESPONSE_MODEL_A: &str = "test-model-a-provider-echo";
+    const TEST_MODEL_REVISION_A: u64 = 7;
+
+    fn mantle_row(model: &str, selector: &str, echo: &str, revision: u64) -> ModelBinding {
+        ModelBinding {
+            provider: "anthropic".to_owned(),
+            endpoint: BedrockBindingEndpoint::Mantle,
+            api_format: BedrockApiFormat::AnthropicMessages,
+            region: "us-east-1".to_owned(),
+            verify_regions: vec!["us-east-1".to_owned()],
+            retention_modes: Vec::new(),
+            model: model.to_owned(),
+            upstream_model: selector.to_owned(),
+            response_model: echo.to_owned(),
+            revision,
+        }
+    }
+
+    pub(super) fn test_bindings_payload() -> BindingsSnapshot {
+        let binding = mantle_row(
+            TEST_MODEL_A,
+            TEST_SELECTOR_A,
+            TEST_RESPONSE_MODEL_A,
+            TEST_MODEL_REVISION_A,
+        );
+        BindingsSnapshot {
+            network: "mainnet".to_owned(),
+            revision: 10,
+            bindings: BTreeMap::from([(TEST_MODEL_A.to_owned(), binding)]),
+        }
+    }
 
     const VALID_BODY: &str = r#"{"model":"test-model-a","max_tokens":32,"messages":[{"role":"user","content":"hello"}]}"#;
 
@@ -1386,71 +1277,88 @@ mod tests {
         );
     }
 
-    #[test]
-    fn registry_binding_parser_enforces_the_shared_snapshot_contract() {
-        let valid = r#"{"schema_version":1,"network":"mainnet","revision":9,"bindings":[{"provider":"anthropic","model":"future-model:2027","upstream_model":"anthropic.future-model-2027-v1","response_model":"future-model-provider-echo","revision":4}]}"#;
-        let snapshot = parse_bindings_payload(valid.as_bytes(), "mainnet").expect("valid snapshot");
-        assert_eq!(snapshot.revision, 9);
-        assert_eq!(snapshot.bindings["future-model:2027"].revision, 4);
-        for invalid in [
-            valid.replace("\"revision\":9", "\"revision\":9,\"revision\":9"),
-            valid.replace(
-                "\"model\":\"future-model:2027\"",
-                "\"model\":\"future-model:2027\",\"model\":\"other\"",
-            ),
-            valid.replace("\"revision\":4", "\"revision\":10"),
-            valid.replace("\"revision\":9", "\"revision\":9007199254740992"),
-            valid.replace("\"model\":\"future-model:2027\"", "\"model\":\"bad/model\""),
-            valid.replace("\"provider\":\"anthropic\"", "\"provider\":\"openai\""),
-            valid.replace(
-                "\"response_model\":\"future-model-provider-echo\"",
-                "\"response_model\":\"future-model-provider-echo\",\"custom\":true",
-            ),
-            valid.replace("\"network\":\"mainnet\"", "\"network\":\"testnet\""),
-        ] {
-            assert!(parse_bindings_payload(invalid.as_bytes(), "mainnet").is_err());
-        }
-        let wrong_selector = valid.replace(
-            "anthropic.future-model-2027-v1",
-            "arn:aws:bedrock:us-east-1:123456789012:custom-model/foo",
-        );
-        assert!(parse_bindings_payload(wrong_selector.as_bytes(), "mainnet").is_err());
-        let fractional_revision = valid.replace("\"revision\":9", "\"revision\":9.0");
-        assert!(parse_bindings_payload(fractional_revision.as_bytes(), "mainnet").is_err());
-        let overlong_model = valid.replace(
-            "future-model:2027",
-            &format!("m{}", "x".repeat(MAX_MODEL_ID_BYTES)),
-        );
-        assert!(parse_bindings_payload(overlong_model.as_bytes(), "mainnet").is_err());
+    #[tokio::test]
+    async fn mantle_serves_from_v1_when_the_v2_route_returns_not_found() {
+        let (state, upstream_calls) = test_state().await;
+        *state.bindings.write().await = MantleBindingStore::default();
+        let registry = MockBindingRegistry::start(&test_bindings_payload(), false).await;
+        let v2_response = Client::new()
+            .get(registry.v2_url())
+            .send()
+            .await
+            .expect("v2 registry route");
+        assert_eq!(v2_response.status(), StatusCode::NOT_FOUND);
+        let v2_calls_before = registry.v2_calls();
+        let state = registry.attach(state);
 
-        let rows = (0..=MAX_MODEL_BINDINGS)
-            .map(|index| {
-                json!({
-                    "provider": "anthropic",
-                    "model": format!("future-model-{index}"),
-                    "upstream_model": format!("anthropic.system-{index}"),
-                    "response_model": format!("raw-echo-{index}"),
-                    "revision": 1,
-                })
-            })
-            .collect::<Vec<_>>();
-        let too_many = serde_json::to_vec(&json!({
-            "schema_version": 1,
+        let response = handle_request(
+            State(AppState(state)),
+            request_with_revision("/v1/messages", VALID_BODY, "7"),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(registry.calls(), 1);
+        assert_eq!(registry.v2_calls(), v2_calls_before);
+        assert_eq!(upstream_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_v2_runtime_row_does_not_affect_mantle() {
+        let v2_payload = serde_json::to_vec(&json!({
+            "schema_version": 2,
             "network": "mainnet",
-            "revision": 1,
-            "bindings": rows,
+            "revision": 10,
+            "bindings": [
+                {
+                    "provider": "anthropic",
+                    "model": TEST_MODEL_A,
+                    "endpoint": "mantle",
+                    "api_format": "anthropic_messages",
+                    "upstream_model": TEST_SELECTOR_A,
+                    "response_model": TEST_RESPONSE_MODEL_A,
+                    "region": "us-east-1",
+                    "verify_regions": ["us-east-1"],
+                    "revision": TEST_MODEL_REVISION_A,
+                },
+                {
+                    "provider": "amazon",
+                    "model": "runtime-model",
+                    "endpoint": "runtime",
+                    "api_format": "openai_chat",
+                    "upstream_model": "arn:aws:bedrock:us-east-1:123456789012:custom-model/example",
+                    "response_model": "runtime-model-echo",
+                    "region": "us-east-1",
+                    "verify_regions": ["us-east-1"],
+                    "retention_modes": ["none"],
+                    "revision": 1,
+                },
+            ],
         }))
-        .expect("test JSON");
-        assert!(parse_bindings_payload(&too_many, "mainnet").is_err());
+        .expect("v2 snapshot");
+        assert!(parse_bindings_v2(&v2_payload, "mainnet").is_err());
 
-        let aliases = r#"{"schema_version":1,"network":"mainnet","revision":9,"bindings":[{"provider":"anthropic","model":"future-model-one","upstream_model":"anthropic.shared-system-id","response_model":"shared-provider-echo","revision":4},{"provider":"anthropic","model":"future-model-two","upstream_model":"anthropic.shared-system-id","response_model":"shared-provider-echo","revision":5}]}"#;
-        assert_eq!(
-            parse_bindings_payload(aliases.as_bytes(), "mainnet")
-                .expect("aliases may share raw selector and response echo")
-                .bindings
-                .len(),
-            2
-        );
+        let (state, upstream_calls) = test_state().await;
+        *state.bindings.write().await = MantleBindingStore::default();
+        let registry = MockBindingRegistry::start_with_v2_response(
+            &test_bindings_payload(),
+            false,
+            StatusCode::OK,
+            v2_payload,
+        )
+        .await;
+        let state = registry.attach(state);
+
+        let response = handle_request(
+            State(AppState(state)),
+            request_with_revision("/v1/messages", VALID_BODY, "7"),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(registry.calls(), 1);
+        assert_eq!(registry.v2_calls(), 0);
+        assert_eq!(upstream_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1464,7 +1372,7 @@ mod tests {
                 TEST_MODEL_REVISION_A,
                 now + BINDINGS_FRESHNESS_TTL
             )
-            .into_result()
+            .into_result::<Reject>()
             .is_ok());
         assert_eq!(
             cache
@@ -1473,7 +1381,7 @@ mod tests {
                     TEST_MODEL_REVISION_A,
                     now + BINDINGS_FRESHNESS_TTL + Duration::from_millis(1),
                 )
-                .into_result(),
+                .into_result::<Reject>(),
             Err(Reject::BindingsUnavailable)
         );
 
@@ -1489,7 +1397,7 @@ mod tests {
                 TEST_MODEL_REVISION_A,
                 refreshed_at + BINDINGS_FRESHNESS_TTL,
             )
-            .into_result()
+            .into_result::<Reject>()
             .is_ok());
 
         let lower = BindingsSnapshot {
@@ -1513,7 +1421,7 @@ mod tests {
                     TEST_MODEL_REVISION_A,
                     refreshed_at + BINDINGS_FRESHNESS_TTL,
                 )
-                .into_result()
+                .into_result::<Reject>()
                 .is_ok(),
             "rejected refreshes must leave the last successful binding usable through its TTL"
         );
@@ -1524,9 +1432,9 @@ mod tests {
                     TEST_MODEL_REVISION_A,
                     refreshed_at + BINDINGS_FRESHNESS_TTL + Duration::from_millis(1),
                 )
-                .into_result(),
+                .into_result::<Reject>(),
             Err(Reject::BindingsUnavailable),
-            "rejected refreshes must not renew binding freshness"
+            "raw cache validation leaves freshness to the snapshot store"
         );
     }
 
@@ -1640,7 +1548,7 @@ mod tests {
     #[test]
     fn identity_mismatch_is_distinct_from_malformed_upstream() {
         let wrong = canonicalize_response_identity(
-            br#"{"model":"different-model"}"#,
+            br#"{"model":"different-model","usage":{"input_tokens":1,"output_tokens":1}}"#,
             TEST_RESPONSE_MODEL_A,
             TEST_MODEL_A,
         )
@@ -1734,9 +1642,18 @@ mod tests {
                 .body("private provider error details")
                 .expect("HTTP response"),
         );
-        let failure = finish_upstream_response(upstream, &binding, false, None)
-            .await
-            .expect_err("upstream rejection");
+        let failure = finish_anthropic_response(
+            upstream,
+            ResponseIdentity {
+                response_model: &binding.response_model,
+                canonical_model: &binding.model,
+                revision: binding.revision,
+            },
+            false,
+            None,
+        )
+        .await
+        .expect_err("upstream rejection");
         assert_eq!(failure, Reject::UpstreamHttp(503));
     }
 
@@ -2232,13 +2149,13 @@ mod tests {
 
     #[test]
     fn response_identity_is_checked_raw_then_canonicalized() {
-        let correct = br#"{"id":"msg_1","type":"message","model":"test-model-a-provider-echo","content":[],"stop_reason":"end_turn"}"#;
+        let correct = br#"{"id":"msg_1","type":"message","model":"test-model-a-provider-echo","content":[],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
         let canonical =
             canonicalize_response_identity(correct, TEST_RESPONSE_MODEL_A, TEST_MODEL_A)
                 .expect("identity");
         let value: Value = serde_json::from_slice(&canonical).expect("canonical JSON");
         assert_eq!(value["model"], TEST_MODEL_A);
-        let wrong = br#"{"model":"test-model-a-v2"}"#;
+        let wrong = br#"{"model":"test-model-a-v2","usage":{"input_tokens":1,"output_tokens":1}}"#;
         assert_eq!(
             canonicalize_response_identity(wrong, TEST_RESPONSE_MODEL_A, TEST_MODEL_A),
             Err(Reject::ModelIdentityMismatch)
@@ -2252,7 +2169,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_is_not_released_before_the_identity_event() {
-        let wrong = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a-v2\"}}\n\n";
+        let wrong = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a-v2\",\"usage\":{\"input_tokens\":1}}}\n\n";
         let chunks = stream::iter([Ok(Bytes::copy_from_slice(wrong))]).boxed();
         assert!(matches!(
             validate_stream_identity(chunks, TEST_RESPONSE_MODEL_A, TEST_MODEL_A).await,
@@ -2265,7 +2182,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let correct = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a-provider-echo\"}}\n\n";
+        let correct = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a-provider-echo\",\"usage\":{\"input_tokens\":1}}}\n\n";
         let chunks = stream::iter([Ok(Bytes::copy_from_slice(correct))]).boxed();
         let (preamble, mut rest) =
             validate_stream_identity(chunks, TEST_RESPONSE_MODEL_A, TEST_MODEL_A)
@@ -2278,9 +2195,10 @@ mod tests {
 
         let future_events = concat!(
             "event: future_event\ndata: {\"type\":\"future_event\",\"extra\":true}\n\n",
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a-provider-echo\",\"future_field\":true}}\n\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a-provider-echo\",\"usage\":{\"input_tokens\":1},\"future_field\":true}}\n\n",
             "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"future_content_block\",\"future_field\":true}}\n\n",
             "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"future_delta\",\"future_field\":true}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
         );
         let (preamble, rest) = validate_stream_identity(
@@ -2332,7 +2250,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_identity_rejects_malformed_preamble_before_valid_start() {
-        let start = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a-provider-echo\"}}\n\n";
+        let start = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a-provider-echo\",\"usage\":{\"input_tokens\":1}}}\n\n";
         for frame in [
             "event: future_event\ndata: not-json\n\n",
             "event: future_event\ndata: {\"type\":\"other_event\"}\n\n",
@@ -2359,8 +2277,8 @@ mod tests {
     #[tokio::test]
     async fn guarded_stream_requires_a_terminal_event_and_preserves_valid_bytes() {
         let valid = concat!(
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\"}}\n\n",
-            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\",\"usage\":{\"input_tokens\":1}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
         );
         let chunks = stream::iter([Ok(Bytes::from_static(valid.as_bytes()))]).boxed();
@@ -2372,8 +2290,8 @@ mod tests {
         );
 
         let unterminated = concat!(
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\"}}\n\n",
-            "event: message_delta\ndata: {\"type\":\"message_delta\"}\n\n"
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\",\"usage\":{\"input_tokens\":1}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n"
         );
         let chunks = stream::iter([Ok(Bytes::from_static(unterminated.as_bytes()))]).boxed();
         let collected = guard_stream(chunks).collect::<Vec<_>>().await;
@@ -2396,8 +2314,9 @@ mod tests {
     }
 
     fn stream_with_frame(frame: &[u8]) -> Vec<u8> {
-        let mut body = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\"}}\n\n".to_vec();
+        let mut body = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\",\"usage\":{\"input_tokens\":1}}}\n\n".to_vec();
         body.extend_from_slice(frame);
+        body.extend_from_slice(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n");
         body.extend_from_slice(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         body
     }
@@ -2426,13 +2345,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guarded_stream_finds_separators_split_across_any_chunk_boundary() {
-        // Mixed LF and CRLF separators, so each lands across a boundary at
-        // some chunk size; a frame left unparsed would end the stream early.
+    async fn guarded_stream_finds_lf_and_crlf_separators_across_chunk_boundaries() {
         let body = concat!(
-            "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\"}}\r\n\r\n",
+            "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\",\"usage\":{\"input_tokens\":1}}}\r\n\r\n",
             "event: ping\ndata: {\"type\":\"ping\"}\n\n",
             "event: content_block_delta\r\ndata: {\"type\":\"content_block_delta\"}\r\n\r\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
         )
         .as_bytes();
@@ -2553,12 +2471,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn split_error_event_reaches_the_client_as_a_typed_terminal() {
+        let start = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n";
+        let error = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"request failed\"}}\n\n";
+        let body = [start.as_slice(), error.as_slice()].concat();
+        let mut events = guard_stream(in_chunks(&body, 3));
+        assert_eq!(
+            events.next().await.expect("start").expect("valid").as_ref(),
+            start
+        );
+        assert_eq!(
+            events
+                .next()
+                .await
+                .expect("error event")
+                .expect("typed terminal")
+                .as_ref(),
+            error
+        );
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn mid_stream_anthropic_error_reaches_client_as_typed_terminal() {
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a-provider-echo\",\"usage\":{\"input_tokens\":1}}}\n\n";
+        let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"request failed\"}}\n\n";
+        let chunks = vec![Bytes::from(start.to_owned()), Bytes::from(error.to_owned())];
+        let upstream_app = Router::new().route(
+            "/anthropic/v1/messages",
+            post(move || {
+                let chunks = chunks
+                    .clone()
+                    .into_iter()
+                    .map(Ok::<_, io::Error>)
+                    .collect::<Vec<_>>();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(stream::iter(chunks)))
+                        .expect("stream response")
+                }
+            }),
+        );
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let upstream_addr = upstream_listener.local_addr().expect("address");
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app)
+                .await
+                .expect("upstream");
+        });
+        let state = BedrockMantleState::for_test(
+            &format!("http://{upstream_addr}/anthropic/v1/messages"),
+            "Bearer configured-only",
+        );
+        let body = VALID_BODY.replace("\"max_tokens\":32", "\"max_tokens\":32,\"stream\":true");
+
+        let response = handle_request(State(AppState(state)), request("/v1/messages", &body)).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let response_body = to_bytes(response.into_body(), MAX_RESPONSE_BODY)
+            .await
+            .expect("stream body");
+        let text = std::str::from_utf8(&response_body).expect("UTF-8 stream");
+        assert!(text.contains("event: error\n"));
+        assert!(text.contains("\"type\":\"error\""));
+        assert!(text.ends_with(error));
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn messages_error_with_output_counts_cannot_complete_a_stream() {
+        let body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1},\"error\":{\"message\":\"private diagnostic\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        for size in [3, body.len()] {
+            let events = guard_stream(in_chunks(body.as_bytes(), size))
+                .collect::<Vec<_>>()
+                .await;
+            assert!(matches!(events.last(), Some(Err(_))));
+            for frame in events.iter().flatten() {
+                assert!(!String::from_utf8_lossy(frame).contains("private diagnostic"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn escaped_message_delta_usage_key_is_forwarded_unchanged() {
+        let body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+            "event: message_delta\r\ndata: {\"type\":\"message_delta\",\"us\\u0061ge\":{\"output_tokens\":2}}\r\n\r\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        for size in [1, body.len()] {
+            let bytes = guard_result(body.as_bytes(), size)
+                .await
+                .expect("valid events");
+            let text = std::str::from_utf8(&bytes).expect("UTF-8");
+            assert!(text.contains("us\\u0061ge"));
+            assert!(text.ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
+        }
+    }
+
+    #[tokio::test]
     async fn guarded_stream_enforces_event_order() {
-        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\"}}\n\n";
-        let delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\n";
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\",\"usage\":{\"input_tokens\":1}}}\n\n";
+        let delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n";
         let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         for (body, valid) in [
             (format!("{start}{delta}{stop}"), true),
+            (format!("{start}{stop}"), false),
+            (format!("{start}{delta}event: content_block_delta\ndata: {{\"type\":\"content_block_delta\"}}\n\n{stop}"), true),
             (format!("{start}{start}{stop}"), false),
             (format!("{delta}{start}{stop}"), false),
             (stop.to_owned(), false),
@@ -2567,8 +2592,11 @@ mod tests {
             let collected = guard_stream(chunks).collect::<Vec<_>>().await;
             assert_eq!(collected.iter().all(Result::is_ok), valid, "{body}");
         }
-        let after_stop =
-            stream::iter([Ok(Bytes::from(format!("{start}{stop}"))), Ok(Bytes::new())]).boxed();
+        let after_stop = stream::iter([
+            Ok(Bytes::from(format!("{start}{delta}{stop}"))),
+            Ok(Bytes::new()),
+        ])
+        .boxed();
         assert!(guard_stream(after_stop)
             .collect::<Vec<_>>()
             .await
@@ -2677,7 +2705,7 @@ mod tests {
     #[tokio::test]
     async fn guarded_stream_rejects_data_after_terminal_and_interrupted_transport() {
         let after_terminal = concat!(
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\"}}\n\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\",\"usage\":{\"input_tokens\":1}}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
             "event: ping\ndata: {\"type\":\"ping\"}\n\n"
         );
@@ -2693,7 +2721,7 @@ mod tests {
         );
 
         let interrupted = stream::iter([
-            Ok(Bytes::from_static(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\"}}\n\n")),
+            Ok(Bytes::from_static(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\",\"usage\":{\"input_tokens\":1}}}\n\n")),
             Err(io::Error::new(io::ErrorKind::ConnectionReset, "test interruption")),
         ]).boxed();
         let collected = guard_stream(interrupted).collect::<Vec<_>>().await;
@@ -2863,7 +2891,7 @@ mod tests {
     #[tokio::test]
     async fn request_without_a_snapshot_joins_the_initial_refresh() {
         let (state, upstream_calls) = test_state().await;
-        *state.bindings.write().await = BindingCache::default();
+        *state.bindings.write().await = MantleBindingStore::default();
         let registry = MockBindingRegistry::start(&test_bindings_payload(), true).await;
         let state = registry.attach(state);
         let response = handle_request(State(AppState(state)), request("/v1/messages", VALID_BODY));
@@ -2985,7 +3013,7 @@ mod tests {
         let (state, upstream_calls) = test_state().await;
         let registry = MockBindingRegistry::start(&test_bindings_payload(), true).await;
         let state = registry.attach(state);
-        let mut status = state.refresh_status.subscribe();
+        let mut status = state.refresh.refresh_status.subscribe();
         let observed = status.borrow_and_update().generation();
         let delayed = handle_request(
             State(AppState(state.clone())),
@@ -3058,7 +3086,7 @@ mod tests {
         let (state, _) = test_state().await;
         let registry = MockBindingRegistry::start(&invalid_bindings_payload(), false).await;
         let state = registry.attach(state);
-        let mut status = state.refresh_status.subscribe();
+        let mut status = state.refresh.refresh_status.subscribe();
         let mut observed = status.borrow_and_update().generation();
         state.start_binding_refresher();
 
@@ -3108,10 +3136,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn failed_initial_refresh_retries_after_backoff_without_dispatch() {
         let (state, upstream_calls) = test_state().await;
-        *state.bindings.write().await = BindingCache::default();
+        *state.bindings.write().await = MantleBindingStore::default();
         let registry = MockBindingRegistry::start(&invalid_bindings_payload(), false).await;
         let state = registry.attach(state);
-        let mut status = state.refresh_status.subscribe();
+        let mut status = state.refresh.refresh_status.subscribe();
         let mut observed = status.borrow_and_update().generation();
 
         let response = tokio::spawn(handle_request(
@@ -3210,7 +3238,7 @@ mod tests {
             if expired {
                 expire_bindings(&state).await;
             }
-            let registry = MockBindingRegistry::start(&invalid_bindings_payload(), false).await;
+            let registry = MockBindingRegistry::unavailable().await;
             let state = registry.attach(state);
             let body = VALID_BODY.replace(TEST_MODEL_A, model);
             let first = handle_request(
@@ -3239,24 +3267,18 @@ mod tests {
         clock_guard.abort();
     }
 
+    const MODEL_B: &str = "future-model-2027-01";
+    const SELECTOR_B: &str = "anthropic.future-model-2027-01-v1";
+    const ECHO_B: &str = "future-model-2027-01-provider-echo";
+
     #[tokio::test]
     async fn newly_approved_unknown_model_refreshes_before_dispatch() {
-        const MODEL_B: &str = "future-model-2027-01";
-        const SELECTOR_B: &str = "anthropic.future-model-2027-01-v1";
-        const ECHO_B: &str = "future-model-2027-01-provider-echo";
-
         let (state, upstream_calls) = test_state_with_response(ECHO_B).await;
         let mut registry_snapshot = test_bindings_payload();
         registry_snapshot.revision += 1;
         registry_snapshot.bindings.insert(
             MODEL_B.to_owned(),
-            ModelBinding {
-                provider: "anthropic".to_owned(),
-                model: MODEL_B.to_owned(),
-                upstream_model: SELECTOR_B.to_owned(),
-                response_model: ECHO_B.to_owned(),
-                revision: 11,
-            },
+            mantle_row(MODEL_B, SELECTOR_B, ECHO_B, 11),
         );
         let registry = MockBindingRegistry::start(&registry_snapshot, false).await;
         let state = registry.attach(state);
@@ -3280,10 +3302,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_v1_payload_does_not_renew_last_good_mantle_row() {
+        let (state, upstream_calls) = test_state().await;
+        expire_bindings(&state).await;
+        let registry = MockBindingRegistry::start(&invalid_bindings_payload(), false).await;
+        let state = registry.attach(state);
+        let response = handle_request(
+            State(AppState(state)),
+            request_with_revision("/v1/messages", VALID_BODY, "7"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(upstream_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(registry.calls(), 1);
+    }
+
+    #[tokio::test]
     async fn expired_binding_snapshot_fails_closed_before_upstream_dispatch() {
         let (state, calls) = test_state().await;
         expire_bindings(&state).await;
-        let registry = MockBindingRegistry::start(&invalid_bindings_payload(), false).await;
+        let registry = MockBindingRegistry::unavailable().await;
         let state = registry.attach(state);
         let response =
             handle_request(State(AppState(state)), request("/v1/messages", VALID_BODY)).await;
@@ -3296,7 +3334,7 @@ mod tests {
     async fn failed_on_demand_refresh_does_not_restore_expired_bindings() {
         let (state, upstream_calls) = test_state().await;
         expire_bindings(&state).await;
-        let registry = MockBindingRegistry::start(&invalid_bindings_payload(), false).await;
+        let registry = MockBindingRegistry::unavailable().await;
         let state = registry.attach(state);
         let request = request_with_revision("/v1/messages", VALID_BODY, "8");
 
@@ -3314,12 +3352,11 @@ mod tests {
             let mut revoked = test_bindings_payload();
             revoked.revision += 1;
             revoked.bindings.clear();
-            let registry_snapshot = if change == "expiry" {
-                invalid_bindings_payload()
+            let registry = if change == "expiry" {
+                MockBindingRegistry::unavailable().await
             } else {
-                revoked
+                MockBindingRegistry::start(&revoked, false).await
             };
-            let registry = MockBindingRegistry::start(&registry_snapshot, false).await;
             let state = registry.attach(state);
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -3378,24 +3415,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the same running adapter acceptance scenario keeps its state transitions auditable together"
-    )]
-    async fn one_running_adapter_installs_future_bindings_rewrites_both_response_modes_and_revokes()
-    {
-        const MODEL_B: &str = "future-model-2027-01";
-        const SELECTOR_B: &str = "anthropic.future-model-2027-01-v1";
-        const ECHO_B: &str = "future-model-2027-01-provider-echo";
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let upstream_calls = calls.clone();
+    async fn future_model_upstream(
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (String, JoinHandle<()>) {
+        use std::sync::atomic::Ordering;
         let upstream_app = Router::new().route(
             "/anthropic/v1/messages",
             post(move |request: Request<Body>| {
-                let upstream_calls = upstream_calls.clone();
+                let upstream_calls = calls.clone();
                 async move {
                     upstream_calls.fetch_add(1, Ordering::Relaxed);
                     let body = to_bytes(request.into_body(), MAX_REQUEST_BODY)
@@ -3412,11 +3439,15 @@ mod tests {
                     if request["stream"] == true {
                         let message_start = json!({
                             "type": "message_start",
-                            "message": {"model": raw_model},
+                            "message": {
+                                "model": raw_model,
+                                "usage": {"input_tokens": 1},
+                            },
                         });
                         let message_delta = json!({
                             "type": "message_delta",
                             "delta": {"stop_reason": "end_turn"},
+                            "usage": {"output_tokens": 1},
                         });
                         let message_stop = json!({"type": "message_stop"});
                         let body = format!(
@@ -3426,7 +3457,11 @@ mod tests {
                     } else {
                         (
                             [(CONTENT_TYPE, "application/json")],
-                            json!({"model": raw_model}).to_string(),
+                            json!({
+                                "model": raw_model,
+                                "usage": {"input_tokens": 1, "output_tokens": 1},
+                            })
+                            .to_string(),
                         )
                     }
                 }
@@ -3442,37 +3477,13 @@ mod tests {
                 .expect("upstream");
         });
 
-        let initial = test_bindings_payload();
-        let state = BedrockMantleState::for_test(
-            &format!("http://{upstream_addr}/anthropic/v1/messages"),
-            "Bearer configured-only",
-        );
-        let binding_b = ModelBinding {
-            provider: "anthropic".to_owned(),
-            model: MODEL_B.to_owned(),
-            upstream_model: SELECTOR_B.to_owned(),
-            response_model: ECHO_B.to_owned(),
-            revision: 11,
-        };
-        let added_snapshot = BindingsSnapshot {
-            network: "mainnet".to_owned(),
-            revision: 11,
-            bindings: BTreeMap::from([
-                (
-                    TEST_MODEL_A.to_owned(),
-                    initial.bindings[TEST_MODEL_A].clone(),
-                ),
-                (MODEL_B.to_owned(), binding_b.clone()),
-            ]),
-        };
+        (
+            format!("http://{upstream_addr}/anthropic/v1/messages"),
+            upstream_task,
+        )
+    }
 
-        let registry = MockBindingRegistry::start(&initial, false).await;
-        let state = registry.attach(state);
-        state
-            .refresh_bindings()
-            .await
-            .expect("install initial model binding");
-
+    async fn start_test_adapter(state: &BedrockMantleState) -> (String, JoinHandle<()>) {
         let adapter_app = Router::new()
             .route("/v1/messages", any(handle_request))
             .with_state(AppState(state.clone()));
@@ -3486,6 +3497,54 @@ mod tests {
                 .expect("adapter");
         });
         let adapter_url = format!("http://{adapter_addr}/v1/messages");
+        (adapter_url, adapter_task)
+    }
+
+    async fn assert_future_model_responses(client: &Client, adapter_url: &str, request: &str) {
+        let response = test_adapter_request(client, adapter_url, request, "11").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(MODEL_BINDING_REVISION_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some("11")
+        );
+        let body = response.bytes().await.expect("buffered body");
+        let value: Value = serde_json::from_slice(&body).expect("canonical body");
+        assert_eq!(value["model"], MODEL_B);
+
+        let stream = request.replace("\"max_tokens\":32,", "\"max_tokens\":32,\"stream\":true,");
+        let response = test_adapter_request(client, adapter_url, &stream, "11").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.bytes().await.expect("stream body");
+        let text = std::str::from_utf8(&body).expect("SSE body");
+        assert!(text.contains(MODEL_B));
+        assert!(!text.contains(ECHO_B));
+    }
+
+    #[tokio::test]
+    async fn running_adapter_installs_and_revokes_future_bindings() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (url, upstream_task) = future_model_upstream(calls.clone()).await;
+        let initial = test_bindings_payload();
+        let state = BedrockMantleState::for_test(&url, "Bearer configured-only");
+        let binding_b = mantle_row(MODEL_B, SELECTOR_B, ECHO_B, 11);
+        let mut added_snapshot = initial.clone();
+        added_snapshot.revision = 11;
+        added_snapshot
+            .bindings
+            .insert(MODEL_B.to_owned(), binding_b);
+
+        let registry = MockBindingRegistry::start(&initial, false).await;
+        let state = registry.attach(state);
+        state
+            .refresh_bindings()
+            .await
+            .expect("install initial model binding");
+
+        let (adapter_url, adapter_task) = start_test_adapter(&state).await;
         let client = Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(10))
@@ -3508,47 +3567,11 @@ mod tests {
             .await
             .expect("install future model binding into running adapter");
 
-        let request_b = |streaming: bool, revision: &'static str| {
-            let body = if streaming {
-                denied_before_refresh
-                    .replace("\"max_tokens\":32,", "\"max_tokens\":32,\"stream\":true,")
-            } else {
-                denied_before_refresh.clone()
-            };
-            (body, revision)
-        };
-
-        let (body, revision) = request_b(false, "11");
-        let response = test_adapter_request(&client, &adapter_url, &body, revision).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get(MODEL_BINDING_REVISION_HEADER)
-                .and_then(|value| value.to_str().ok()),
-            Some("11")
-        );
-        let body = response.bytes().await.expect("buffered body");
-        let value: Value = serde_json::from_slice(&body).expect("canonical body");
-        assert_eq!(value["model"], MODEL_B);
-
-        let (body, revision) = request_b(true, "11");
-        let response = test_adapter_request(&client, &adapter_url, &body, revision).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = response.bytes().await.expect("stream body");
-        let text = std::str::from_utf8(&body).expect("SSE body");
-        assert!(text.contains(MODEL_B));
-        assert!(!text.contains(ECHO_B));
+        assert_future_model_responses(&client, &adapter_url, &denied_before_refresh).await;
         assert_eq!(calls.load(Ordering::Relaxed), 3);
 
-        let revoked_snapshot = BindingsSnapshot {
-            network: "mainnet".to_owned(),
-            revision: 12,
-            bindings: BTreeMap::from([(
-                TEST_MODEL_A.to_owned(),
-                initial.bindings[TEST_MODEL_A].clone(),
-            )]),
-        };
+        let mut revoked_snapshot = initial;
+        revoked_snapshot.revision = 12;
         *registry.body.write().await = snapshot_json(&revoked_snapshot);
         state.refresh_bindings().await.expect("revoke future model");
         tokio::time::pause();
@@ -3556,31 +3579,21 @@ mod tests {
         // Paused time auto-advances whenever every task waits on I/O, which
         // would fire the client's request timeout before the adapter answers.
         tokio::time::resume();
-        let (body, revision) = request_b(false, "11");
-        let response = test_adapter_request(&client, &adapter_url, &body, revision).await;
+        let response =
+            test_adapter_request(&client, &adapter_url, &denied_before_refresh, "11").await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-        let readded_snapshot = BindingsSnapshot {
-            network: "mainnet".to_owned(),
-            revision: 13,
-            bindings: BTreeMap::from([
-                (
-                    TEST_MODEL_A.to_owned(),
-                    initial.bindings[TEST_MODEL_A].clone(),
-                ),
-                (
-                    MODEL_B.to_owned(),
-                    ModelBinding {
-                        revision: 13,
-                        ..binding_b
-                    },
-                ),
-            ]),
-        };
+        let mut readded_snapshot = added_snapshot;
+        readded_snapshot.revision = 13;
+        readded_snapshot
+            .bindings
+            .get_mut(MODEL_B)
+            .expect("added model")
+            .revision = 13;
         *registry.body.write().await = snapshot_json(&readded_snapshot);
         state.refresh_bindings().await.expect("new row revision");
-        let (body, revision) = request_b(false, "11");
-        let response = test_adapter_request(&client, &adapter_url, &body, revision).await;
+        let response =
+            test_adapter_request(&client, &adapter_url, &denied_before_refresh, "11").await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
 
@@ -3673,7 +3686,7 @@ mod tests {
                     *capture.lock().expect("capture") = Some((headers, body.to_vec()));
                     (
                         [(CONTENT_TYPE, "application/json")],
-                        r#"{"model":"test-model-a-provider-echo","id":"msg_1"}"#,
+                        r#"{"model":"test-model-a-provider-echo","id":"msg_1","usage":{"input_tokens":1,"output_tokens":1}}"#,
                     )
                 }
             }),
@@ -3777,11 +3790,18 @@ mod tests {
                     *capture.lock().expect("capture") = Some((headers, body.to_vec()));
                     let message_start = json!({
                         "type": "message_start",
-                        "message": { "model": RESPONSE_MODEL },
+                        "message": {
+                            "model": RESPONSE_MODEL,
+                            "usage": {"input_tokens": 1},
+                        },
+                    });
+                    let message_delta = json!({
+                        "type": "message_delta",
+                        "usage": {"output_tokens": 1},
                     });
                     let message_stop = json!({ "type": "message_stop" });
                     let body = format!(
-                        "event: message_start\ndata: {message_start}\n\nevent: message_stop\ndata: {message_stop}\n\n"
+                        "event: message_start\ndata: {message_start}\n\nevent: message_delta\ndata: {message_delta}\n\nevent: message_stop\ndata: {message_stop}\n\n"
                     );
                     Response::builder()
                         .status(StatusCode::OK)
@@ -3858,7 +3878,11 @@ mod tests {
                     *capture.lock().expect("capture") = Some((headers, body.to_vec()));
                     (
                         [(CONTENT_TYPE, "application/json")],
-                        json!({ "model": TEST_RESPONSE_MODEL_A }).to_string(),
+                        json!({
+                            "model": TEST_RESPONSE_MODEL_A,
+                            "usage": {"input_tokens": 1, "output_tokens": 1},
+                        })
+                        .to_string(),
                     )
                 }
             }),
@@ -3920,13 +3944,7 @@ mod tests {
         snapshot.revision = revision;
         snapshot.bindings.insert(
             model.to_owned(),
-            ModelBinding {
-                provider: "anthropic".to_owned(),
-                model: model.to_owned(),
-                upstream_model: selector.to_owned(),
-                response_model: response_model.to_owned(),
-                revision,
-            },
+            mantle_row(model, selector, response_model, revision),
         );
         cache.apply(snapshot, Instant::now()).expect("test binding");
     }
@@ -3978,46 +3996,80 @@ mod tests {
     }
 
     struct MockBindingRegistry {
+        origin: String,
         url: String,
         body: Arc<RwLock<Vec<u8>>>,
         calls: Arc<std::sync::atomic::AtomicUsize>,
+        v2_calls: Arc<std::sync::atomic::AtomicUsize>,
         entered: Arc<tokio::sync::Semaphore>,
         release: Arc<tokio::sync::Semaphore>,
         task: JoinHandle<()>,
     }
 
     impl MockBindingRegistry {
+        async fn unavailable() -> Self {
+            let registry = Self::start(&test_bindings_payload(), false).await;
+            registry.body.write().await.clear();
+            registry
+        }
+
         async fn start(snapshot: &BindingsSnapshot, blocked: bool) -> Self {
+            Self::start_with_v2_response(snapshot, blocked, StatusCode::NOT_FOUND, Vec::new()).await
+        }
+
+        async fn start_with_v2_response(
+            snapshot: &BindingsSnapshot,
+            blocked: bool,
+            v2_status: StatusCode,
+            v2_body: Vec<u8>,
+        ) -> Self {
             let body = Arc::new(RwLock::new(snapshot_json(snapshot)));
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let v2_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let entered = Arc::new(tokio::sync::Semaphore::new(0));
             let release = Arc::new(tokio::sync::Semaphore::new(0));
             let registry_body = body.clone();
             let registry_calls = calls.clone();
+            let registry_v2_calls = v2_calls.clone();
             let registry_entered = entered.clone();
             let registry_release = release.clone();
-            let registry_app = Router::new().route(
-                "/model-bindings/bedrock",
-                get(move || {
-                    let body = registry_body.clone();
-                    let calls = registry_calls.clone();
-                    let entered = registry_entered.clone();
-                    let release = registry_release.clone();
-                    async move {
-                        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        entered.add_permits(1);
-                        if blocked {
-                            release
-                                .acquire()
-                                .await
-                                .expect("registry response release")
-                                .forget();
+            let v2_app = get(move || {
+                let calls = registry_v2_calls.clone();
+                let body = v2_body.clone();
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (v2_status, [(CONTENT_TYPE, "application/json")], body)
+                }
+            });
+            let registry_app = Router::new()
+                .route(
+                    BEDROCK_BINDINGS_PATH,
+                    get(move || {
+                        let body = registry_body.clone();
+                        let calls = registry_calls.clone();
+                        let entered = registry_entered.clone();
+                        let release = registry_release.clone();
+                        async move {
+                            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            entered.add_permits(1);
+                            if blocked {
+                                release
+                                    .acquire()
+                                    .await
+                                    .expect("registry response release")
+                                    .forget();
+                            }
+                            let body = body.read().await.clone();
+                            let status = if body.is_empty() {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            } else {
+                                StatusCode::OK
+                            };
+                            (status, [(CONTENT_TYPE, "application/json")], body)
                         }
-                        let body = body.read().await.clone();
-                        ([(CONTENT_TYPE, "application/json")], body)
-                    }
-                }),
-            );
+                    }),
+                )
+                .route(BEDROCK_RUNTIME_BINDINGS_PATH, v2_app);
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("registry listener");
@@ -4027,10 +4079,13 @@ mod tests {
                     .await
                     .expect("mock registry");
             });
+            let origin = format!("http://{address}");
             Self {
-                url: format!("http://{address}/model-bindings/bedrock"),
+                url: format!("{origin}{BEDROCK_BINDINGS_PATH}"),
+                origin,
                 body,
                 calls,
+                v2_calls,
                 entered,
                 release,
                 task,
@@ -4039,6 +4094,10 @@ mod tests {
 
         fn attach(&self, state: BedrockMantleState) -> BedrockMantleState {
             state.with_test_registry_url(&self.url)
+        }
+
+        fn v2_url(&self) -> String {
+            format!("{}{BEDROCK_RUNTIME_BINDINGS_PATH}", self.origin)
         }
 
         async fn wait_for_call(&self) {
@@ -4055,6 +4114,10 @@ mod tests {
 
         fn calls(&self) -> usize {
             self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn v2_calls(&self) -> usize {
+            self.v2_calls.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
 
@@ -4101,7 +4164,11 @@ mod tests {
                 let calls = calls.clone();
                 async move {
                     calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let body = json!({ "model": response_model }).to_string();
+                    let body = json!({
+                        "model": response_model,
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    })
+                    .to_string();
                     ([(CONTENT_TYPE, "application/json")], body)
                 }
             }),

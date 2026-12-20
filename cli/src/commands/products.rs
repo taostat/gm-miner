@@ -10,6 +10,7 @@ use gm_miner_cli::{
     cloud_policy::{configured_cloud_backend, declaration_policy, CloudDeclarationPolicy},
     config::Config,
     dependency::confirm,
+    notifications::channel,
     pricing::{
         effective_dimensions, effective_rate_summary, extra_dimension_lines, format_discount_pct,
         format_usd,
@@ -141,11 +142,11 @@ fn validate_bedrock_offer_selector(
     provider: &Provider,
     upstream_model: Option<&str>,
 ) -> Result<()> {
-    if provider == &Provider::Anthropic
-        && configured_cloud_backend(config, provider.as_str()) == Some("bedrock")
-        && upstream_model.is_some()
+    if upstream_model.is_some()
+        && (provider == &Provider::Amazon
+            || configured_cloud_backend(config, provider.as_str()) == Some("bedrock"))
     {
-        bail!("Bedrock Mantle uses the canonical Anthropic model selector; omit --upstream-model");
+        bail!("Bedrock uses the registry model selector; omit --upstream-model");
     }
     Ok(())
 }
@@ -825,6 +826,7 @@ pub(crate) async fn cmd_status(client: &mut RegistryClient) -> Result<()> {
     let network = client.config.resolved_network();
     let miner: MinerStatus = get_me_json(client, gm_miner_cli::client::ME_PATH).await?;
     let payout_address = crate::commands::payout_address::lookup_optional_status(client).await;
+    let notifications = channel::channel_state(client).await;
 
     println!("Miner status ({network})");
     println!("  Network    : {network} (netuid {})", network.netuid());
@@ -842,6 +844,9 @@ pub(crate) async fn cmd_status(client: &mut RegistryClient) -> Result<()> {
         "  {}",
         crate::commands::payout_address::status_lookup_line(&payout_address)
     );
+    if let Some(hint) = channel::status_hint(&notifications) {
+        println!("  {hint}");
+    }
 
     if miner.products.is_empty() {
         println!("\nNo products declared. Declare some with `gmcli declare-products --discount-pct <pct>`.");
@@ -1038,6 +1043,13 @@ mod tests {
             ..Config::default()
         };
         assert!(validate_bedrock_offer_selector(&config, &Provider::Anthropic, None).is_ok());
+        assert!(validate_bedrock_offer_selector(
+            &config,
+            &Provider::Amazon,
+            Some("global.amazon.sample")
+        )
+        .is_err());
+        assert!(validate_bedrock_offer_selector(&config, &Provider::Amazon, None).is_ok());
         for selector in [
             "anthropic.claude-opus-4-8",
             "claude-sonnet-4-6",

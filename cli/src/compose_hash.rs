@@ -416,11 +416,11 @@ mod tests {
             .into_iter()
             .filter(|name| !name.starts_with("BEDROCK_RUNTIME_"))
             .collect();
-        assert_eq!(live.get("allowed_envs"), Some(&Value::from(earlier_envs)));
-        built.insert(
-            "allowed_envs".to_owned(),
-            live.get("allowed_envs").cloned().unwrap_or(Value::Null),
+        assert_eq!(
+            live.get("allowed_envs"),
+            Some(&Value::from(earlier_envs.clone()))
         );
+        built.insert("allowed_envs".to_owned(), Value::from(earlier_envs));
 
         assert_eq!(built, live, "the v3 fields must match the live compose");
         assert_eq!(

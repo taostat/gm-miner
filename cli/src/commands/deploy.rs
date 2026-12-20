@@ -10,6 +10,7 @@ use chrono::Utc;
 use clap::Parser as _;
 
 use gm_miner_cli::{
+    bedrock_bindings::{BEDROCK_MANTLE_IMAGE_FEATURE, BEDROCK_RUNTIME_IMAGE_FEATURE},
     client::{RegistryClient, UPSTREAM_MODEL_ECHO_CAPABILITY},
     cloud_policy::{cloud_fence_required_for_image_recovery, cloud_fence_required_for_worker},
     config::{self, Config, WorkerRecord},
@@ -155,7 +156,17 @@ pub(crate) async fn cmd_deploy_subcommand(
         gm_miner_cli::deploy::DEFAULT_OS_IMAGE.to_owned(),
     )
     .with_api_key(phala_api_key);
-    cmd_deploy_with_kms(&cfg, &mut client, &phala, &args, &registration, kms_root).await
+    cmd_deploy_with_kms(
+        &cfg,
+        &mut client,
+        &phala,
+        DeploymentRequest {
+            args: &args,
+            registration: &registration,
+            kms_root,
+        },
+    )
+    .await
 }
 
 /// `gmcli worker add` — attach a new CVM to the existing hotkey.
@@ -502,17 +513,18 @@ fn image_is_cloud_binding_capable(args: &DeployArgs, approved: &ImageVersion) ->
 /// Whether the root-matched image row carries the dynamic Bedrock binding
 /// adapter stamp. Generic cloud model-hop support does not authorize Bedrock.
 fn image_is_bedrock_mantle_capable(args: &DeployArgs, approved: &ImageVersion) -> bool {
+    image_is_approved_with(args, approved, BEDROCK_MANTLE_IMAGE_FEATURE)
+}
+
+/// Whether the exact approved image reference carries `feature` and valid measurements.
+fn image_is_approved_with(args: &DeployArgs, approved: &ImageVersion, feature: &str) -> bool {
     if (args.image_ref.is_none() && args.image_repo.is_some())
         || approved.status != "supported"
-        || !approved.bedrock_mantle_model_bindings_capable()
+        || !approved.has_feature(feature)
     {
         return false;
     }
-    let Some(image_ref) = approved
-        .image_ref
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    else {
+    let Some(image_ref) = approved.image_ref.as_deref() else {
         return false;
     };
     if args
@@ -530,30 +542,7 @@ fn image_is_bedrock_mantle_capable(args: &DeployArgs, approved: &ImageVersion) -
 /// Whether the root-matched image row carries the Bedrock Runtime adapter
 /// stamp for the exact image that will deploy.
 fn image_is_bedrock_runtime_capable(args: &DeployArgs, approved: &ImageVersion) -> bool {
-    if (args.image_ref.is_none() && args.image_repo.is_some())
-        || approved.status != "supported"
-        || !approved.bedrock_runtime_bindings_capable()
-        || !approved.slot_capable()
-    {
-        return false;
-    }
-    let Some(image_ref) = approved
-        .image_ref
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    else {
-        return false;
-    };
-    if args
-        .image_ref
-        .as_deref()
-        .is_some_and(|explicit| explicit != image_ref)
-    {
-        return false;
-    }
-    let compose_hash = normalize_hash(&approved.compose_hash);
-    let os_hash = normalize_hash(&approved.os_image_hash);
-    is_sha256_hex(&compose_hash) && is_sha256_hex(&os_hash)
+    image_is_approved_with(args, approved, BEDROCK_RUNTIME_IMAGE_FEATURE) && approved.slot_capable()
 }
 
 /// Keep every worker registration path behind the registry's authoritative
@@ -642,27 +631,23 @@ pub(crate) async fn cmd_deploy(
     registration: &WorkerRegistration,
 ) -> Result<()> {
     let kms_root = resolve_kms_root(client, args.kms_contract_id.as_deref()).await?;
-    cmd_deploy_with_kms(cfg, client, phala, args, registration, kms_root).await
+    cmd_deploy_with_kms(
+        cfg,
+        client,
+        phala,
+        DeploymentRequest {
+            args,
+            registration,
+            kms_root,
+        },
+    )
+    .await
 }
 
-async fn cmd_deploy_with_kms(
+async fn resolve_supported_target(
     cfg: &Config,
-    client: &mut RegistryClient,
-    phala: &dyn PhalaClient,
     args: &DeployArgs,
-    registration: &WorkerRegistration,
-    kms_root: KmsRoot,
-) -> Result<()> {
-    let keys = deploy_preflight(cfg, client, phala, args, registration).await?;
-    let worker_backends = keys.worker_backends();
-    require_cloud_registration_capability_for_worker(
-        client,
-        cfg,
-        &args.app_name,
-        &worker_backends,
-        "registration",
-    )
-    .await?;
+) -> Result<(Vec<ImageVersion>, gm_miner_cli::deploy::DeployTarget)> {
     let registry_url = cfg.api_url();
     println!("Fetching approved image versions from {registry_url} ...");
     let versions = fetch_supported_versions(&registry_url).await?;
@@ -673,6 +658,37 @@ async fn cmd_deploy_with_kms(
         format_created_at(&release.created_at)
     );
     let target = resolve_and_render_target(cfg, args, release.image_ref.as_deref())?;
+    Ok((versions, target))
+}
+
+struct DeploymentRequest<'a> {
+    args: &'a DeployArgs,
+    registration: &'a WorkerRegistration,
+    kms_root: KmsRoot,
+}
+
+async fn cmd_deploy_with_kms(
+    cfg: &Config,
+    client: &mut RegistryClient,
+    phala: &dyn PhalaClient,
+    request: DeploymentRequest<'_>,
+) -> Result<()> {
+    let DeploymentRequest {
+        args,
+        registration,
+        kms_root,
+    } = request;
+    let keys = deploy_preflight(cfg, client, phala, args, registration).await?;
+    let worker_backends = keys.worker_backends();
+    require_cloud_registration_capability_for_worker(
+        client,
+        cfg,
+        &args.app_name,
+        &worker_backends,
+        "registration",
+    )
+    .await?;
+    let (versions, target) = resolve_supported_target(cfg, args).await?;
     // Reject incompatible templates/images before creating a billable CVM.
     let expected = gm_miner_cli::deploy::DstackDeployResult {
         compose_sha256: gm_miner_cli::compose_hash::compute_compose_hash(
@@ -691,7 +707,7 @@ async fn cmd_deploy_with_kms(
              feature; select an image with cloud model binding or wait for this image to be admitted"
         );
     }
-    require_bedrock_policy_image(&worker_backends, args, root_approved)?;
+    require_bedrock_policy_image(keys, args, root_approved)?;
     verify_hashes(&expected, root_approved)
         .context("bundled deployment template does not match the selected KMS root approval; no CVM was created. Use the matching gmcli release")?;
     let mut record = prepare_worker_record(
@@ -775,24 +791,20 @@ async fn resolve_worker_admission_context(
 }
 
 fn require_bedrock_policy_image(
-    worker_backends: &std::collections::BTreeMap<String, String>,
+    keys: &gm_miner_cli::config::ProviderKeys,
     args: &DeployArgs,
     approved: &gm_miner_cli::deploy::ImageVersion,
 ) -> Result<()> {
-    let capable = image_is_bedrock_mantle_capable(args, approved);
-    if worker_backends
-        .get("anthropic")
-        .is_some_and(|backend| backend == "bedrock")
-        && !capable
+    if keys.anthropic_upstream.as_deref() == Some("bedrock")
+        && keys.bedrock_api_key.is_some()
+        && !image_is_bedrock_mantle_capable(args, approved)
     {
         anyhow::bail!(
-            "Bedrock requires a registry-approved image with the `bedrock-mantle-model-bindings-v1` \
+            "Bedrock Mantle requires a registry-approved image with the `bedrock-mantle-model-bindings-v1` \
              feature; old or locally built images cannot serve this route"
         );
     }
-    if worker_backends
-        .get("amazon")
-        .is_some_and(|backend| backend == "bedrock")
+    if keys.bedrock_runtime_access_key_id.is_some()
         && !image_is_bedrock_runtime_capable(args, approved)
     {
         anyhow::bail!(
@@ -2167,7 +2179,7 @@ mod tests {
             deprecation_end_epoch: None,
             notes: None,
             created_at: "2025-01-01T00:00:00Z".to_owned(),
-            image_ref: Some("registry.example/miner@sha256:chosen".to_owned()),
+            image_ref: Some(format!("registry.example/miner@sha256:{}", "c".repeat(64))),
             features: vec!["bedrock-mantle-model-bindings-v0".to_owned()],
         };
         let mut args = deploy_args();
@@ -2178,7 +2190,12 @@ mod tests {
         };
         assert!(!image_is_bedrock_mantle_capable(&args, &approved));
         assert!(require_bedrock_policy_image(
-            &std::collections::BTreeMap::from([("anthropic".to_owned(), "bedrock".to_owned())]),
+            &ProviderKeys {
+                anthropic_upstream: Some("bedrock".to_owned()),
+                bedrock_api_key: Some("test-key".to_owned()),
+                bedrock_region: Some("us-east-1".to_owned()),
+                ..ProviderKeys::default()
+            },
             &args,
             &approved,
         )
@@ -2220,7 +2237,7 @@ mod tests {
             deprecation_end_epoch: None,
             notes: None,
             created_at: "2025-01-01T00:00:00Z".to_owned(),
-            image_ref: Some("registry.example/miner@sha256:chosen".to_owned()),
+            image_ref: Some(format!("registry.example/miner@sha256:{}", "c".repeat(64))),
             features: vec![
                 "bedrock-mantle-model-bindings-v1".to_owned(),
                 "upstream-model-hop".to_owned(),
@@ -2237,8 +2254,19 @@ mod tests {
         };
         let mut args = deploy_args();
         args.image_ref.clone_from(&runtime.image_ref);
-        let backend =
-            std::collections::BTreeMap::from([("amazon".to_owned(), "bedrock".to_owned())]);
+        let backend = ProviderKeys {
+            anthropic_upstream: Some("bedrock".to_owned()),
+            bedrock_runtime_access_key_id: Some("AKIAEXAMPLE".to_owned()),
+            bedrock_runtime_secret_access_key: Some("testSecret".to_owned()),
+            ..ProviderKeys::default()
+        };
+        backend.validate_upstreams().expect("Runtime-only Messages");
+        let mixed = ProviderKeys {
+            bedrock_api_key: Some("test-key".to_owned()),
+            bedrock_region: Some("us-east-1".to_owned()),
+            ..backend.clone()
+        };
+        assert!(require_bedrock_policy_image(&mixed, &args, &runtime).is_err());
 
         let error = require_bedrock_policy_image(&backend, &args, &mantle_only)
             .expect_err("Mantle support does not admit Runtime")
@@ -2247,6 +2275,19 @@ mod tests {
         assert!(image_is_bedrock_runtime_capable(&args, &runtime));
         assert!(require_bedrock_policy_image(&backend, &args, &runtime).is_ok());
 
+        for reference in [
+            "registry.example/miner:latest",
+            "registry.example/miner@sha256:abc",
+        ] {
+            let approved_reference = ImageVersion {
+                image_ref: Some(reference.to_owned()),
+                ..runtime.clone()
+            };
+            assert!(image_is_bedrock_runtime_capable(
+                &deploy_args(),
+                &approved_reference
+            ));
+        }
         let slotless = ImageVersion {
             features: vec![
                 "upstream-model-hop".to_owned(),
@@ -2275,7 +2316,7 @@ mod tests {
     #[tokio::test]
     async fn deploy_uses_the_selected_root_row_for_bedrock_capability() {
         for (root_b_has_bedrock, expected_message) in [
-            (false, "Bedrock requires a registry-approved image"),
+            (false, "Bedrock Mantle requires a registry-approved image"),
             (true, "reached Phala deployment"),
         ] {
             let server = MockServer::start().await;
@@ -2407,7 +2448,7 @@ mod tests {
             deprecation_end_epoch: None,
             notes: None,
             created_at: "2025-01-01T00:00:00Z".to_owned(),
-            image_ref: Some("registry.example/miner@sha256:chosen".to_owned()),
+            image_ref: Some(format!("registry.example/miner@sha256:{}", "c".repeat(64))),
             features: vec!["upstream-model-hop".to_owned()],
         };
         assert!(!image_is_bedrock_mantle_capable(&deploy_args(), &approved));
@@ -2418,9 +2459,8 @@ mod tests {
         assert!(image_is_bedrock_mantle_capable(&deploy_args(), &approved));
 
         let mut args = deploy_args();
-        args.image_ref = Some("registry.example/miner@sha256:chosen".to_owned());
+        args.image_ref.clone_from(&approved.image_ref);
         let explicit_old_image = ImageVersion {
-            image_ref: Some("registry.example/miner@sha256:chosen".to_owned()),
             features: vec!["upstream-model-hop".to_owned()],
             ..approved
         };

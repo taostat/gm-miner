@@ -14,11 +14,12 @@ use serde_json::{json, Value};
 use wiremock::{matchers::any, Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::{
-    classify_verification_error, valid_runtime_retention_modes, BedrockCredentials,
-    BedrockVerifier, Endpoints, VerificationFailureKind,
+    classify_verification_error, BedrockCredentials, BedrockVerifier, Endpoints,
+    VerificationFailureKind,
 };
 
 const REGION: &str = "us-east-2";
+const BEDROCK: &str = "bedrock.amazonaws.com";
 const SELECTOR: &str = "global.amazon.sample-model";
 const CLOUDTRAIL_TARGET: &str =
     "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.LookupEvents";
@@ -39,33 +40,41 @@ struct FixtureResponder(Arc<Mutex<Fixture>>);
 
 impl Respond for FixtureResponder {
     fn respond(&self, request: &Request) -> ResponseTemplate {
-        let target = request_target(request);
-        if target == Some(CLOUDTRAIL_TARGET) {
-            let (region, event_name) = match cloudtrail_request_parts(request) {
-                Ok(parts) => parts,
-                Err(reason) => return unmatched_request(&self.0, request, reason),
-            };
-            let key = format!("{region}:{event_name}");
-            let mut stored = self.0.lock().expect("fixture lock");
-            stored
-                .history_call_times
-                .entry(key.clone())
-                .or_default()
-                .push(Instant::now());
-            let current = {
-                let index = stored.history_calls.entry(key.clone()).or_default();
-                let current = *index;
-                *index += 1;
-                current
-            };
-            return stored
-                .history_responses
-                .get(&key)
-                .and_then(|responses| responses.get(current).or_else(|| responses.last()))
-                .cloned()
-                .unwrap_or_else(|| json_response(200, json!({"Events":[]})));
+        if request_target(request) == Some(CLOUDTRAIL_TARGET) {
+            return self.history_response(request);
         }
+        self.account_response(request)
+    }
+}
 
+impl FixtureResponder {
+    fn history_response(&self, request: &Request) -> ResponseTemplate {
+        let (region, event_name) = match cloudtrail_request_parts(request) {
+            Ok(parts) => parts,
+            Err(reason) => return unmatched_request(&self.0, request, reason),
+        };
+        let key = format!("{region}:{event_name}");
+        let mut stored = self.0.lock().expect("fixture lock");
+        stored
+            .history_call_times
+            .entry(key.clone())
+            .or_default()
+            .push(Instant::now());
+        let current = {
+            let index = stored.history_calls.entry(key.clone()).or_default();
+            let current = *index;
+            *index += 1;
+            current
+        };
+        stored
+            .history_responses
+            .get(&key)
+            .and_then(|responses| responses.get(current).or_else(|| responses.last()))
+            .cloned()
+            .unwrap_or_else(|| json_response(200, json!({"Events":[]})))
+    }
+
+    fn account_response(&self, request: &Request) -> ResponseTemplate {
         let fixture = self.0.lock().expect("fixture lock").clone();
         let route_key = match fixture_route_key(request, &fixture) {
             Ok(route_key) => route_key,
@@ -130,6 +139,10 @@ impl Respond for FixtureResponder {
             "POST /openai/v1/chat/completions" => {
                 json_response(200, json!({"model":"us.amazon.sample-model"}))
             }
+            "POST /anthropic/v1/messages" => json_response(
+                200,
+                json!({"model":"us.anthropic.claude-haiku-5-5"}),
+            ),
             _ => unmatched_request(
                 &self.0,
                 request,
@@ -299,6 +312,26 @@ fn fixture_route_key(request: &Request, fixture: &Fixture) -> Result<String, &'s
                     "stream":false
                 })),
             )?;
+        }
+        ("POST", "/anthropic/v1/messages") => {
+            validate_bedrock_rest_request(
+                request,
+                "POST",
+                Some(&json!({
+                    "model":"us.anthropic.claude-haiku-5-5",
+                    "max_tokens":1,
+                    "messages":[{"role":"user","content":"Reply with OK."}],
+                    "stream":false
+                })),
+            )?;
+            if request
+                .headers
+                .get("anthropic-version")
+                .and_then(|value| value.to_str().ok())
+                != Some("2023-06-01")
+            {
+                return Err("Anthropic Messages version did not match");
+            }
         }
         ("GET", _) => validate_bedrock_rest_request(request, "GET", None)?,
         _ => return Err("unexpected request method or path"),
@@ -486,24 +519,16 @@ async fn verifier_with_fixture(
     )
 }
 
+async fn verifier_with_default_fixture() -> (BedrockVerifier, Arc<Mutex<Fixture>>, FixtureServer) {
+    verifier_with_fixture(Duration::from_secs(5)).await
+}
+
 fn credentials() -> BedrockCredentials {
     BedrockCredentials::new("AKIATEST", "test-secret")
 }
 
 fn selectors() -> Vec<String> {
     vec![SELECTOR.to_owned()]
-}
-
-#[test]
-fn runtime_retention_modes_follow_the_binding_policy_set() {
-    assert!(valid_runtime_retention_modes(&["default".to_owned()]));
-    assert!(valid_runtime_retention_modes(&["none".to_owned()]));
-    assert!(valid_runtime_retention_modes(&[
-        "default".to_owned(),
-        "none".to_owned()
-    ]));
-    assert!(!valid_runtime_retention_modes(&["unknown".to_owned()]));
-    assert!(!valid_runtime_retention_modes(&[]));
 }
 
 async fn audit(verifier: &BedrockVerifier) -> super::BedrockAudit {
@@ -513,9 +538,33 @@ async fn audit(verifier: &BedrockVerifier) -> super::BedrockAudit {
         .expect("valid test region and endpoints")
 }
 
+async fn history(verifier: &BedrockVerifier) -> anyhow::Result<super::BedrockHistoryAuditReport> {
+    verifier
+        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+        .await
+}
+
+async fn capture(verifier: &BedrockVerifier, modes: &[&str]) -> anyhow::Result<()> {
+    verifier
+        .verify_capture_settings_with_retention_modes(&credentials(), REGION, modes, &|| {})
+        .await
+}
+
+async fn poll(verifier: &BedrockVerifier) -> anyhow::Result<super::BedrockHistoryPoll> {
+    verifier
+        .verify_since_with_retention_modes(
+            &credentials(),
+            REGION,
+            SystemTime::now() - Duration::from_secs(60),
+            &["none"],
+            &|| {},
+        )
+        .await
+}
+
 #[tokio::test]
 async fn an_empty_selector_list_does_not_select_a_profile_implicitly() {
-    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, _fixture, server) = verifier_with_default_fixture().await;
     let audit = verifier
         .audit_region_with_retention_modes(&credentials(), REGION, &[], &["none"])
         .await
@@ -624,13 +673,17 @@ fn cloudtrail_event(
     })
 }
 
+fn bedrock_event(event_name: &str, request_parameters: Option<Value>) -> Value {
+    cloudtrail_event(BEDROCK, event_name, REGION, request_parameters, None)
+}
+
 async fn audit_with_http_error(
     key: &str,
     status: u16,
     error_type: Option<&str>,
     body: &str,
 ) -> super::BedrockAudit {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     let mut response = ResponseTemplate::new(status).set_body_raw(body, "application/json");
     if let Some(error_type) = error_type {
         response = response.insert_header("x-amzn-errortype", error_type);
@@ -662,8 +715,20 @@ fn assert_check_failure_kind(
 }
 
 #[tokio::test]
+async fn ambiguous_account_retention_cannot_admit_a_region() {
+    let audit = audit_with_http_error(
+        "GET /data-retention",
+        200,
+        None,
+        r#"{"mode":"default","mode":"none"}"#,
+    )
+    .await;
+    assert!(!audit.passed());
+}
+
+#[tokio::test]
 async fn clean_account_passes_every_check() {
-    let (verifier, _, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, _, _server) = verifier_with_default_fixture().await;
     let audit = audit(&verifier).await;
     assert!(
         audit.passed(),
@@ -681,32 +746,43 @@ async fn clean_account_passes_every_check() {
 
 #[tokio::test]
 async fn capture_settings_pass_when_logging_and_retention_are_clean() {
-    let (verifier, _, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    assert!(verifier
-        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
-        .await
-        .is_ok());
+    let (verifier, _, _server) = verifier_with_default_fixture().await;
+    assert!(capture(&verifier, &["none"]).await.is_ok());
 }
 
 #[tokio::test]
-async fn account_retention_passes_when_none_is_allowed() {
-    let (verifier, _, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    verifier
-        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
+async fn account_mode_must_remain_in_the_binding_set_after_admission() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let set_mode = |mode: &str| {
+        put_override(
+            &fixture,
+            "GET /data-retention",
+            json_response(200, json!({"mode":mode})),
+        );
+    };
+    set_mode("aws_review");
+    capture(&verifier, &["aws_review"])
         .await
-        .expect("none is allowed by every binding in the region");
+        .expect("allowed mode");
+    set_mode("default");
+    let error = capture(&verifier, &["aws_review"])
+        .await
+        .expect_err("changed account mode");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
 }
 
 #[tokio::test]
 async fn account_retention_rejects_default_when_only_none_is_allowed() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /data-retention",
         json_response(200, json!({"mode":"default"})),
     );
-    let error = verifier
-        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
+    let error = capture(&verifier, &["none"])
         .await
         .expect_err("default is outside the shared retention modes");
     assert!(error.to_string().contains("allowed mode(s) are none"));
@@ -715,7 +791,7 @@ async fn account_retention_rejects_default_when_only_none_is_allowed() {
 
 #[tokio::test]
 async fn default_account_and_project_retention_pass_when_both_modes_are_allowed() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /data-retention",
@@ -743,9 +819,8 @@ async fn default_account_and_project_retention_pass_when_both_modes_are_allowed(
 
 #[tokio::test]
 async fn account_retention_fails_when_bindings_disagree_on_the_account_mode() {
-    let (verifier, _, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let error = verifier
-        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["default"], &|| {})
+    let (verifier, _, _server) = verifier_with_default_fixture().await;
+    let error = capture(&verifier, &["default"])
         .await
         .expect_err("the intersection excludes the account's none mode");
     assert!(error.to_string().contains("allowed mode(s) are default"));
@@ -753,9 +828,8 @@ async fn account_retention_fails_when_bindings_disagree_on_the_account_mode() {
 
 #[tokio::test]
 async fn account_retention_fails_when_binding_intersection_is_empty() {
-    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let error = verifier
-        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &[], &|| {})
+    let (verifier, _fixture, server) = verifier_with_default_fixture().await;
+    let error = capture(&verifier, &[])
         .await
         .expect_err("no account mode is shared by every binding");
     assert!(error
@@ -770,7 +844,7 @@ async fn account_retention_fails_when_binding_intersection_is_empty() {
 
 #[tokio::test]
 async fn default_project_retention_names_the_region_allowed_modes() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /projects/default",
@@ -792,14 +866,13 @@ async fn default_project_retention_names_the_region_allowed_modes() {
 
 #[tokio::test]
 async fn capture_settings_reject_configured_logging() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /logging/modelinvocations",
         json_response(200, json!({"loggingConfig":{"s3Config":{}}})),
     );
-    let error = verifier
-        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
+    let error = capture(&verifier, &["none"])
         .await
         .expect_err("configured logging is a finding");
     assert_eq!(
@@ -810,14 +883,13 @@ async fn capture_settings_reject_configured_logging() {
 
 #[tokio::test]
 async fn capture_settings_reject_retention_inherit() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /data-retention",
         json_response(200, json!({"mode":"inherit"})),
     );
-    let error = verifier
-        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
+    let error = capture(&verifier, &["none"])
         .await
         .expect_err("only mode none passes");
     assert_eq!(
@@ -828,14 +900,13 @@ async fn capture_settings_reject_retention_inherit() {
 
 #[tokio::test]
 async fn capture_settings_classify_access_denied_as_definitive() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /logging/modelinvocations",
         json_response(403, json!({"message":"denied"})),
     );
-    let error = verifier
-        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
+    let error = capture(&verifier, &["none"])
         .await
         .expect_err("access denied is a definitive failure");
     assert_eq!(
@@ -847,14 +918,13 @@ async fn capture_settings_classify_access_denied_as_definitive() {
 #[tokio::test]
 async fn capture_settings_classify_throttle_server_and_timeout_as_transient() {
     for status in [429, 500] {
-        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        let (verifier, fixture, _server) = verifier_with_default_fixture().await;
         put_override(
             &fixture,
             "GET /logging/modelinvocations",
             json_response(status, json!({"message":"temporary"})),
         );
-        let error = verifier
-            .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
+        let error = capture(&verifier, &["none"])
             .await
             .expect_err("throttling and server failures are transient");
         assert_eq!(
@@ -869,8 +939,7 @@ async fn capture_settings_classify_throttle_server_and_timeout_as_transient() {
         "GET /logging/modelinvocations",
         ResponseTemplate::new(200).set_delay(Duration::from_millis(200)),
     );
-    let error = verifier
-        .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
+    let error = capture(&verifier, &["none"])
         .await
         .expect_err("a timed out check is transient");
     assert_eq!(
@@ -881,7 +950,7 @@ async fn capture_settings_classify_throttle_server_and_timeout_as_transient() {
 
 #[tokio::test]
 async fn capture_gate_returns_before_a_delayed_retention_read() {
-    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /logging/modelinvocations",
@@ -922,7 +991,7 @@ async fn capture_gate_returns_before_a_delayed_retention_read() {
 
 #[tokio::test]
 async fn chat_completion_probe_signs_the_documented_runtime_request() {
-    let (verifier, _, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, _, server) = verifier_with_default_fixture().await;
     let echoed = verifier
         .chat_completion_model_echo(&credentials(), REGION, SELECTOR)
         .await
@@ -963,7 +1032,7 @@ async fn chat_completion_probe_signs_the_documented_runtime_request() {
 
 #[tokio::test]
 async fn chat_completion_probe_requires_a_model_echo() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "POST /openai/v1/chat/completions",
@@ -980,8 +1049,116 @@ async fn chat_completion_probe_requires_a_model_echo() {
 }
 
 #[tokio::test]
+async fn chat_completion_probe_rejects_an_explicit_error_before_model_echo() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    put_override(
+        &fixture,
+        "POST /openai/v1/chat/completions",
+        json_response(
+            200,
+            json!({
+                "model": SELECTOR,
+                "error": {"message": "reported failure"},
+            }),
+        ),
+    );
+    let error = verifier
+        .chat_completion_model_echo(&credentials(), REGION, SELECTOR)
+        .await
+        .expect_err("an explicit Chat error is not a successful probe");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Transient
+    );
+}
+
+#[tokio::test]
+async fn anthropic_messages_probe_signs_the_runtime_messages_request() {
+    let (verifier, _, server) = verifier_with_default_fixture().await;
+    let echoed = verifier
+        .anthropic_messages_model_echo(&credentials(), REGION, "us.anthropic.claude-haiku-5-5")
+        .await
+        .expect("the test Messages probe returns its raw model identifier");
+    assert_eq!(echoed, "us.anthropic.claude-haiku-5-5");
+
+    let requests = server.received_requests().await.expect("recorded requests");
+    let probe = requests
+        .iter()
+        .find(|request| request.url.path() == "/anthropic/v1/messages")
+        .expect("the documented Anthropic Messages path was called");
+    assert_eq!(probe.method.as_str(), "POST");
+    let body: Value = serde_json::from_slice(&probe.body).expect("JSON request body");
+    assert_eq!(
+        body,
+        json!({
+            "model": "us.anthropic.claude-haiku-5-5",
+            "max_tokens": 1,
+            "messages": [{"role":"user","content":"Reply with OK."}],
+            "stream": false,
+        })
+    );
+    assert_eq!(
+        probe
+            .headers
+            .get("anthropic-version")
+            .and_then(|value| value.to_str().ok()),
+        Some("2023-06-01")
+    );
+    let authorization = probe
+        .headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .expect("SigV4 authorization header");
+    assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIATEST/"));
+    assert!(authorization.contains("/us-east-2/bedrock/aws4_request"));
+}
+
+#[tokio::test]
+async fn anthropic_messages_probe_requires_a_model_echo() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    put_override(
+        &fixture,
+        "POST /anthropic/v1/messages",
+        json_response(200, json!({"id":"msg_example"})),
+    );
+    let error = verifier
+        .anthropic_messages_model_echo(&credentials(), REGION, "us.anthropic.claude-haiku-5-5")
+        .await
+        .expect_err("a response without model identity is not a successful probe");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Transient
+    );
+}
+
+#[tokio::test]
+async fn anthropic_messages_probe_rejects_an_error_with_a_matching_model() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    put_override(
+        &fixture,
+        "POST /anthropic/v1/messages",
+        json_response(
+            200,
+            json!({
+                "type": "error",
+                "error": {"type": "api_error", "message": "reported failure"},
+                "model": "us.anthropic.claude-haiku-5-5",
+            }),
+        ),
+    );
+    let error = verifier
+        .anthropic_messages_model_echo(&credentials(), REGION, "us.anthropic.claude-haiku-5-5")
+        .await
+        .expect_err("a typed Anthropic error is not a successful probe");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Transient
+    );
+}
+
+#[tokio::test]
 async fn chat_completion_redirect_is_a_failed_call_and_is_not_followed() {
-    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, server) = verifier_with_default_fixture().await;
     let location = format!("{}/redirect-target", server.uri());
     put_override(
         &fixture,
@@ -1002,7 +1179,7 @@ async fn chat_completion_redirect_is_a_failed_call_and_is_not_followed() {
 
 #[tokio::test]
 async fn every_check_rejects_its_dirty_state() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     assert!(
         audit(&verifier).await.passed(),
         "the baseline account must be clean before C0 is mutated"
@@ -1079,7 +1256,7 @@ async fn every_check_rejects_its_dirty_state() {
 
 #[tokio::test]
 async fn unknown_logging_keys_and_policy_values_fail_closed() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /logging/modelinvocations",
@@ -1114,7 +1291,7 @@ async fn unknown_logging_keys_and_policy_values_fail_closed() {
 
 #[tokio::test]
 async fn project_pagination_rejects_a_repeated_token_even_after_default_is_seen() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /projects",
@@ -1141,7 +1318,7 @@ async fn project_pagination_rejects_a_repeated_token_even_after_default_is_seen(
 
 #[tokio::test]
 async fn trusted_access_pagination_checks_a_distinct_final_page_and_escapes_tokens() {
-    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /trusted-access-programs",
@@ -1167,7 +1344,7 @@ async fn trusted_access_pagination_checks_a_distinct_final_page_and_escapes_toke
 
 #[tokio::test]
 async fn a_finding_survives_a_transient_on_the_next_trusted_access_page() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /trusted-access-programs",
@@ -1195,7 +1372,7 @@ async fn a_finding_survives_a_transient_on_the_next_trusted_access_page() {
 
 #[tokio::test]
 async fn default_project_can_be_found_on_a_distinct_final_page() {
-    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /projects",
@@ -1224,7 +1401,7 @@ async fn default_project_can_be_found_on_a_distinct_final_page() {
 
 #[tokio::test]
 async fn enforced_guardrail_pagination_checks_a_distinct_final_page() {
-    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /enforcedGuardrailsConfiguration",
@@ -1250,7 +1427,7 @@ async fn enforced_guardrail_pagination_checks_a_distinct_final_page() {
 
 #[tokio::test]
 async fn pagination_exhaustion_is_a_definitive_finding_for_c5() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /projects",
@@ -1282,7 +1459,7 @@ async fn pagination_exhaustion_is_a_definitive_finding_for_c5() {
 #[tokio::test]
 async fn denied_reads_are_findings_and_common_http_failures_are_classified() {
     for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
-        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        let (verifier, fixture, _server) = verifier_with_default_fixture().await;
         put_override(
             &fixture,
             "GET /data-retention",
@@ -1303,7 +1480,7 @@ async fn denied_reads_are_findings_and_common_http_failures_are_classified() {
         StatusCode::TOO_MANY_REQUESTS,
         StatusCode::INTERNAL_SERVER_ERROR,
     ] {
-        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        let (verifier, fixture, _server) = verifier_with_default_fixture().await;
         put_override(
             &fixture,
             "GET /data-retention",
@@ -1320,7 +1497,7 @@ async fn denied_reads_are_findings_and_common_http_failures_are_classified() {
         assert!(!audit.findings.iter().any(|finding| finding.check == "C2"));
     }
 
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /data-retention",
@@ -1332,7 +1509,7 @@ async fn denied_reads_are_findings_and_common_http_failures_are_classified() {
 
 #[tokio::test]
 async fn observed_retention_storage_not_found_response_is_absent() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     let response = ResponseTemplate::new(404)
         .set_body_raw(
             r#"{"message":"No retention storage configuration exists for this scope and provider."}"#,
@@ -1363,7 +1540,7 @@ async fn observed_retention_storage_not_found_response_is_absent() {
 
 #[tokio::test]
 async fn retention_storage_other_404_responses_remain_findings() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /v1/data_retention/storage/anthropic",
@@ -1552,7 +1729,7 @@ async fn default_project_response_must_identify_the_default_project() {
         json!({"id":"other"}),
         json!({"id":"other","dataRetention":{"mode":"inherit"}}),
     ] {
-        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        let (verifier, fixture, _server) = verifier_with_default_fixture().await;
         put_override(
             &fixture,
             "GET /projects/default",
@@ -1570,7 +1747,7 @@ async fn default_project_response_must_identify_the_default_project() {
 #[tokio::test]
 async fn default_project_response_must_be_an_object() {
     for body in [Value::Null, json!([]), json!("unexpected")] {
-        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        let (verifier, fixture, _server) = verifier_with_default_fixture().await;
         put_override(
             &fixture,
             "GET /projects/default",
@@ -1628,7 +1805,7 @@ fn aws_error_type_header_precedes_body_and_body_aliases_strip_hash_prefixes() {
 
 #[tokio::test]
 async fn logging_destinations_ignore_null_and_delivery_flags() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /logging/modelinvocations",
@@ -1648,7 +1825,7 @@ async fn logging_destinations_ignore_null_and_delivery_flags() {
 
 #[tokio::test]
 async fn observed_cloudwatch_logging_shape_reports_only_cloudwatch_destination() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /logging/modelinvocations",
@@ -1674,7 +1851,7 @@ async fn observed_cloudwatch_logging_shape_reports_only_cloudwatch_destination()
 
 #[tokio::test]
 async fn organizations_access_denied_on_bad_request_has_iam_remediation() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "POST / organizations",
@@ -1712,7 +1889,7 @@ async fn a_denied_check_read_fails_the_fast_check_definitively() {
         (503, "AccessDeniedException:http://internal.amazon.com/"),
         (500, "UnrecognizedClientException"),
     ] {
-        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        let (verifier, fixture, _server) = verifier_with_default_fixture().await;
         put_override(
             &fixture,
             "GET /logging/modelinvocations",
@@ -1720,8 +1897,7 @@ async fn a_denied_check_read_fails_the_fast_check_definitively() {
                 .insert_header("x-amzn-ErrorType", error_type)
                 .set_body_raw("denied", "text/plain"),
         );
-        let error = verifier
-            .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
+        let error = capture(&verifier, &["none"])
             .await
             .expect_err("a denied read cannot pass");
         assert_eq!(
@@ -1754,10 +1930,9 @@ async fn a_header_denial_is_definitive_whatever_the_body_or_status() {
             "__type":"com.amazonaws.bedrock#AccessDeniedException:http://internal/"
         })),
     ] {
-        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        let (verifier, fixture, _server) = verifier_with_default_fixture().await;
         put_override(&fixture, "GET /logging/modelinvocations", response);
-        let error = verifier
-            .verify_capture_settings_with_retention_modes(&credentials(), REGION, &["none"], &|| {})
+        let error = capture(&verifier, &["none"])
             .await
             .expect_err("a denied read cannot pass");
         assert_eq!(
@@ -1770,7 +1945,7 @@ async fn a_header_denial_is_definitive_whatever_the_body_or_status() {
 
 #[tokio::test]
 async fn an_sts_error_document_under_a_success_status_is_a_denial() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "POST /",
@@ -1933,7 +2108,7 @@ async fn timeout_and_undecodable_success_body_are_transient() {
         .iter()
         .any(|error| error.check == "C2"));
 
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /data-retention",
@@ -1948,7 +2123,7 @@ async fn timeout_and_undecodable_success_body_are_transient() {
 
 #[tokio::test]
 async fn region_gate_returns_before_a_delayed_retention_read() {
-    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /logging/modelinvocations",
@@ -1992,7 +2167,7 @@ async fn region_gate_returns_before_a_delayed_retention_read() {
 
 #[tokio::test]
 async fn a_later_finding_remains_definitive_after_an_earlier_transient_read() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "POST /",
@@ -2021,7 +2196,7 @@ async fn a_later_finding_remains_definitive_after_an_earlier_transient_read() {
 
 #[tokio::test]
 async fn region_gate_stops_paginated_reads_after_a_finding() {
-    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /trusted-access-programs",
@@ -2073,7 +2248,7 @@ async fn region_gate_stops_paginated_reads_after_a_finding() {
 
 #[tokio::test]
 async fn transient_error_on_clean_account_stays_retryable() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /data-retention",
@@ -2091,7 +2266,7 @@ async fn transient_error_on_clean_account_stays_retryable() {
 
 #[tokio::test]
 async fn doctor_audit_collects_later_findings_after_an_earlier_finding() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
         &fixture,
         "GET /logging/modelinvocations",
@@ -2151,16 +2326,16 @@ fn malformed_sts_identity_is_not_treated_as_an_empty_account() {
 fn region_and_selector_inputs_fail_closed() {
     assert!(!super::valid_region("us-east-2/path"));
     assert!(!super::valid_region("US-east-2"));
-    assert!(!super::valid_selector(
+    assert!(!super::valid_runtime_selector(
         "arn:aws:bedrock:us-east-2:123:inference-profile/x"
     ));
-    assert!(super::valid_selector(SELECTOR));
+    assert!(super::valid_runtime_selector(SELECTOR));
 }
 
 #[tokio::test]
 async fn cloudtrail_history_uses_sigv4_and_reads_every_page() {
-    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let source = "bedrock.amazonaws.com";
+    let (verifier, fixture, server) = verifier_with_default_fixture().await;
+    let source = BEDROCK;
     let event_name = "PutModelInvocationLoggingConfiguration";
     put_history_responses(
         &fixture,
@@ -2190,10 +2365,7 @@ async fn cloudtrail_history_uses_sigv4_and_reads_every_page() {
         ],
     );
 
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].findings.len(), 2);
     assert_eq!(audits[0].informational.len(), 0);
@@ -2242,17 +2414,14 @@ async fn cloudtrail_history_uses_sigv4_and_reads_every_page() {
 
 #[tokio::test]
 async fn redacted_live_cloudtrail_samples_use_the_observed_event_shapes() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     let samples = include_str!("../tests/fixtures/cloudtrail-live-samples.jsonl")
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).expect("valid live sample JSON"))
         .collect::<Vec<_>>();
     put_history_events(&fixture, REGION, samples);
 
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     assert_eq!(audits[0].findings.len(), 3);
     assert_eq!(audits[0].informational.len(), 2);
     assert!(audits[0].findings.iter().any(|event| {
@@ -2265,15 +2434,51 @@ async fn redacted_live_cloudtrail_samples_use_the_observed_event_shapes() {
     }));
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the closed event-name table is verified as one complete fixture"
-)]
-async fn regional_capture_write_history_is_classified_by_check() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let bedrock = "bedrock.amazonaws.com";
+fn organization_writes() -> Vec<Value> {
     let organizations = "organizations.amazonaws.com";
+    vec![
+        cloudtrail_event(
+            organizations,
+            "CreatePolicy",
+            "us-east-1",
+            Some(json!({"type":"BEDROCK_POLICY"})),
+            None,
+        ),
+        cloudtrail_event(
+            organizations,
+            "UpdatePolicy",
+            "us-east-1",
+            Some(json!({"policyId":"p-example"})),
+            None,
+        ),
+        cloudtrail_event(
+            organizations,
+            "AttachPolicy",
+            "us-east-1",
+            Some(json!({"policyId":"p-example","targetId":"123456789012"})),
+            None,
+        ),
+        cloudtrail_event(
+            organizations,
+            "MoveAccount",
+            "us-east-1",
+            Some(json!({"accountId":"123456789012","destinationParentId":"ou-example"})),
+            None,
+        ),
+        cloudtrail_event(
+            organizations,
+            "EnablePolicyType",
+            "us-east-1",
+            Some(json!({"policyType":"BEDROCK_POLICY","rootId":"r-example"})),
+            None,
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn regional_capture_write_history_is_classified_by_check() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let bedrock = BEDROCK;
     let bedrock_events = vec![
         cloudtrail_event(
             bedrock,
@@ -2322,50 +2527,10 @@ async fn regional_capture_write_history_is_classified_by_check() {
             None,
         ),
     ];
-    let organization_events = vec![
-        cloudtrail_event(
-            organizations,
-            "CreatePolicy",
-            "us-east-1",
-            Some(json!({"type":"BEDROCK_POLICY"})),
-            None,
-        ),
-        cloudtrail_event(
-            organizations,
-            "UpdatePolicy",
-            "us-east-1",
-            Some(json!({"policyId":"p-example"})),
-            None,
-        ),
-        cloudtrail_event(
-            organizations,
-            "AttachPolicy",
-            "us-east-1",
-            Some(json!({"policyId":"p-example","targetId":"123456789012"})),
-            None,
-        ),
-        cloudtrail_event(
-            organizations,
-            "MoveAccount",
-            "us-east-1",
-            Some(json!({"accountId":"123456789012","destinationParentId":"ou-example"})),
-            None,
-        ),
-        cloudtrail_event(
-            organizations,
-            "EnablePolicyType",
-            "us-east-1",
-            Some(json!({"policyType":"BEDROCK_POLICY","rootId":"r-example"})),
-            None,
-        ),
-    ];
     put_history_events(&fixture, REGION, bedrock_events);
-    put_history_events(&fixture, "us-east-1", organization_events);
+    put_history_events(&fixture, "us-east-1", organization_writes());
 
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     let finding_names = audits[0]
         .findings
         .iter()
@@ -2505,14 +2670,16 @@ async fn cloudtrail_denial_headers_remain_definitive_when_body_exceeds_history_d
         .verify_since_at_with_limits(
             &credentials(),
             REGION,
-            now - Duration::from_hours(1),
-            now,
-            super::history::HistoryBudgetLimits {
-                deadline: Duration::from_millis(250),
-                max_requests: 1,
+            super::history::HistoryPollOptions {
+                anchor: now - Duration::from_hours(1),
+                now,
+                limits: super::history::HistoryBudgetLimits {
+                    deadline: Duration::from_millis(250),
+                    max_requests: 1,
+                },
+                allowed_retention_modes: &["none"],
+                on_incomplete: &|| {},
             },
-            &["none"],
-            &|| {},
         )
         .await
         .expect_err("an HTTP 403 must remain definitive after its body stalls");
@@ -2531,8 +2698,8 @@ async fn cloudtrail_denial_headers_remain_definitive_when_body_exceeds_history_d
 
 #[tokio::test]
 async fn failed_cloudtrail_events_are_ignored() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let source = "bedrock.amazonaws.com";
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let source = BEDROCK;
     put_history_responses(
         &fixture,
         REGION,
@@ -2548,10 +2715,7 @@ async fn failed_cloudtrail_events_are_ignored() {
             None,
         )],
     );
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     assert!(audits[0].passed());
     assert_eq!(audits[0].findings.len(), 0);
     assert_eq!(audits[0].informational.len(), 0);
@@ -2559,8 +2723,7 @@ async fn failed_cloudtrail_events_are_ignored() {
 
 #[tokio::test]
 async fn delete_only_history_is_informational_and_passes() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let bedrock = "bedrock.amazonaws.com";
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     let organizations = "organizations.amazonaws.com";
     let bedrock_events: Vec<_> = [
         "DeleteModelInvocationLoggingConfiguration",
@@ -2568,7 +2731,7 @@ async fn delete_only_history_is_informational_and_passes() {
         "DeleteEnforcedGuardrailConfiguration",
     ]
     .into_iter()
-    .map(|name| cloudtrail_event(bedrock, name, REGION, None, None))
+    .map(|name| bedrock_event(name, None))
     .collect();
     let organization_events: Vec<_> = ["DetachPolicy", "DeletePolicy", "DisablePolicyType"]
         .into_iter()
@@ -2577,10 +2740,7 @@ async fn delete_only_history_is_informational_and_passes() {
     put_history_events(&fixture, REGION, bedrock_events);
     put_history_events(&fixture, "us-east-1", organization_events);
 
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     assert!(audits[0].passed());
     assert_eq!(audits[0].findings.len(), 0);
     let informational_names = audits[0]
@@ -2615,8 +2775,8 @@ async fn delete_only_history_is_informational_and_passes() {
 
 #[tokio::test]
 async fn recognized_disable_parameters_are_informational() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let source = "bedrock.amazonaws.com";
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let source = BEDROCK;
     let events = vec![
         cloudtrail_event(
             source,
@@ -2648,32 +2808,26 @@ async fn recognized_disable_parameters_are_informational() {
         ),
     ];
     put_history_events(&fixture, REGION, events);
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     assert!(audits[0].passed());
     assert_eq!(audits[0].informational.len(), 4);
 }
 
 #[tokio::test]
 async fn unknown_logging_destination_fields_fail_closed() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_history_events(
         &fixture,
         REGION,
         [cloudtrail_event(
-            "bedrock.amazonaws.com",
+            BEDROCK,
             "PutModelInvocationLoggingConfiguration",
             REGION,
             Some(json!({"loggingConfig":{"futureDestination":{"name":"sink"}}})),
             None,
         )],
     );
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     assert_eq!(audits[0].findings.len(), 1);
     assert_eq!(audits[0].findings[0].check, "C1");
     assert_eq!(
@@ -2686,13 +2840,13 @@ async fn unknown_logging_destination_fields_fail_closed() {
 
 #[tokio::test]
 async fn project_identifier_handles_ids_arns_and_malformed_default_updates() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_history_events(
         &fixture,
         REGION,
         [
             cloudtrail_event(
-                "bedrock.amazonaws.com",
+                BEDROCK,
                 "UpdateProject",
                 REGION,
                 Some(json!({
@@ -2702,7 +2856,7 @@ async fn project_identifier_handles_ids_arns_and_malformed_default_updates() {
                 None,
             ),
             cloudtrail_event(
-                "bedrock.amazonaws.com",
+                BEDROCK,
                 "UpdateProject",
                 REGION,
                 Some(json!({
@@ -2712,7 +2866,7 @@ async fn project_identifier_handles_ids_arns_and_malformed_default_updates() {
                 None,
             ),
             cloudtrail_event(
-                "bedrock.amazonaws.com",
+                BEDROCK,
                 "UpdateProject",
                 REGION,
                 Some(json!({
@@ -2722,14 +2876,14 @@ async fn project_identifier_handles_ids_arns_and_malformed_default_updates() {
                 None,
             ),
             cloudtrail_event(
-                "bedrock.amazonaws.com",
+                BEDROCK,
                 "UpdateProject",
                 REGION,
                 Some(json!({"projectIdentifier":"default"})),
                 None,
             ),
             cloudtrail_event(
-                "bedrock.amazonaws.com",
+                BEDROCK,
                 "UpdateProject",
                 REGION,
                 Some(json!({"dataRetention":{"mode":"inherit"}})),
@@ -2737,10 +2891,7 @@ async fn project_identifier_handles_ids_arns_and_malformed_default_updates() {
             ),
         ],
     );
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     assert_eq!(audits[0].findings.len(), 3);
     assert!(audits[0]
         .findings
@@ -2751,7 +2902,7 @@ async fn project_identifier_handles_ids_arns_and_malformed_default_updates() {
 
 #[tokio::test]
 async fn organizations_policy_events_are_informational_for_any_policy_type() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_history_events(
         &fixture,
         "us-east-1",
@@ -2786,10 +2937,7 @@ async fn organizations_policy_events_are_informational_for_any_policy_type() {
             ),
         ],
     );
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     assert_eq!(audits[0].findings, Vec::new());
     assert_eq!(audits.organization_events.len(), 4);
     assert!(audits
@@ -2805,9 +2953,9 @@ async fn organizations_policy_events_are_informational_for_any_policy_type() {
 #[tokio::test]
 async fn malformed_error_code_and_string_lookup_time_fail_closed() {
     for malformed_lookup_time in [false, true] {
-        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        let (verifier, fixture, _server) = verifier_with_default_fixture().await;
         let mut event = cloudtrail_event(
-            "bedrock.amazonaws.com",
+            BEDROCK,
             "PutModelInvocationLoggingConfiguration",
             REGION,
             Some(json!({"loggingConfig":{"s3Config":{}}})),
@@ -2831,8 +2979,7 @@ async fn malformed_error_code_and_string_lookup_time_fail_closed() {
             "PutModelInvocationLoggingConfiguration",
             vec![cloudtrail_response(vec![event], None)],
         );
-        let audits = verifier
-            .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+        let audits = history(&verifier)
             .await
             .expect("history errors are represented in the audit");
         assert_eq!(audits[0].read_errors.len(), 1);
@@ -2845,11 +2992,8 @@ async fn malformed_error_code_and_string_lookup_time_fail_closed() {
 
 #[tokio::test]
 async fn cloudtrail_queries_use_only_closed_event_names() {
-    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let (verifier, _fixture, server) = verifier_with_default_fixture().await;
+    let audits = history(&verifier).await.expect("valid history region");
     assert!(audits[0].passed());
     let requests = server.received_requests().await.expect("recorded requests");
     let lookups = requests.iter().filter(|request| {
@@ -2906,12 +3050,12 @@ async fn cloudtrail_queries_use_only_closed_event_names() {
 
 #[tokio::test]
 async fn organization_retention_storage_is_scoped_to_its_event_region() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_history_events(
         &fixture,
         "eu-west-1",
         [cloudtrail_event(
-            "bedrock.amazonaws.com",
+            BEDROCK,
             "PutOrganizationDataRetentionStorage",
             "eu-west-1",
             Some(json!({"modelProvider":"openai"})),
@@ -2939,12 +3083,12 @@ async fn organization_retention_storage_is_scoped_to_its_event_region() {
 
 #[tokio::test]
 async fn history_doctor_keeps_findings_and_gate_stops_after_a_finding() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_history_events(
         &fixture,
         REGION,
         [cloudtrail_event(
-            "bedrock.amazonaws.com",
+            BEDROCK,
             "PutModelInvocationLoggingConfiguration",
             REGION,
             Some(json!({"loggingConfig":{"s3Config":{}}})),
@@ -2977,11 +3121,13 @@ async fn history_doctor_keeps_findings_and_gate_stops_after_a_finding() {
         .verify_since_at_with_limits(
             &credentials(),
             REGION,
-            now - Duration::from_hours(1),
-            now,
-            poll_limits,
-            &["none"],
-            &|| {},
+            super::history::HistoryPollOptions {
+                anchor: now - Duration::from_hours(1),
+                now,
+                limits: poll_limits,
+                allowed_retention_modes: &["none"],
+                on_incomplete: &|| {},
+            },
         )
         .await
         .expect_err("a finding remains definitive when the poll budget is also exhausted");
@@ -2997,7 +3143,7 @@ async fn history_doctor_keeps_findings_and_gate_stops_after_a_finding() {
 
 #[tokio::test]
 async fn verify_since_stops_after_a_definitive_read_error_before_the_next_lookup() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_history_responses(
         &fixture,
         REGION,
@@ -3048,10 +3194,10 @@ async fn verify_since_stops_after_a_definitive_read_error_before_the_next_lookup
 
 #[tokio::test]
 async fn verify_since_stops_after_a_finding_without_reading_the_next_page() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     let anchor = SystemTime::now() - Duration::from_hours(2);
     let finding = cloudtrail_event(
-        "bedrock.amazonaws.com",
+        BEDROCK,
         "PutModelInvocationLoggingConfiguration",
         REGION,
         Some(json!({"loggingConfig":{"s3Config":{}}})),
@@ -3100,7 +3246,7 @@ async fn verify_since_stops_after_a_finding_without_reading_the_next_page() {
 
 #[tokio::test]
 async fn clean_history_poll_budget_exhaustion_is_transient() {
-    let (verifier, _fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, _fixture, _server) = verifier_with_default_fixture().await;
     let limits = super::history::HistoryBudgetLimits {
         deadline: Duration::from_secs(5),
         max_requests: 2,
@@ -3110,11 +3256,13 @@ async fn clean_history_poll_budget_exhaustion_is_transient() {
         .verify_since_at_with_limits(
             &credentials(),
             REGION,
-            now - Duration::from_hours(1),
-            now,
-            limits,
-            &["none"],
-            &|| {},
+            super::history::HistoryPollOptions {
+                anchor: now - Duration::from_hours(1),
+                now,
+                limits,
+                allowed_retention_modes: &["none"],
+                on_incomplete: &|| {},
+            },
         )
         .await
         .expect_err("a clean poll that cannot finish is incomplete");
@@ -3131,13 +3279,13 @@ fn per_event_page_cap_is_bounded() {
 
 #[tokio::test]
 async fn unrelated_event_source_is_skipped_and_pagination_continues() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     let unrelated = json!({
         "EventName":"PutModelInvocationLoggingConfiguration",
         "EventSource":"iam.amazonaws.com"
     });
     let finding = cloudtrail_event(
-        "bedrock.amazonaws.com",
+        BEDROCK,
         "PutModelInvocationLoggingConfiguration",
         REGION,
         Some(json!({"loggingConfig":{"s3Config":{}}})),
@@ -3153,8 +3301,7 @@ async fn unrelated_event_source_is_skipped_and_pagination_continues() {
         ],
     );
 
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+    let audits = history(&verifier)
         .await
         .expect("an unrelated service event is skipped");
     assert!(audits[0]
@@ -3175,7 +3322,7 @@ async fn unrelated_event_source_is_skipped_and_pagination_continues() {
 #[tokio::test]
 async fn cloudtrail_access_denial_is_definitive_and_names_the_permission() {
     for code in ["AccessDeniedException", "UnrecognizedClientException"] {
-        let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+        let (verifier, fixture, _server) = verifier_with_default_fixture().await;
         let response = ResponseTemplate::new(400)
             .insert_header("x-amzn-errortype", code)
             .set_body_json(json!({"__type":code,"message":"denied"}));
@@ -3185,21 +3332,13 @@ async fn cloudtrail_access_denial_is_definitive_and_names_the_permission() {
             "PutModelInvocationLoggingConfiguration",
             vec![response],
         );
-        let audits = verifier
-            .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+        let audits = history(&verifier)
             .await
             .expect("history API errors are returned in the audit");
         let read_error = &audits[0].read_errors[0];
         assert_eq!(read_error.kind, VerificationFailureKind::Definitive);
         assert!(read_error.fix.contains("cloudtrail:LookupEvents"));
-        let verify_error = verifier
-            .verify_since_with_retention_modes(
-                &credentials(),
-                REGION,
-                SystemTime::now() - Duration::from_secs(60),
-                &["none"],
-                &|| {},
-            )
+        let verify_error = poll(&verifier)
             .await
             .expect_err("the gate cannot pass a denied history read");
         assert_eq!(
@@ -3212,7 +3351,7 @@ async fn cloudtrail_access_denial_is_definitive_and_names_the_permission() {
 
 #[tokio::test]
 async fn unavailable_organizations_history_is_informational() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_history_responses(
         &fixture,
         "us-east-1",
@@ -3221,8 +3360,7 @@ async fn unavailable_organizations_history_is_informational() {
             .insert_header("x-amzn-errortype", "AccessDeniedException")
             .set_body_json(json!({"__type":"AccessDeniedException","message":"denied"}))],
     );
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+    let audits = history(&verifier)
         .await
         .expect("C7 history read failures are informational");
 
@@ -3236,7 +3374,7 @@ async fn unavailable_organizations_history_is_informational() {
 
 #[tokio::test]
 async fn cloudtrail_throttling_retries_after_backoff_then_succeeds() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     let event_name = "PutModelInvocationLoggingConfiguration";
     let throttled = ResponseTemplate::new(400)
         .insert_header("x-amzn-errortype", "ThrottlingException")
@@ -3247,10 +3385,7 @@ async fn cloudtrail_throttling_retries_after_backoff_then_succeeds() {
         event_name,
         vec![throttled, cloudtrail_response(Vec::new(), None)],
     );
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     assert!(audits[0].passed(), "history audit failed: {:?}", audits[0]);
     let fixture = fixture.lock().expect("fixture lock");
     let key = format!("{REGION}:{event_name}");
@@ -3270,7 +3405,7 @@ async fn cloudtrail_throttling_retries_after_backoff_then_succeeds() {
 /// succeeds, so the poll that met it cannot stand as fresh evidence.
 #[tokio::test]
 async fn a_throttled_lookup_is_reported_even_when_its_retry_succeeds() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_history_responses(
         &fixture,
         REGION,
@@ -3301,7 +3436,7 @@ async fn a_throttled_lookup_is_reported_even_when_its_retry_succeeds() {
 
 #[tokio::test]
 async fn recovered_throttles_each_advance_the_verification_cutoff() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     for event in [
         "PutModelInvocationLoggingConfiguration",
         "PutAccountDataRetention",
@@ -3335,7 +3470,7 @@ async fn recovered_throttles_each_advance_the_verification_cutoff() {
 
 #[tokio::test]
 async fn cloudtrail_denial_under_a_throttling_code_is_not_retried() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     let event_name = "PutModelInvocationLoggingConfiguration";
     let denied = ResponseTemplate::new(400)
         .insert_header("x-amzn-errortype", "ThrottlingException")
@@ -3346,10 +3481,7 @@ async fn cloudtrail_denial_under_a_throttling_code_is_not_retried() {
         event_name,
         vec![denied, cloudtrail_response(Vec::new(), None)],
     );
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     assert_eq!(
         audits[0].read_errors[0].kind,
         VerificationFailureKind::Definitive
@@ -3363,29 +3495,21 @@ async fn cloudtrail_denial_under_a_throttling_code_is_not_retried() {
 
 #[tokio::test]
 async fn cloudtrail_server_errors_are_transient() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_history_responses(
         &fixture,
         REGION,
         "PutModelInvocationLoggingConfiguration",
         vec![json_response(503, json!({"message":"service unavailable"}))],
     );
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+    let audits = history(&verifier)
         .await
         .expect("history API errors are returned in the audit");
     assert_eq!(
         audits[0].read_errors[0].kind,
         VerificationFailureKind::Transient
     );
-    let error = verifier
-        .verify_since_with_retention_modes(
-            &credentials(),
-            REGION,
-            SystemTime::now() - Duration::from_secs(60),
-            &["none"],
-            &|| {},
-        )
+    let error = poll(&verifier)
         .await
         .expect_err("a server error cannot pass verification");
     assert_eq!(
@@ -3396,8 +3520,8 @@ async fn cloudtrail_server_errors_are_transient() {
 
 #[tokio::test]
 async fn malformed_cloudtrail_event_fails_closed() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let source = "bedrock.amazonaws.com";
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let source = BEDROCK;
     let mut malformed = cloudtrail_event(
         source,
         "PutModelInvocationLoggingConfiguration",
@@ -3412,8 +3536,7 @@ async fn malformed_cloudtrail_event_fails_closed() {
         "PutModelInvocationLoggingConfiguration",
         vec![cloudtrail_response(vec![malformed], None)],
     );
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+    let audits = history(&verifier)
         .await
         .expect("history API errors are returned in the audit");
     assert!(
@@ -3424,14 +3547,7 @@ async fn malformed_cloudtrail_event_fails_closed() {
         audits[0].read_errors[0].kind,
         VerificationFailureKind::Definitive
     );
-    let error = verifier
-        .verify_since_with_retention_modes(
-            &credentials(),
-            REGION,
-            SystemTime::now() - Duration::from_secs(60),
-            &["none"],
-            &|| {},
-        )
+    let error = poll(&verifier)
         .await
         .expect_err("a malformed event cannot pass verification");
     assert_eq!(
@@ -3442,8 +3558,8 @@ async fn malformed_cloudtrail_event_fails_closed() {
 
 #[tokio::test]
 async fn cloudtrail_event_source_falls_back_to_embedded_event_when_outer_source_is_missing() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let source = "bedrock.amazonaws.com";
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let source = BEDROCK;
     let event_name = "PutModelInvocationLoggingConfiguration";
     let mut event = cloudtrail_event(
         source,
@@ -3463,8 +3579,7 @@ async fn cloudtrail_event_source_falls_back_to_embedded_event_when_outer_source_
         vec![cloudtrail_response(vec![event], None)],
     );
 
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+    let audits = history(&verifier)
         .await
         .expect("history API errors are returned in the audit");
     assert!(audits[0]
@@ -3475,9 +3590,9 @@ async fn cloudtrail_event_source_falls_back_to_embedded_event_when_outer_source_
 
 #[tokio::test]
 async fn cloudtrail_event_without_a_string_source_is_malformed() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     let event_name = "PutModelInvocationLoggingConfiguration";
-    let mut event = cloudtrail_event("bedrock.amazonaws.com", event_name, REGION, None, None);
+    let mut event = bedrock_event(event_name, None);
     event
         .as_object_mut()
         .expect("CloudTrail event object")
@@ -3500,8 +3615,7 @@ async fn cloudtrail_event_without_a_string_source_is_malformed() {
         vec![cloudtrail_response(vec![event], None)],
     );
 
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+    let audits = history(&verifier)
         .await
         .expect("history API errors are returned in the audit");
     assert!(audits[0]
@@ -3512,8 +3626,8 @@ async fn cloudtrail_event_without_a_string_source_is_malformed() {
 
 #[tokio::test]
 async fn cloudtrail_page_preserves_events_before_a_malformed_event() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let source = "bedrock.amazonaws.com";
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let source = BEDROCK;
     let event_name = "PutModelInvocationLoggingConfiguration";
     let finding = cloudtrail_event(
         source,
@@ -3537,14 +3651,7 @@ async fn cloudtrail_page_preserves_events_before_a_malformed_event() {
         vec![cloudtrail_response(vec![finding, malformed], None)],
     );
 
-    let error = verifier
-        .verify_since_with_retention_modes(
-            &credentials(),
-            REGION,
-            SystemTime::now() - Duration::from_secs(60),
-            &["none"],
-            &|| {},
-        )
+    let error = poll(&verifier)
         .await
         .expect_err("the finding remains definitive when a later event is malformed");
     assert_eq!(
@@ -3559,10 +3666,10 @@ async fn cloudtrail_page_preserves_events_before_a_malformed_event() {
 
 #[tokio::test]
 async fn cloudtrail_page_preserves_events_after_a_malformed_event() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let source = "bedrock.amazonaws.com";
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let source = BEDROCK;
     let event_name = "PutModelInvocationLoggingConfiguration";
-    let mut malformed = cloudtrail_event(source, event_name, REGION, None, None);
+    let mut malformed = bedrock_event(event_name, None);
     malformed["CloudTrailEvent"] = json!("not-json");
     let finding = cloudtrail_event(
         source,
@@ -3578,8 +3685,7 @@ async fn cloudtrail_page_preserves_events_after_a_malformed_event() {
         vec![cloudtrail_response(vec![malformed, finding], None)],
     );
 
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+    let audits = history(&verifier)
         .await
         .expect("history API errors are returned in the audit");
     assert!(audits[0]
@@ -3591,14 +3697,7 @@ async fn cloudtrail_page_preserves_events_after_a_malformed_event() {
         .iter()
         .any(|error| error.message.contains("malformed response")));
 
-    let error = verifier
-        .verify_since_with_retention_modes(
-            &credentials(),
-            REGION,
-            SystemTime::now() - Duration::from_secs(60),
-            &["none"],
-            &|| {},
-        )
+    let error = poll(&verifier)
         .await
         .expect_err("the finding remains definitive when an earlier event is malformed");
     assert_eq!(
@@ -3613,8 +3712,8 @@ async fn cloudtrail_page_preserves_events_after_a_malformed_event() {
 
 #[tokio::test]
 async fn cloudtrail_page_preserves_findings_with_an_invalid_next_token() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let source = "bedrock.amazonaws.com";
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let source = BEDROCK;
     let event_name = "PutModelInvocationLoggingConfiguration";
     let finding = cloudtrail_event(
         source,
@@ -3633,8 +3732,7 @@ async fn cloudtrail_page_preserves_findings_with_an_invalid_next_token() {
         }))],
     );
 
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+    let audits = history(&verifier)
         .await
         .expect("history API errors are returned in the audit");
     assert!(audits[0]
@@ -3646,14 +3744,7 @@ async fn cloudtrail_page_preserves_findings_with_an_invalid_next_token() {
         .iter()
         .any(|error| error.message.contains("malformed response")));
 
-    let error = verifier
-        .verify_since_with_retention_modes(
-            &credentials(),
-            REGION,
-            SystemTime::now() - Duration::from_secs(60),
-            &["none"],
-            &|| {},
-        )
+    let error = poll(&verifier)
         .await
         .expect_err("the finding remains definitive with an invalid NextToken");
     assert_eq!(
@@ -3668,8 +3759,8 @@ async fn cloudtrail_page_preserves_findings_with_an_invalid_next_token() {
 
 #[tokio::test]
 async fn history_events_follow_supplied_regions_and_organizations_scope() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
-    let bedrock = "bedrock.amazonaws.com";
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let bedrock = BEDROCK;
     put_history_responses(
         &fixture,
         REGION,
@@ -3750,7 +3841,7 @@ async fn history_events_follow_supplied_regions_and_organizations_scope() {
 
 #[tokio::test]
 async fn verify_since_reads_from_its_anchor() {
-    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, server) = verifier_with_default_fixture().await;
     let anchor = SystemTime::now() - Duration::from_hours(2);
     put_history_responses(
         &fixture,
@@ -3758,7 +3849,7 @@ async fn verify_since_reads_from_its_anchor() {
         "PutAccountDataRetention",
         vec![cloudtrail_response(
             vec![cloudtrail_event(
-                "bedrock.amazonaws.com",
+                BEDROCK,
                 "PutAccountDataRetention",
                 REGION,
                 Some(json!({"mode":"provider_data_share"})),
@@ -3793,12 +3884,12 @@ async fn verify_since_reads_from_its_anchor() {
 
 #[tokio::test]
 async fn verify_since_accepts_account_retention_changes_allowed_by_bindings() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_history_events(
         &fixture,
         REGION,
         [cloudtrail_event(
-            "bedrock.amazonaws.com",
+            BEDROCK,
             "PutAccountDataRetention",
             REGION,
             Some(json!({"mode":"default"})),
@@ -3807,13 +3898,16 @@ async fn verify_since_accepts_account_retention_changes_allowed_by_bindings() {
     );
     let now = UNIX_EPOCH + Duration::from_secs(1_796_724_100);
     verifier
-        .verify_since_at_with_retention_modes(
+        .verify_since_at_with_limits(
             &credentials(),
             REGION,
-            now - Duration::from_hours(1),
-            now,
-            &["default", "none"],
-            &|| {},
+            super::history::HistoryPollOptions {
+                anchor: now - Duration::from_hours(1),
+                now,
+                limits: super::history::HISTORY_BUDGET,
+                allowed_retention_modes: &["default", "none"],
+                on_incomplete: &|| {},
+            },
         )
         .await
         .expect("an allowed retention mode in CloudTrail history is informational");
@@ -3821,12 +3915,9 @@ async fn verify_since_accepts_account_retention_changes_allowed_by_bindings() {
 
 #[tokio::test]
 async fn history_audit_checks_cloudtrail_events_for_the_account() {
-    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, _fixture, server) = verifier_with_default_fixture().await;
     let before = SystemTime::now();
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("valid history region");
+    let audits = history(&verifier).await.expect("valid history region");
     let after = SystemTime::now();
     assert!(audits[0].passed());
 
@@ -3865,11 +3956,21 @@ async fn history_audit_checks_cloudtrail_events_for_the_account() {
 
 #[tokio::test]
 async fn verify_since_at_now_sends_the_anchor_start_and_end() {
-    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, _fixture, server) = verifier_with_default_fixture().await;
     let now = UNIX_EPOCH + Duration::from_hours(500_000);
     let anchor = now;
     let poll = verifier
-        .verify_since_at(&credentials(), REGION, anchor, now, &["none"])
+        .verify_since_at_with_limits(
+            &credentials(),
+            REGION,
+            super::history::HistoryPollOptions {
+                anchor,
+                now,
+                limits: super::history::HISTORY_BUDGET,
+                allowed_retention_modes: &["none"],
+                on_incomplete: &|| {},
+            },
+        )
         .await
         .expect("clean history passes without C7 history");
     assert_eq!(poll.lookup_count, 6);
@@ -3916,7 +4017,7 @@ fn cloudtrail_anchor_limits_are_enforced() {
 
 #[tokio::test]
 async fn verify_since_rejects_a_future_anchor_without_reading_history() {
-    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, _fixture, server) = verifier_with_default_fixture().await;
     let error = verifier
         .verify_since_with_retention_modes(
             &credentials(),
@@ -3941,7 +4042,7 @@ async fn verify_since_rejects_a_future_anchor_without_reading_history() {
 
 #[tokio::test]
 async fn organizations_history_is_informational_and_not_complete() {
-    let (verifier, fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, server) = verifier_with_default_fixture().await;
     put_history_events(
         &fixture,
         "us-east-1",
@@ -3953,8 +4054,7 @@ async fn organizations_history_is_informational_and_not_complete() {
             None,
         )],
     );
-    let audits = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+    let audits = history(&verifier)
         .await
         .expect("C7 history remains informational");
 
@@ -3975,15 +4075,19 @@ async fn organizations_history_is_informational_and_not_complete() {
 
 #[tokio::test]
 async fn verify_since_reads_only_regional_events_in_the_supplied_region() {
-    let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, _fixture, server) = verifier_with_default_fixture().await;
     let now = UNIX_EPOCH + Duration::from_hours(500_000);
     let poll = verifier
-        .verify_since_at(
+        .verify_since_at_with_limits(
             &credentials(),
             REGION,
-            now - Duration::from_hours(1),
-            now,
-            &["none"],
+            super::history::HistoryPollOptions {
+                anchor: now - Duration::from_hours(1),
+                now,
+                limits: super::history::HISTORY_BUDGET,
+                allowed_retention_modes: &["none"],
+                on_incomplete: &|| {},
+            },
         )
         .await
         .expect("regional history completed");
@@ -4027,7 +4131,7 @@ async fn verify_since_reads_only_regional_events_in_the_supplied_region() {
 
 #[tokio::test]
 async fn account_identity_cache_is_bound_to_the_access_key() {
-    let (verifier, fixture, _server) = verifier_with_fixture(Duration::from_secs(5)).await;
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     let selectors = vec![SELECTOR.to_owned()];
     verifier
         .audit_region_with_retention_modes(&credentials(), REGION, &selectors, &["none"])
@@ -4059,10 +4163,7 @@ async fn account_identity_cache_is_bound_to_the_access_key() {
 #[tokio::test]
 async fn doctor_history_report_labels_the_requested_range() {
     let (verifier, _fixture, server) = verifier_with_fixture(Duration::from_secs(10)).await;
-    let report = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
-        .await
-        .expect("history reads complete");
+    let report = history(&verifier).await.expect("history reads complete");
     let requests = server.received_requests().await.expect("recorded requests");
     let lookup = requests
         .iter()
@@ -4095,8 +4196,7 @@ async fn regional_informational_page_cap_is_non_blocking() {
         responses,
     );
 
-    let report = verifier
-        .audit_history(&credentials(), &[REGION.to_owned()], &["none"])
+    let report = history(&verifier)
         .await
         .expect("audit returns when optional regional history reaches its page cap");
 

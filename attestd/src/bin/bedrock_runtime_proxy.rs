@@ -12,7 +12,6 @@ use gm_miner_attestd::bedrock_runtime_verify::{
     run_periodic_verification, BedrockVerificationSettings, FatalVerificationReason,
 };
 use tokio::{net::TcpListener, runtime::Builder, sync::mpsc, task::JoinHandle};
-use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
@@ -39,8 +38,7 @@ fn run_with_runtime(future: impl Future<Output = Result<ExitCode>>) -> Result<Ex
 }
 
 async fn run() -> Result<ExitCode> {
-    let settings = BedrockVerificationSettings::from_env()
-        .context("validate Bedrock Runtime verification settings")?;
+    let settings = BedrockVerificationSettings::default();
     let state = BedrockRuntimeState::from_environment()
         .map_err(anyhow::Error::msg)
         .context("validate fixed Bedrock Runtime configuration")?;
@@ -52,26 +50,12 @@ async fn run() -> Result<ExitCode> {
     let listener = TcpListener::bind(BEDROCK_RUNTIME_BIND_ADDR)
         .await
         .context("bind Bedrock Runtime adapter")?;
-    info!(
-        bind_addr = BEDROCK_RUNTIME_BIND_ADDR,
-        "Bedrock Runtime adapter listening"
-    );
     let (fatal_tx, fatal_rx) = tokio::sync::mpsc::unbounded_channel();
     let verification_state = state.clone();
     let verification_task = tokio::spawn(async move {
         run_periodic_verification(verification_state, verifier, settings, fatal_tx).await;
     });
     supervise(serve(listener, state), verification_task, fatal_rx).await
-}
-
-/// Whether a verification failure stops the adapter.
-///
-/// A region that never passed its first sweep has served nothing: its gate
-/// remains closed while a retry is pending, and the rest of the miner keeps
-/// serving. Any failure after a region passed stops the adapter, which stops
-/// the container.
-const fn stops_adapter(reason: FatalVerificationReason) -> bool {
-    !matches!(reason, FatalVerificationReason::AdmissionDefinitive)
 }
 
 async fn supervise<S, E>(
@@ -83,32 +67,22 @@ where
     S: Future<Output = Result<(), E>>,
     E: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static,
 {
-    tokio::pin!(server);
-    loop {
-        tokio::select! {
-            reason = fatal_rx.recv() => {
-                let reason = reason.unwrap_or(FatalVerificationReason::SupervisorStopped);
-                if !stops_adapter(reason) {
-                    tracing::error!(
-                        reason = reason.message(),
-                        "Bedrock Runtime region failed admission; it remains closed while a retry is pending"
-                    );
-                    continue;
-                }
-                tracing::error!(reason = reason.message(), "Bedrock Runtime verification is fatal");
-                verification_task.abort();
-                return Ok(ExitCode::FAILURE);
-            }
-            result = &mut server => {
-                verification_task.abort();
-                result.map_err(anyhow::Error::msg).context("serve Bedrock Runtime adapter")?;
-                return Ok(ExitCode::SUCCESS);
-            }
-            result = &mut verification_task => {
-                match result {
-                    Ok(()) => anyhow::bail!("Bedrock Runtime verification supervisor stopped"),
-                    Err(_) => anyhow::bail!("Bedrock Runtime verification supervisor failed"),
-                }
+    tokio::select! {
+        reason = fatal_rx.recv() => {
+            let reason = reason.unwrap_or(FatalVerificationReason::SupervisorStopped);
+            tracing::error!(reason = reason.message(), "Bedrock Runtime verification is fatal");
+            verification_task.abort();
+            Ok(ExitCode::FAILURE)
+        }
+        result = server => {
+            verification_task.abort();
+            result.map_err(anyhow::Error::msg).context("serve Bedrock Runtime adapter")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        result = &mut verification_task => {
+            match result {
+                Ok(()) => anyhow::bail!("Bedrock Runtime verification supervisor stopped"),
+                Err(_) => anyhow::bail!("Bedrock Runtime verification supervisor failed"),
             }
         }
     }
@@ -126,28 +100,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_region_refused_at_admission_keeps_the_adapter_serving() {
-        let (fatal_tx, fatal_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = async move {
-            let _ = stop_rx.await;
-            Ok::<(), &'static str>(())
-        };
-        let supervisor = tokio::spawn(supervise(server, pending_verification(), fatal_rx));
-        fatal_tx
-            .send(FatalVerificationReason::AdmissionDefinitive)
-            .expect("send admission failure");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !supervisor.is_finished(),
-            "admission failure stopped the adapter"
-        );
-        let _ = stop_tx.send(());
-        let code = supervisor.await.expect("supervisor").expect("clean stop");
-        assert_eq!(code, ExitCode::SUCCESS);
-    }
-
-    #[tokio::test]
     async fn a_failure_after_admission_stops_the_adapter() {
         for reason in [
             FatalVerificationReason::FastDefinitive,
@@ -157,9 +109,6 @@ mod tests {
             let (fatal_tx, fatal_rx) = tokio::sync::mpsc::unbounded_channel();
             let server = std::future::pending::<Result<(), &'static str>>();
             let supervisor = tokio::spawn(supervise(server, pending_verification(), fatal_rx));
-            fatal_tx
-                .send(FatalVerificationReason::AdmissionDefinitive)
-                .expect("send admission failure");
             fatal_tx.send(reason).expect("send later failure");
             let code = tokio::time::timeout(Duration::from_secs(5), supervisor)
                 .await

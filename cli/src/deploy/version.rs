@@ -4,7 +4,8 @@ use anyhow::{bail, Context, Result};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 
-use crate::bedrock_bindings::{BEDROCK_MANTLE_IMAGE_FEATURE, BEDROCK_RUNTIME_IMAGE_FEATURE};
+#[cfg(test)]
+use crate::bedrock_bindings::BEDROCK_MANTLE_IMAGE_FEATURE;
 
 /// A single approved (`compose_hash`, `os_image_hash`) entry from the registry.
 #[derive(Debug, Clone, Deserialize)]
@@ -39,36 +40,24 @@ pub struct ImageVersion {
 }
 
 impl ImageVersion {
+    /// `true` when the registry row carries the named image feature.
+    #[must_use]
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.features.iter().any(|feature| feature == name)
+    }
+
     /// `true` when this image's entrypoint understands upstream key
     /// slots (multi-key fan-out and the `x-gm-upstream-slot` header).
     #[must_use]
     pub fn slot_capable(&self) -> bool {
-        self.features.iter().any(|f| f == "upstream-key-slots")
+        self.has_feature("upstream-key-slots")
     }
 
     /// The registry's feature stamp is required before trusting an image's cloud
     /// model binding and qualified Envoy routes.
     #[must_use]
     pub fn cloud_binding_capable(&self) -> bool {
-        self.features.iter().any(|f| f == "upstream-model-hop")
-    }
-
-    /// The measured image carries the generic dynamic Bedrock model-binding
-    /// adapter and execution-policy handshake.
-    #[must_use]
-    pub fn bedrock_mantle_model_bindings_capable(&self) -> bool {
-        self.features
-            .iter()
-            .any(|feature| feature == BEDROCK_MANTLE_IMAGE_FEATURE)
-    }
-
-    /// The measured image runs the Bedrock Runtime adapter behind its
-    /// regional account checks.
-    #[must_use]
-    pub fn bedrock_runtime_bindings_capable(&self) -> bool {
-        self.features
-            .iter()
-            .any(|feature| feature == BEDROCK_RUNTIME_IMAGE_FEATURE)
+        self.has_feature("upstream-model-hop")
     }
 }
 
@@ -300,12 +289,12 @@ mod tests {
         let mut version = approved("compose", "os");
         version.features = vec!["upstream-model-hop".to_owned()];
         assert!(version.cloud_binding_capable());
-        assert!(!version.bedrock_mantle_model_bindings_capable());
+        assert!(!version.has_feature(BEDROCK_MANTLE_IMAGE_FEATURE));
 
         version
             .features
             .push("bedrock-mantle-model-bindings-v1".to_owned());
-        assert!(version.bedrock_mantle_model_bindings_capable());
+        assert!(version.has_feature(BEDROCK_MANTLE_IMAGE_FEATURE));
     }
 
     // ── default image-ref resolution ──────────────────────────────────────────

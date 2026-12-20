@@ -51,13 +51,14 @@ pub fn configured_cloud_backend(config: &Config, provider: &str) -> Option<&'sta
         .provider_keys
         .as_ref()
         .and_then(|keys| match provider {
+            "amazon" if keys.bedrock_runtime_secret().is_some() => Some("bedrock"),
             "anthropic" => keys.anthropic_upstream.as_deref(),
             "openai" => keys.openai_upstream.as_deref(),
             _ => None,
         });
 
     match (provider, selector) {
-        ("anthropic", Some("bedrock")) => Some("bedrock"),
+        ("anthropic" | "amazon", Some("bedrock")) => Some("bedrock"),
         ("anthropic", Some("foundry")) => Some("foundry"),
         ("openai", Some("azure")) => Some("azure"),
         _ => None,
@@ -91,6 +92,9 @@ pub async fn declaration_policy(
     client: &mut RegistryClient,
     provider: &str,
 ) -> CloudDeclarationPolicy {
+    if provider == "amazon" {
+        return CloudDeclarationPolicy::FENCED;
+    }
     if !matches!(provider, "anthropic" | "openai") {
         return CloudDeclarationPolicy::DIRECT;
     }

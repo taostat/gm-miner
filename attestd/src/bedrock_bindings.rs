@@ -2,28 +2,24 @@
 
 use std::{
     collections::BTreeMap,
-    fmt::Debug,
-    marker::PhantomData,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use axum::http::{header::CONTENT_TYPE, StatusCode};
 use futures_util::StreamExt;
+use gm_bedrock_verify::{parse_bindings_v2, runtime_verification_inputs, RegionVerificationInputs};
+pub(crate) use gm_bedrock_verify::{
+    BedrockBindingV2 as ModelBinding, BedrockBindingsV2 as BindingsSnapshot,
+};
 use rand::RngExt as _;
 use reqwest::Client;
-use serde_json::{Map, Value};
 use tokio::{
-    sync::{watch, RwLock},
+    sync::{watch, RwLock, RwLockReadGuard},
     time::Instant as TokioInstant,
 };
 
-use crate::strict_json::parse_unique_json;
-
 pub(crate) const MAX_BINDINGS_BODY: usize = 1024 * 1024;
-pub(crate) const MAX_MODEL_BINDINGS: usize = 1024;
-pub(crate) use gm_bedrock_verify::MAX_MODEL_ID_BYTES;
-pub(crate) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub(crate) const BINDINGS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const BINDINGS_ON_DEMAND_MIN_INTERVAL: Duration = Duration::from_secs(3);
 pub(crate) const BINDINGS_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -38,43 +34,34 @@ const _: () = assert!(
         < BINDINGS_REFRESH_INTERVAL.as_millis()
 );
 
-pub(crate) trait BindingRow: Clone + PartialEq + Eq + Debug + Send + Sync + 'static {
-    fn revision(&self) -> u64;
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BindingsSnapshot<R> {
-    pub(crate) network: String,
-    pub(crate) revision: u64,
-    pub(crate) bindings: BTreeMap<String, R>,
-}
-
 #[derive(Clone)]
-pub(crate) struct CachedBindings<R> {
-    pub(crate) snapshot: BindingsSnapshot<R>,
+pub(crate) struct CachedBindings {
+    pub(crate) snapshot: BindingsSnapshot,
     pub(crate) fetched_at: Instant,
 }
 
-pub(crate) struct BindingCache<R: BindingRow, E = BindingLookupFailure> {
-    pub(crate) current: Option<CachedBindings<R>>,
+#[derive(Default)]
+pub(crate) struct BindingCache {
+    pub(crate) current: Option<CachedBindings>,
     /// Retained across removals to prevent stale row revisions from returning.
-    highest_binding: BTreeMap<String, R>,
-    map_lookup_failure: fn(BindingLookupFailure) -> E,
+    highest_binding: BTreeMap<String, ModelBinding>,
 }
 
-impl<R: BindingRow, E: From<BindingLookupFailure>> Default for BindingCache<R, E> {
-    fn default() -> Self {
-        Self {
-            current: None,
-            highest_binding: BTreeMap::new(),
-            map_lookup_failure: E::from,
-        }
+impl BindingCache {
+    /// Compare complete v2 rows across endpoint changes before either adapter
+    /// uses the new snapshot. A rejection refreshes only the last good snapshot.
+    pub(crate) fn install(
+        &mut self,
+        snapshot: BindingsSnapshot,
+        now: Instant,
+    ) -> Result<BTreeMap<String, RegionVerificationInputs>, &'static str> {
+        runtime_verification_inputs(snapshot.bindings.values())
+            .and_then(|inputs| self.apply(snapshot, now).map(|()| inputs))
+            .inspect_err(|_| self.renew_freshness(now))
     }
-}
 
-impl<R: BindingRow, E: From<BindingLookupFailure>> BindingCache<R, E> {
     #[cfg(test)]
-    pub(crate) fn with_snapshot(snapshot: BindingsSnapshot<R>, fetched_at: Instant) -> Self {
+    pub(crate) fn with_snapshot(snapshot: BindingsSnapshot, fetched_at: Instant) -> Self {
         let highest_binding = snapshot.bindings.clone();
         Self {
             current: Some(CachedBindings {
@@ -82,13 +69,12 @@ impl<R: BindingRow, E: From<BindingLookupFailure>> BindingCache<R, E> {
                 fetched_at,
             }),
             highest_binding,
-            map_lookup_failure: E::from,
         }
     }
 
     pub(crate) fn apply(
         &mut self,
-        snapshot: BindingsSnapshot<R>,
+        snapshot: BindingsSnapshot,
         now: Instant,
     ) -> Result<(), &'static str> {
         if let Some(current) = &self.current {
@@ -110,14 +96,14 @@ impl<R: BindingRow, E: From<BindingLookupFailure>> BindingCache<R, E> {
                 let Some(next) = snapshot.bindings.get(model) else {
                     continue;
                 };
-                if next.revision() < previous.revision() {
+                if next.revision < previous.revision {
                     return Err("model binding revision moved backwards");
                 }
-                if next.revision() == previous.revision() && next != previous {
+                if next.revision == previous.revision && next != previous {
                     return Err("model binding changed without advancing its revision");
                 }
                 if !current.snapshot.bindings.contains_key(model)
-                    && next.revision() <= previous.revision()
+                    && next.revision <= previous.revision
                 {
                     return Err("removed model binding was re-added without a new revision");
                 }
@@ -134,58 +120,65 @@ impl<R: BindingRow, E: From<BindingLookupFailure>> BindingCache<R, E> {
         Ok(())
     }
 
+    pub(crate) fn renew_freshness(&mut self, now: Instant) {
+        if let Some(current) = &mut self.current {
+            current.fetched_at = now;
+        }
+    }
+
     pub(crate) fn current_binding(
         &self,
         model: &str,
         expected_revision: u64,
         now: Instant,
-    ) -> BindingLookup<R, E> {
-        let map_lookup_failure = self.map_lookup_failure;
+    ) -> BindingLookup {
         let Some(cached) = self.current.as_ref() else {
-            return BindingLookup::refresh(BindingLookupFailure::Unavailable, map_lookup_failure);
+            return BindingLookup::Refresh(BindingLookupFailure::Unavailable);
         };
         let binding = cached.snapshot.bindings.get(model);
-        if binding.is_some_and(|binding| expected_revision < binding.revision()) {
-            return BindingLookup::behind(map_lookup_failure);
+        if binding.is_some_and(|binding| expected_revision < binding.revision) {
+            return BindingLookup::Behind;
         }
         if now.saturating_duration_since(cached.fetched_at) > BINDINGS_FRESHNESS_TTL {
-            return BindingLookup::refresh(BindingLookupFailure::Unavailable, map_lookup_failure);
+            return BindingLookup::Refresh(BindingLookupFailure::Unavailable);
         }
         let Some(binding) = binding else {
-            return BindingLookup::refresh(
-                BindingLookupFailure::UnsupportedModel,
-                map_lookup_failure,
-            );
+            return BindingLookup::Refresh(BindingLookupFailure::UnsupportedModel);
         };
-        if binding.revision() != expected_revision {
-            return BindingLookup::refresh(
-                BindingLookupFailure::RevisionMismatch,
-                map_lookup_failure,
-            );
+        if binding.revision != expected_revision {
+            return BindingLookup::Refresh(BindingLookupFailure::RevisionMismatch);
         }
-        BindingLookup::ready(binding.clone(), map_lookup_failure)
+        BindingLookup::Ready(binding.clone())
     }
 }
 
-pub(crate) trait BindingStore<R: BindingRow>: Send + Sync + 'static {
+pub(crate) trait BindingStore: Send + Sync + 'static {
+    fn cache(&self) -> &BindingCache;
+
     fn apply_snapshot(
         &mut self,
-        snapshot: BindingsSnapshot<R>,
+        snapshot: BindingsSnapshot,
         now: Instant,
     ) -> Result<(), &'static str>;
+
+    fn rejected_payload(&mut self, now: Instant);
 }
 
-impl<R, E> BindingStore<R> for BindingCache<R, E>
-where
-    R: BindingRow,
-    E: From<BindingLookupFailure> + 'static,
-{
+impl BindingStore for BindingCache {
+    fn cache(&self) -> &BindingCache {
+        self
+    }
+
     fn apply_snapshot(
         &mut self,
-        snapshot: BindingsSnapshot<R>,
+        snapshot: BindingsSnapshot,
         now: Instant,
     ) -> Result<(), &'static str> {
-        self.apply(snapshot, now)
+        self.install(snapshot, now).map(|_| ())
+    }
+
+    fn rejected_payload(&mut self, now: Instant) {
+        self.renew_freshness(now);
     }
 }
 
@@ -196,53 +189,22 @@ pub(crate) enum BindingLookupFailure {
     RevisionMismatch,
 }
 
-enum BindingLookupState<R> {
-    Ready(R),
+pub(crate) enum BindingLookup {
+    Ready(ModelBinding),
     Behind,
     Refresh(BindingLookupFailure),
 }
 
-pub(crate) struct BindingLookup<R, E> {
-    state: BindingLookupState<R>,
-    map_lookup_failure: fn(BindingLookupFailure) -> E,
-}
-
-impl<R, E> BindingLookup<R, E> {
-    fn ready(binding: R, map_lookup_failure: fn(BindingLookupFailure) -> E) -> Self {
-        Self {
-            state: BindingLookupState::Ready(binding),
-            map_lookup_failure,
-        }
+impl BindingLookup {
+    fn needs_refresh(&self) -> bool {
+        matches!(self, Self::Refresh(_))
     }
 
-    fn behind(map_lookup_failure: fn(BindingLookupFailure) -> E) -> Self {
-        Self {
-            state: BindingLookupState::Behind,
-            map_lookup_failure,
-        }
-    }
-
-    fn refresh(
-        failure: BindingLookupFailure,
-        map_lookup_failure: fn(BindingLookupFailure) -> E,
-    ) -> Self {
-        Self {
-            state: BindingLookupState::Refresh(failure),
-            map_lookup_failure,
-        }
-    }
-
-    pub(crate) fn needs_refresh(&self) -> bool {
-        matches!(self.state, BindingLookupState::Refresh(_))
-    }
-
-    pub(crate) fn into_result(self) -> Result<R, E> {
-        match self.state {
-            BindingLookupState::Ready(binding) => Ok(binding),
-            BindingLookupState::Behind => Err((self.map_lookup_failure)(
-                BindingLookupFailure::RevisionMismatch,
-            )),
-            BindingLookupState::Refresh(failure) => Err((self.map_lookup_failure)(failure)),
+    pub(crate) fn into_result<E: From<BindingLookupFailure>>(self) -> Result<ModelBinding, E> {
+        match self {
+            Self::Ready(binding) => Ok(binding),
+            Self::Behind => Err(E::from(BindingLookupFailure::RevisionMismatch)),
+            Self::Refresh(failure) => Err(E::from(failure)),
         }
     }
 }
@@ -269,89 +231,43 @@ pub(crate) fn registry_url_for_network(network: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) async fn read_bounded_registry_body(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundedBodyError {
+    TooLarge,
+    Transport,
+}
+
+pub(crate) fn response_has_content_type(response: &reqwest::Response, expected: &str) -> bool {
+    response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
+}
+
+pub(crate) async fn read_bounded_body(
     response: reqwest::Response,
-) -> Result<Vec<u8>, &'static str> {
+    limit: usize,
+) -> Result<Vec<u8>, BoundedBodyError> {
     if response
         .content_length()
-        .is_some_and(|length| length > MAX_BINDINGS_BODY as u64)
+        .is_some_and(|length| length > limit as u64)
     {
-        return Err("registry binding response exceeds the size limit");
+        return Err(BoundedBodyError::TooLarge);
     }
     let mut body = Vec::new();
-    let mut source = response.bytes_stream();
-    while let Some(chunk) = source.next().await {
-        let chunk = chunk.map_err(|_| "registry binding response body failed")?;
-        if body.len().saturating_add(chunk.len()) > MAX_BINDINGS_BODY {
-            return Err("registry binding response exceeds the size limit");
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| BoundedBodyError::Transport)?;
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(BoundedBodyError::TooLarge);
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
-}
-
-pub(crate) fn parse_bindings_envelope<R>(
-    bytes: &[u8],
-    expected_network: &str,
-    expected_schema_version: u64,
-    duplicate_model_error: &'static str,
-    mut parse_row: impl FnMut(&Value, u64) -> Result<(String, R), &'static str>,
-) -> Result<BindingsSnapshot<R>, &'static str> {
-    let value =
-        parse_unique_json(bytes).map_err(|_| "registry binding response is invalid JSON")?;
-    let object = value
-        .as_object()
-        .filter(|object| {
-            object_has_only_keys(
-                object,
-                &["schema_version", "network", "revision", "bindings"],
-                &["schema_version", "network", "revision", "bindings"],
-            )
-        })
-        .ok_or("registry binding response has an invalid envelope")?;
-    if object.get("schema_version").and_then(Value::as_u64) != Some(expected_schema_version) {
-        return Err("registry binding schema version is unsupported");
-    }
-    let network = object
-        .get("network")
-        .and_then(Value::as_str)
-        .ok_or("registry binding response has no network")?;
-    if network != expected_network {
-        return Err("registry binding response is for a different network");
-    }
-    let revision = object
-        .get("revision")
-        .and_then(Value::as_u64)
-        .filter(|revision| *revision <= MAX_SAFE_INTEGER)
-        .ok_or("registry binding response has an invalid revision")?;
-    let rows = object
-        .get("bindings")
-        .and_then(Value::as_array)
-        .filter(|rows| rows.len() <= MAX_MODEL_BINDINGS)
-        .ok_or("registry binding response has an invalid binding list")?;
-
-    let mut bindings = BTreeMap::new();
-    for row in rows {
-        let (model, binding) = parse_row(row, revision)?;
-        if bindings.insert(model, binding).is_some() {
-            return Err(duplicate_model_error);
-        }
-    }
-
-    Ok(BindingsSnapshot {
-        network: network.to_owned(),
-        revision,
-        bindings,
-    })
-}
-
-pub(crate) fn object_has_only_keys(
-    object: &Map<String, Value>,
-    allowed: &[&str],
-    required: &[&str],
-) -> bool {
-    object.keys().all(|key| allowed.contains(&key.as_str()))
-        && required.iter().all(|key| object.contains_key(*key))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -380,37 +296,32 @@ impl BindingRefreshStatus {
     }
 }
 
-pub(crate) type BindingPayloadParser<R> =
-    fn(&[u8], &str) -> Result<BindingsSnapshot<R>, &'static str>;
-
-struct BindingRefresher<R: BindingRow, S: BindingStore<R>> {
+struct BindingRefresher<S: BindingStore> {
     client: Client,
     registry_network: String,
     registry_url: String,
-    parse_payload: BindingPayloadParser<R>,
     bindings: Arc<RwLock<S>>,
+    parser: fn(&[u8], &str) -> Result<BindingsSnapshot, &'static str>,
 }
 
-impl<R, S> Clone for BindingRefresher<R, S>
+impl<S> Clone for BindingRefresher<S>
 where
-    R: BindingRow,
-    S: BindingStore<R>,
+    S: BindingStore,
 {
     fn clone(&self) -> Self {
         Self {
             client: self.client.clone(),
             registry_network: self.registry_network.clone(),
             registry_url: self.registry_url.clone(),
-            parse_payload: self.parse_payload,
             bindings: self.bindings.clone(),
+            parser: self.parser,
         }
     }
 }
 
-impl<R, S> BindingRefresher<R, S>
+impl<S> BindingRefresher<S>
 where
-    R: BindingRow,
-    S: BindingStore<R>,
+    S: BindingStore,
 {
     async fn refresh_bindings(&self) -> Result<(), &'static str> {
         let response = self
@@ -423,20 +334,25 @@ where
         if response.status() != StatusCode::OK {
             return Err("fixed registry binding fetch returned a non-200 status");
         }
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        if !content_type
-            .split(';')
-            .next()
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-        {
+        if !response_has_content_type(&response, "application/json") {
             return Err("fixed registry binding response is not JSON");
         }
-        let body = read_bounded_registry_body(response).await?;
-        let snapshot = (self.parse_payload)(&body, &self.registry_network)?;
+        let parsed = match read_bounded_body(response, MAX_BINDINGS_BODY).await {
+            Ok(body) => (self.parser)(&body, &self.registry_network),
+            Err(BoundedBodyError::TooLarge) => {
+                Err("registry binding response exceeds the size limit")
+            }
+            Err(BoundedBodyError::Transport) => {
+                return Err("registry binding response body failed")
+            }
+        };
+        let snapshot = match parsed {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.bindings.write().await.rejected_payload(Instant::now());
+                return Err(error);
+            }
+        };
         self.bindings
             .write()
             .await
@@ -444,28 +360,20 @@ where
     }
 }
 
-pub(crate) struct BindingRefreshControl<
-    R: BindingRow,
-    E: From<BindingLookupFailure> + 'static = BindingLookupFailure,
-    S: BindingStore<R> = BindingCache<R, E>,
-> {
-    refresher: BindingRefresher<R, S>,
-    error_type: PhantomData<fn() -> E>,
+pub(crate) struct BindingRefreshControl<S: BindingStore = BindingCache> {
+    refresher: BindingRefresher<S>,
     refresh_task_started: Arc<OnceLock<()>>,
     pub(crate) refresh_nudge: watch::Sender<u64>,
     pub(crate) refresh_status: watch::Sender<BindingRefreshStatus>,
 }
 
-impl<R, E, S> Clone for BindingRefreshControl<R, E, S>
+impl<S> Clone for BindingRefreshControl<S>
 where
-    R: BindingRow,
-    E: From<BindingLookupFailure>,
-    S: BindingStore<R>,
+    S: BindingStore,
 {
     fn clone(&self) -> Self {
         Self {
             refresher: self.refresher.clone(),
-            error_type: PhantomData,
             refresh_task_started: self.refresh_task_started.clone(),
             refresh_nudge: self.refresh_nudge.clone(),
             refresh_status: self.refresh_status.clone(),
@@ -473,19 +381,31 @@ where
     }
 }
 
-impl<R, E, S> BindingRefreshControl<R, E, S>
+impl<S> BindingRefreshControl<S>
 where
-    R: BindingRow,
-    E: From<BindingLookupFailure> + 'static,
-    S: BindingStore<R>,
+    S: BindingStore,
 {
     pub(crate) fn new(
         client: Client,
         registry_network: String,
-        registry_origin: &str,
-        registry_path: &str,
+        registry_url: String,
         bindings: Arc<RwLock<S>>,
-        parse_payload: BindingPayloadParser<R>,
+    ) -> Self {
+        Self::new_with_parser(
+            client,
+            registry_network,
+            registry_url,
+            bindings,
+            parse_bindings_v2,
+        )
+    }
+
+    pub(crate) fn new_with_parser(
+        client: Client,
+        registry_network: String,
+        registry_url: String,
+        bindings: Arc<RwLock<S>>,
+        parser: fn(&[u8], &str) -> Result<BindingsSnapshot, &'static str>,
     ) -> Self {
         let (refresh_nudge, _) = watch::channel(0);
         let (refresh_status, _) = watch::channel(BindingRefreshStatus::OnDemandGap {
@@ -496,11 +416,10 @@ where
             refresher: BindingRefresher {
                 client,
                 registry_network,
-                registry_url: format!("{registry_origin}{registry_path}"),
-                parse_payload,
+                registry_url,
                 bindings,
+                parser,
             },
-            error_type: PhantomData,
             refresh_task_started: Arc::new(OnceLock::new()),
             refresh_nudge,
             refresh_status,
@@ -526,7 +445,29 @@ where
         });
     }
 
-    pub(crate) async fn wait_for_binding_refresh(&self) {
+    /// Keep the resolved row and its admission state under the same read lock.
+    pub(crate) async fn resolve_binding(
+        &self,
+        model: &str,
+        revision: u64,
+    ) -> Result<(ModelBinding, RwLockReadGuard<'_, S>), BindingLookupFailure> {
+        let bindings = &self.refresher.bindings;
+        let mut shared = bindings.read().await;
+        let mut lookup = shared
+            .cache()
+            .current_binding(model, revision, Instant::now());
+        if lookup.needs_refresh() {
+            drop(shared);
+            self.wait_for_binding_refresh().await;
+            shared = bindings.read().await;
+            lookup = shared
+                .cache()
+                .current_binding(model, revision, Instant::now());
+        }
+        Ok((lookup.into_result::<BindingLookupFailure>()?, shared))
+    }
+
+    async fn wait_for_binding_refresh(&self) {
         let mut status = self.refresh_status.subscribe();
         self.start_binding_refresher();
         let initial = *status.borrow_and_update();
@@ -584,13 +525,12 @@ where
     }
 }
 
-async fn run_binding_refresher<R, S>(
-    refresher: BindingRefresher<R, S>,
+async fn run_binding_refresher<S>(
+    refresher: BindingRefresher<S>,
     mut nudge: watch::Receiver<u64>,
     status: watch::Sender<BindingRefreshStatus>,
 ) where
-    R: BindingRow,
-    S: BindingStore<R>,
+    S: BindingStore,
 {
     let mut consecutive_failures = 0_u32;
     let mut last_completed_at = None;

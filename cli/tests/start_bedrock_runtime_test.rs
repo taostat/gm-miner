@@ -11,8 +11,11 @@
 )]
 
 mod common;
+#[path = "common/route_clusters.rs"]
+mod routes;
 
 use common::{executable, write_test_env};
+use routes::route_clusters;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,6 +40,17 @@ fn repo_root() -> PathBuf {
         .parent()
         .expect("cli crate must live under repo root")
         .to_owned()
+}
+
+fn start_command(root: &Path) -> Command {
+    let mut command = Command::new("bash");
+    command
+        .arg(root.join("image/start.sh"))
+        .env_clear()
+        .env("GMCLI_BIN", env!("CARGO_BIN_EXE_gmcli"))
+        .env("GM_ENVOY_TEMPLATE_DIR", root.join("image/envoy"))
+        .env("GM_NETWORK", "testnet");
+    command
 }
 
 /// A service mock that records its start and its SIGTERM. Given a `port`, it
@@ -76,7 +90,7 @@ time.sleep(60)
 }
 
 struct Runtime {
-    root: PathBuf,
+    root: tempfile::TempDir,
     markers: PathBuf,
     output: Output,
 }
@@ -95,7 +109,8 @@ impl Runtime {
     }
 
     fn rendered(&self) -> Value {
-        let text = fs::read_to_string(self.root.join("envoy.yaml")).expect("rendered config");
+        let text =
+            fs::read_to_string(self.root.path().join("envoy.yaml")).expect("rendered config");
         serde_json::from_str(&text).expect("rendered config is JSON")
     }
 }
@@ -104,9 +119,9 @@ fn run(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
     let _ports = LOOPBACK_PORTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = tempfile::tempdir().expect("temp runtime").keep();
-    let bin = root.join("bin");
-    let markers = root.join("markers");
+    let root = tempfile::tempdir().expect("temp runtime");
+    let bin = root.path().join("bin");
+    let markers = root.path().join("markers");
     fs::create_dir_all(&bin).expect("create mock bin");
     fs::create_dir_all(&markers).expect("create marker dir");
     executable(&bin.join("gm-miner-ratls"), "#!/usr/bin/env bash\nexit 0\n");
@@ -128,14 +143,10 @@ fn run(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
         .map(|(name, value)| (name.as_str(), value.clone()))
         .collect();
     write_test_env(&bin, &settings);
-    let output = Command::new("bash")
-        .arg(repo_root().join("image/start.sh"))
-        .env_clear()
+    let repository = repo_root();
+    let output = start_command(&repository)
         .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
-        .env("GM_ENVOY_TEMPLATE_DIR", repo_root().join("image/envoy"))
-        .env("GM_RENDERED_CONFIG", root.join("envoy.yaml"))
-        .env("GMCLI_BIN", env!("CARGO_BIN_EXE_gmcli"))
-        .env("GM_NETWORK", "testnet")
+        .env("GM_RENDERED_CONFIG", root.path().join("envoy.yaml"))
         .env("GM_NODE_SECRET", "test-node-secret-0001")
         .envs(keys.iter().copied())
         .output()
@@ -145,23 +156,6 @@ fn run(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
         markers,
         output,
     }
-}
-
-fn route_clusters(config: &Value) -> Vec<String> {
-    let routes = config["static_resources"]["listeners"]
-        .as_array()
-        .expect("listeners")
-        .iter()
-        .find(|listener| listener["name"] == "ingress")
-        .expect("ingress listener")["filter_chains"][0]["filters"][0]["typed_config"]
-        ["route_config"]["virtual_hosts"][0]["routes"]
-        .as_array()
-        .expect("routes")
-        .clone();
-    routes
-        .iter()
-        .filter_map(|route| route["route"]["cluster"].as_str().map(str::to_owned))
-        .collect()
 }
 
 /// The adapter refusing every region keeps running, so Mantle and Envoy are
@@ -178,7 +172,7 @@ fn runtime_adapter_runs_beside_mantle_until_the_container_stops() {
     }
     let clusters = route_clusters(&runtime.rendered());
     assert!(clusters.iter().any(|c| c == "bedrock_runtime_adapter"));
-    assert!(clusters.iter().any(|c| c == "bedrock_mantle_adapter"));
+    assert!(!clusters.iter().any(|c| c == "bedrock_mantle_adapter"));
 }
 
 #[test]
@@ -223,14 +217,10 @@ fn one_runtime_credential_without_the_other_refuses_to_start() {
 
 #[test]
 fn runtime_credentials_need_a_node_secret() {
-    let output = Command::new("bash")
-        .arg(repo_root().join("image/start.sh"))
-        .env_clear()
+    let root = repo_root();
+    let output = start_command(&root)
         .env("PATH", "/bin:/usr/bin")
         .env("GM_START_RENDER_ONLY", "1")
-        .env("GMCLI_BIN", env!("CARGO_BIN_EXE_gmcli"))
-        .env("GM_ENVOY_TEMPLATE_DIR", repo_root().join("image/envoy"))
-        .env("GM_NETWORK", "testnet")
         .envs(RUNTIME_KEYS)
         .output()
         .expect("run start.sh");

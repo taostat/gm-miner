@@ -32,7 +32,7 @@ pub struct ChutesTarget {
 
 /// Every Chutes `-TEE` model gm sources, with the chute Chutes serves it from
 /// (`llm.chutes.ai/v1/models`). `--verify-once` re-checks the pairs.
-pub const TARGETS: [ChutesTarget; 14] = [
+pub const TARGETS: [ChutesTarget; 13] = [
     target("Qwen/Qwen3-32B-TEE", "ac059e33-eb27-541c-b9a9-24b214036475"),
     target(
         "google/gemma-4-31B-turbo-TEE",
@@ -41,18 +41,6 @@ pub const TARGETS: [ChutesTarget; 14] = [
     target(
         "zai-org/GLM-5.1-TEE",
         "b048fe26-0352-5c46-acf7-335e527e7f3d",
-    ),
-    target(
-        "deepseek-ai/DeepSeek-V3.2-TEE",
-        "398651e1-5f85-5e50-a513-7c5324e8e839",
-    ),
-    target(
-        "moonshotai/Kimi-K2.6-TEE",
-        "aac09863-35b4-5d9b-9b67-6e6a9d54273a",
-    ),
-    target(
-        "Qwen/Qwen3.5-397B-A17B-TEE",
-        "51a4284a-a5a0-5e44-a9cc-6af5a2abfbcf",
     ),
     target(
         "Qwen/Qwen3.6-27B-TEE",
@@ -71,10 +59,6 @@ pub const TARGETS: [ChutesTarget; 14] = [
         "08901219-159f-55a7-87cf-9d0d02744668",
     ),
     target(
-        "deepseek-ai/DeepSeek-V4-Flash-0731-TEE",
-        "b4d58772-e72b-55d1-9d73-d30dff6d2ed8",
-    ),
-    target(
         "moonshotai/Kimi-K3-TEE",
         "0bb5d4c2-b5da-587d-b88e-62b4839028ec",
     ),
@@ -85,6 +69,18 @@ pub const TARGETS: [ChutesTarget; 14] = [
     target(
         "Amazon-FMR/Ergo-TEE",
         "53acf3b1-e0a0-5a20-940e-a3972b14d68f",
+    ),
+    target(
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+        "567d2b06-2bd7-5df8-9d45-a4164743116c",
+    ),
+    target(
+        "Qwen/Qwen3.5-27B-TEE",
+        "d24fc0ce-25e3-5377-8e8a-af99ee9bb70d",
+    ),
+    target(
+        "google/gemma-4-26B-A4B-it-TEE",
+        "b7b1b4f3-284f-52f6-99c1-65097fab1ad5",
     ),
 ];
 

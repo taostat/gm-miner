@@ -2,13 +2,18 @@
 //! and then forward inference on it: connecting, bounded attestation
 //! retries, header hygiene and the 502 every refusal becomes.
 
+#![expect(
+    clippy::duration_suboptimal_units,
+    reason = "retain pre-existing second-based durations outside this change"
+)]
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use axum::body::{Body, Bytes};
-use axum::http::header::{CONNECTION, TRANSFER_ENCODING, UPGRADE};
+use axum::http::header::{CONNECTION, RETRY_AFTER, TRANSFER_ENCODING, UPGRADE};
 use axum::http::{HeaderMap, HeaderName, Response, StatusCode};
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
@@ -22,11 +27,47 @@ use tracing::{info, warn};
 
 /// How many times an attestation is attempted before the request fails.
 pub const ATTESTATION_ATTEMPTS: usize = 3;
+/// Matches the Envoy route timeout: non-streaming inference may not return
+/// response headers until generation completes.
+pub const INFERENCE_TIMEOUT: Duration = Duration::from_secs(1800);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
 const TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Run CPU-bound verification off the async workers.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .context("join upstream verification task")?
+}
+
+pub(crate) async fn read_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+    label: &str,
+    read_context: Option<&'static str>,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let chunk = match read_context {
+            Some(context) => response.chunk().await.context(context)?,
+            None => response.chunk().await?,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        ensure!(
+            body.len() + chunk.len() <= limit,
+            "{label} exceeds {limit} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 struct PendingHandshake<'a> {
     provider: &'a str,
@@ -239,6 +280,16 @@ pub fn option_value<'a>(arguments: &'a [String], option: &str) -> Result<Option<
         .map(String::as_str)
         .map(Some)
         .with_context(|| format!("{option} requires a value"))
+}
+
+/// Only the delay-seconds form is relayed; an HTTP-date or garbage value is
+/// dropped rather than replaced with a guess.
+pub fn retry_after_secs(headers: &HeaderMap) -> Option<u32> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 #[cfg(test)]

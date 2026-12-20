@@ -42,10 +42,18 @@ pub(super) struct HistoryBudgetLimits {
     pub(super) max_requests: usize,
 }
 
-const HISTORY_BUDGET: HistoryBudgetLimits = HistoryBudgetLimits {
+pub(super) const HISTORY_BUDGET: HistoryBudgetLimits = HistoryBudgetLimits {
     deadline: HISTORY_DEADLINE,
     max_requests: HISTORY_REQUEST_BUDGET,
 };
+
+pub(super) struct HistoryPollOptions<'a> {
+    pub(super) anchor: SystemTime,
+    pub(super) now: SystemTime,
+    pub(super) limits: HistoryBudgetLimits,
+    pub(super) allowed_retention_modes: &'a [&'a str],
+    pub(super) on_incomplete: &'a OnIncomplete<'a>,
+}
 
 struct HistoryBudget {
     deadline: Arc<TokioInstant>,
@@ -194,6 +202,23 @@ struct RequestPacer<'a> {
     /// Told when a lookup is throttled, before the retry waits: a throttled
     /// call is one that did not complete, even when its retry does.
     on_throttle: Option<&'a OnIncomplete<'a>>,
+}
+
+struct HistoryAuditContext<'a> {
+    credentials: &'a BedrockCredentials,
+    range: HistoryRange,
+    budget: Arc<HistoryBudget>,
+    pacers: HashMap<String, RequestPacer<'a>>,
+    allowed_retention_modes: &'a [&'a str],
+}
+
+struct HistoryLookup<'a, 'p> {
+    region: &'a str,
+    range: HistoryRange,
+    pacer: &'a mut RequestPacer<'p>,
+    budget: &'a HistoryBudget,
+    lookup_count: &'a mut usize,
+    fail_fast: bool,
 }
 
 impl HistoryBudget {
@@ -407,10 +432,6 @@ impl BedrockVerifier {
         .await
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "required and informational reads share an overall deadline and request ceiling"
-    )]
     pub(super) async fn audit_history_with_limits(
         &self,
         credentials: &BedrockCredentials,
@@ -440,8 +461,13 @@ impl BedrockVerifier {
         }
 
         let range = doctor_range(SystemTime::now());
-        let budget = Arc::new(HistoryBudget::new(limits));
-        let mut pacers = HashMap::<String, RequestPacer>::new();
+        let mut context = HistoryAuditContext {
+            credentials,
+            range,
+            budget: Arc::new(HistoryBudget::new(limits)),
+            pacers: HashMap::new(),
+            allowed_retention_modes,
+        };
         let mut report = BedrockHistoryAuditReport {
             audits,
             organization_events: Vec::new(),
@@ -455,134 +481,153 @@ impl BedrockVerifier {
             ],
             lookup_count: 0,
         };
-        let regional_rules = rules_for_scope(EventScope::Regional)
-            .filter(|rule| rule.behavior != EventBehavior::Informational)
-            .collect::<Vec<_>>();
-        for audit_index in 0..report.audits.len() {
-            let region = report.audits[audit_index].region.clone();
-            for rule in &regional_rules {
-                if budget.was_exceeded() {
-                    break;
-                }
-                let pacer = pacers.entry(region.clone()).or_default();
-                let read = self
-                    .read_events(
-                        credentials,
-                        &region,
-                        *rule,
-                        range,
-                        pacer,
-                        &budget,
-                        false,
-                        &mut report.lookup_count,
-                        allowed_retention_modes,
-                    )
-                    .await;
-                append_read(&mut report.audits[audit_index], read);
-                if budget.was_exceeded() {
-                    break;
-                }
-            }
-        }
-
-        if budget.was_exceeded() {
-            let error = history_budget_read_error();
+        self.audit_required_regional_history(&mut context, &mut report)
+            .await;
+        let required_budget_exceeded = context.budget.was_exceeded();
+        if required_budget_exceeded {
             for audit in &mut report.audits {
-                if !audit.read_errors.iter().any(|existing| {
-                    existing
-                        .message
-                        .contains("history request or deadline budget")
-                }) {
-                    audit.read_errors.push(error.clone());
-                }
+                push_budget_error_once(audit);
             }
         }
 
-        let informational_budget = Arc::new(budget.informational_phase());
-        if budget.was_exceeded() {
+        context.budget = Arc::new(context.budget.informational_phase());
+        if required_budget_exceeded {
             report.informational.push(
                 "Informational CloudTrail history was skipped because required history did not complete."
                     .to_owned(),
             );
         } else {
-            let regional_informational_rules = rules_for_scope(EventScope::Regional)
-                .filter(|rule| rule.behavior == EventBehavior::Informational)
-                .collect::<Vec<_>>();
-            for audit_index in 0..report.audits.len() {
-                if informational_budget.was_exceeded() {
-                    break;
-                }
-                let region = report.audits[audit_index].region.clone();
-                let pacer = pacers.entry(region.clone()).or_default();
-                for rule in &regional_informational_rules {
-                    if informational_budget.was_exceeded() {
-                        break;
-                    }
-                    let mut lookup_count = 0;
-                    let mut read = self
-                        .read_events(
-                            credentials,
-                            &region,
-                            *rule,
-                            range,
-                            pacer,
-                            &informational_budget,
-                            false,
-                            &mut lookup_count,
-                            allowed_retention_modes,
-                        )
-                        .await;
-                    report.lookup_count += lookup_count;
-                    let failure = read.failure.take();
-                    append_read(&mut report.audits[audit_index], read);
-                    if let Some(error) = failure {
-                        report.informational.push(format!(
-                            "{} regional history in {region} is informational and could not be read: {}",
-                            rule.name,
-                            format_read_error(&error)
-                        ));
-                    }
-                }
-            }
-            let organization_rules = rules_for_scope(EventScope::Organizations).collect::<Vec<_>>();
-            let organization_pacer = pacers.entry(ORGANIZATIONS_REGION.to_owned()).or_default();
-            for rule in organization_rules {
-                if informational_budget.was_exceeded() {
-                    break;
-                }
-                let mut lookup_count = 0;
-                let read = self
-                    .read_events(
-                        credentials,
-                        ORGANIZATIONS_REGION,
-                        rule,
-                        range,
-                        organization_pacer,
-                        &informational_budget,
-                        false,
-                        &mut lookup_count,
-                        &[],
-                    )
-                    .await;
-                report.lookup_count += lookup_count;
-                if let Some(error) = read.failure {
-                    report.informational.push(format!(
-                    "C7 Organizations history lookup was unavailable: {}; the available record is incomplete.",
-                    format_read_error(&error)
-                ));
-                }
-                report
-                    .organization_events
-                    .extend(read.events.into_iter().map(|event| event.record));
-            }
+            self.audit_informational_regional_history(&mut context, &mut report)
+                .await;
+            self.audit_organizations_history(&mut context, &mut report)
+                .await;
         }
-        if informational_budget.was_exceeded() {
+        if context.budget.was_exceeded() {
             report.informational.push(
                 "Informational CloudTrail history was incomplete because its request or time limit was reached."
                     .to_owned(),
             );
         }
         Ok(report)
+    }
+
+    async fn audit_required_regional_history(
+        &self,
+        context: &mut HistoryAuditContext<'_>,
+        report: &mut BedrockHistoryAuditReport,
+    ) {
+        let regional_rules = regional_rules(false).collect::<Vec<_>>();
+        for audit_index in 0..report.audits.len() {
+            let region = report.audits[audit_index].region.clone();
+            for rule in &regional_rules {
+                if context.budget.was_exceeded() {
+                    break;
+                }
+                let pacer = context.pacers.entry(region.clone()).or_default();
+                let mut lookup = HistoryLookup {
+                    region: &region,
+                    range: context.range,
+                    pacer,
+                    budget: &context.budget,
+                    lookup_count: &mut report.lookup_count,
+                    fail_fast: false,
+                };
+                let read = self
+                    .read_events(
+                        context.credentials,
+                        *rule,
+                        &mut lookup,
+                        context.allowed_retention_modes,
+                    )
+                    .await;
+                append_read(&mut report.audits[audit_index], read);
+                if context.budget.was_exceeded() {
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn audit_informational_regional_history(
+        &self,
+        context: &mut HistoryAuditContext<'_>,
+        report: &mut BedrockHistoryAuditReport,
+    ) {
+        let rules = regional_rules(true).collect::<Vec<_>>();
+        for audit_index in 0..report.audits.len() {
+            if context.budget.was_exceeded() {
+                break;
+            }
+            let region = report.audits[audit_index].region.clone();
+            let pacer = context.pacers.entry(region.clone()).or_default();
+            for rule in &rules {
+                if context.budget.was_exceeded() {
+                    break;
+                }
+                let mut lookup = HistoryLookup {
+                    region: &region,
+                    range: context.range,
+                    pacer,
+                    budget: &context.budget,
+                    lookup_count: &mut report.lookup_count,
+                    fail_fast: false,
+                };
+                let mut read = self
+                    .read_events(
+                        context.credentials,
+                        *rule,
+                        &mut lookup,
+                        context.allowed_retention_modes,
+                    )
+                    .await;
+                let failure = read.failure.take();
+                append_read(&mut report.audits[audit_index], read);
+                if let Some(error) = failure {
+                    report.informational.push(format!(
+                        "{} regional history in {region} is informational and could not be read: {}",
+                        rule.name,
+                        format_read_error(&error)
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn audit_organizations_history(
+        &self,
+        context: &mut HistoryAuditContext<'_>,
+        report: &mut BedrockHistoryAuditReport,
+    ) {
+        let rules = rules_for_scope(EventScope::Organizations).collect::<Vec<_>>();
+        let pacer = context
+            .pacers
+            .entry(ORGANIZATIONS_REGION.to_owned())
+            .or_default();
+        for rule in rules {
+            if context.budget.was_exceeded() {
+                break;
+            }
+            let mut lookup = HistoryLookup {
+                region: ORGANIZATIONS_REGION,
+                range: context.range,
+                pacer,
+                budget: &context.budget,
+                lookup_count: &mut report.lookup_count,
+                fail_fast: false,
+            };
+            let read = self
+                .read_events(context.credentials, rule, &mut lookup, &[])
+                .await;
+            if let Some(error) = read.failure {
+                report.informational.push(format!(
+                    "C7 Organizations history lookup was unavailable: {}; the available record is incomplete.",
+                    format_read_error(&error)
+                ));
+            }
+            report
+                .organization_events
+                .extend(read.events.into_iter().map(|event| event.record));
+        }
     }
 
     /// Verify regional Bedrock history using the retention modes shared by its Runtime bindings.
@@ -600,100 +645,33 @@ impl BedrockVerifier {
         if !super::valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
-        self.verify_since_at_with_retention_modes(
-            credentials,
-            region,
-            anchor,
-            SystemTime::now(),
-            allowed_retention_modes,
-            on_incomplete,
-        )
-        .await
-    }
-
-    pub(super) async fn verify_since_at_with_retention_modes(
-        &self,
-        credentials: &BedrockCredentials,
-        region: &str,
-        anchor: SystemTime,
-        now: SystemTime,
-        allowed_retention_modes: &[&str],
-        on_incomplete: &OnIncomplete<'_>,
-    ) -> anyhow::Result<BedrockHistoryPoll> {
-        self.verify_since_at_with_limits_and_modes(
-            credentials,
-            region,
-            anchor,
-            now,
-            HISTORY_BUDGET,
-            allowed_retention_modes,
-            on_incomplete,
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn verify_since_at(
-        &self,
-        credentials: &BedrockCredentials,
-        region: &str,
-        anchor: SystemTime,
-        now: SystemTime,
-        allowed_retention_modes: &[&str],
-    ) -> anyhow::Result<BedrockHistoryPoll> {
         self.verify_since_at_with_limits(
             credentials,
             region,
-            anchor,
-            now,
-            HISTORY_BUDGET,
-            allowed_retention_modes,
-            &|| {},
+            HistoryPollOptions {
+                anchor,
+                now: SystemTime::now(),
+                limits: HISTORY_BUDGET,
+                allowed_retention_modes,
+                on_incomplete,
+            },
         )
         .await
     }
 
-    #[cfg(test)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the bounded history test helper names its clock, budget, modes, and callback"
-    )]
     pub(super) async fn verify_since_at_with_limits(
         &self,
         credentials: &BedrockCredentials,
         region: &str,
-        anchor: SystemTime,
-        now: SystemTime,
-        limits: HistoryBudgetLimits,
-        allowed_retention_modes: &[&str],
-        on_incomplete: &OnIncomplete<'_>,
+        options: HistoryPollOptions<'_>,
     ) -> anyhow::Result<BedrockHistoryPoll> {
-        self.verify_since_at_with_limits_and_modes(
-            credentials,
-            region,
+        let HistoryPollOptions {
             anchor,
             now,
             limits,
             allowed_retention_modes,
             on_incomplete,
-        )
-        .await
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the bounded poll carries its clock, request budget, retention policy, and callback"
-    )]
-    async fn verify_since_at_with_limits_and_modes(
-        &self,
-        credentials: &BedrockCredentials,
-        region: &str,
-        anchor: SystemTime,
-        now: SystemTime,
-        limits: HistoryBudgetLimits,
-        allowed_retention_modes: &[&str],
-        on_incomplete: &OnIncomplete<'_>,
-    ) -> anyhow::Result<BedrockHistoryPoll> {
+        } = options;
         let gate = Gate::new(false, on_incomplete);
         let range = verify_range(anchor, now)?;
         let mut audit = BedrockHistoryAudit::new(region);
@@ -703,25 +681,21 @@ impl BedrockVerifier {
             last_request: None,
             on_throttle: Some(on_incomplete),
         };
-        let regional_rules = rules_for_scope(EventScope::Regional)
-            .filter(|rule| rule.behavior != EventBehavior::Informational)
-            .collect::<Vec<_>>();
+        let regional_rules = regional_rules(false).collect::<Vec<_>>();
         for rule in regional_rules {
             if budget.was_exceeded() {
                 break;
             }
+            let mut lookup = HistoryLookup {
+                region,
+                range,
+                pacer: &mut pacer,
+                budget: &budget,
+                lookup_count: &mut poll.lookup_count,
+                fail_fast: true,
+            };
             let read = self
-                .read_events(
-                    credentials,
-                    region,
-                    rule,
-                    range,
-                    &mut pacer,
-                    &budget,
-                    true,
-                    &mut poll.lookup_count,
-                    allowed_retention_modes,
-                )
+                .read_events(credentials, rule, &mut lookup, allowed_retention_modes)
                 .await;
             append_read(&mut audit, read);
             if audit
@@ -740,63 +714,53 @@ impl BedrockVerifier {
                 break;
             }
         }
-        if budget.was_exceeded()
-            && !audit
-                .read_errors
-                .iter()
-                .any(|error| error.message.contains("history request or deadline budget"))
-        {
-            audit.read_errors.push(history_budget_read_error());
+        if budget.was_exceeded() {
+            push_budget_error_once(&mut audit);
         }
         audit.into_result()?;
         Ok(poll)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one paginated read shares the budget, regional pacer, and lookup counter"
-    )]
     async fn read_events(
         &self,
         credentials: &BedrockCredentials,
-        region: &str,
         rule: EventRule,
-        range: HistoryRange,
-        pacer: &mut RequestPacer<'_>,
-        budget: &HistoryBudget,
-        fail_fast: bool,
-        lookup_count: &mut usize,
+        lookup: &mut HistoryLookup<'_, '_>,
         allowed_retention_modes: &[&str],
     ) -> HistoryRead {
         let mut result = HistoryRead::default();
+        if let Err(error) = self
+            .collect_event_pages(
+                credentials,
+                rule,
+                lookup,
+                &mut result,
+                allowed_retention_modes,
+            )
+            .await
+        {
+            result.failure = Some(history_read_error(error, lookup.region));
+        }
+        result
+    }
+
+    async fn collect_event_pages(
+        &self,
+        credentials: &BedrockCredentials,
+        rule: EventRule,
+        lookup: &mut HistoryLookup<'_, '_>,
+        result: &mut HistoryRead,
+        allowed_retention_modes: &[&str],
+    ) -> Result<(), VerificationError> {
         let mut next_token = None;
         let mut seen_tokens = HashSet::new();
         for _ in 0..MAX_PAGES {
-            let body = match lookup_request_body(rule.name, range, next_token.as_deref()) {
-                Ok(body) => body,
-                Err(error) => {
-                    result.failure = Some(history_read_error(error, region));
-                    return result;
-                }
-            };
-            let response = match self
-                .lookup_page_with_retry(credentials, region, &body, pacer, budget, lookup_count)
-                .await
-            {
-                Ok(response) => response,
-                Err(error) => {
-                    result.failure = Some(history_read_error(error, region));
-                    return result;
-                }
-            };
+            let body = lookup_request_body(rule.name, lookup.range, next_token.as_deref())?;
+            let response = self
+                .lookup_page_with_retry(credentials, &body, lookup)
+                .await?;
             let page =
-                match parse_lookup_page(&response.body, rule, region, allowed_retention_modes) {
-                    Ok(page) => page,
-                    Err(error) => {
-                        result.failure = Some(history_read_error(error, region));
-                        return result;
-                    }
-                };
+                parse_lookup_page(&response.body, rule, lookup.region, allowed_retention_modes)?;
             let LookupPage {
                 events,
                 next_token: page_next_token,
@@ -807,55 +771,45 @@ impl BedrockVerifier {
                 .any(|event| matches!(&event.disposition, EventDisposition::Finding));
             result.events.extend(events);
             if let Some(error) = failure {
-                result.failure = Some(history_read_error(error, region));
+                result.failure = Some(history_read_error(error, lookup.region));
             }
-            if fail_fast && page_has_finding {
-                return result;
+            if lookup.fail_fast && page_has_finding {
+                return Ok(());
             }
             if result.failure.is_some() {
-                return result;
+                return Ok(());
             }
             match page_next_token {
-                None => return result,
+                None => return Ok(()),
                 Some(token) if !seen_tokens.insert(token.clone()) => {
-                    result.failure = Some(history_read_error(
-                        VerificationError::CloudTrailMalformed("repeated NextToken"),
-                        region,
-                    ));
-                    return result;
+                    return Err(VerificationError::CloudTrailMalformed("repeated NextToken"));
                 }
                 Some(token) => next_token = Some(token),
             }
         }
-        result.failure = Some(history_read_error(
-            VerificationError::Incomplete(
-                "CloudTrail history reached the per-event page limit".to_owned(),
-            ),
-            region,
-        ));
-        result
+        Err(VerificationError::Incomplete(
+            "CloudTrail history reached the per-event page limit".to_owned(),
+        ))
     }
 
     async fn lookup_page_with_retry(
         &self,
         credentials: &BedrockCredentials,
-        region: &str,
         body: &[u8],
-        pacer: &mut RequestPacer<'_>,
-        budget: &HistoryBudget,
-        lookup_count: &mut usize,
+        lookup: &mut HistoryLookup<'_, '_>,
     ) -> Result<super::Response, VerificationError> {
         let mut retries = 0;
         loop {
-            pacer.wait(budget).await?;
-            *lookup_count = lookup_count.saturating_add(1);
-            let pending_response = budget
+            lookup.pacer.wait(lookup.budget).await?;
+            *lookup.lookup_count = lookup.lookup_count.saturating_add(1);
+            let pending_response = lookup
+                .budget
                 .run(self.request_headers(
                     credentials,
                     super::AwsRequest {
                         method: Method::POST,
-                        url: cloudtrail_endpoint(self, region)?,
-                        signing_region: region,
+                        url: cloudtrail_endpoint(self, lookup.region)?,
+                        signing_region: lookup.region,
                         service: "cloudtrail",
                         headers: vec![
                             (
@@ -871,7 +825,10 @@ impl BedrockVerifier {
             let response = if pending_response.is_definitive_denial() {
                 self.read_response(pending_response).await?
             } else {
-                budget.run(self.read_response(pending_response)).await??
+                lookup
+                    .budget
+                    .run(self.read_response(pending_response))
+                    .await??
             };
             if !response.failed(false) {
                 return Ok(response);
@@ -889,12 +846,12 @@ impl BedrockVerifier {
             {
                 return Err(error);
             }
-            if let Some(report) = pacer.on_throttle {
+            if let Some(report) = lookup.pacer.on_throttle {
                 // Even a successful poll can have several throttles. A fast
                 // check between them cannot count towards recovery.
                 report();
             }
-            budget.run(sleep(THROTTLE_BACKOFF[retries])).await?;
+            lookup.budget.run(sleep(THROTTLE_BACKOFF[retries])).await?;
             retries += 1;
         }
     }
@@ -983,7 +940,7 @@ fn parse_lookup_page(
     query_region: &str,
     allowed_retention_modes: &[&str],
 ) -> Result<LookupPage, VerificationError> {
-    let response: Value = serde_json::from_slice(body)
+    let response: Value = crate::strict_json::parse_unique_json(body)
         .map_err(|_| VerificationError::CloudTrailMalformed("LookupEvents JSON"))?;
     let response = response
         .as_object()
@@ -1055,7 +1012,7 @@ fn parse_cloudtrail_event(
     let cloudtrail_event = event.get("CloudTrailEvent").and_then(Value::as_str).ok_or(
         VerificationError::CloudTrailMalformed("missing CloudTrailEvent"),
     )?;
-    let detail: Value = serde_json::from_str(cloudtrail_event)
+    let detail: Value = crate::strict_json::parse_unique_json(cloudtrail_event.as_bytes())
         .map_err(|_| VerificationError::CloudTrailMalformed("CloudTrailEvent JSON"))?;
     let detail = detail
         .as_object()
@@ -1235,6 +1192,21 @@ fn history_budget_read_error() -> BedrockHistoryReadError {
             .to_owned(),
         kind: VerificationFailureKind::Transient,
     }
+}
+
+fn push_budget_error_once(audit: &mut BedrockHistoryAudit) {
+    if !audit
+        .read_errors
+        .iter()
+        .any(|error| error.message.contains("history request or deadline budget"))
+    {
+        audit.read_errors.push(history_budget_read_error());
+    }
+}
+
+fn regional_rules(informational: bool) -> impl Iterator<Item = EventRule> + 'static {
+    rules_for_scope(EventScope::Regional)
+        .filter(move |rule| (rule.behavior == EventBehavior::Informational) == informational)
 }
 
 fn parameter_value<'a>(params: Option<&'a Value>, keys: &[&str]) -> Option<&'a str> {

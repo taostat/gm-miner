@@ -471,6 +471,38 @@ clusters:
         serde_json::from_str(rendered).expect("rendered output is JSON")
     }
 
+    fn route_for<'a>(
+        out: &'a serde_json::Value,
+        provider: &str,
+        path: &str,
+    ) -> &'a serde_json::Value {
+        out.pointer(
+            "/static_resources/listeners/0/filter_chains/0/filters/0/typed_config/route_config/virtual_hosts/0/routes",
+        )
+        .and_then(serde_json::Value::as_array)
+        .expect("routes")
+        .iter()
+        .find(|route| {
+            route["match"]["path"] == path
+                && route["match"]["headers"].as_array().is_some_and(|headers| {
+                    headers.iter().any(|header| {
+                        header["name"] == "x-gm-provider"
+                            && header["string_match"]["exact"] == provider
+                    })
+                })
+        })
+        .expect("matching provider route")
+    }
+
+    fn cluster_named<'a>(out: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        out.pointer("/static_resources/clusters")
+            .and_then(serde_json::Value::as_array)
+            .expect("clusters")
+            .iter()
+            .find(|cluster| cluster["name"] == name)
+            .expect("cluster")
+    }
+
     /// The rendered `slot_config`, with the Lua state that owns it.
     fn lua_config(rendered: &str) -> (mlua::Lua, mlua::Table) {
         let lua = mlua::Lua::new();
@@ -566,7 +598,6 @@ clusters:
 
         assert!(!removes_session(route("kubetee", "/v1/chat/completions")));
         assert!(removes_session(route("kubetee", "/v1/models")));
-        assert!(removes_session(route("kubetee", "/v1/images/generations")));
         assert!(removes_session(route("openai", "/")));
     }
 
@@ -682,13 +713,20 @@ clusters:
             lua.globals().get("envoy_on_request").expect("request hook");
         let session_id = "0123456789abcdef".repeat(4);
 
-        for (provider, selector, want_session) in [
-            ("kubetee", Some("z-ai/glm-5.2"), true),
-            ("openai", None, false),
+        for (provider, method, path, selector, want_session) in [
+            (
+                "kubetee",
+                "POST",
+                "/v1/chat/completions",
+                Some("moonshotai/kimi-k3.1-pro-tee"),
+                true,
+            ),
+            ("kubetee", "GET", "/v1/models", None, false),
+            ("openai", "POST", "/v1/chat/completions", None, false),
         ] {
             let mut values = vec![
-                (":method", "POST"),
-                (":path", "/v1/chat/completions"),
+                (":method", method),
+                (":path", path),
                 ("x-gm-provider", provider),
                 ("x-gm-node-key", "secret-0001"),
                 ("x-gm-session-id", session_id.as_str()),
@@ -840,15 +878,7 @@ clusters:
                 .expect("render Bedrock route"),
         );
 
-        let route = out
-            .pointer(
-                "/static_resources/listeners/0/filter_chains/0/filters/0/typed_config/route_config/virtual_hosts/0/routes",
-            )
-            .and_then(serde_json::Value::as_array)
-            .expect("routes")
-            .iter()
-            .find(|route| route["match"]["path"] == "/v1/messages")
-            .expect("Bedrock route");
+        let route = route_for(&out, "anthropic", "/v1/messages");
         assert_eq!(route["match"]["path"], "/v1/messages");
         let has_action_retry_policy = |candidate: &serde_json::Value| {
             candidate
@@ -866,13 +896,7 @@ clusters:
             .expect("removed headers")
             .iter()
             .any(|header| header == "x-envoy-retry-on"));
-        let cluster = out
-            .pointer("/static_resources/clusters")
-            .and_then(serde_json::Value::as_array)
-            .expect("clusters")
-            .iter()
-            .find(|cluster| cluster["name"] == "bedrock_mantle_adapter")
-            .expect("loopback adapter cluster");
+        let cluster = cluster_named(&out, "bedrock_mantle_adapter");
         assert_eq!(
             cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]
                 ["socket_address"]["address"],
@@ -894,6 +918,59 @@ clusters:
         let config = lua_slot_config(&lua, source);
         let anthropic: mlua::Table = config.get("anthropic").expect("Anthropic slot config");
         assert!(anthropic.get::<bool>("no_retry").expect("no_retry"));
+    }
+
+    #[test]
+    fn combined_bedrock_routes_render_one_runtime_adapter_cluster() {
+        const BASE: &str = include_str!("../../image/envoy/base.yaml");
+        const AMAZON: &str = include_str!("../../image/envoy/upstreams/amazon.bedrock.yaml");
+        const ANTHROPIC_RUNTIME: &str =
+            include_str!("../../image/envoy/upstreams/anthropic.bedrock-runtime.yaml");
+        let fixture = Fixture::new(
+            BASE,
+            &[
+                ("amazon.bedrock.yaml", AMAZON),
+                ("anthropic.bedrock-runtime.yaml", ANTHROPIC_RUNTIME),
+            ],
+        );
+        let out = parsed(
+            &fixture
+                .render(
+                    &[("amazon", "bedrock"), ("anthropic", "bedrock-runtime")],
+                    VARS,
+                )
+                .expect("render both Bedrock Runtime selections"),
+        );
+
+        let amazon = route_for(&out, "amazon", "/v1/chat/completions");
+        let anthropic = route_for(&out, "anthropic", "/v1/messages");
+        assert_eq!(amazon["route"]["cluster"], "bedrock_runtime_adapter");
+        assert_eq!(anthropic["route"]["cluster"], "bedrock_runtime_adapter");
+        assert!(anthropic["request_headers_to_remove"]
+            .as_array()
+            .expect("removed headers")
+            .iter()
+            .any(|header| header == "x-envoy-retry-on"));
+        assert!(anthropic["request_headers_to_add"]
+            .as_array()
+            .expect("added headers")
+            .iter()
+            .any(|entry| entry["header"]["key"] == "anthropic-version"));
+        let clusters = out["static_resources"]["clusters"]
+            .as_array()
+            .expect("clusters");
+        assert_eq!(
+            clusters
+                .iter()
+                .filter(|cluster| cluster["name"] == "bedrock_runtime_adapter")
+                .count(),
+            1
+        );
+        assert_eq!(
+            cluster_named(&out, "bedrock_runtime_adapter")["load_assignment"]["endpoints"][0]
+                ["lb_endpoints"][0]["endpoint"]["address"]["socket_address"]["port_value"],
+            8086
+        );
     }
 
     #[test]

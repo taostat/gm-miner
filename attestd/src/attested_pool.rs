@@ -1,5 +1,11 @@
 //! Reusable HTTP/1 connections that were attested on their live TLS session.
 
+#![expect(
+    clippy::duration_suboptimal_units,
+    reason = "retain pre-existing second-based durations outside this change"
+)]
+
+use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
@@ -12,7 +18,14 @@ use hyper::client::conn::http1::SendRequest;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-pub const MAX_AGE: Duration = Duration::from_mins(10);
+/// Shared UTC clock for pooled connections and their approval checks.
+pub(crate) type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+pub(crate) fn system_clock() -> Clock {
+    Arc::new(Utc::now)
+}
+
+pub const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 pub const MAX_IDLE_AGE: Duration = Duration::from_secs(90);
 pub const MAX_REQUESTS: usize = 100;
 pub const MAX_IDLE: usize = 8;
@@ -23,6 +36,8 @@ pub struct PoolLimits {
     pub idle_age: Option<Duration>,
     pub requests: usize,
     pub idle: usize,
+    /// Require both an absolute deadline and a standing approval at every use.
+    pub require_expiring_approval: bool,
 }
 
 impl Default for PoolLimits {
@@ -32,8 +47,15 @@ impl Default for PoolLimits {
             idle_age: Some(MAX_IDLE_AGE),
             requests: MAX_REQUESTS,
             idle: MAX_IDLE,
+            require_expiring_approval: false,
         }
     }
+}
+
+/// A condition that admitted a connection and must still hold at every use.
+/// `holds` runs on each checkout and return, so it must not block or do I/O.
+pub trait Approval: Send + Sync + std::fmt::Debug {
+    fn holds(&self) -> bool;
 }
 
 pub struct Attested {
@@ -43,14 +65,18 @@ pub struct Attested {
     pub idle_since: Option<Instant>,
     pub expires_at: Option<DateTime<Utc>>,
     pub requests: usize,
+    /// Checked with the deadlines; a connection whose approval is lost is
+    /// never checked out again.
+    pub approval: Option<Arc<dyn Approval>>,
 }
 
 impl Attested {
-    fn usable(&self, limits: PoolLimits) -> bool {
-        self.usable_at(limits, Utc::now())
-    }
-
     fn usable_at(&self, limits: PoolLimits, now: DateTime<Utc>) -> bool {
+        if limits.require_expiring_approval
+            && (self.expires_at.is_none() || self.approval.is_none())
+        {
+            return false;
+        }
         self.expires_at.is_none_or(|deadline| now < deadline)
             && self.attested_at.elapsed() < limits.age
             && self.idle_since.is_none_or(|idle_since| {
@@ -61,10 +87,35 @@ impl Attested {
             && self.requests < limits.requests
             && !self.sender.is_closed()
             && !self.driver.is_finished()
+            && self
+                .approval
+                .as_ref()
+                .is_none_or(|approval| approval.holds())
     }
 
     pub fn retire(self) {
         drop(self);
+    }
+
+    /// Ask the peer to close gracefully, waiting up to two seconds. The
+    /// transport is aborted afterwards, or as soon as this is cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the connection task ended with an error.
+    pub async fn close(mut self, provider: &str) -> anyhow::Result<()> {
+        let driver = std::mem::replace(&mut self.driver, tokio::spawn(async { Ok(()) }));
+        let _abort = AbortOnDrop(driver.abort_handle());
+        drop(self);
+        crate::upstream_proxy::finish_connection(provider, driver).await
+    }
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -88,18 +139,23 @@ impl std::fmt::Debug for Attested {
     }
 }
 
-#[derive(Debug, Default)]
 pub struct Pool {
     idle: Mutex<Vec<Attested>>,
     limits: PoolLimits,
+    clock: Clock,
 }
 
 impl Pool {
     #[must_use]
     pub fn new(limits: PoolLimits) -> Self {
+        Self::with_clock(limits, system_clock())
+    }
+
+    pub(crate) fn with_clock(limits: PoolLimits, clock: Clock) -> Self {
         Self {
             idle: Mutex::new(Vec::new()),
             limits,
+            clock,
         }
     }
 
@@ -107,18 +163,18 @@ impl Pool {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         // Sweep the whole pool so a frequently reused entry cannot keep
         // older, closed transports occupying the remaining idle slots.
-        idle.retain(|connection| connection.usable(self.limits));
+        idle.retain(|connection| self.usable(connection));
         idle.pop()
     }
 
     pub fn give_back(&self, mut connection: Attested) {
         connection.idle_since = Some(Instant::now());
-        if !connection.usable(self.limits) {
+        if !self.usable(&connection) {
             connection.retire();
             return;
         }
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        idle.retain(|connection| connection.usable(self.limits));
+        idle.retain(|connection| self.usable(connection));
         if idle.len() < self.limits.idle {
             idle.push(connection);
         } else {
@@ -129,7 +185,7 @@ impl Pool {
 
     #[must_use]
     pub fn usable(&self, connection: &Attested) -> bool {
-        connection.usable(self.limits)
+        connection.usable_at(self.limits, (self.clock)())
     }
 
     #[must_use]
@@ -141,15 +197,41 @@ impl Pool {
     }
 }
 
+impl Default for Pool {
+    fn default() -> Self {
+        Self::new(PoolLimits::default())
+    }
+}
+
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the injected clock is intentionally omitted from debug output"
+)]
+impl fmt::Debug for Pool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Pool")
+            .field("idle", &self.idle)
+            .field("limits", &self.limits)
+            .finish()
+    }
+}
+
 pub struct Lease {
     body: Body,
     connection: Option<Attested>,
-    pool: Arc<Pool>,
+    pool: Option<Arc<Pool>>,
 }
 
 impl Lease {
     #[must_use]
     pub fn new(body: Body, connection: Attested, pool: Arc<Pool>) -> Self {
+        Self::with_pool(body, connection, Some(pool))
+    }
+
+    /// Keep the driver alive for the full body even when an HTTP error
+    /// makes the connection ineligible for reuse.
+    pub(crate) fn with_pool(body: Body, connection: Attested, pool: Option<Arc<Pool>>) -> Self {
         let mut lease = Self {
             body,
             connection: Some(connection),
@@ -163,9 +245,13 @@ impl Lease {
         // HTTP servers may stop polling after the final frame, without a
         // subsequent poll returning None.
         if self.body.is_end_stream() {
-            if let Some(connection) = self.connection.take() {
-                self.pool.give_back(connection);
-            }
+            self.finish();
+        }
+    }
+
+    fn finish(&mut self) {
+        if let (Some(connection), Some(pool)) = (self.connection.take(), &self.pool) {
+            pool.give_back(connection);
         }
     }
 }
@@ -181,11 +267,7 @@ impl HttpBody for Lease {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.body).poll_frame(context);
         match &polled {
-            Poll::Ready(None) => {
-                if let Some(connection) = this.connection.take() {
-                    this.pool.give_back(connection);
-                }
-            }
+            Poll::Ready(None) => this.finish(),
             Poll::Ready(Some(Err(_))) => {
                 if let Some(connection) = this.connection.take() {
                     connection.retire();
@@ -225,6 +307,7 @@ mod tests {
                 idle_since: None,
                 expires_at,
                 requests: 0,
+                approval: None,
             },
             peer,
         )
@@ -244,6 +327,35 @@ mod tests {
         let (expired, _peer) = connection(Some(Utc::now() - chrono::Duration::seconds(1))).await;
         pool.give_back(expired);
         assert_eq!(pool.idle(), 0);
+    }
+
+    #[derive(Debug)]
+    struct Switch(std::sync::atomic::AtomicBool);
+
+    impl Approval for Switch {
+        fn holds(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_approval_retires_a_connection_at_checkout_and_at_return() {
+        let approval = Arc::new(Switch(true.into()));
+        let pool = Pool::default();
+        let (mut idle, idle_peer) = connection(None).await;
+        idle.approval = Some(approval.clone());
+        pool.give_back(idle);
+        let (mut leased, leased_peer) = connection(None).await;
+        leased.approval = Some(approval.clone());
+        assert!(pool.usable(&leased));
+
+        approval.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!pool.usable(&leased));
+        assert!(pool.take().is_none());
+        assert_closed(idle_peer).await;
+        pool.give_back(leased);
+        assert_eq!(pool.idle(), 0);
+        assert_closed(leased_peer).await;
     }
 
     #[tokio::test]
@@ -307,7 +419,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn kubetee_keeps_its_existing_idle_reuse_window() {
         let pool = Pool::new(crate::kubetee_verify::pool::Limits::default().pool_limits());
-        let (connection, peer) = connection(None).await;
+        // Keep both admission conditions valid so only monotonic age retires it.
+        let (mut connection, peer) = connection(Some(DateTime::<Utc>::MAX_UTC)).await;
+        connection.approval = Some(Arc::new(Switch(true.into())));
         pool.give_back(connection);
         tokio::time::advance(MAX_IDLE_AGE).await;
         let reused = pool.take().unwrap();

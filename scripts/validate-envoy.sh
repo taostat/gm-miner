@@ -73,6 +73,11 @@ render azure-clouds GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" \
   OPENAI_UPSTREAM=azure \
   AZURE_OPENAI_ENDPOINT=https://gm-resource.openai.azure.com/ \
   AZURE_OPENAI_API_KEY=az
+render bedrock-mantle GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" \
+  ANTHROPIC_UPSTREAM=bedrock BEDROCK_REGION=us-east-1 BEDROCK_API_KEY=b
+render bedrock-runtime GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" \
+  ANTHROPIC_UPSTREAM=bedrock \
+  BEDROCK_RUNTIME_ACCESS_KEY_ID=AKIAEXAMPLE BEDROCK_RUNTIME_SECRET_ACCESS_KEY=r
 render bedrock GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" \
   ANTHROPIC_UPSTREAM=bedrock BEDROCK_REGION=us-east-1 BEDROCK_API_KEY=b \
   BEDROCK_RUNTIME_ACCESS_KEY_ID=AKIAEXAMPLE BEDROCK_RUNTIME_SECRET_ACCESS_KEY=r
@@ -81,12 +86,13 @@ python3 - "${WORK}/configs/kubetee-runtime.yaml" "${WORK}/configs/direct-all.yam
 import json
 import sys
 
-def routes(path):
+def provider_config(path):
     with open(path, encoding="utf-8") as config_file:
         config = json.load(config_file)
-    return config["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0][
+    host = config["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0][
         "typed_config"
-    ]["route_config"]["virtual_hosts"][0]["routes"]
+    ]["route_config"]["virtual_hosts"][0]
+    return host, config["static_resources"]["clusters"]
 
 def provider(route):
     for header in route.get("match", {}).get("headers", []):
@@ -100,15 +106,35 @@ def route_for(items, name, path_key, path):
             return item
     raise AssertionError(f"missing {name} route with {path_key} {path}")
 
-kubetee = routes(sys.argv[1])
-direct = routes(sys.argv[2])
-chat = route_for(kubetee, "kubetee", "path", "/v1/chat/completions")
-models = route_for(kubetee, "kubetee", "path", "/v1/models")
-openai = route_for(direct, "openai", "prefix", "/")
-assert "x-gm-session-id" not in chat["request_headers_to_remove"]
-assert "x-gm-session-id" in models["request_headers_to_remove"]
+def check_kubetee(host, clusters):
+    routes = [item for item in host["routes"] if provider(item) == "kubetee"]
+    chat = route_for(routes, "kubetee", "path", "/v1/chat/completions")
+    models = route_for(routes, "kubetee", "path", "/v1/models")
+    media = [
+        route_for(routes, "kubetee", "path", "/v1/images/generations"),
+        route_for(routes, "kubetee", "path", "/v1/videos"),
+        route_for(routes, "kubetee", "prefix", "/v1/videos/"),
+    ]
+    unsupported = route_for(routes, "kubetee", "prefix", "/")
+    forwarded = [chat, models, *media]
+    assert len(routes) == len(forwarded) + 1 and routes[-1] == unsupported
+    assert unsupported["direct_response"]["status"] == 400
+    assert all(cluster["name"] != "kubetee" for cluster in clusters)
+    assert "x-gm-session-id" not in chat["request_headers_to_remove"]
+    for item in [models, *media]:
+        assert "x-gm-session-id" in item["request_headers_to_remove"]
+    for item in forwarded:
+        assert item["route"]["cluster"] == "kubetee_verify_proxy"
+        for policy in ("retry_policy", "retry_policy_typed_config", "hedge_policy"):
+            assert policy not in host and policy not in item["route"], policy
+
+check_kubetee(*provider_config(sys.argv[1]))
+direct, clusters = provider_config(sys.argv[2])
+check_kubetee(direct, clusters)
+openai = route_for(direct["routes"], "openai", "prefix", "/")
 assert "x-gm-session-id" in openai["request_headers_to_remove"]
 print("ok: session header survives only on the KubeTEE chat route")
+print("ok: KubeTEE media routes use only the verifier without retries")
 PY
 
 # The rendered files are 0600 under a 0700 temp dir; ENVOY_UID=0 stops the
@@ -130,15 +156,21 @@ for config in "${WORK}"/configs/*.yaml; do
 done
 # Runtime checks of the Chutes and KubeTEE routes in the pinned Envoy image,
 # with no verifier listening on 127.0.0.1:8083 or 127.0.0.1:8084.
-# serve <config> <key env> <key> starts the named rendered config.
+# serve <config> <key env> <key> [Envoy args...] starts the named rendered config.
 serve() {
   local config="$1" key_env="$2" key="$3" container
+  shift 3
   container="$(docker run -d --rm -e ENVOY_UID=0 -e "${key_env}=${key}" \
+    --add-host llm.chutes.ai:127.0.0.1 \
     -v "${WORK}/configs:/configs:ro" \
     -v "${WORK}/ratls:/tmp/gm-ratls:ro" \
     -p 127.0.0.1::8080 \
-    "${ENVOY_IMAGE}" -c "/configs/${config}.yaml")"
+    "${ENVOY_IMAGE}" -c "/configs/${config}.yaml" "$@")"
   echo "${container}"
+}
+
+port_of() {
+  docker port "$1" 8080/tcp | head -n 1 | sed 's/.*://'
 }
 
 # Prints "<status> <body>" for one request to the served config.
@@ -148,7 +180,7 @@ request() {
   shift 3
   local body status
   body="$(mktemp)"
-  status="$(curl -sk -o "${body}" -X "${method}" -w '%{http_code}' \
+  status="$(curl -sk --max-time 5 -o "${body}" -X "${method}" -w '%{http_code}' \
     -H "x-gm-provider: ${PROVIDER:-chutes}" "$@" "https://127.0.0.1:${port}${path}" || true)"
   echo "${status:-000} $(tr '\n' ' ' <"${body}")"
   rm "${body}"
@@ -183,19 +215,35 @@ expect_log() {
   echo "ok: ${PROVIDER:-chutes}-runtime ${id} access log"
 }
 
+expect_kubetee_upstream_failure() {
+  local label="$1" container="$2" port="$3" request_id="$4" ok=0
+  shift 4
+  expect "${label}" 502 "envoy_upstream_error" \
+    "$(request "${port}" "$@" -H "x-gm-request-id: ${request_id}")" || ok=1
+  expect_log "${container}" "${request_id}" \
+    '"upstream_cluster":"kubetee_verify_proxy"' '"response_flags":"UF"' || ok=1
+  return "${ok}"
+}
+
+# An unknown provider gets a local 501, so readiness never waits on an upstream.
+await_listener() {
+  local port="$1"
+  for _ in $(seq 50); do
+    [[ "$(PROVIDER=unconfigured request "${port}" GET /v1/models)" == 501* ]] && return 0
+    sleep 0.2
+  done
+  echo "FAIL: listener on port ${port} did not become ready" >&2
+  return 1
+}
+
 chutes_runtime() {
   local keyed empty port empty_port got ok=0 tee='x-gm-upstream-model: zai-org/GLM-5.2-TEE'
   keyed="$(serve chutes-runtime CHUTES_API_KEY c)"
   empty="$(serve chutes-runtime CHUTES_API_KEY '')"
-  port="$(docker port "${keyed}" 8080/tcp | head -n 1 | sed 's/.*://')"
-  empty_port="$(docker port "${empty}" 8080/tcp | head -n 1 | sed 's/.*://')"
-  for _ in $(seq 50); do
-    if [[ "$(request "${port}" GET /v1/models)" != 000* ]] &&
-      [[ "$(request "${empty_port}" GET /v1/models)" != 000* ]]; then
-      break
-    fi
-    sleep 0.2
-  done
+  port="$(port_of "${keyed}")"
+  empty_port="$(port_of "${empty}")"
+  await_listener "${port}" || ok=1
+  await_listener "${empty_port}" || ok=1
   expect "empty selector" 400 "empty Chutes source model" \
     "$(request "${port}" POST /v1/chat/completions -H 'x-gm-upstream-model;')" || ok=1
   expect "repeated selector" 400 "ambiguous Chutes source model" \
@@ -229,35 +277,66 @@ chutes_runtime() {
 }
 chutes_runtime || failed=1
 
-# Wait until the served config answers on its port.
-await_listener() {
-  local port="$1"
-  for _ in $(seq 50); do
-    [[ "$(request "${port}" GET /v1/models)" != 000* ]] && return 0
-    sleep 0.2
-  done
-}
-
 kubetee_runtime() {
-  local container port ok=0 target='x-gm-upstream-model: z-ai/glm-5.3'
+  local container port ok=0 target='x-gm-upstream-model: moonshotai/kimi-k3.1-pro-tee' \
+    image='x-gm-upstream-model: minimaxai/minimax-h3-image-tee' \
+    video='x-gm-upstream-model: minimaxai/minimax-h3-tee'
   container="$(serve kubetee-runtime KUBETEE_API_KEY k)"
-  port="$(docker port "${container}" 8080/tcp | head -n 1 | sed 's/.*://')"
-  await_listener "${port}"
+  port="$(port_of "${container}")"
+  await_listener "${port}" || ok=1
   expect "off-list selector" 400 "missing or unsupported KubeTEE source model" \
     "$(request "${port}" POST /v1/chat/completions -H 'x-gm-upstream-model: mistralai/mistral-large-4')" || ok=1
+  expect "retired gateway name" 400 "missing or unsupported KubeTEE source model" \
+    "$(request "${port}" POST /v1/chat/completions -H 'x-gm-upstream-model: z-ai/glm-5.3')" || ok=1
   expect "missing selector" 400 "missing or unsupported KubeTEE source model" \
     "$(request "${port}" POST /v1/chat/completions)" || ok=1
-  expect "unreachable verifier" 502 "envoy_upstream_error" \
-    "$(request "${port}" POST /v1/chat/completions -H "${target}" \
-      -H 'x-gm-request-id: kt-unreachable')" || ok=1
-  expect_log "${container}" kt-unreachable \
-    '"upstream_cluster":"kubetee_verify_proxy"' '"response_flags":"UF"' || ok=1
-  expect "unverified path" 501 "provider not configured" \
+  expect_kubetee_upstream_failure "unreachable verifier" "${container}" "${port}" \
+    kt-unreachable POST /v1/chat/completions -H "${target}" || ok=1
+  expect "unsupported path" 400 "unsupported KubeTEE request path" \
     "$(request "${port}" POST /v1/completions -H "${target}")" || ok=1
+  expect "image selector mismatch" 400 "missing or unsupported KubeTEE source model" \
+    "$(request "${port}" POST /v1/images/generations -H "${target}")" || ok=1
+  expect_kubetee_upstream_failure "image generation uses verifier" "${container}" "${port}" \
+    kt-image-unreachable POST /v1/images/generations -H "${image}" || ok=1
+  expect_kubetee_upstream_failure "video creation uses verifier" "${container}" "${port}" \
+    kt-video-create-unreachable POST /v1/videos -H "${video}" \
+    -F 'model=minimaxai/minimax-h3-tee' -F 'prompt=test' || ok=1
+  expect_kubetee_upstream_failure "video status uses verifier" "${container}" "${port}" \
+    kt-video-status-unreachable GET /v1/videos/video-id -H "${video}" || ok=1
+  expect_kubetee_upstream_failure "video content uses verifier" "${container}" "${port}" \
+    kt-video-content-unreachable GET /v1/videos/video-id/content -H "${video}" || ok=1
   docker stop "${container}" >/dev/null
   return "${ok}"
 }
 PROVIDER=kubetee kubetee_runtime || failed=1
+
+# Both cases set UO. Only a full request pool should signal saturation.
+overflow_runtime() {
+  local container port ok=0
+  container="$(serve chutes-runtime CHUTES_API_KEY test-key --config-yaml "
+layered_runtime:
+  layers:
+  - name: overflow_test
+    static_layer:
+      circuit_breakers.chutes.default.max_pending_requests: 0
+      upstream.maintenance_mode.chutes_verify_proxy: 100
+")"
+  port="$(port_of "${container}")"
+  await_listener "${port}" || ok=1
+  expect "circuit-breaker overflow" 429 '{"error":"miner saturated: concurrent request limit reached"}' \
+    "$(request "${port}" POST /v1/chat/completions \
+      -H 'x-gm-upstream-model: zai-org/GLM-5.2' -H 'x-gm-request-id: overflow')" || ok=1
+  expect_log "${container}" overflow '"upstream_cluster":"chutes"' \
+    '"response_flags":"UO"' || ok=1
+  expect "cluster maintenance" 503 "maintenance mode" \
+    "$(request "${port}" POST /v1/chat/completions \
+      -H 'x-gm-upstream-model: zai-org/GLM-5.2-TEE' -H 'x-gm-request-id: maintenance')" || ok=1
+  expect_log "${container}" maintenance '"response_code_details":"maintenance_mode"' \
+    '"response_flags":"UO"' || ok=1
+  docker stop "${container}" >/dev/null
+  return "${ok}"
+}
+PROVIDER=chutes overflow_runtime || failed=1
 
 # Counts what reaches a fake Gemini upstream that reads each request in full,
 # records "<method> <path>", then resets the connection before any response
@@ -340,8 +419,8 @@ PY
     -v "${WORK}/ratls:/tmp/gm-ratls:ro" \
     -p 127.0.0.1::8080 \
     "${ENVOY_IMAGE}" -c /configs/gemini-runtime.yaml)"
-  port="$(docker port "${container}" 8080/tcp | head -n 1 | sed 's/.*://')"
-  await_listener "${port}"
+  port="$(port_of "${container}")"
+  await_listener "${port}" || ok=1
   : >"${dispatches}"
   expect "generation reset" 502 "envoy_upstream_error" \
     "$(request "${port}" POST /v1beta/models/gemini-3.1-flash-image:generateContent \

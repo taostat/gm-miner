@@ -15,27 +15,27 @@
 #   2. gm-miner-attestd — serves GET /attestation/info with a fresh
 #      Intel TDX quote from the dstack guest agent. Bound to loopback;
 #      envoy routes the single /attestation/info path to it.
-#   3. gm-near-verify-proxy (when NEAR_API_KEY is configured) — verifies
-#      nonce-bound TDX, GPU, model and live TLS-key evidence on the exact
-#      upstream connection used for each NEAR inference request.
+#   3. gm-near-verify-proxy (when NEAR_API_KEY is configured) — attests the
+#      NEAR AI Cloud gateway connection and the model replicas behind it,
+#      and end-to-end encrypts each NEAR request to the attested model key.
 #   4. gm-chutes-verify-proxy (when CHUTES_API_KEY is configured) — admits
 #      Chutes instances on verified TDX, GPU and measurement evidence and
 #      carries confidential Chutes requests end to end encrypted to the
 #      admitted instance key.
 #   5. gm-kubetee-verify-proxy (when KUBETEE_API_KEY is configured) —
-#      attests each upstream connection to KubeTEE (nonce-bound TDX quote,
-#      event-log replay, TLS-possession proof) before sending chat
-#      requests on it, and renews it every 10 minutes.
-#   6. gm-bedrock-mantle-proxy (when ANTHROPIC_UPSTREAM=bedrock) —
+#      checks nonce-bound SNP evidence, TLS key possession and release
+#      approval before sending chat, media or model-list requests on each
+#      upstream connection.
+#   6. gm-bedrock-mantle-proxy (when a Bedrock API key is configured) —
 #      accepts registry-bound Anthropic Messages models on 127.0.0.1:8085
 #      and constructs the fixed Mantle request.
 #   7. gm-bedrock-runtime-proxy (when Bedrock Runtime credentials are
-#      configured) — accepts registry-bound Chat Completions models on
+#      configured) — accepts registry-bound Chat Completions and Anthropic
+#      Messages models on
 #      127.0.0.1:8086 and refuses each region until that region's account
-#      checks pass, and again while a check cannot complete. A region that
-#      fails its first definitive check is retried after the CloudTrail
-#      history lookback; a failed check after admission stops the adapter,
-#      which stops the container.
+#      checks pass, and again until both tiers pass after a transient error
+#      or binding change. A definitive failure after admission stops the
+#      adapter, which stops the container.
 #   8. envoy — the data plane on :8080. Terminates RA-TLS with the
 #      minted certificate, proxies provider inference traffic and the
 #      registry's x-gm-provider capability probes, and forwards
@@ -214,18 +214,20 @@ AZURE_ENABLED=0
 case "${ANTHROPIC_UPSTREAM}" in
   direct) ;;
   bedrock)
-    if [[ -z "${BEDROCK_REGION:-}" ]]; then
-      log "error: BEDROCK_REGION must be set when ANTHROPIC_UPSTREAM=bedrock"
+    if [[ -z "${BEDROCK_API_KEY:-}" && (-z "${BEDROCK_RUNTIME_ACCESS_KEY_ID:-}" || -z "${BEDROCK_RUNTIME_SECRET_ACCESS_KEY:-}") ]]; then
+      log "error: set BEDROCK_API_KEY or both Bedrock Runtime credentials when ANTHROPIC_UPSTREAM=bedrock"
       exit 1
     fi
-    if [[ -z "${BEDROCK_API_KEY:-}" ]]; then
-      log "error: BEDROCK_API_KEY must be set when ANTHROPIC_UPSTREAM=bedrock"
-      exit 1
-    fi
-    require_single_slot BEDROCK_API_KEY "${BEDROCK_API_KEY}" "ANTHROPIC_UPSTREAM=bedrock"
-    if [[ "${BEDROCK_REGION}" != "us-east-1" ]]; then
-      log "error: BEDROCK_REGION: Bedrock Mantle Messages is qualified only in us-east-1"
-      exit 1
+    if [[ -n "${BEDROCK_API_KEY:-}" ]]; then
+      if [[ -z "${BEDROCK_REGION:-}" ]]; then
+        log "error: BEDROCK_REGION must be set when BEDROCK_API_KEY is set"
+        exit 1
+      fi
+      require_single_slot BEDROCK_API_KEY "${BEDROCK_API_KEY}" "ANTHROPIC_UPSTREAM=bedrock"
+      if [[ "${BEDROCK_REGION}" != "us-east-1" ]]; then
+        log "error: BEDROCK_REGION: Bedrock Mantle Messages is qualified only in us-east-1"
+        exit 1
+      fi
     fi
     # Envoy only reaches the loopback adapter. The adapter pins the Mantle
     # hostname, TLS roots, path and model mapping in measured Rust code.
@@ -386,6 +388,8 @@ if [[ "${ANTHROPIC_UPSTREAM}" == "direct" && -n "${ANTHROPIC_API_KEY:-}" ]]; the
 fi
 if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" && -n "${BEDROCK_API_KEY:-}" ]]; then
   fan_out_slots anthropic BEDROCK_API_KEY
+elif [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" ]]; then
+  fan_out_slots anthropic BEDROCK_RUNTIME_SECRET_ACCESS_KEY
 fi
 if [[ "${OPENAI_UPSTREAM}" == "direct" && -n "${OPENAI_API_KEY:-}" ]]; then
   fan_out_slots openai OPENAI_API_KEY
@@ -468,6 +472,10 @@ fi
 # The rendered config goes to a writable path; the baked-in templates
 # stay untouched.
 RENDERED_CONFIG="${GM_RENDERED_CONFIG:-/tmp/envoy.rendered.yaml}"
+ENVOY_ANTHROPIC_UPSTREAM="${ANTHROPIC_UPSTREAM}"
+if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" && "${BEDROCK_RUNTIME_UPSTREAM}" == "bedrock" ]]; then
+  ENVOY_ANTHROPIC_UPSTREAM=bedrock-runtime
+fi
 GM_NODE_SECRET="${GM_NODE_SECRET:-}" \
   GM_BENCHMARK_HOST="${BENCHMARK_HOST}" \
   GM_ANTHROPIC_HOST="${ANTHROPIC_HOST}" \
@@ -476,7 +484,7 @@ GM_NODE_SECRET="${GM_NODE_SECRET:-}" \
   "${GMCLI_BIN:-gmcli}" render-envoy \
   --template-dir "${GM_ENVOY_TEMPLATE_DIR:-/etc/envoy}" \
   --out "${RENDERED_CONFIG}" \
-  --select "anthropic=${ANTHROPIC_UPSTREAM}" \
+  --select "anthropic=${ENVOY_ANTHROPIC_UPSTREAM}" \
   --select "openai=${OPENAI_UPSTREAM}" \
   --select "amazon=${BEDROCK_RUNTIME_UPSTREAM}"
 
@@ -489,7 +497,7 @@ fi
 log "benchmark route proxies to https://${BENCHMARK_HOST} (GM_NETWORK=${GM_NETWORK})"
 
 if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" ]]; then
-  log "anthropic Bedrock Mantle adapter uses fixed us-east-1 provider and network-selected model bindings"
+  log "anthropic Bedrock route uses network-selected model bindings"
 fi
 if [[ "${OPENAI_UPSTREAM}" == "azure" ]]; then
   log "openai route proxies to Azure OpenAI at https://${OPENAI_HOST}"
@@ -571,11 +579,8 @@ wait_for_loopback_port() {
 
 # ── Launch the NEAR attestation proxy ─────────────────────────────────
 # NEAR routes exist only when a key is configured. The long-running proxy
-# verifies each inference over the exact TLS connection it forwards on and
-# fails that request closed. Do not make every closed-list origin a global
-# startup dependency: one unavailable model must not take unrelated models
-# or providers out of service. Process supervision below remains the proxy
-# readiness gate; if the proxy itself exits, the whole container exits.
+# encrypts each inference to a model key it attested itself. Per-model
+# checks run on demand so unrelated models and providers remain available.
 if [[ -n "${NEAR_API_KEY:-}" ]]; then
   log "starting NEAR verification proxy on 127.0.0.1:8082"
   gm-near-verify-proxy &
@@ -594,7 +599,7 @@ if [[ -n "${CHUTES_API_KEY:-}" ]]; then
 fi
 
 # ── Launch the KubeTEE verification proxy ─────────────────────────────
-# Envoy sends KubeTEE chat and model-list requests to this proxy on
+# Envoy sends KubeTEE chat, media and model-list requests to this proxy on
 # 127.0.0.1:8084. It attests each upstream connection when it opens it, so
 # it has no startup dependency on KubeTEE; supervision below brings the container
 # down if it exits.
@@ -606,7 +611,7 @@ fi
 
 # Start the adapter before Envoy can accept Bedrock requests. It fixes the
 # model selector, Mantle hostname, path, TLS roots and configured credential.
-if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" ]]; then
+if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" && -n "${BEDROCK_API_KEY:-}" ]]; then
   log "starting Bedrock Mantle adapter on 127.0.0.1:8085"
   gm-bedrock-mantle-proxy &
   BEDROCK_PROXY_PID=$!

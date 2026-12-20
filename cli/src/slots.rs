@@ -152,7 +152,7 @@ pub fn provider_slots_for_keys(
         add_provider_slots(
             &mut slots,
             "anthropic",
-            keys.bedrock_api_key.as_deref(),
+            keys.bedrock_messages_key(),
             node_secret,
         )?;
     }
@@ -164,18 +164,12 @@ pub fn provider_slots_for_keys(
             node_secret,
         )?;
     }
-    if keys
-        .bedrock_runtime_access_key_id
-        .as_deref()
-        .is_some_and(|id| !trim_ascii(id).is_empty())
-    {
-        add_provider_slots(
-            &mut slots,
-            "amazon",
-            keys.bedrock_runtime_secret_access_key.as_deref(),
-            node_secret,
-        )?;
-    }
+    add_provider_slots(
+        &mut slots,
+        "amazon",
+        keys.bedrock_runtime_secret(),
+        node_secret,
+    )?;
     Ok(slots)
 }
 
@@ -336,6 +330,25 @@ mod tests {
         let slots = provider_slots_for_keys(&keys, SECRET).expect("Bedrock slot");
         let expected = derive_slot_id("anthropic", "bedrock-key", SECRET).expect("slot id");
         assert_eq!(slots["anthropic"], [expected]);
+    }
+
+    #[test]
+    fn runtime_only_messages_registers_the_provider_slot_used_by_the_image() {
+        let keys = ProviderKeys {
+            anthropic_upstream: Some("bedrock".to_owned()),
+            bedrock_runtime_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".to_owned()),
+            bedrock_runtime_secret_access_key: Some("runtime/secret+key".to_owned()),
+            ..ProviderKeys::default()
+        };
+        keys.validate_upstreams().expect("Runtime without Mantle");
+        let slots = provider_slots_for_keys(&keys, SECRET).expect("slots");
+        for provider in ["anthropic", "amazon"] {
+            assert_eq!(keys.worker_backends()[provider], "bedrock");
+            assert_eq!(
+                slots[provider],
+                [derive_slot_id(provider, "runtime/secret+key", SECRET).expect("slot")]
+            );
+        }
     }
 
     #[test]

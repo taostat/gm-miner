@@ -39,6 +39,8 @@ pub enum VerificationError {
     CloudTrailFutureAnchor,
     #[error("AWS Chat Completions response did not contain a model identifier")]
     MalformedChatCompletion,
+    #[error("AWS Anthropic Messages response did not contain a model identifier")]
+    MalformedAnthropicMessages,
     #[error("invalid region name")]
     InvalidRegion,
     #[error("invalid Bedrock inference profile selector")]
@@ -125,6 +127,7 @@ pub(crate) fn classify(error: &VerificationError) -> VerificationFailureKind {
         | VerificationError::Decode(_)
         | VerificationError::StsXml
         | VerificationError::MalformedChatCompletion
+        | VerificationError::MalformedAnthropicMessages
         | VerificationError::Incomplete(_) => VerificationFailureKind::Transient,
         VerificationError::HttpStatus {
             status,

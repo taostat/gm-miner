@@ -13,44 +13,26 @@ behind the existing Anthropic/OpenAI routes) and your own funded
 admission: Azure OpenAI chat completions and Foundry Messages are qualified only when the
 image's `upstream-model-hop` feature and the registry's `upstream-model-echo` capability are
 both present. Azure Responses is unqualified because its echo is the deployment name.
-Bedrock Mantle accepts models listed in the fixed network-selected registry binding snapshot
-in `us-east-1`; it requires the `bedrock-mantle-model-bindings-v1` approved image feature and
-the selected binding's row revision. The measured adapter validates the raw provider response
-identity, then canonicalizes the response model before releasing content. Its request checks
-keep the 20 MiB body limit and require a strict duplicate-key-free top-level JSON object, the
-bound model id and optional boolean `stream`. It rewrites only the model and lets Bedrock
-validate every other body field. It forwards one optional validated `anthropic-beta` header
-unchanged; other buyer headers are not forwarded. The adapter supplies the worker credential
-and fixed protocol headers. Bedrock Runtime serves `amazon` Chat Completions models listed in
-the network-selected registry binding snapshot through a separate measured adapter; it requires
-the `bedrock-runtime-bindings-v1` approved image feature. Unary responses require a valid
-`usage` block before the adapter returns HTTP 200. The adapter refuses a region until
-that region's account checks pass, refuses it again whenever a check cannot complete until both
-check tiers pass again. A definitive failure after admission stops the container; transient
-failures and stale evidence close the affected region until checks pass again. `gmcli doctor`
-reads the selected network's fixed registry v2 bindings
-over verified HTTPS and checks every verification region using the bindings' shared retention
-modes. If the registry cannot be read, doctor reports that without substituting a default region
-or mode. An empty regional mode intersection rejects the new snapshot, keeps the last accepted
-snapshot, and makes the adapter's `/healthz` return 503; inference remains available through the
-last accepted bindings, or returns 503 when no snapshot has been accepted. A definitive failure
-before first admission schedules another attempt after the CloudTrail history lookback window
-plus overlap.
-Older images and unadmitted models remain
-unavailable. Direct Anthropic/OpenAI routes use
+Bedrock serves registry-bound models through measured Mantle and Runtime adapters.
+The registry selects the transport, model and region for each binding. The adapter verifies
+the binding revision and upstream model identity before releasing content under the
+canonical model name. Runtime also requires current verification in all regions named
+by the binding. See [Bedrock operator requirements](BEDROCK_VERIFY_NOTES.md).
+
+Direct Anthropic/OpenAI routes use
 verified key slots enforced by the miner runtime. The `gmcli` tool
 handles the full operator lifecycle from your laptop.
 
 | Path | Description |
 |---|---|
-| `image/` | Miner container image with eleven provider routes (Anthropic / OpenAI / Gemini / Chutes / Z.ai / Moonshot / DeepInfra / KubeTEE / Engy / Moonmath / NEAR) and an optional `benchmark` route to a synthetic upstream. Anthropic can target direct Anthropic, AWS Bedrock, or Microsoft Foundry; OpenAI can target direct OpenAI or Azure OpenAI. NEAR requests pass through an in-image verifier which attests the exact upstream TLS connection before forwarding. Chutes `-TEE` requests pass through an in-image verifier which admits the Chutes instance on verified TDX, GPU and measurement evidence and encrypts each request end to end to its attested key. KubeTEE chat requests pass through an in-image verifier which attests each upstream TLS connection before forwarding on it. Pinned to digest. At startup the entrypoint mints the data-plane RA-TLS certificate (one-shot), then runs the attestation server, optional NEAR, Chutes, KubeTEE, Bedrock Mantle and Bedrock Runtime adapters, and the Envoy data plane. |
+| `image/` | Miner container image with twelve provider routes (Anthropic / OpenAI / Gemini / Chutes / Z.ai / Moonshot / DeepInfra / KubeTEE / Engy / Moonmath / NEAR / Amazon Runtime) and an optional `benchmark` route to a synthetic upstream. Anthropic can target direct Anthropic, AWS Bedrock, or Microsoft Foundry; OpenAI can target direct OpenAI or Azure OpenAI. NEAR requests pass through an in-image verifier which attests the NEAR AI Cloud gateway and the model replicas behind it, then end-to-end encrypts each request to the attested model key. Chutes `-TEE` requests pass through an in-image verifier which admits the Chutes instance on verified TDX, GPU and measurement evidence and encrypts each request end to end to its attested key. KubeTEE chat and media requests pass through an in-image verifier which attests each upstream TLS connection before forwarding. Pinned to digest. At startup the entrypoint mints the data-plane RA-TLS certificate (one-shot), then runs the attestation server, optional NEAR, Chutes, KubeTEE, Bedrock Mantle and Bedrock Runtime adapters, and the Envoy data plane. |
 | `cli/` | `gmcli` CLI (Rust + clap). Operator commands handle login, image registration, products, and prices. The image also uses its hidden `slot-env` command to derive upstream key slots inside the TEE. |
 | `dstack/` | Docker Compose template for the miner workload; `gmcli deploy` renders it and submits it to Phala Cloud. |
 | `docs/` | Operator-facing docs including reproducibility caveats. |
 
 ## Quick start
 
-Three steps to a running miner.
+Three steps to a running miner, and one to hear from the registry.
 
 1. **Install Phala CLI 1.2.1 or newer** (the miner deploys to Phala Cloud) and have a funded account:
 
@@ -94,7 +76,12 @@ Three steps to a running miner.
    ```
 
    `gmcli init` walks you through hotkey → login → provider keys → deploy → declare products,
-   then offers optional payout-address setup. It skips lifecycle steps already done. That's it.
+   then offers optional payout-address and notification setup. It skips lifecycle steps already
+   done.
+
+4. **Get notified.** The registry sends notices when a worker is suspended or restored, or
+   when the image version it runs is revoked. Set a channel in the last step of `gmcli init`,
+   or follow [Get notified](#7-get-notified) later.
 
 ## Manual setup (advanced)
 
@@ -176,21 +163,19 @@ DeepInfra, Engy's GLM/Kimi routes, Moonmath, NEAR and KubeTEE are *sourcing*
 upstreams: they serve buyer products under existing names rather than appearing
 in the catalog under their own names. Engy's Qwen3.6 35B-A3B and Qwen3.8 27B are
 instead buyer-visible products. Engy's `deepseek-v4.1-flash` is a source route for
-the canonical `deepseek-v4.1-flash` buyer product. KubeTEE's chat routes serve the
-`-tee` buyer products `zai/glm-5.2-tee`, `zai/glm-5.3-tee`, `zai/glm-5.3-flash-tee`,
-`deepseek/deepseek-v4.1-flash-tee`, `deepseek/deepseek-v4.1-flash-1017-tee`,
-`moonshot/kimi-k3-tee`, `moonshot/kimi-k3.1-pro-tee` and
-`xiaomi/mimo-v2.6-pro-ultraspeed-tee`, and their ordinary siblings through the
-catalog's explicit links. The precise model ids are listed in the
+the canonical `deepseek-v4.1-flash` buyer product. KubeTEE's verifier serves the
+chat selector `moonshotai/kimi-k3.1-pro-tee` and the H3 image and video selectors
+`minimaxai/minimax-h3-image-tee` and `minimaxai/minimax-h3-tee`. The precise model ids are listed in the
 [miner model sourcing matrix](docs/provider-model-support.md). One model can have several such
-routes and none of them is canonical. Setting one of those keys is what makes the matching route
-available to you. A single worker can serve only one route per model, so run two workers to use
+routes and none of them is canonical. Setting a key configures the miner for that provider.
+The registry publishes routes and checks worker eligibility. A single worker can serve only one route per model, so run two workers to use
 two upstreams for the same model. Run `gmcli sources` to see the routes your registry currently
 publishes, and read [sourcing routes](docs/sourcing.md) for setup and settlement details.
 
-KubeTEE chat requests pass through an in-image verifier that attests each connection to
-`llm.kubetee.ai` before sending requests on it and serves only the chat models compiled into the
-image; see
+KubeTEE chat, image generation, and video requests pass through an in-image
+verifier that attests each upstream TLS connection to `llm.kubetee.ai` before
+sending requests on it. The verifier checks the selected model against its
+closed chat, image, or video list and streams video content responses; see
 [KubeTEE attestation verification](docs/sourcing.md#kubetee-attestation-verification).
 
 The Gemini image-generation products `gemini-3.1-flash-lite-image` and
@@ -225,27 +210,36 @@ Cloud registration, recovery and declaration require registry capability
 `upstream-model-echo`; deployment also requires the approved image feature
 `upstream-model-hop`. These contract names are unchanged. The gateway checks each response's
 model echo. Azure Responses still returns a typed JSON 400 because its echo identifies the
-deployment name. Bedrock Mantle uses the fixed network-selected model-binding endpoint in
-`us-east-1` and needs the `bedrock-mantle-model-bindings-v1` approved image feature. The
-gateway supplies the selected binding's row revision; the measured adapter validates the raw
-provider identity and rewrites it to the canonical model before content release.
-Bedrock Runtime needs the `bedrock-runtime-bindings-v1` approved image feature and uses one
-HMAC slot under provider `amazon`, derived from the runtime secret access key. Configure it with
-both IAM user access key values:
+deployment name.
+
+Bedrock Mantle serves Claude Messages in `us-east-1` with the approved
+`bedrock-mantle-model-bindings-v1` image feature. Existing Mantle miners keep their
+`--bedrock-region` and `--bedrock-api-key` settings and their Anthropic slot.
+This image reads the registry's v2 snapshot for both adapters. Older Mantle-only
+images continue to use the v1 snapshot.
+
+Bedrock Runtime serves Amazon Ergo through Chat Completions and Claude through Messages.
+Use matching releases of `gmcli` and the approved `bedrock-runtime-bindings-v1` image.
+The two Runtime credential variables bring the measured environment list from 30 to 32
+entries and change the compose hash. To enable both APIs, configure a dedicated IAM user
+and select Bedrock for Anthropic:
 
 ```sh
 gmcli set-api-keys \
-  --bedrock-runtime-access-key-id <AKIA...> \
-  --bedrock-runtime-secret-access-key <secret>
+  --anthropic-upstream bedrock \
+  --bedrock-runtime-access-key-id "$BEDROCK_RUNTIME_ACCESS_KEY_ID" \
+  --bedrock-runtime-secret-access-key "$BEDROCK_RUNTIME_SECRET_ACCESS_KEY"
 ```
 
-The image starts the Runtime adapter beside every other route. A region whose first definitive
-account check fails remains refused (HTTP 503) while the rest of the miner keeps serving, and the
-adapter schedules another attempt after the CloudTrail history lookback window plus overlap. A
-check that cannot complete, or evidence that expires, closes the region until both check tiers pass
-again; a failed check after the region was admitted stops the container. A permission error on a
-check call is a failed check. See
-[Bedrock verifier operator requirements](BEDROCK_VERIFY_NOTES.md).
+Omit `--anthropic-upstream` to leave the existing Anthropic selection unchanged.
+The Runtime secret supplies the Amazon slot and, for Runtime-only Messages, the Anthropic
+slot. With both credential sets, the v2 binding selects Mantle or Runtime per Messages
+request. Runtime requests always use the Runtime credentials for signing.
+
+Run `gmcli doctor` before deployment. It can send billable one-token probes.
+See [Bedrock operator requirements](BEDROCK_VERIFY_NOTES.md) for permissions and regional
+admission.
+
 Azure OpenAI and Foundry each accept exactly one HMAC slot derived from their single cloud key;
 all other slot ids return 421. Cloud keys cannot contain semicolons.
 
@@ -406,9 +400,39 @@ gmcli status
 ```
 
 Shows your registration state and, for each declared product, whether it is offered and
-eligible, plus the per-Mtok rate you will actually receive.
+eligible, plus the per-Mtok rate you will actually receive. A `Notify` line appears while no
+verified notification channel is set.
 
-### 7. Monitor your earnings
+### 7. Get notified
+
+Choose a Discord, Telegram, Slack or HTTPS JSON webhook destination, written as an
+[Apprise](https://github.com/caronc/apprise/wiki) URL:
+
+- Discord webhook: `discord://<webhook_id>/<webhook_token>`
+- Telegram bot: `tgram://<bot_token>/<chat_id>`
+- Slack: `slack://<tokenA>/<tokenB>/<tokenC>`
+- JSON webhook: `jsons://example.com/webhook`
+
+Run this command, paste the URL, press Enter, then press Ctrl-D.
+
+```sh
+gmcli notifications set -
+```
+
+Replace `123456` with the six-digit code sent to your channel, then check its status.
+
+```sh
+gmcli notifications confirm 123456
+gmcli notifications status
+```
+
+`set -` reads stdin until EOF, so the URL stays out of your shell history; gmcli never prints
+or saves it. Setting a channel replaces the previous one. The code expires after 15 minutes;
+run `set -` again for a new one. `gmcli status` reminds you while no verified channel is set,
+and `gmcli notifications list` shows recent notices even without a channel. See the
+[command reference](#command-reference) for `off` and `--digest`.
+
+### 8. Monitor your earnings
 
 ```sh
 gmcli earnings
@@ -533,11 +557,11 @@ shows it `active`. gmcli reuses the worker's `worker_id` and node secret.
 
 | Command | Description |
 |---|---|
-| `gmcli init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products → optional payout address |
+| `gmcli init` | Guided onboarding wizard: register hotkey → login → set keys → deploy → declare products → optional payout address → optional notifications |
 | `gmcli login` | Device-code OAuth login; stores credentials in `~/.gmcli/config.json` |
 | `gmcli register-hotkey` | Record the serving hotkey (`--hotkey-ss58` or assisted via btcli) |
 | `gmcli deploy` | Full deploy: fetch approved image, launch Phala CVM, verify hashes, register worker |
-| `gmcli set-api-keys` | Persist provider API keys (Anthropic, OpenAI, Google, Chutes, Z.ai, Moonshot, DeepInfra, KubeTEE, Engy, Moonmath, NEAR) |
+| `gmcli set-api-keys` | Persist provider API keys and Bedrock Runtime IAM credentials (Anthropic, OpenAI, Google, Chutes, Z.ai, Moonshot, DeepInfra, KubeTEE, Engy, Moonmath, NEAR) |
 | `gmcli declare-product` | Declare a single model offer with a discount |
 | `gmcli declare-products` | Fan one discount across the catalog or one provider's slice |
 | `gmcli undeclare-product` | Withdraw a single offer; re-declaring re-offers it |
@@ -555,7 +579,7 @@ shows it `active`. gmcli reuses the worker's `worker_id` and node secret.
 | `gmcli payout-address confirm <signature>` | Submit the coldkey signature returned by `btcli wallet sign` |
 | `gmcli payout-address show` | Show the current payout address, any pending challenge and history |
 | `gmcli doctor` | Preflight checklist (network, login, keys, Phala CLI + key, hotkey) |
-| `gmcli check-streaming` | Show registry-reported worker health, each offered product's coverage and eligibility, and recorded gateway traffic by provider/model (TTFT, TPS, success percentage, requests) |
+| `gmcli check-streaming` | Show each worker's status and image, last successful attestation, any attestation error, recovery details and unverified key slots; each offered product's worker coverage and eligibility with ineligibility reasons and hints; and recorded gateway traffic by provider/model (TTFT, TPS, success percentage, requests). No requests are sent to workers. Amazon Runtime health uses the same registry view as other providers. |
 | `gmcli update` | Upgrade gmcli in place to the latest release (no login required) |
 | `gmcli worker add` | Attach a new Phala CVM as an additional worker |
 | `gmcli worker list` | List workers with per-worker status, last attestation, and image version (supported, deprecated with its grace epoch, or revoked) |
@@ -582,8 +606,8 @@ over https (plain http only to localhost); to use a different registry, run
 
 **`gmcli doctor` is the first diagnostic step.** It prints a green/red checklist of everything
 deploy needs and names the command that fixes each red item.
-For Bedrock runtime credentials, doctor also checks the account's change history for
-capture-setting changes; see [Bedrock verifier operator requirements](BEDROCK_VERIFY_NOTES.md).
+For Bedrock Runtime, doctor reports regional eligibility and model probe results.
+See [Bedrock operator requirements](BEDROCK_VERIFY_NOTES.md).
 
 | Symptom | Fix |
 |---|---|

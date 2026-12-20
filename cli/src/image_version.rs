@@ -443,7 +443,7 @@ mod tests {
                 "upstream-key-slots",
                 "upstream-model-hop",
                 BEDROCK_MANTLE_IMAGE_FEATURE,
-                "bedrock-runtime-bindings-v1",
+                BEDROCK_RUNTIME_IMAGE_FEATURE,
                 "deepinfra-native-images",
                 "chutes-verified-chat",
                 "kubetee-attested-chat",

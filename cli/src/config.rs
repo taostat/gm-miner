@@ -582,6 +582,43 @@ impl ProviderKeys {
         crate::types::Provider::iter().filter_map(move |p| self.direct_key(&p))
     }
 
+    /// The Messages slot stays stable when a Mantle worker adds Runtime.
+    #[must_use]
+    pub(crate) fn bedrock_messages_key(&self) -> Option<&str> {
+        self.bedrock_api_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .or_else(|| self.bedrock_runtime_secret())
+    }
+
+    /// Return the Runtime key pair in the form accepted by the image.
+    ///
+    /// # Errors
+    /// Rejects incomplete pairs and values outside the deployment rules.
+    pub fn bedrock_runtime_credentials(&self) -> Result<Option<(&str, &str)>> {
+        match (
+            self.bedrock_runtime_access_key_id.as_deref(),
+            self.bedrock_runtime_secret_access_key.as_deref(),
+        ) {
+            (None, None) => Ok(None),
+            (Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => {
+                crate::env_rules::check_env_value("BEDROCK_RUNTIME_ACCESS_KEY_ID", id)?;
+                crate::env_rules::check_env_value("BEDROCK_RUNTIME_SECRET_ACCESS_KEY", secret)?;
+                Ok(Some((id, secret)))
+            }
+            _ => anyhow::bail!(
+                "Bedrock runtime credentials require both --bedrock-runtime-access-key-id and --bedrock-runtime-secret-access-key"
+            ),
+        }
+    }
+
+    pub(crate) fn bedrock_runtime_secret(&self) -> Option<&str> {
+        self.bedrock_runtime_credentials()
+            .ok()
+            .flatten()
+            .map(|(_, secret)| secret)
+    }
+
     /// Returns true if at least one key is set to a non-empty, non-whitespace value.
     #[must_use]
     pub fn any_set(&self) -> bool {
@@ -605,29 +642,7 @@ impl ProviderKeys {
     /// a required field.
     pub fn validate_upstreams(&self) -> Result<()> {
         crate::slots::validate_cloud_backend_single_keys(self)?;
-        for (flag, value) in [
-            (
-                "--bedrock-runtime-access-key-id",
-                self.bedrock_runtime_access_key_id.as_deref(),
-            ),
-            (
-                "--bedrock-runtime-secret-access-key",
-                self.bedrock_runtime_secret_access_key.as_deref(),
-            ),
-        ] {
-            if value.is_some_and(|value| value.trim().is_empty()) {
-                anyhow::bail!("{flag} is empty; pass a non-empty value or omit both Bedrock runtime credential flags");
-            }
-        }
-        match (
-            non_empty(self.bedrock_runtime_access_key_id.as_deref()),
-            non_empty(self.bedrock_runtime_secret_access_key.as_deref()),
-        ) {
-            (true, false) | (false, true) => anyhow::bail!(
-                "Bedrock runtime credentials require both --bedrock-runtime-access-key-id and --bedrock-runtime-secret-access-key"
-            ),
-            _ => {}
-        }
+        self.bedrock_runtime_credentials()?;
         self.validate_anthropic_upstream()?;
         self.validate_openai_upstream()
     }
@@ -635,6 +650,8 @@ impl ProviderKeys {
     fn validate_anthropic_upstream(&self) -> Result<()> {
         match self.anthropic_upstream.as_deref().unwrap_or("direct") {
             "direct" => {}
+            "bedrock"
+                if self.bedrock_api_key.is_none() && self.bedrock_runtime_secret().is_some() => {}
             "bedrock" => {
                 require_present(
                     "anthropic-upstream=bedrock",
@@ -752,11 +769,7 @@ impl ProviderKeys {
         if self.openai_upstream.as_deref() == Some("azure") {
             backends.insert("openai".to_owned(), "azure".to_owned());
         }
-        if self
-            .bedrock_runtime_access_key_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
-        {
+        if self.bedrock_runtime_secret().is_some() {
             backends.insert("amazon".to_owned(), "bedrock".to_owned());
         }
         backends
@@ -1305,12 +1318,12 @@ mod tests {
     fn bedrock_runtime_verification_credentials_are_both_or_neither() {
         let complete = ProviderKeys {
             bedrock_runtime_access_key_id: Some("AKIAEXAMPLE".to_owned()),
-            bedrock_runtime_secret_access_key: Some("runtime-secret-never-print".to_owned()),
+            bedrock_runtime_secret_access_key: Some("runtimeSecretNeverPrint".to_owned()),
             ..ProviderKeys::default()
         };
         assert!(complete.validate_upstreams().is_ok());
         assert!(complete.any_set());
-        assert!(!format!("{complete:?}").contains("runtime-secret-never-print"));
+        assert!(!format!("{complete:?}").contains("runtimeSecretNeverPrint"));
         let serialized = serde_json::to_string(&complete).expect("runtime credentials serialize");
         let restored: ProviderKeys =
             serde_json::from_str(&serialized).expect("runtime credentials deserialize");
@@ -1335,7 +1348,7 @@ mod tests {
 
         let empty = ProviderKeys {
             bedrock_runtime_access_key_id: Some(" ".to_owned()),
-            bedrock_runtime_secret_access_key: Some("runtime-secret-never-print".to_owned()),
+            bedrock_runtime_secret_access_key: Some("runtimeSecretNeverPrint".to_owned()),
             ..ProviderKeys::default()
         };
         assert!(empty.validate_upstreams().is_err());

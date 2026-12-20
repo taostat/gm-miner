@@ -35,7 +35,7 @@ Docker after changing anything here.
    `x-gm-provider`, `x-gm-upstream-slot`, `x-gm-session-id`) and
    `x-forwarded-proto` appended to its `request_headers_to_remove`. The exact KubeTEE chat route keeps
    `x-gm-session-id` for the loopback verifier; every other route removes it.
-   Lua also strips `x-gm-session-id` for every provider except KubeTEE. The
+   Lua also strips `x-gm-session-id` except on the KubeTEE chat path. The
    verifier maps one chat value of exactly 64 lowercase hexadecimal characters
    (`[0-9a-f]{64}`) to `x-litellm-session-id` after stripping all caller-supplied
    `x-litellm-*` headers. Upstream files list only the extra headers a route
@@ -63,7 +63,7 @@ Docker after changing anything here.
 A file is named for the `x-gm-provider` value it serves. A provider with more
 than one way to reach its model ships variant files, `<provider>.<variant>.yaml`,
 and `start.sh` picks exactly one with `--select <provider>=<variant>`
-(`anthropic.direct` / `.foundry` / `.bedrock`, `openai.direct` / `.azure`,
+(`anthropic.direct` / `.foundry` / `.bedrock` / `.bedrock-runtime`, `openai.direct` / `.azure`,
 `amazon.bedrock` / `.none`). A `.none` variant carries `routes: []`, so that
 provider falls through to the 501 "provider not configured" reply.
 
@@ -108,14 +108,14 @@ These apply to every provider route unless its file says otherwise.
   - There is no `per_try_timeout`, because it would cut long generations.
   - A body larger than the connection buffer cannot be replayed, so Envoy
     skips that retry.
-- **No retry** on Bedrock Mantle's exact `POST /v1/messages` path and Bedrock
-  Runtime's exact `POST /v1/chat/completions` path; inference
+- **No retry** on Bedrock `POST /v1/messages` (Mantle or Runtime) or
+  `POST /v1/chat/completions` (Runtime). Inference
   requests can be billable even when no response reaches the buyer. The route
   also strips caller-supplied retry headers, and the adapters disable their HTTP
   transport retry policy.
-- **No retry** on non-idempotent paths (DeepInfra `/v1/inference/`, KubeTEE
-  image generation, Engy `/v2/video_generation`, and DeepInfra's `/v1/videos`
-  and `/v1/videos/` routes),
+- **No retry** on non-idempotent paths (DeepInfra `/v1/inference/` and its
+  `/v1/videos` routes, KubeTEE `/v1/images/generations` and `/v1/videos`, and
+  Engy `/v2/video_generation`),
   on the loopback NEAR, Chutes-verifier, KubeTEE-verifier
   and attestation routes (a retry would mask a local failure), or on
   benchmark (it would distort the measurement). Caller-supplied `x-envoy-retry-*`
@@ -125,6 +125,11 @@ These apply to every provider route unless its file says otherwise.
   is retried only when the request was never processed. Gemini GETs keep the
   default policy. Engy video
   admission requires the `engy-video-v2` approved image feature.
+- **Direct Chutes inference retries only on `connect-failure,refused-stream`.**
+  Chutes may bill inference even after a reset or 5xx. This policy covers
+  ordinary `-TEE` and non-TEE models. The registry's read-only
+  `GET /v1/models` probe without a selector keeps the default retry policy.
+  The `-TEE` routes take precedence over the model-list route.
 - **HTTP/2 upstream clusters cap each connection at 32 streams and send a
   keepalive PING about every 30s** (10s timeout). A dropped connection then
   fails at most 32 in-flight streams, and a silently dead one is closed within
@@ -152,11 +157,14 @@ These apply to every provider route unless its file says otherwise.
   `x-gm-node-key`, before routing, except `/attestation/info`, which is
   public by contract. With `GM_NODE_SECRET` unset the check is skipped, which
   is the legacy open data plane.
-- **Load shedding.** A process-wide token bucket (500 requests per second)
-  returns a JSON 429, the saturation signal the gateway and registry act on.
-  `/attestation/info` has its own bucket instead (5 per second, burst 20),
-  so data-plane load never fails a probe and probes never take buyer
-  capacity. Every attestation request needs a fresh quote bound to its own
+- **Load shedding.** An empty process-wide token bucket (500 requests per
+  second) and a full upstream request pool both return a JSON 429 containing
+  `miner saturated`. The gateway reduces worker capacity without setting a
+  cooldown. Envoy also sets `UO` during cluster maintenance and when the
+  retry pool is full, so the mapper checks the reset reason too.
+  `/attestation/info` has its own bucket (5 per second, burst 20).
+  Data-plane requests do not consume probe capacity, and probes do not consume
+  buyer capacity. Every attestation request needs a fresh quote bound to its own
   nonce, so attestd also caps concurrent quotes at four and answers 503
   `attestation_busy` past that. The overload manager's 8192-connection cap
   guards against file-descriptor exhaustion and is sized to fire only in a
@@ -172,11 +180,11 @@ These apply to every provider route unless its file says otherwise.
   overall limit, so long streams and large uploads are not cut; only the
   1800s idle and route timeouts apply.
 - **Error bodies.** Local replies are JSON: 401 for the node key, 421 for an
-  unavailable key slot, 429 when rate limited, 501 for an unknown provider,
-  and 502 for an upstream that failed before responding. Provider error
-  responses pass through byte for byte. The 502 body must never contain a
-  provider-drain phrase (quota, credit, billing, account, api key), because
-  the gateway matches those substrings on any status.
+  unavailable key slot, 429 when rate limited or the upstream pool is full,
+  501 for an unknown provider, and 502 for an upstream that failed before
+  responding. Provider error responses pass through byte for byte. Keep
+  provider account, quota, credit, billing and API key errors out of the
+  local 502 body so it cannot signal an exhausted account.
 - **Bedrock Mantle errors.** The adapter keeps AWS's status but replaces the
   body with a fixed one, since AWS errors can name the account behind the key.
   429 stays 429 and relays a numeric `Retry-After` when AWS sent one. 401 and

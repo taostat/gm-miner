@@ -3,9 +3,12 @@ repos:
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
+        # Captured responses are committed byte-for-byte; tests hash them.
+        exclude: ^attestd/tests/fixtures/phala/
       - id: end-of-file-fixer
         # Published payloads are committed byte-for-byte; their SHA-256 is pinned.
-        exclude: ^attestd/references/
+        # Captured responses likewise: tests hash them.
+        exclude: ^attestd/(references|tests/fixtures/phala)/
       - id: check-yaml
         # envoy.yaml is a pre-processor template: sentinel blocks produce
         # duplicate mapping keys that are mutually exclusive at render time.
@@ -16,6 +19,8 @@ repos:
       - id: check-merge-conflict
       - id: mixed-line-ending
         args: ["--fix=lf"]
+        # Captured HTTP headers keep their CRLF line endings.
+        exclude: ^attestd/tests/fixtures/phala/
 
   - repo: local
     hooks:
