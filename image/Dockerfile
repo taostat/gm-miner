@@ -113,16 +113,16 @@ RUN apt-get update \
   && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates=20260816ubuntu0.22.04.1 \
   && rm -rf /var/lib/apt/lists/* \
+  && grep -q '^-----BEGIN CERTIFICATE-----' /etc/ssl/certs/ca-certificates.crt \
   && : > /tmp/ca-digests \
   && for cert_file in /etc/ssl/certs/* /etc/ssl/certs/.*; do \
     if [ -f "${cert_file}" ]; then \
-      expected="$(grep -c 'BEGIN CERT' "${cert_file}" || true)"; \
-      before="$(wc -l < /tmp/ca-digests)"; \
-      awk -v digest='openssl x509 -outform DER | sha256sum' \
-        '/BEGIN CERT/ { pem = "" } { pem = pem $0 "\n" } /END CERT/ { printf "%s", pem | digest; close(digest) }' \
-        "${cert_file}" >> /tmp/ca-digests; \
-      after="$(wc -l < /tmp/ca-digests)"; \
-      test "$((after - before))" -eq "${expected}"; \
+      awk -v digest='bash -o pipefail -c "openssl x509 -outform DER | sha256sum"' \
+        '/^-----BEGIN CERTIFICATE-----/ { if (pem != "") exit 1; pem = $0 "\n"; next } \
+         pem != "" { pem = pem $0 "\n" } \
+         /^-----END CERTIFICATE-----/ { printf "%s", pem | digest; if (close(digest) != 0) exit 1; pem = "" } \
+         END { if (pem != "") exit 1 }' \
+        "${cert_file}" >> /tmp/ca-digests || exit 1; \
     fi; \
   done \
   && ! grep -i \

@@ -22,9 +22,13 @@ func newForwarder(transport http.RoundTripper, logger *log.Logger) http.Handler 
 			request.Out.URL.Host = upstreamHost
 			request.Out.Host = upstreamHost
 
-			// Envoy passes an opaque query. ReverseProxy otherwise reparses
-			// queries containing semicolons and drops affected parameters.
-			request.Out.URL.RawQuery = request.In.URL.RawQuery
+			// Use the validated origin-form path verbatim. EscapedPath would
+			// encode bytes such as braces even with RawPath set. Restore the
+			// query too, since ReverseProxy can drop semicolon parameters.
+			path, query, hasQuery := strings.Cut(request.In.RequestURI, "?")
+			request.Out.URL.Opaque = path
+			request.Out.URL.RawQuery = query
+			request.Out.URL.ForceQuery = hasQuery && query == ""
 
 			// Transport rebuilds Trailer from the separate request field
 			// even after ReverseProxy has stripped the hop-by-hop header.
@@ -50,6 +54,7 @@ func newForwarder(transport http.RoundTripper, logger *log.Logger) http.Handler 
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.RequestURI = originalTarget(r)
 		if !validRequestTarget(r.Method, r.RequestURI) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)

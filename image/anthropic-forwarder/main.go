@@ -29,6 +29,8 @@ func main() {
 func newServer(handler http.Handler) *http.Server {
 	return &http.Server{
 		Handler:                      handler,
+		ConnContext:                  targetContext,
+		ConnState:                    targetState,
 		DisableGeneralOptionsHandler: true, // Reject OPTIONS * in the handler.
 		ErrorLog:                     discardLog,
 		ReadHeaderTimeout:            10 * time.Second,
@@ -52,7 +54,7 @@ func serve(logger *log.Logger) error {
 
 	serverErr := make(chan error, 1)
 	go func() {
-		serverErr <- server.Serve(listener)
+		serverErr <- server.Serve(targetListener{listener})
 	}()
 
 	signals := make(chan os.Signal, 1)

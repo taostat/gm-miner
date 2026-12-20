@@ -374,6 +374,8 @@ func TestForwarderRejectsNonOriginRequestTargets(t *testing.T) {
 		{name: "backslash", method: http.MethodGet, requestURI: "/v1/messages\\extra"},
 		{name: "fragment", method: http.MethodGet, requestURI: "/v1/messages#fragment"},
 		{name: "fragment after query", method: http.MethodGet, requestURI: "/v1/messages?stream=true#fragment"},
+		{name: "fragment after percent", method: http.MethodGet, requestURI: "/v1/%a#fragment"},
+		{name: "backslash after percent", method: http.MethodGet, requestURI: "/v1/%a\\more"},
 		{name: "CONNECT authority", method: http.MethodConnect, requestURI: "api.anthropic.com:443"},
 		{name: "CONNECT origin target", method: http.MethodConnect, requestURI: "/v1/messages"},
 	} {
@@ -404,42 +406,72 @@ func TestForwarderRejectsNonOriginRequestTargets(t *testing.T) {
 	}
 }
 
-func TestForwarderPreservesUnusualQueryTargets(t *testing.T) {
-	tests := []string{
-		"/v1/messages?x[]=1",
-		"/v1/messages?a={b}",
-	}
-	for _, target := range tests {
-		t.Run(target, func(t *testing.T) {
-			var gotTarget string
-			transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
-				gotTarget = request.URL.RequestURI()
-				return stubResponse(request, http.StatusOK, "ok"), nil
-			})
-			request := httptest.NewRequest(http.MethodGet, "http://forwarder.test"+target, nil)
-			request.RequestURI = target
-			recorder := httptest.NewRecorder()
-			newForwarder(transport, discardLog).ServeHTTP(recorder, request)
-
-			if recorder.Code != http.StatusOK {
-				t.Fatalf("status = %d, want %d", recorder.Code, http.StatusOK)
-			}
-			if gotTarget != target {
-				t.Fatalf("upstream request target = %q, want %q", gotTarget, target)
+func TestForwarderPreservesOriginFormTargets(t *testing.T) {
+	for _, protocol := range []string{"http11", "http2"} {
+		t.Run(protocol, func(t *testing.T) {
+			transport := startTLSServer(t, protocol == "http2", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, r.RequestURI)
+			}))
+			handler := newForwarder(transport, discardLog)
+			for _, target := range []string{
+				"/v1/[messages]",
+				"/v1/{messages}",
+				"/v1/messages|^\"",
+				"/v1/%61%3fb?x[]=1",
+				"/v1/{a}|^?a={b};c&name=é",
+				"/v1/messages?",
+			} {
+				request := httptest.NewRequest(http.MethodGet, target, nil)
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, request)
+				if recorder.Code != http.StatusOK || recorder.Body.String() != target {
+					t.Errorf("target %q: status %d, upstream received %q", target, recorder.Code, recorder.Body.String())
+				}
 			}
 		})
 	}
 }
 
-func TestValidRequestTargetAllowsOtherOriginFormBytes(t *testing.T) {
+func TestLiteralPercentOnReusedConnection(t *testing.T) {
+	const body = "payload %? /a% b"
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		got, err := io.ReadAll(r.Body)
+		if err != nil || string(got) != body || r.Header.Get("Anthropic-Beta") != "abc%def" {
+			t.Error("header or body changed")
+		}
+		return stubResponse(r, http.StatusOK, r.URL.RequestURI()), nil
+	})
+	front := startForwarderServer(t, newForwarder(transport, discardLog))
+	conn, err := net.DialTimeout("tcp", front.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
 	for _, target := range []string{
-		"/v1/[messages]",
-		"/v1/{messages}",
-		"/v1/messages|^\"",
-		"/v1/messages?name=é",
+		"/v1/a%",
+		"/v1/b?x=%",
+		"/v1/abc%ss?x=1;y=2",
+		"/v1/%25?",
+		"/v1/" + strings.Repeat("x", 8192) + "%", // spans multiple reads
+		"/v1/messages",
 	} {
-		if !validRequestTarget(http.MethodGet, target) {
-			t.Errorf("validRequestTarget(GET, %q) = false", target)
+		_, err := io.WriteString(conn, "POST "+target+" HTTP/1.1\r\nHost: test\r\n"+
+			"Anthropic-Beta: abc%def\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"+body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.ReadResponse(reader, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil || res.StatusCode != http.StatusOK || string(got) != target {
+			t.Fatalf("target %q: status %d, received %q, err %v", target, res.StatusCode, got, err)
 		}
 	}
 }
@@ -545,6 +577,7 @@ func gzipBytes(t *testing.T, input []byte) []byte {
 func startForwarderServer(t *testing.T, handler http.Handler) *httptest.Server {
 	t.Helper()
 	server := httptest.NewUnstartedServer(nil)
+	server.Listener = targetListener{server.Listener}
 	server.Config = newServer(handler)
 	server.Start()
 	t.Cleanup(server.Close)
