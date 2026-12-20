@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Send requests through the image's own Envoy and record what an upstream receives.
 #
-# Each rendered variant has its provider clusters pointed at a local plaintext
-# server that logs every request's path and headers. The check fails when an
-# upstream receives a header outside the forwarded set, misses a header a
-# provider needs, or receives a request whose path should have been refused.
+# Each rendered variant has its provider clusters pointed at local recorders.
+# Direct Anthropic keeps its unix socket and reaches a local TLS stub through
+# the real forwarder. The check fails when an upstream receives a header
+# outside the forwarded set, misses a header a provider needs, or receives a
+# request whose path should have been refused.
 #
 #   scripts/check-envoy-upstream-headers.sh                  # uses target/release/gmcli
 #   GMCLI_BIN=path/to/gmcli scripts/check-envoy-upstream-headers.sh
@@ -23,6 +24,10 @@ GMCLI_BIN="$(realpath "${GMCLI_BIN}")"
 
 ENVOY_IMAGE="$(awk '$1 == "FROM" && $2 ~ /^envoyproxy\/envoy:/ { print $2 }' "${ROOT}/image/Dockerfile")"
 [[ -n "${ENVOY_IMAGE}" ]] || die "no envoyproxy/envoy FROM line in image/Dockerfile"
+FORWARDER_GO_IMAGE="$(awk '$1 == "FROM" && $3 == "AS" && $4 == "forwarder" { print $2; exit }' "${ROOT}/image/Dockerfile")"
+[[ -n "${FORWARDER_GO_IMAGE}" ]] || die "no pinned forwarder build image in image/Dockerfile"
+FORWARDER_GO_VERSION="$(awk -F '"' '/go env GOVERSION/ { print $4; exit }' "${ROOT}/image/Dockerfile")"
+[[ -n "${FORWARDER_GO_VERSION}" ]] || die "no forwarder Go version check in image/Dockerfile"
 
 WORK="$(mktemp -d)"
 CONTAINER="gm-upstream-headers-$$"
@@ -38,6 +43,38 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
   -subj "/CN=upstream-headers" \
   -keyout "${WORK}/ratls/key.pem" -out "${WORK}/ratls/cert.pem" 2>/dev/null
 chmod 644 "${WORK}/ratls/key.pem"
+
+# Build both test binaries with the exact Go image and production build flags.
+docker run --rm \
+  -v "${ROOT}/image/anthropic-forwarder:/src:ro" \
+  -v "${WORK}:/out" \
+  -w /src \
+  -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
+  "${FORWARDER_GO_IMAGE}" sh -ec \
+  'test "$(go env GOVERSION)" = "$1" && go build -trimpath -ldflags "-s -w -buildid=" -o /out/gm-anthropic-forwarder .' \
+  go-build "${FORWARDER_GO_VERSION}"
+docker run --rm \
+  -v "${ROOT}/scripts/testdata:/src:ro" \
+  -v "${WORK}:/out" \
+  -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
+  "${FORWARDER_GO_IMAGE}" \
+  go build -trimpath -o /out/anthropic-upstream-stub /src/anthropic-upstream-stub.go
+chmod 755 "${WORK}/gm-anthropic-forwarder" "${WORK}/anthropic-upstream-stub"
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+  -subj "/CN=upstream-test-root" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -keyout "${WORK}/upstream-ca.key" -out "${WORK}/upstream-ca.pem" 2>/dev/null
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -subj "/CN=api.anthropic.com" \
+  -keyout "${WORK}/upstream-server.key" -out "${WORK}/upstream-server.csr" 2>/dev/null
+printf 'subjectAltName=DNS:api.anthropic.com\nextendedKeyUsage=serverAuth\n' >"${WORK}/upstream-server.ext"
+openssl x509 -req -in "${WORK}/upstream-server.csr" \
+  -CA "${WORK}/upstream-ca.pem" -CAkey "${WORK}/upstream-ca.key" -CAcreateserial \
+  -days 1 -extfile "${WORK}/upstream-server.ext" \
+  -out "${WORK}/upstream-server.pem" 2>/dev/null
+chmod 644 "${WORK}/upstream-ca.pem" "${WORK}/upstream-server.key" "${WORK}/upstream-server.pem"
 
 SECRET=check-node-secret-0001
 
@@ -107,6 +144,8 @@ import json, re, sys
 config = json.load(open(sys.argv[1]))
 for cluster in config["static_resources"]["clusters"]:
     address = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]
+    if cluster["name"] == "anthropic" and "pipe" in address:
+        continue
     if address.get("socket_address", {}).get("address") in ("127.0.0.1", "localhost"):
         continue
     address.clear()
@@ -135,11 +174,74 @@ serve() {
     "${ENVOY_IMAGE}" envoy -c /etc/envoy/envoy.json --log-level warn >/dev/null
   ENVOY_URL="https://$(docker port "${CONTAINER}" 8080/tcp | head -n1)"
   for _ in $(seq 50); do
-    curl -sk -o /dev/null "${ENVOY_URL}/attestation/info" && return
+    curl -sk --max-time 2 -o /dev/null "${ENVOY_URL}/attestation/info" && return
     sleep 0.2
   done
   docker logs "${CONTAINER}" >&2
   die "Envoy did not start for the ${name} variant"
+}
+
+serve_direct() {
+  local name=direct
+  local env_args=()
+  local pair
+  for pair in "$@"; do env_args+=(-e "${pair}"); done
+  docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+  docker run -d --name "${CONTAINER}" --user 0:0 \
+    --add-host host.docker.internal:host-gateway \
+    --add-host api.anthropic.com:127.0.0.1 \
+    -p 127.0.0.1::8080 "${env_args[@]}" \
+    -e SSL_CERT_FILE=/tmp/upstream-ca.pem \
+    -v "${WORK}:/test" \
+    -v "${WORK}/gm-anthropic-forwarder:/tmp/gm-anthropic-forwarder:ro" \
+    -v "${WORK}/anthropic-upstream-stub:/tmp/anthropic-upstream-stub:ro" \
+    -v "${WORK}/upstream-ca.pem:/tmp/upstream-ca.pem:ro" \
+    -v "${WORK}/upstream-server.pem:/tmp/upstream-server.pem:ro" \
+    -v "${WORK}/upstream-server.key:/tmp/upstream-server.key:ro" \
+    -v "${WORK}/ratls:/tmp/gm-ratls:ro" \
+    -v "${WORK}/${name}.json:/etc/envoy/envoy.json:ro" \
+    --entrypoint /bin/sh "${ENVOY_IMAGE}" -c '
+      set -eu
+      mkdir -p /var/lib/gm-miner/anthropic-forwarder
+      /tmp/anthropic-upstream-stub -dir /test -cert /tmp/upstream-server.pem -key /tmp/upstream-server.key &
+      stub_pid=$!
+      for _ in $(seq 50); do
+        [ -s /test/upstream-ready ] && break
+        kill -0 "$stub_pid" 2>/dev/null || exit 1
+        sleep 0.1
+      done
+      [ -s /test/upstream-ready ] || exit 1
+      /tmp/gm-anthropic-forwarder &
+      forwarder_pid=$!
+      ready=0
+      for _ in $(seq 50); do
+        if /tmp/gm-anthropic-forwarder --check-ready >/dev/null 2>&1; then
+          ready=1
+          break
+        fi
+        kill -0 "$forwarder_pid" 2>/dev/null || exit 1
+        sleep 0.1
+      done
+      [ "$ready" -eq 1 ] || exit 1
+      exec envoy -c /etc/envoy/envoy.json --log-level warn
+    ' >/dev/null
+  ENVOY_URL="https://$(docker port "${CONTAINER}" 8080/tcp | head -n1)"
+  for _ in $(seq 50); do
+    curl -sk --max-time 2 -o /dev/null "${ENVOY_URL}/attestation/info" && return
+    sleep 0.2
+  done
+  docker logs "${CONTAINER}" >&2
+  die "Envoy with the direct forwarder did not start"
+}
+
+wait_for_marker() {
+  local marker="$1"
+  local message="$2"
+  for _ in $(seq 120); do
+    [[ -e "${marker}" ]] && return
+    sleep 0.05
+  done
+  die "${message}"
 }
 
 # send <variant> <provider> <path> <expected status>: one request per HTTP
@@ -149,7 +251,7 @@ send() {
   slot="$(awk -v p="${provider}" '$1 == p { print $2; exit }' "${WORK}/${variant}.slots")"
   [[ -n "${slot}" ]] || die "${variant}: no key slot rendered for ${provider}"
   for proto in --http1.1 --http2; do
-    code="$(curl -sk --path-as-is "${proto}" -o /dev/null -w '%{http_code}' -X POST \
+    code="$(curl -sk --max-time 10 --path-as-is "${proto}" -o /dev/null -w '%{http_code}' -X POST \
       "${ENVOY_URL}${path}" \
       -H "x-gm-provider: ${provider}" -H "x-gm-node-key: ${SECRET}" \
       -H "x-gm-upstream-slot: ${slot}" -H 'x-gm-request-id: request-1' \
@@ -166,12 +268,124 @@ send() {
   done
 }
 
+exercise_anthropic_streams() {
+  local slot
+  slot="$(awk '$1 == "anthropic" { print $2; exit }' "${WORK}/direct.slots")"
+  [[ -n "${slot}" ]] || die "direct: no Anthropic key slot rendered"
+  python3 -I - "${ENVOY_URL}" "${SECRET}" "${slot}" "${WORK}" <<'PY'
+import http.client, json, pathlib, ssl, sys, time
+from urllib.parse import urlsplit
+
+url = urlsplit(sys.argv[1])
+secret, slot, work = sys.argv[2], sys.argv[3], pathlib.Path(sys.argv[4])
+trace = "00-00000000000000000000000000000001-0000000000000001-00"
+
+def start(case):
+    connection = http.client.HTTPSConnection(
+        url.hostname, url.port, timeout=8, context=ssl._create_unverified_context()
+    )
+    connection.putrequest("POST", "/v1/messages")
+    for name, value in [
+        ("x-gm-provider", "anthropic"),
+        ("x-gm-node-key", secret),
+        ("x-gm-upstream-slot", slot),
+        ("x-gm-request-id", "stream-test"),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+        ("anthropic-beta", "beta-one"),
+        ("anthropic-beta", "beta-two"),
+        ("traceparent", trace),
+    ]:
+        connection.putheader(name, value)
+    body = json.dumps({"stream": True, "case": case}).encode()
+    connection.putheader("content-length", str(len(body)))
+    connection.endheaders(body)
+    response = connection.getresponse()
+    if response.status != 200:
+        raise SystemExit(f"{case}: Envoy answered {response.status}")
+    return connection, response
+
+def read_event(response):
+    lines = []
+    while True:
+        line = response.readline()
+        if not line:
+            markers = sorted(path.name for path in work.iterdir())
+            raise SystemExit(f"stream ended before the expected event; markers: {markers}")
+        lines.append(line)
+        if line.strip() == b"":
+            return lines
+
+connection, response = start("flush")
+first = read_event(response)
+if not first or first[0] != b"event: first\n":
+    raise SystemExit(f"unexpected first event: {first}")
+client_first_ns = time.time_ns()
+(work / "flush-client-first").write_text(f"{client_first_ns}\n")
+second = read_event(response)
+if not second or second[0] != b"event: second\n":
+    raise SystemExit(f"unexpected second event: {second}")
+connection.close()
+
+connection, response = start("disconnect")
+first = read_event(response)
+if not first or first[0] != b"event: first\n":
+    raise SystemExit(f"unexpected disconnect event: {first}")
+client_disconnect_ns = time.time_ns()
+(work / "disconnect-client-first").write_text(f"{client_disconnect_ns}\n")
+connection.close()
+
+print(f"client received first SSE events at {client_first_ns} and {client_disconnect_ns}")
+PY
+
+  wait_for_marker "${WORK}/flush-second" "stub did not send the second SSE event"
+  [[ ! -e "${WORK}/flush-timeout" ]] || die "client did not receive the first SSE event before the stub timeout"
+  [[ -s "${WORK}/flush-client-first" ]] || die "client did not timestamp the first SSE event"
+
+  for _ in $(seq 120); do
+    if [[ -e "${WORK}/disconnect-cancelled" || -e "${WORK}/disconnect-write-failure" ]]; then
+      break
+    fi
+    sleep 0.05
+  done
+  if [[ ! -e "${WORK}/disconnect-cancelled" && ! -e "${WORK}/disconnect-write-failure" ]]; then
+    die "stub did not observe the disconnected client"
+  fi
+  [[ ! -e "${WORK}/disconnect-end" ]] || die "stub reached the end after the client disconnected"
+}
+
 render direct OPENAI_API_KEY=o ZAI_API_KEY=z ANTHROPIC_API_KEY=a DEEPINFRA_API_KEY=d
-serve direct OPENAI_API_KEY=o GM_OPENAI_KEY_SLOT_1=o ZAI_API_KEY=z GM_ZAI_KEY_SLOT_1=z \
+serve_direct OPENAI_API_KEY=o GM_OPENAI_KEY_SLOT_1=o ZAI_API_KEY=z GM_ZAI_KEY_SLOT_1=z \
   ANTHROPIC_API_KEY=a GM_ANTHROPIC_KEY_SLOT_1=a DEEPINFRA_API_KEY=d GM_DEEPINFRA_KEY_SLOT_1=d
 send direct openai /v1/responses 200
 send direct zai /v1/chat/completions 200
 send direct anthropic /v1/messages 200
+python3 -I - "${WORK}/anthropic-requests.jsonl" <<'PY'
+import json, sys
+
+expected_trace = "00-00000000000000000000000000000001-0000000000000001-00"
+records = [json.loads(line) for line in open(sys.argv[1])]
+if len(records) != 2:
+    raise SystemExit(f"expected two requests through the forwarder, recorded {len(records)}")
+for record in records:
+    headers = record["headers"]
+    if record["path"] != "/v1/messages":
+        raise SystemExit(f"forwarder sent path {record['path']}")
+    if headers.get("traceparent") != [expected_trace]:
+        raise SystemExit(f"traceparent changed: {headers.get('traceparent')}")
+    if headers.get("anthropic-beta") != ["beta-one", "beta-two"]:
+        raise SystemExit(f"anthropic-beta values changed: {headers.get('anthropic-beta')}")
+    if headers.get("x-api-key") != ["a"]:
+        raise SystemExit(f"x-api-key was not injected: {headers.get('x-api-key')}")
+    forbidden = [
+        name for name in headers
+        if name.startswith("x-envoy-") or name.startswith("x-forwarded-") or name == "x-request-id"
+    ]
+    if forbidden:
+        raise SystemExit(f"proxy headers reached the stub: {forbidden}")
+print("ok: forwarder preserved Anthropic headers and removed proxy headers")
+PY
+exercise_anthropic_streams
 send direct deepinfra /v1/inference/black-forest-labs/FLUX.1-dev 200
 send direct zai /v1/../../refused 400
 send direct deepinfra /v1/./inference/refused 400
@@ -195,7 +409,6 @@ from operator import itemgetter
 expected = [
     ("/v1/responses", "api.openai.com", "authorization", "Bearer o"),
     ("/api/paas/v4/chat/completions", "api.z.ai", "authorization", "Bearer z"),
-    ("/v1/messages", "api.anthropic.com", "x-api-key", "a"),
     ("/v1/inference/black-forest-labs/FLUX.1-dev", "api.deepinfra.com", "authorization",
      "Bearer d"),
     ("/openai/v1/chat/completions", "gm-resource.openai.azure.com", "api-key", "az"),
