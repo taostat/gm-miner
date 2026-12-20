@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -36,7 +38,10 @@ func newForwarder(transport http.RoundTripper, logger *log.Logger) http.Handler 
 		},
 		FlushInterval: -1,
 		ErrorLog:      discardLog,
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(w http.ResponseWriter, request *http.Request, err error) {
+			if request.Context().Err() == context.Canceled || errors.Is(err, context.Canceled) {
+				return
+			}
 			logger.Print("upstream request failed")
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadGateway)

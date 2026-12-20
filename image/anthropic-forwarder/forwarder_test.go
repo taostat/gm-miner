@@ -27,6 +27,12 @@ func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) 
 	return f(request)
 }
 
+type logWriterFunc func([]byte) (int, error)
+
+func (f logWriterFunc) Write(value []byte) (int, error) {
+	return f(value)
+}
+
 func TestForwarderPreservesGatewayHeadersAndRemovesProxyHeaders(t *testing.T) {
 	var got *http.Request
 	transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
@@ -282,12 +288,19 @@ func TestForwarderGzipBehavior(t *testing.T) {
 func TestForwarderCancellationReachesUpstream(t *testing.T) {
 	started := make(chan struct{})
 	canceled := make(chan struct{})
+	var upstreamFailureLogs atomic.Int32
+	logger := log.New(logWriterFunc(func(value []byte) (int, error) {
+		if strings.Contains(string(value), "upstream request failed") {
+			upstreamFailureLogs.Add(1)
+		}
+		return len(value), nil
+	}), "", 0)
 	transport := startTLSServer(t, false, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		close(started)
 		<-r.Context().Done()
 		close(canceled)
 	}))
-	front := startForwarderServer(t, newForwarder(transport, discardLog))
+	front := startForwarderServer(t, newForwarder(transport, logger))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -311,6 +324,9 @@ func TestForwarderCancellationReachesUpstream(t *testing.T) {
 	cancel()
 	waitFor(t, canceled, "the upstream request context to be canceled")
 	waitFor(t, done, "the downstream request to finish after cancellation")
+	if got := upstreamFailureLogs.Load(); got != 0 {
+		t.Fatalf("client cancellation produced %d upstream failure logs", got)
+	}
 }
 
 func TestForwarderUpstreamFailureDoesNotExposeRequestData(t *testing.T) {
