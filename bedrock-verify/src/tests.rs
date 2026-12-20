@@ -4180,7 +4180,12 @@ async fn history_events_follow_supplied_regions_and_organizations_scope() {
 #[tokio::test]
 async fn verify_since_reads_from_its_anchor() {
     let (verifier, fixture, server) = verifier_with_default_fixture().await;
-    let anchor = SystemTime::now() - Duration::from_hours(2);
+    // Whole seconds keep StartTime exact through the JSON float round trip.
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs();
+    let anchor = UNIX_EPOCH + Duration::from_secs(now_secs) - Duration::from_hours(2);
     put_history_responses(
         &fixture,
         REGION,
