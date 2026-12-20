@@ -11,6 +11,11 @@
 //! Issued nonces are remembered outside the scopes, for their full validity,
 //! in a bounded ledger that refuses to issue when full.
 
+#![expect(
+    clippy::duration_suboptimal_units,
+    reason = "retain pre-existing second-based durations outside this change"
+)]
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;

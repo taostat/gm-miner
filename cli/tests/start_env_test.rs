@@ -24,11 +24,13 @@ const SECRET: &str = "test-node-secret-0001";
 
 /// The compose file's `environment:` list: `allowed_envs` plus the rendered
 /// `GM_NETWORK`.
-const COMPOSE_ENV: [&str; 31] = [
+const COMPOSE_ENV: [&str; 33] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_UPSTREAM",
     "BEDROCK_REGION",
     "BEDROCK_API_KEY",
+    "BEDROCK_RUNTIME_ACCESS_KEY_ID",
+    "BEDROCK_RUNTIME_SECRET_ACCESS_KEY",
     "AZURE_FOUNDRY_ENDPOINT",
     "AZURE_FOUNDRY_API_KEY",
     "AZURE_FOUNDRY_TENANT_ID",
@@ -136,6 +138,11 @@ fn context(name: &str) -> Vec<(&'static str, &'static str)> {
             ("OPENAI_UPSTREAM", "azure"),
             ("AZURE_OPENAI_ENDPOINT", "https://gm.openai.azure.com/"),
             ("AZURE_OPENAI_API_KEY", "azure-key"),
+        ]);
+    } else if name.starts_with("BEDROCK_RUNTIME_") {
+        vars.extend([
+            ("BEDROCK_RUNTIME_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            ("BEDROCK_RUNTIME_SECRET_ACCESS_KEY", "runtime/secret+key"),
         ]);
     } else if name.starts_with("BEDROCK_") {
         vars.extend([

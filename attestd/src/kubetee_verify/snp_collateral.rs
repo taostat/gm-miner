@@ -1,6 +1,14 @@
 //! ARK-issued ASK intermediate revocation collateral for authenticated SNP chains.
 //! This is not an ASK-issued VCEK revocation decision.
 
+#![cfg_attr(
+    test,
+    expect(
+        clippy::duration_suboptimal_units,
+        reason = "retain pre-existing second-based durations outside this change"
+    )
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

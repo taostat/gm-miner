@@ -249,6 +249,10 @@ mod tests {
             anthropic_upstream: Some("foundry".to_owned()),
             bedrock_region: Some("us-east-1".to_owned()),
             bedrock_api_key: Some("ABSKQmVkcm9jaw+/AbC==".to_owned()),
+            bedrock_runtime_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".to_owned()),
+            bedrock_runtime_secret_access_key: Some(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+            ),
             azure_foundry_endpoint: Some("https://acct.services.ai.azure.com/".to_owned()),
             azure_foundry_api_key: Some("foundrykey0123".to_owned()),
             azure_foundry_tenant_id: Some("contoso.onmicrosoft.com".to_owned()),

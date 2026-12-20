@@ -1,24 +1,46 @@
 //! Read-only AWS Bedrock account verification shared by the operator doctor
-//! and the future runtime gate.
+//! and the runtime gate.
 
+mod bindings;
 mod error;
+mod history;
 mod signing;
+pub mod strict_json;
 mod sts;
 
-use std::{sync::Mutex, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
-use error::{classify, VerificationError};
+use error::{classify, is_permission_denial};
 use futures_util::StreamExt as _;
 use reqwest::{header::HeaderValue, Client, Method, StatusCode, Url};
 use serde_json::Value;
-use sts::parse_identity as parse_sts_identity;
+use sts::{parse_identity as parse_sts_identity, valid_account_id, valid_partition};
 
-pub use error::{classify_verification_error, VerificationFailureKind};
+pub use bindings::{
+    parse_bindings_v1, parse_bindings_v2, runtime_verification_inputs, BedrockApiFormat,
+    BedrockBindingEndpoint, BedrockBindingV2, BedrockBindingsV2, RegionVerificationInputs,
+    BEDROCK_BINDINGS_PATH, BEDROCK_MANTLE_BINDINGS_PATH, MAX_MODEL_BINDINGS,
+};
+pub use error::{classify_verification_error, VerificationError, VerificationFailureKind};
+pub use history::{
+    BedrockHistoryAudit, BedrockHistoryAuditReport, BedrockHistoryEvent, BedrockHistoryPoll,
+    BedrockHistoryReadError, CLOUDTRAIL_HISTORY_LOOKBACK, VERIFY_OVERLAP,
+};
+pub use signing::{sign_request, sign_request_with_payload_checksum, SigningRequest};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub const MAX_MODEL_ID_BYTES: usize = 256;
+const DENIAL_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PAGES: usize = 100;
-const DEFAULT_BINDING: &str = "global.amazon.ergo-1.0";
+const MALFORMED_PROFILE_MODEL_LIST_ERROR: &str = "has an empty or malformed model list";
 const KNOWN_LOGGING_FIELDS: &[&str] = &[
     "audioDataDeliveryEnabled",
     "cloudWatchConfig",
@@ -44,6 +66,16 @@ impl BedrockCredentials {
             secret_access_key: secret_access_key.into(),
         }
     }
+
+    #[must_use]
+    pub fn access_key_id(&self) -> &str {
+        &self.access_key_id
+    }
+
+    #[must_use]
+    pub fn secret_access_key(&self) -> &str {
+        &self.secret_access_key
+    }
 }
 
 /// One policy violation, with a remediation suitable for operator output.
@@ -62,6 +94,46 @@ pub struct BedrockTransient {
     pub message: String,
 }
 
+/// Reports an incomplete check while the sweep continues. History also
+/// reports each throttle before retrying the lookup.
+pub type OnIncomplete<'a> = dyn Fn() + Send + Sync + 'a;
+
+/// How a gate sweep runs: whether it stops at the first finding, and whom
+/// it tells, once, that a check call could not complete. The report is made
+/// after each call rather than at the end, so the caller can close the
+/// region while the rest of the sweep runs.
+pub(crate) struct Gate<'a> {
+    fail_fast: bool,
+    on_incomplete: &'a OnIncomplete<'a>,
+    reported: AtomicBool,
+}
+
+impl<'a> Gate<'a> {
+    pub(crate) fn new(fail_fast: bool, on_incomplete: &'a OnIncomplete<'a>) -> Self {
+        Self {
+            fail_fast,
+            on_incomplete,
+            reported: AtomicBool::new(false),
+        }
+    }
+
+    /// Called after each check call. An incomplete call does not stop the
+    /// sweep, because a later finding must still be found.
+    fn stops(&self, audit: &BedrockAudit) -> bool {
+        if !audit.transient_errors.is_empty() {
+            self.report();
+        }
+        self.fail_fast && !audit.findings.is_empty()
+    }
+
+    /// Tells the caller, the first time only, that a call could not complete.
+    pub(crate) fn report(&self) {
+        if !self.reported.swap(true, Ordering::Relaxed) {
+            (self.on_incomplete)();
+        }
+    }
+}
+
 /// Results collected by a complete regional account sweep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BedrockAudit {
@@ -74,6 +146,18 @@ pub struct BedrockAudit {
 }
 
 impl BedrockAudit {
+    #[must_use]
+    pub fn new(region: impl Into<String>) -> Self {
+        Self {
+            account_id: None,
+            principal_arn: None,
+            region: region.into(),
+            findings: Vec::new(),
+            transient_errors: Vec::new(),
+            swept_completely: true,
+        }
+    }
+
     #[must_use]
     pub fn passed(&self) -> bool {
         self.findings.is_empty() && self.transient_errors.is_empty() && self.swept_completely
@@ -130,14 +214,47 @@ struct Endpoints {
     bedrock_runtime: Option<String>,
     sts: Option<String>,
     organizations: Option<String>,
+    cloudtrail: Option<String>,
 }
 
-/// Read-only Bedrock verifier. A verifier instance pins the first account
-/// returned by STS so later sweeps cannot silently switch identities.
+#[derive(Clone, Copy)]
+enum ModelEchoProbe {
+    ChatCompletion,
+    AnthropicMessages,
+}
+
+impl ModelEchoProbe {
+    // Match the unary usage requirements of the two serving adapters.
+    fn valid_usage(self, usage: &Value) -> bool {
+        let count = |name: &str| usage.get(name).and_then(Value::as_u64);
+        match self {
+            Self::AnthropicMessages => {
+                count("input_tokens").is_some() && count("output_tokens").is_some()
+            }
+            Self::ChatCompletion => count("prompt_tokens")
+                .and_then(|prompt| prompt.checked_add(count("completion_tokens")?))
+                .is_some_and(|total| {
+                    usage
+                        .get("total_tokens")
+                        .is_none_or(|value| value.as_u64() == Some(total))
+                }),
+        }
+    }
+}
+
+fn has_explicit_error(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("error")
+        || value.get("error").is_some_and(|error| !error.is_null())
+}
+
+/// Read-only Bedrock verifier. A verifier instance caches the STS account
+/// observed for each access key so later sweeps cannot silently switch that
+/// credential to another account.
 pub struct BedrockVerifier {
     client: Client,
     endpoints: Endpoints,
-    account_id_pin: Mutex<Option<String>>,
+    account_id_pins: Mutex<HashMap<String, String>>,
+    read_denial_body: bool,
 }
 
 impl BedrockVerifier {
@@ -147,11 +264,7 @@ impl BedrockVerifier {
     /// # Errors
     /// Returns an error if the HTTP client cannot be initialized.
     pub fn new() -> Result<Self> {
-        let client = Client::builder()
-            .https_only(true)
-            .timeout(Duration::from_secs(10))
-            .build()
-            .context("build Bedrock verification HTTP client")?;
+        let client = build_verifier_client(Duration::from_secs(10), true)?;
         Ok(Self::with_client_and_endpoints(
             client,
             Endpoints {
@@ -159,6 +272,7 @@ impl BedrockVerifier {
                 bedrock_runtime: None,
                 sts: None,
                 organizations: None,
+                cloudtrail: None,
             },
         ))
     }
@@ -167,74 +281,139 @@ impl BedrockVerifier {
         Self {
             client,
             endpoints,
-            account_id_pin: Mutex::new(None),
+            account_id_pins: Mutex::new(HashMap::new()),
+            read_denial_body: true,
         }
     }
 
-    /// Audit every configured control-plane check in one region, keeping all
-    /// findings and every transient read failure for doctor output.
+    /// Refuse a serving check as soon as the status or headers establish
+    /// a denial. Doctor can wait for the body for additional diagnostics.
+    #[must_use]
+    pub fn for_runtime(mut self) -> Self {
+        self.read_denial_body = false;
+        self
+    }
+
+    /// Audit a Runtime region with the selector regions from its binding rows.
     ///
     /// # Errors
-    /// Returns an error if `region` is not a valid AWS region name or an
-    /// endpoint URL cannot be constructed.
-    pub async fn audit_region(
+    /// Returns an error if `region` is invalid or an endpoint cannot be constructed.
+    pub async fn audit_region_with_binding_inputs(
         &self,
         credentials: &BedrockCredentials,
         region: &str,
-        selectors: &[String],
+        inputs: &RegionVerificationInputs,
+    ) -> Result<BedrockAudit> {
+        let on_incomplete = || {};
+        let gate = Gate::new(false, &on_incomplete);
+        self.audit_region(credentials, region, inputs, &gate).await
+    }
+
+    async fn audit_region(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+        inputs: &RegionVerificationInputs,
+        gate: &Gate<'_>,
     ) -> Result<BedrockAudit> {
         if !valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
-        let mut audit = BedrockAudit {
-            account_id: None,
-            principal_arn: None,
-            region: region.to_owned(),
-            findings: Vec::new(),
-            transient_errors: Vec::new(),
-            swept_completely: true,
-        };
+        let mut audit = BedrockAudit::new(region);
+        let retention_modes = inputs.retention_mode_refs();
 
         self.check_identity(credentials, region, &mut audit).await;
+        if gate.stops(&audit) {
+            return Ok(audit);
+        }
         self.check_logging(credentials, region, &mut audit).await;
-        self.check_account_retention(credentials, region, &mut audit)
+        if gate.stops(&audit) {
+            return Ok(audit);
+        }
+        self.check_account_retention(credentials, region, &retention_modes, &mut audit)
             .await;
-        self.check_retention_storage(credentials, region, &mut audit)
+        if gate.stops(&audit) {
+            return Ok(audit);
+        }
+        self.check_retention_storage(credentials, region, &mut audit, gate)
             .await;
-        self.check_trusted_access(credentials, region, &mut audit)
+        if gate.stops(&audit) {
+            return Ok(audit);
+        }
+        self.check_trusted_access(credentials, region, &mut audit, gate)
             .await;
-        self.check_default_project(credentials, region, &mut audit)
+        if gate.stops(&audit) {
+            return Ok(audit);
+        }
+        self.check_default_project(credentials, region, &retention_modes, &mut audit, gate)
             .await;
-        self.check_enforced_guardrails(credentials, region, &mut audit)
+        if gate.stops(&audit) {
+            return Ok(audit);
+        }
+        self.check_enforced_guardrails(credentials, region, &mut audit, gate)
             .await;
+        if gate.stops(&audit) {
+            return Ok(audit);
+        }
         self.check_effective_policy(credentials, &mut audit).await;
-        self.check_inference_profiles(credentials, region, selectors, &mut audit)
+        if gate.stops(&audit) {
+            return Ok(audit);
+        }
+        self.check_inference_profiles(credentials, inputs, &mut audit, gate)
             .await;
+        gate.stops(&audit);
 
-        audit.finish();
+        if !gate.fail_fast || audit.findings.is_empty() {
+            audit.finish();
+        }
         Ok(audit)
     }
 
-    /// Gate form of the regional audit. Any finding is definitive even if a
-    /// later read was throttled or unavailable.
+    /// Verify a Runtime region using the complete selector data from its binding rows.
     ///
     /// # Errors
-    /// Returns an error when a check finds a policy violation or the sweep is
-    /// incomplete. Findings are definitive; an otherwise clean incomplete
-    /// sweep is classified as transient.
-    pub async fn verify_region(
+    /// Returns an error for a finding, incomplete sweep, invalid region, or invalid endpoint.
+    pub async fn verify_region_with_binding_inputs(
         &self,
         credentials: &BedrockCredentials,
         region: &str,
-        selectors: &[String],
+        inputs: &RegionVerificationInputs,
+        on_incomplete: &OnIncomplete<'_>,
     ) -> Result<()> {
-        self.audit_region(credentials, region, selectors)
+        let gate = Gate::new(true, on_incomplete);
+        self.audit_region(credentials, region, inputs, &gate)
             .await?
             .into_result()
     }
 
+    /// Verify invocation logging and account retention against the active Runtime bindings.
+    ///
+    /// # Errors
+    /// Returns an error for an unsafe setting, an incomplete read, an invalid region, or an invalid endpoint.
+    pub async fn verify_capture_settings_with_retention_modes(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+        allowed_retention_modes: &[&str],
+        on_incomplete: &OnIncomplete<'_>,
+    ) -> Result<()> {
+        let gate = Gate::new(true, on_incomplete);
+        if !valid_region(region) {
+            return Err(VerificationError::InvalidRegion.into());
+        }
+        let mut audit = BedrockAudit::new(region);
+        self.check_logging(credentials, region, &mut audit).await;
+        if !gate.stops(&audit) {
+            self.check_account_retention(credentials, region, allowed_retention_modes, &mut audit)
+                .await;
+            gate.stops(&audit);
+        }
+        audit.finish();
+        audit.into_result()
+    }
+
     /// Send the one-token Chat Completions probe used by `gmcli doctor` and
-    /// return the raw response model identifier.
+    /// return the raw response model identifier after validating token usage.
     ///
     /// # Errors
     /// Returns an error when the signed request fails, the response is
@@ -245,33 +424,90 @@ impl BedrockVerifier {
         region: &str,
         selector: &str,
     ) -> Result<String> {
+        self.model_echo(
+            credentials,
+            region,
+            selector,
+            ModelEchoProbe::ChatCompletion,
+        )
+        .await
+    }
+
+    /// Send the one-token Anthropic Messages probe used by `gmcli doctor` and
+    /// return the raw response model identifier after validating token usage.
+    ///
+    /// # Errors
+    /// Returns an error when the signed request fails, the response is
+    /// unsuccessful, or the response has no string `model` field.
+    pub async fn anthropic_messages_model_echo(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+        selector: &str,
+    ) -> Result<String> {
+        self.model_echo(
+            credentials,
+            region,
+            selector,
+            ModelEchoProbe::AnthropicMessages,
+        )
+        .await
+    }
+
+    async fn model_echo(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+        selector: &str,
+        probe: ModelEchoProbe,
+    ) -> Result<String> {
         if !valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
-        if !valid_selector(selector) {
+        if !valid_runtime_selector(selector) {
             return Err(VerificationError::InvalidSelector.into());
         }
-        let body = serde_json::json!({
-            "model": selector,
-            "messages": [{"role": "user", "content": "Reply with OK."}],
-            "max_completion_tokens": 1,
-            "stream": false,
-        })
-        .to_string();
+        let (url, body, headers) = match probe {
+            ModelEchoProbe::ChatCompletion => (
+                self.bedrock_runtime_endpoint(region)?,
+                serde_json::json!({
+                    "model": selector,
+                    "messages": [{"role": "user", "content": "Reply with OK."}],
+                    "max_completion_tokens": 1,
+                    "stream": false,
+                })
+                .to_string(),
+                vec![("content-type".to_owned(), "application/json".to_owned())],
+            ),
+            ModelEchoProbe::AnthropicMessages => (
+                self.anthropic_runtime_endpoint(region)?,
+                serde_json::json!({
+                    "model": selector,
+                    "max_tokens": 1,
+                    "messages": [{"role": "user", "content": "Reply with OK."}],
+                    "stream": false,
+                })
+                .to_string(),
+                vec![
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("anthropic-version".to_owned(), "2023-06-01".to_owned()),
+                ],
+            ),
+        };
         let response = self
             .request(
                 credentials,
                 AwsRequest {
                     method: Method::POST,
-                    url: self.bedrock_runtime_endpoint(region)?,
+                    url,
                     signing_region: region,
                     service: "bedrock",
-                    headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                    headers,
                     body: body.as_bytes(),
                 },
             )
             .await?;
-        if !response.status.is_success() {
+        if response.failed(false) {
             return Err(http_error(
                 response.status,
                 &response.body,
@@ -281,13 +517,34 @@ impl BedrockVerifier {
             .into());
         }
         let value: Value =
-            serde_json::from_slice(&response.body).map_err(VerificationError::Decode)?;
-        value
+            strict_json::parse_unique_json(&response.body).map_err(VerificationError::Decode)?;
+        if has_explicit_error(&value) {
+            return Err(match probe {
+                ModelEchoProbe::ChatCompletion => VerificationError::MalformedChatCompletion,
+                ModelEchoProbe::AnthropicMessages => VerificationError::MalformedAnthropicMessages,
+            }
+            .into());
+        }
+        if !value
+            .get("usage")
+            .is_some_and(|usage| probe.valid_usage(usage))
+        {
+            return Err(VerificationError::Incomplete(
+                "the inference probe did not return valid token usage".to_owned(),
+            )
+            .into());
+        }
+        let model = value
             .get("model")
             .and_then(Value::as_str)
             .filter(|model| !model.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| VerificationError::MalformedChatCompletion.into())
+            .map(str::to_owned);
+        model.ok_or_else(|| match probe {
+            ModelEchoProbe::ChatCompletion => VerificationError::MalformedChatCompletion.into(),
+            ModelEchoProbe::AnthropicMessages => {
+                VerificationError::MalformedAnthropicMessages.into()
+            }
+        })
     }
 
     async fn check_identity(
@@ -318,7 +575,7 @@ impl BedrockVerifier {
             Err(error) => Err(error),
         };
         match response.and_then(|response| {
-            if !response.status.is_success() {
+            if response.failed(true) {
                 return Err(http_error(
                     response.status,
                     &response.body,
@@ -331,13 +588,13 @@ impl BedrockVerifier {
             Ok((account_id, principal_arn)) => {
                 audit.account_id = Some(account_id.clone());
                 audit.principal_arn = Some(principal_arn);
-                match self.account_id_pin.lock() {
-                    Ok(mut pinned) => match pinned.as_ref() {
+                match self.account_id_pins.lock() {
+                    Ok(mut pinned) => match pinned.get(&credentials.access_key_id) {
                         Some(expected) if expected != &account_id => audit.findings.push(
                             BedrockFinding {
                                 check: "C0",
                                 message: format!(
-                                    "the verification credentials now identify account {}, but this verifier is pinned to {}",
+                                    "the verification access key now identifies account {}, but it was previously associated with {}",
                                     account_suffix(&account_id),
                                     account_suffix(expected)
                                 ),
@@ -346,11 +603,13 @@ impl BedrockVerifier {
                             },
                         ),
                         Some(_) => {}
-                        None => *pinned = Some(account_id),
+                        None => {
+                            pinned.insert(credentials.access_key_id.clone(), account_id);
+                        }
                     },
                     Err(_) => audit.transient_errors.push(BedrockTransient {
                         check: "C0",
-                        message: "the account identity pin is unavailable; retry verification".to_owned(),
+                        message: "the account identity cache is unavailable; retry verification".to_owned(),
                     }),
                 }
             }
@@ -456,26 +715,43 @@ impl BedrockVerifier {
         &self,
         credentials: &BedrockCredentials,
         region: &str,
+        allowed_retention_modes: &[&str],
         audit: &mut BedrockAudit,
     ) {
+        if !valid_retention_modes(allowed_retention_modes) {
+            add_finding(
+                audit,
+                "C2",
+                "the Runtime bindings for this region have no shared supported data-retention mode",
+                retention_modes_fix(region, allowed_retention_modes),
+                None,
+            );
+            return;
+        }
         match self
             .bedrock_json(credentials, region, Method::GET, "/data-retention", None)
             .await
         {
             Ok(value) => match value.get("mode").and_then(Value::as_str) {
-                Some("none") => {}
+                Some(mode) if allowed_retention_modes.contains(&mode) => {}
                 Some(mode) => add_finding(
                     audit,
                     "C2",
-                    format!("the account data-retention mode is {mode}; it must be none"),
-                    format!("aws bedrock put-account-data-retention --mode none --region {region}"),
+                    format!(
+                        "the account data-retention mode is {mode}; allowed mode(s) are {}",
+                        retention_modes_label(allowed_retention_modes)
+                    ),
+                    retention_modes_fix(region, allowed_retention_modes),
                     None,
                 ),
                 None => add_finding(
                     audit,
                     "C2",
-                    "the account data-retention mode is missing or unknown",
-                    format!("aws bedrock put-account-data-retention --mode none --region {region}"),
+                    format!(
+                        "the account data-retention mode is missing or unknown; allowed mode(s) are {}",
+                        retention_modes_label(allowed_retention_modes)
+                    ),
+                    retention_modes_fix(region, allowed_retention_modes),
                     None,
                 ),
             },
@@ -493,6 +769,7 @@ impl BedrockVerifier {
         credentials: &BedrockCredentials,
         region: &str,
         audit: &mut BedrockAudit,
+        gate: &Gate<'_>,
     ) {
         for provider in ["anthropic", "openai"] {
             let path = format!("/v1/data_retention/storage/{provider}");
@@ -519,6 +796,9 @@ impl BedrockVerifier {
                     format!("Check the IAM policy for bedrock:GetAccountDataRetentionStorage in {region}."),
                 ),
             }
+            if gate.stops(audit) {
+                return;
+            }
         }
     }
 
@@ -527,87 +807,42 @@ impl BedrockVerifier {
         credentials: &BedrockCredentials,
         region: &str,
         audit: &mut BedrockAudit,
+        gate: &Gate<'_>,
     ) {
-        let pages = self
-            .bedrock_json_pages(credentials, region, "/trusted-access-programs")
+        let stop = self
+            .audit_json_pages(
+                credentials,
+                "/trusted-access-programs",
+                audit,
+                gate,
+                audit_trusted_access_page,
+            )
             .await;
-        for value in &pages.pages {
-            let Some(root) = value.as_object() else {
-                add_finding(
-                    audit,
-                    "C4",
-                    "the trusted-access response is not an object",
-                    "Review the Bedrock trusted-access program enrollment for this account.",
-                    None,
-                );
-                continue;
-            };
-            if let Some(unknown) = unknown_keys(root, &["programSummaries", "nextToken"]) {
-                add_finding(
-                    audit,
-                    "C4",
-                    format!("unknown trusted-access response field {unknown}"),
-                    "Review the Bedrock trusted-access program enrollment for this account.",
-                    None,
-                );
-            }
-            let Some(programs) = root.get("programSummaries").and_then(Value::as_array) else {
-                add_finding(
-                    audit,
-                    "C4",
-                    "the trusted-access program list is missing or has an unknown shape",
-                    "Review the Bedrock trusted-access program enrollment for this account.",
-                    None,
-                );
-                continue;
-            };
-            for program in programs {
-                let program_id = program.get("programId").and_then(Value::as_str);
-                let status = program.get("status").and_then(Value::as_str);
-                match (program_id, status) {
-                    (Some(_id), Some("requestable" | "eligible" | "disabled" | "revoked")) => {}
-                    (Some(id), Some("enabled")) => add_finding(
-                        audit,
-                        "C4",
-                        format!("trusted-access program {id} is enabled"),
-                        format!("aws bedrock put-trusted-access-program-account-enrollment --program-identifier {} --opt-in disabled --region {region}", shell_quote(id)),
-                        None,
-                    ),
-                    (Some(id), Some(value)) => add_finding(
-                        audit,
-                        "C4",
-                        format!("trusted-access program {id} has unknown status {value}"),
-                        "Confirm the current status with AWS and disable any enabled enrollment.",
-                        None,
-                    ),
-                    _ => add_finding(
-                        audit,
-                        "C4",
-                        "a trusted-access program is missing its identifier or status",
-                        "Review the Bedrock trusted-access program enrollment for this account.",
-                        None,
-                    ),
-                }
-            }
+        if !matches!(&stop, PaginationStop::Finding) {
+            record_pagination_stop(
+                audit,
+                "C4",
+                stop,
+                format!("Check the IAM policy for bedrock:ListTrustedAccessPrograms in {region}."),
+            );
         }
-        record_pagination_stop(
-            audit,
-            "C4",
-            pages.stop,
-            format!("Check the IAM policy for bedrock:ListTrustedAccessPrograms in {region}."),
-        );
     }
 
     async fn check_default_project(
         &self,
         credentials: &BedrockCredentials,
         region: &str,
+        allowed_retention_modes: &[&str],
         audit: &mut BedrockAudit,
+        gate: &Gate<'_>,
     ) {
-        if !self.find_default_project(credentials, region, audit).await {
+        if !self
+            .find_default_project(credentials, region, allowed_retention_modes, audit, gate)
+            .await
+        {
             return;
         }
-        self.check_default_project_retention(credentials, region, audit)
+        self.check_default_project_retention(credentials, region, allowed_retention_modes, audit)
             .await;
     }
 
@@ -615,59 +850,36 @@ impl BedrockVerifier {
         &self,
         credentials: &BedrockCredentials,
         region: &str,
+        allowed_retention_modes: &[&str],
         audit: &mut BedrockAudit,
+        gate: &Gate<'_>,
     ) -> bool {
-        let pages = self
-            .bedrock_json_pages(credentials, region, "/projects")
-            .await;
         let mut found_default = false;
         let mut list_shape_valid = true;
-        for value in &pages.pages {
-            let Some(root) = value.as_object() else {
-                add_finding(
+        let stop = self
+            .audit_json_pages(credentials, "/projects", audit, gate, |value, audit| {
+                audit_default_project_page(
+                    value,
                     audit,
-                    "C5",
-                    "the project list response is not an object",
-                    default_project_fix(region),
-                    None,
+                    allowed_retention_modes,
+                    &mut found_default,
+                    &mut list_shape_valid,
                 );
-                list_shape_valid = false;
-                continue;
-            };
-            if let Some(unknown) = unknown_keys(root, &["projectSummaries", "nextToken"]) {
-                add_finding(
-                    audit,
-                    "C5",
-                    format!("unknown project-list response field {unknown}"),
-                    default_project_fix(region),
-                    None,
-                );
-            }
-            let Some(projects) = root.get("projectSummaries").and_then(Value::as_array) else {
-                add_finding(
-                    audit,
-                    "C5",
-                    "the project list is missing or has an unknown shape",
-                    default_project_fix(region),
-                    None,
-                );
-                list_shape_valid = false;
-                continue;
-            };
-            found_default |= projects
-                .iter()
-                .any(|project| project.get("id").and_then(Value::as_str) == Some("default"));
+            })
+            .await;
+        let stopped_on_finding = matches!(&stop, PaginationStop::Finding);
+        let list_complete = matches!(&stop, PaginationStop::Complete);
+        if !stopped_on_finding {
+            record_pagination_stop(
+                audit,
+                "C5",
+                stop,
+                format!(
+                    "Check the IAM policy for bedrock:ListProjects and bedrock:GetProject in {region}."
+                ),
+            );
         }
-        let list_complete = matches!(&pages.stop, PaginationStop::Complete);
-        record_pagination_stop(
-            audit,
-            "C5",
-            pages.stop,
-            format!(
-                "Check the IAM policy for bedrock:ListProjects and bedrock:GetProject in {region}."
-            ),
-        );
-        if !list_complete || !list_shape_valid {
+        if stopped_on_finding || !list_complete || !list_shape_valid {
             return false;
         }
         if !found_default {
@@ -675,7 +887,7 @@ impl BedrockVerifier {
                 audit,
                 "C5",
                 "the default Bedrock project was not returned by ListProjects",
-                default_project_fix(region),
+                default_project_fix(region, allowed_retention_modes),
                 None,
             );
             return false;
@@ -687,6 +899,7 @@ impl BedrockVerifier {
         &self,
         credentials: &BedrockCredentials,
         region: &str,
+        allowed_retention_modes: &[&str],
         audit: &mut BedrockAudit,
     ) {
         let value = match self
@@ -709,7 +922,7 @@ impl BedrockVerifier {
                 audit,
                 "C5",
                 "the default-project response is not an object",
-                default_project_fix(region),
+                default_project_fix(region, allowed_retention_modes),
                 None,
             );
             return;
@@ -719,7 +932,7 @@ impl BedrockVerifier {
                 audit,
                 "C5",
                 "the GetProject response does not identify the default project",
-                default_project_fix(region),
+                default_project_fix(region, allowed_retention_modes),
                 None,
             );
             return;
@@ -727,19 +940,26 @@ impl BedrockVerifier {
         match project.get("dataRetention") {
             None | Some(Value::Null) => {}
             Some(retention) => match retention.get("mode").and_then(Value::as_str) {
-                Some("inherit" | "none") => {}
+                Some("inherit") => {}
+                Some(mode) if allowed_retention_modes.contains(&mode) => {}
                 Some(mode) => add_finding(
                     audit,
                     "C5",
-                    format!("the default project's data-retention mode is {mode}"),
-                    default_project_fix(region),
+                    format!(
+                        "the default project's data-retention mode is {mode}; allowed explicit mode(s) are inherit or {}",
+                        retention_modes_label(allowed_retention_modes)
+                    ),
+                    default_project_fix(region, allowed_retention_modes),
                     None,
                 ),
                 None => add_finding(
                     audit,
                     "C5",
-                    "the default project's data-retention mode is unknown",
-                    default_project_fix(region),
+                    format!(
+                        "the default project's data-retention mode is unknown; allowed explicit mode(s) are inherit or {}",
+                        retention_modes_label(allowed_retention_modes)
+                    ),
+                    default_project_fix(region, allowed_retention_modes),
                     None,
                 ),
             },
@@ -751,63 +971,27 @@ impl BedrockVerifier {
         credentials: &BedrockCredentials,
         region: &str,
         audit: &mut BedrockAudit,
+        gate: &Gate<'_>,
     ) {
-        let pages = self
-            .bedrock_json_pages(credentials, region, "/enforcedGuardrailsConfiguration")
+        let stop = self
+            .audit_json_pages(
+                credentials,
+                "/enforcedGuardrailsConfiguration",
+                audit,
+                gate,
+                |value, audit| audit_enforced_guardrails_page(value, audit, region),
+            )
             .await;
-        for value in &pages.pages {
-            let Some(root) = value.as_object() else {
-                add_finding(
-                    audit,
-                    "C6",
-                    "the enforced-guardrail response is not an object",
-                    "Review the account's enforced guardrail configuration.",
-                    None,
-                );
-                continue;
-            };
-            if let Some(unknown) = unknown_keys(root, &["guardrailsConfig", "nextToken"]) {
-                add_finding(
-                    audit,
-                    "C6",
-                    format!("unknown enforced-guardrail response field {unknown}"),
-                    "Review the account's enforced guardrail configuration.",
-                    None,
-                );
-            }
-            let Some(guardrails) = root.get("guardrailsConfig").and_then(Value::as_array) else {
-                add_finding(
-                    audit,
-                    "C6",
-                    "the enforced-guardrail list is missing or has an unknown shape",
-                    "Review the account's enforced guardrail configuration.",
-                    None,
-                );
-                continue;
-            };
-            for guardrail in guardrails {
-                let config_id = guardrail.get("configId").and_then(Value::as_str);
-                let fix = config_id.map_or_else(
-                    || "Review the account's enforced guardrail configuration.".to_owned(),
-                    |id| format!("aws bedrock delete-enforced-guardrail-configuration --config-id {} --region {region}", shell_quote(id)),
-                );
-                add_finding(
-                    audit,
-                    "C6",
-                    "an enforced guardrail configuration is present",
-                    &fix,
-                    None,
-                );
-            }
+        if !matches!(&stop, PaginationStop::Finding) {
+            record_pagination_stop(
+                audit,
+                "C6",
+                stop,
+                format!(
+                    "Check the IAM policy for bedrock:ListEnforcedGuardrailsConfiguration in {region}."
+                ),
+            );
         }
-        record_pagination_stop(
-            audit,
-            "C6",
-            pages.stop,
-            format!(
-                "Check the IAM policy for bedrock:ListEnforcedGuardrailsConfiguration in {region}."
-            ),
-        );
     }
 
     async fn check_effective_policy(
@@ -851,7 +1035,7 @@ impl BedrockVerifier {
             Err(error) => Err(error),
         };
         match result {
-            Ok(response) if response.status.is_success() => match serde_json::from_slice::<Value>(&response.body) {
+            Ok(response) if !response.failed(false) => match strict_json::parse_unique_json(&response.body) {
                 Ok(value) if value.get("EffectivePolicy").is_some() => add_finding(
                     audit,
                     "C7",
@@ -897,22 +1081,32 @@ impl BedrockVerifier {
     async fn check_inference_profiles(
         &self,
         credentials: &BedrockCredentials,
-        region: &str,
-        selectors: &[String],
+        inputs: &RegionVerificationInputs,
         audit: &mut BedrockAudit,
+        gate: &Gate<'_>,
     ) {
-        let selectors = if selectors.is_empty() {
-            vec![DEFAULT_BINDING.to_owned()]
-        } else {
-            selectors.to_vec()
-        };
+        let region = audit.region.clone();
+        let selectors = &inputs.selectors;
+        if selectors.is_empty() {
+            add_finding(
+                audit,
+                "C8",
+                "no Runtime inference-profile selectors were supplied by the registry",
+                "Select a Runtime binding with an active catalog-bound inference profile.",
+                None,
+            );
+            return;
+        }
         for selector in selectors {
-            if !valid_selector(&selector) {
-                add_finding(audit, "C8", format!("the configured inference-profile selector {selector:?} has an unsupported path shape"), "Use the catalog-bound inference-profile ID global.amazon.ergo-1.0.", Some(selector));
+            if !valid_runtime_selector(selector) {
+                add_finding(audit, "C8", format!("the configured inference-profile selector {selector:?} has an unsupported path shape"), "Use the catalog-bound inference-profile ID supplied by the Runtime binding.", Some(selector.clone()));
+                if gate.fail_fast {
+                    return;
+                }
                 continue;
             }
             let path = format!("/inference-profiles/{selector}");
-            match self.bedrock_json(credentials, region, Method::GET, &path, None).await {
+            match self.bedrock_json(credentials, &region, Method::GET, &path, None).await {
                 Ok(value) => {
                     let id = value.get("inferenceProfileId").and_then(Value::as_str);
                     let kind = value.get("type").and_then(Value::as_str);
@@ -921,7 +1115,7 @@ impl BedrockVerifier {
                             audit,
                             "C8",
                             format!("the inference-profile response does not identify {selector} as a SYSTEM_DEFINED profile"),
-                            "Use the catalog-bound inference-profile ID global.amazon.ergo-1.0.",
+                            "Use the catalog-bound inference-profile ID supplied by the Runtime binding.",
                             Some(selector.clone()),
                         );
                     }
@@ -931,8 +1125,40 @@ impl BedrockVerifier {
                             "C8",
                             format!("the inference profile {selector} is not ACTIVE or its status is unknown"),
                             "Use an ACTIVE catalog-bound inference profile.",
-                            Some(selector),
+                            Some(selector.clone()),
                         );
+                    }
+                    match Self::inference_profile_regions(&value) {
+                        Ok(profile_regions) => {
+                            let configured_regions = inputs.selector_verify_regions.get(selector);
+                            let missing_regions = profile_regions
+                                .iter()
+                                .filter(|profile_region| match configured_regions {
+                                    Some(Some(allowed)) => !allowed.contains(*profile_region),
+                                    // Only an explicit non-serving entry is unconstrained.
+                                    Some(None) => false,
+                                    None => profile_region.as_str() != region,
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            if !missing_regions.is_empty() {
+                                let names = missing_regions.join(", ");
+                                add_finding(
+                                    audit,
+                                    "C8",
+                                    format!("the inference profile {selector} routes to regions missing from verify_regions: {names}"),
+                                    format!("Add {names} to verify_regions for every Runtime binding that uses {selector} from {region}, or select a profile that routes only to covered regions."),
+                                    Some(selector.clone()),
+                                );
+                            }
+                        }
+                        Err(message) => add_finding(
+                            audit,
+                            "C8",
+                            format!("the inference profile {selector} {message}"),
+                            format!("Use an ACTIVE catalog-bound profile with valid regional model ARNs and include each model region in verify_regions for {selector}."),
+                            Some(selector.clone()),
+                        ),
                     }
                 }
                 Err(error) => record_error(
@@ -942,7 +1168,63 @@ impl BedrockVerifier {
                     format!("Check the IAM policy for bedrock:GetInferenceProfile on {selector} in {region}."),
                 ),
             }
+            if gate.stops(audit) {
+                return;
+            }
         }
+    }
+
+    fn inference_profile_regions(value: &Value) -> Result<BTreeSet<String>, &'static str> {
+        let models = value
+            .get("models")
+            .and_then(Value::as_array)
+            .filter(|models| !models.is_empty())
+            .ok_or(MALFORMED_PROFILE_MODEL_LIST_ERROR)?;
+        let mut regions = BTreeSet::new();
+        for model in models {
+            let model_arn = model
+                .get("modelArn")
+                .and_then(Value::as_str)
+                .ok_or(MALFORMED_PROFILE_MODEL_LIST_ERROR)?;
+            let region =
+                Self::model_arn_region(model_arn).ok_or(MALFORMED_PROFILE_MODEL_LIST_ERROR)?;
+            regions.insert(region.to_owned());
+        }
+        Ok(regions)
+    }
+
+    fn model_arn_region(arn: &str) -> Option<&str> {
+        let mut parts = arn.split(':');
+        if parts.next()? != "arn" {
+            return None;
+        }
+        let partition = parts.next()?;
+        let service = parts.next()?;
+        let region = parts.next()?;
+        let account = parts.next()?;
+        let resource = parts.next()?;
+        for suffix in parts.by_ref().take(2) {
+            if suffix.is_empty()
+                || suffix.len() > 63
+                || !suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return None;
+            }
+        }
+        if parts.next().is_some()
+            || !valid_partition(partition)
+            || service != "bedrock"
+            || !valid_region(region)
+            || (!account.is_empty() && !valid_account_id(account))
+            || !resource
+                .split_once('/')
+                .is_some_and(|(kind, name)| !kind.is_empty() && !name.is_empty())
+        {
+            return None;
+        }
+        Some(region)
     }
 
     async fn bedrock_json(
@@ -966,7 +1248,7 @@ impl BedrockVerifier {
                 },
             )
             .await?;
-        if !response.status.is_success() {
+        if response.failed(false) {
             return Err(http_error(
                 response.status,
                 &response.body,
@@ -974,61 +1256,65 @@ impl BedrockVerifier {
                 response.error_type.as_deref(),
             ));
         }
-        serde_json::from_slice(&response.body).map_err(VerificationError::Decode)
+        strict_json::parse_unique_json(&response.body).map_err(VerificationError::Decode)
     }
 
-    async fn bedrock_json_pages(
+    async fn audit_json_pages<F>(
+        &self,
+        credentials: &BedrockCredentials,
+        path: &str,
+        audit: &mut BedrockAudit,
+        gate: &Gate<'_>,
+        mut audit_page: F,
+    ) -> PaginationStop
+    where
+        F: FnMut(&Value, &mut BedrockAudit),
+    {
+        let region = audit.region.clone();
+        self.bedrock_json_pages_until(credentials, &region, path, |value| {
+            let findings_before = audit.findings.len();
+            audit_page(value, audit);
+            gate.fail_fast && audit.findings.len() > findings_before
+        })
+        .await
+    }
+
+    async fn bedrock_json_pages_until<F>(
         &self,
         credentials: &BedrockCredentials,
         region: &str,
         path: &str,
-    ) -> PaginatedJson {
+        mut stop_after_page: F,
+    ) -> PaginationStop
+    where
+        F: FnMut(&Value) -> bool,
+    {
         let mut value = match self
             .bedrock_json(credentials, region, Method::GET, path, None)
             .await
         {
             Ok(value) => value,
-            Err(error) => {
-                return PaginatedJson {
-                    pages: Vec::new(),
-                    stop: PaginationStop::Request(error),
-                };
-            }
+            Err(error) => return PaginationStop::Request(error),
         };
-        let mut pages = Vec::new();
         let mut seen_tokens = Vec::new();
+        let mut pages_read = 0;
 
         loop {
+            pages_read += 1;
+            if stop_after_page(&value) {
+                return PaginationStop::Finding;
+            }
             let token = match value.as_object().and_then(|root| root.get("nextToken")) {
-                None | Some(Value::Null) => {
-                    pages.push(value);
-                    return PaginatedJson {
-                        pages,
-                        stop: PaginationStop::Complete,
-                    };
-                }
+                None | Some(Value::Null) => return PaginationStop::Complete,
                 Some(Value::String(token)) if !token.is_empty() => token.clone(),
-                Some(_) => {
-                    pages.push(value);
-                    return PaginatedJson {
-                        pages,
-                        stop: PaginationStop::InvalidToken,
-                    };
-                }
+                Some(_) => return PaginationStop::InvalidToken,
             };
-            pages.push(value);
             if seen_tokens.iter().any(|previous| previous == &token) {
-                return PaginatedJson {
-                    pages,
-                    stop: PaginationStop::RepeatedToken,
-                };
+                return PaginationStop::RepeatedToken;
             }
             seen_tokens.push(token.clone());
-            if pages.len() == MAX_PAGES {
-                return PaginatedJson {
-                    pages,
-                    stop: PaginationStop::PageLimit,
-                };
+            if pages_read == MAX_PAGES {
+                return PaginationStop::PageLimit;
             }
 
             let query = format!("nextToken={}", query_escape(&token));
@@ -1037,12 +1323,7 @@ impl BedrockVerifier {
                 .await
             {
                 Ok(next) => next,
-                Err(error) => {
-                    return PaginatedJson {
-                        pages,
-                        stop: PaginationStop::Request(error),
-                    };
-                }
+                Err(error) => return PaginationStop::Request(error),
             };
         }
     }
@@ -1052,6 +1333,15 @@ impl BedrockVerifier {
         credentials: &BedrockCredentials,
         request: AwsRequest<'_>,
     ) -> std::result::Result<Response, VerificationError> {
+        let response = self.request_headers(credentials, request).await?;
+        self.read_response(response).await
+    }
+
+    async fn request_headers(
+        &self,
+        credentials: &BedrockCredentials,
+        request: AwsRequest<'_>,
+    ) -> std::result::Result<PendingResponse, VerificationError> {
         let AwsRequest {
             method,
             url,
@@ -1067,7 +1357,7 @@ impl BedrockVerifier {
             };
             headers.push(("host".to_owned(), host));
         }
-        let signed = signing::signed_headers(&signing::SigningRequest {
+        let signed = signing::sign_request(&signing::SigningRequest {
             access_key_id: &credentials.access_key_id,
             secret_access_key: &credentials.secret_access_key,
             method: method.as_str(),
@@ -1094,39 +1384,73 @@ impl BedrockVerifier {
             .get("x-amzn-errortype")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let mut stream = response.bytes_stream();
-        let mut body = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(_error)
-                    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
-                {
-                    return Ok(Response {
-                        status,
-                        body: Vec::new(),
-                        error_type,
-                    });
-                }
-                Err(error) => return Err(VerificationError::Body(error)),
-            };
-            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                    return Ok(Response {
-                        status,
-                        body: Vec::new(),
-                        error_type,
-                    });
-                }
-                return Err(VerificationError::BodyTooLarge);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(Response {
+        Ok(PendingResponse {
+            response,
             status,
-            body,
             error_type,
         })
+    }
+
+    async fn read_response(
+        &self,
+        pending: PendingResponse,
+    ) -> std::result::Result<Response, VerificationError> {
+        let denial = pending.is_definitive_denial();
+        let PendingResponse {
+            response,
+            status,
+            error_type,
+        } = pending;
+        let timeout_fallback = Response {
+            status,
+            body: Vec::new(),
+            error_type: error_type.clone(),
+        };
+        if denial && !self.read_denial_body {
+            return Ok(timeout_fallback);
+        }
+        let read_body = async move {
+            let mut stream = response.bytes_stream();
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(_error) if denial => {
+                        return Ok(Response {
+                            status,
+                            body: Vec::new(),
+                            error_type,
+                        });
+                    }
+                    Err(error) => return Err(VerificationError::Body(error)),
+                };
+                if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                    if denial {
+                        return Ok(Response {
+                            status,
+                            body: Vec::new(),
+                            error_type,
+                        });
+                    }
+                    return Err(VerificationError::BodyTooLarge);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Response {
+                status,
+                body,
+                error_type,
+            })
+        };
+
+        if denial {
+            match tokio::time::timeout(DENIAL_BODY_TIMEOUT, read_body).await {
+                Ok(result) => result,
+                Err(_elapsed) => Ok(timeout_fallback),
+            }
+        } else {
+            read_body.await
+        }
     }
 
     fn bedrock_endpoint(
@@ -1153,6 +1477,17 @@ impl BedrockVerifier {
         endpoint(&base, "/openai/v1/chat/completions", None)
     }
 
+    fn anthropic_runtime_endpoint(
+        &self,
+        region: &str,
+    ) -> std::result::Result<Url, VerificationError> {
+        let base = self.endpoints.bedrock_runtime.as_deref().map_or_else(
+            || format!("https://bedrock-runtime.{region}.amazonaws.com"),
+            str::to_owned,
+        );
+        endpoint(&base, "/anthropic/v1/messages", None)
+    }
+
     fn sts_endpoint(&self, region: &str) -> std::result::Result<Url, VerificationError> {
         let base = self.endpoints.sts.as_deref().map_or_else(
             || format!("https://sts.{region}.amazonaws.com/"),
@@ -1170,13 +1505,24 @@ impl BedrockVerifier {
     }
 }
 
-struct PaginatedJson {
-    pages: Vec<Value>,
-    stop: PaginationStop,
+fn build_verifier_client(timeout: Duration, https_only: bool) -> Result<Client> {
+    let builder = Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    let builder = if https_only {
+        builder.https_only(true)
+    } else {
+        builder
+    };
+    builder
+        .build()
+        .context("build Bedrock verification HTTP client")
 }
 
 enum PaginationStop {
     Complete,
+    Finding,
     InvalidToken,
     RepeatedToken,
     PageLimit,
@@ -1187,6 +1533,43 @@ struct Response {
     status: StatusCode,
     body: Vec<u8>,
     error_type: Option<String>,
+}
+
+impl Response {
+    /// A non-success status, or a permission denial in the error-type header
+    /// or the body under any status. AWS should never send a denial with a
+    /// 2xx, but if one arrives it must not read as a passing check.
+    fn failed(&self, xml: bool) -> bool {
+        if !self.status.is_success() {
+            return true;
+        }
+        matches!(
+            http_error(self.status, &self.body, xml, self.error_type.as_deref()),
+            VerificationError::HttpStatus { status, code, body_codes, .. }
+                if is_permission_denial(status, code.as_deref(), &body_codes)
+        )
+    }
+}
+
+struct PendingResponse {
+    response: reqwest::Response,
+    status: StatusCode,
+    error_type: Option<String>,
+}
+
+impl PendingResponse {
+    /// Known from the status line and headers before reading the body, so a
+    /// body that stalls cannot turn a denial into a retryable error.
+    fn is_definitive_denial(&self) -> bool {
+        is_permission_denial(
+            self.status,
+            self.error_type
+                .as_deref()
+                .and_then(aws_error_code)
+                .as_deref(),
+            &[],
+        )
+    }
 }
 
 struct AwsRequest<'a> {
@@ -1210,7 +1593,12 @@ fn endpoint(
     Ok(url)
 }
 
-fn valid_region(region: &str) -> bool {
+/// Whether a string follows the supported AWS region shape.
+#[must_use]
+pub fn valid_region(region: &str) -> bool {
+    if region.len() > 32 {
+        return false;
+    }
     let mut parts = region.split('-');
     let Some(prefix) = parts.next() else {
         return false;
@@ -1231,12 +1619,35 @@ fn valid_region(region: &str) -> bool {
         && parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase()))
 }
 
-fn valid_selector(selector: &str) -> bool {
-    !selector.is_empty()
-        && !selector.starts_with("arn:")
-        && selector
+/// Whether a registry model identifier uses the supported ASCII form.
+#[must_use]
+pub fn valid_model_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_MODEL_ID_BYTES
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
+}
+
+/// Validate the namespaced selector on a Runtime binding.
+#[must_use]
+pub fn valid_runtime_selector(value: &str) -> bool {
+    let Some((namespace, suffix)) = value.split_once('.') else {
+        return false;
+    };
+    value.len() <= MAX_MODEL_ID_BYTES
+        && namespace
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && namespace
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && suffix.split('.').all(valid_model_id)
 }
 
 fn xml_tag(text: &str, tag: &str) -> Option<String> {
@@ -1262,13 +1673,14 @@ fn http_error(
     let json_body = if xml {
         None
     } else {
-        serde_json::from_slice::<Value>(body).ok()
+        strict_json::parse_unique_json(body).ok()
     };
     let body_codes = if xml {
         std::str::from_utf8(body)
             .ok()
             .and_then(|text| xml_tag(text, "Code"))
-            .map(|code| vec![error_body_code(&code)])
+            .and_then(|code| aws_error_code(&code))
+            .map(|code| vec![code])
             .unwrap_or_default()
     } else {
         json_body
@@ -1276,7 +1688,7 @@ fn http_error(
             .map_or_else(Vec::new, error_body_codes_from_json)
     };
     let code = error_type
-        .and_then(error_type_code)
+        .and_then(aws_error_code)
         .or_else(|| body_codes.first().cloned());
     let decodable = if xml {
         !body_codes.is_empty()
@@ -1287,10 +1699,11 @@ fn http_error(
     VerificationError::status(status, code, body_codes, decodable, body_is_object)
 }
 
-fn error_type_code(error_type: &str) -> Option<String> {
-    let code = error_type
-        .split_once(':')
-        .map_or(error_type, |(code, _)| code);
+/// The bare AWS error code. Header and body may each carry a namespace
+/// prefix (`com.amazonaws.bedrock#`) and a `:`-separated suffix.
+fn aws_error_code(raw: &str) -> Option<String> {
+    let code = raw.split_once(':').map_or(raw, |(code, _)| code);
+    let code = code.rsplit_once('#').map_or(code, |(_, code)| code).trim();
     (!code.is_empty()).then(|| code.to_owned())
 }
 
@@ -1301,14 +1714,8 @@ fn error_body_codes_from_json(value: &Value) -> Vec<String> {
     ["Code", "code", "__type"]
         .into_iter()
         .filter_map(|key| object.get(key).and_then(Value::as_str))
-        .map(error_body_code)
+        .filter_map(aws_error_code)
         .collect()
-}
-
-fn error_body_code(code: &str) -> String {
-    code.rsplit_once('#')
-        .map_or(code, |(_, code)| code)
-        .to_owned()
 }
 
 fn unknown_keys<'a>(object: &'a serde_json::Map<String, Value>, known: &[&str]) -> Option<&'a str> {
@@ -1319,6 +1726,155 @@ fn unknown_keys<'a>(object: &'a serde_json::Map<String, Value>, known: &[&str]) 
             Some(key.as_str())
         }
     })
+}
+
+fn audit_trusted_access_page(value: &Value, audit: &mut BedrockAudit) {
+    let Some(root) = value.as_object() else {
+        add_finding(
+            audit,
+            "C4",
+            "the trusted-access response is not an object",
+            "Review the Bedrock trusted-access program enrollment for this account.",
+            None,
+        );
+        return;
+    };
+    if let Some(unknown) = unknown_keys(root, &["programSummaries", "nextToken"]) {
+        add_finding(
+            audit,
+            "C4",
+            format!("unknown trusted-access response field {unknown}"),
+            "Review the Bedrock trusted-access program enrollment for this account.",
+            None,
+        );
+    }
+    let Some(programs) = root.get("programSummaries").and_then(Value::as_array) else {
+        add_finding(
+            audit,
+            "C4",
+            "the trusted-access program list is missing or has an unknown shape",
+            "Review the Bedrock trusted-access program enrollment for this account.",
+            None,
+        );
+        return;
+    };
+    for program in programs {
+        let program_id = program.get("programId").and_then(Value::as_str);
+        let status = program.get("status").and_then(Value::as_str);
+        match (program_id, status) {
+            (Some(_id), Some("requestable" | "eligible" | "disabled" | "revoked")) => {}
+            (Some(id), Some("enabled")) => add_finding(
+                audit,
+                "C4",
+                format!("trusted-access program {id} is enabled"),
+                format!("disable trusted-access program {} at the scope that enabled it; if the member status is inherited from organization enrollment, ask the Organizations administrator to disable it", shell_quote(id)),
+                None,
+            ),
+            (Some(id), Some(value)) => add_finding(
+                audit,
+                "C4",
+                format!("trusted-access program {id} has unknown status {value}"),
+                "Confirm the current status with AWS and disable any enabled enrollment.",
+                None,
+            ),
+            _ => add_finding(
+                audit,
+                "C4",
+                "a trusted-access program is missing its identifier or status",
+                "Review the Bedrock trusted-access program enrollment for this account.",
+                None,
+            ),
+        }
+    }
+}
+
+fn audit_default_project_page(
+    value: &Value,
+    audit: &mut BedrockAudit,
+    allowed_retention_modes: &[&str],
+    found_default: &mut bool,
+    list_shape_valid: &mut bool,
+) {
+    let Some(root) = value.as_object() else {
+        add_finding(
+            audit,
+            "C5",
+            "the project list response is not an object",
+            default_project_fix(&audit.region, allowed_retention_modes),
+            None,
+        );
+        *list_shape_valid = false;
+        return;
+    };
+    if let Some(unknown) = unknown_keys(root, &["projectSummaries", "nextToken"]) {
+        add_finding(
+            audit,
+            "C5",
+            format!("unknown project-list response field {unknown}"),
+            default_project_fix(&audit.region, allowed_retention_modes),
+            None,
+        );
+    }
+    let Some(projects) = root.get("projectSummaries").and_then(Value::as_array) else {
+        add_finding(
+            audit,
+            "C5",
+            "the project list is missing or has an unknown shape",
+            default_project_fix(&audit.region, allowed_retention_modes),
+            None,
+        );
+        *list_shape_valid = false;
+        return;
+    };
+    *found_default |= projects
+        .iter()
+        .any(|project| project.get("id").and_then(Value::as_str) == Some("default"));
+}
+
+fn audit_enforced_guardrails_page(value: &Value, audit: &mut BedrockAudit, region: &str) {
+    let Some(root) = value.as_object() else {
+        add_finding(
+            audit,
+            "C6",
+            "the enforced-guardrail response is not an object",
+            "Review the account's enforced guardrail configuration.",
+            None,
+        );
+        return;
+    };
+    if let Some(unknown) = unknown_keys(root, &["guardrailsConfig", "nextToken"]) {
+        add_finding(
+            audit,
+            "C6",
+            format!("unknown enforced-guardrail response field {unknown}"),
+            "Review the account's enforced guardrail configuration.",
+            None,
+        );
+    }
+    let Some(guardrails) = root.get("guardrailsConfig").and_then(Value::as_array) else {
+        add_finding(
+            audit,
+            "C6",
+            "the enforced-guardrail list is missing or has an unknown shape",
+            "Review the account's enforced guardrail configuration.",
+            None,
+        );
+        return;
+    };
+    for guardrail in guardrails {
+        let config_id = guardrail.get("configId").and_then(Value::as_str);
+        let fix = config_id.map_or_else(
+            || "Review the account's enforced guardrail configuration.".to_owned(),
+            |id| format!("aws bedrock delete-enforced-guardrail-configuration --config-id {} --region {region}", shell_quote(id)),
+        );
+        add_finding(
+            audit,
+            "C6",
+            "an enforced guardrail configuration is present",
+            &fix,
+            None,
+        );
+    }
 }
 
 fn add_finding(
@@ -1345,10 +1901,12 @@ fn record_error(
     let kind = classify(&error);
     let fix = fix.into();
     let message = match error {
-        VerificationError::HttpStatus { status, code, .. }
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                || code.as_deref() == Some("AccessDeniedException") =>
-        {
+        VerificationError::HttpStatus {
+            status,
+            code,
+            body_codes,
+            ..
+        } if is_permission_denial(status, code.as_deref(), &body_codes) => {
             format!(
                 "AWS denied the read with HTTP {status}{}",
                 code.as_deref()
@@ -1373,7 +1931,7 @@ fn record_pagination_stop(
 ) {
     let fix = fix.into();
     match stop {
-        PaginationStop::Complete => {}
+        PaginationStop::Complete | PaginationStop::Finding => {}
         PaginationStop::InvalidToken => add_finding(
             audit,
             check,
@@ -1426,8 +1984,51 @@ fn account_suffix(account_id: &str) -> String {
         .map_or_else(|| "????".to_owned(), |suffix| format!("...{suffix}"))
 }
 
-fn default_project_fix(region: &str) -> String {
-    format!("Keep the account data-retention mode at none with `aws bedrock put-account-data-retention --mode none --region {region}`. The default project cannot be updated directly; if this finding persists with the account mode at none, contact AWS Support about the default project's data retention.")
+/// Whether a sorted, unique set of supported account retention modes is valid.
+#[must_use]
+pub fn valid_retention_modes<T: AsRef<str>>(modes: &[T]) -> bool {
+    !modes.is_empty()
+        && modes.len() <= 3
+        && modes
+            .iter()
+            .all(|mode| matches!(mode.as_ref(), "aws_review" | "default" | "none"))
+        && modes
+            .windows(2)
+            .all(|pair| pair[0].as_ref() < pair[1].as_ref())
+}
+
+fn retention_modes_label(modes: &[&str]) -> String {
+    if modes.is_empty() {
+        "no shared mode".to_owned()
+    } else {
+        modes.join(", ")
+    }
+}
+
+fn retention_modes_fix(region: &str, modes: &[&str]) -> String {
+    if !valid_retention_modes(modes) {
+        return format!(
+            "Update the Runtime bindings verified in {region} so their retention_modes have a non-empty intersection of supported modes (`aws_review`, `default`, and/or `none`)."
+        );
+    }
+    format!(
+        "aws bedrock put-account-data-retention --mode {} --region {region} (allowed mode(s): {})",
+        modes[0],
+        retention_modes_label(modes)
+    )
+}
+
+fn default_project_fix(region: &str, modes: &[&str]) -> String {
+    if !valid_retention_modes(modes) {
+        return format!(
+            "Update the Runtime bindings verified in {region} so their retention_modes have a non-empty intersection of supported modes (`aws_review`, `default`, and/or `none`). The default project cannot be updated directly; if this finding persists, contact AWS Support about its data retention."
+        );
+    }
+    let command = retention_modes_fix(region, modes);
+    format!(
+        "Keep the account data-retention mode within the allowed mode(s) {} using `{command}`. The default project cannot be updated directly; if this finding persists, contact AWS Support about its data retention.",
+        retention_modes_label(modes)
+    )
 }
 
 #[cfg(test)]

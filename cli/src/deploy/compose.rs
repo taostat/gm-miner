@@ -92,6 +92,14 @@ fn provider_envs(env_vars: &ProviderKeys) -> Vec<(&'static str, Option<&str>)> {
         ("BEDROCK_REGION", env_vars.bedrock_region.as_deref()),
         ("BEDROCK_API_KEY", env_vars.bedrock_api_key.as_deref()),
         (
+            "BEDROCK_RUNTIME_ACCESS_KEY_ID",
+            env_vars.bedrock_runtime_access_key_id.as_deref(),
+        ),
+        (
+            "BEDROCK_RUNTIME_SECRET_ACCESS_KEY",
+            env_vars.bedrock_runtime_secret_access_key.as_deref(),
+        ),
+        (
             "AZURE_FOUNDRY_ENDPOINT",
             env_vars.azure_foundry_endpoint.as_deref(),
         ),
@@ -347,6 +355,20 @@ mod tests {
     }
 
     #[test]
+    fn render_env_file_writes_bedrock_runtime_credentials() {
+        let keys = ProviderKeys {
+            bedrock_runtime_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".to_owned()),
+            bedrock_runtime_secret_access_key: Some("wJalrXUtnFEMI/K7MDENG+bPxRfiCY".to_owned()),
+            ..ProviderKeys::default()
+        };
+        let body = render_env_file(&keys, "node-secret-xyz-0001", None).expect("render");
+        assert!(body.contains("\nBEDROCK_RUNTIME_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"));
+        assert!(
+            body.contains("\nBEDROCK_RUNTIME_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG+bPxRfiCY\n")
+        );
+    }
+
+    #[test]
     fn render_env_file_preserves_semicolon_multikey_values() {
         let keys = ProviderKeys {
             anthropic: Some("sk-ant-a; sk-ant-b".to_owned()),
@@ -386,6 +408,8 @@ mod tests {
                 "ANTHROPIC_UPSTREAM",
                 "BEDROCK_REGION",
                 "BEDROCK_API_KEY",
+                "BEDROCK_RUNTIME_ACCESS_KEY_ID",
+                "BEDROCK_RUNTIME_SECRET_ACCESS_KEY",
                 "AZURE_FOUNDRY_ENDPOINT",
                 "AZURE_FOUNDRY_API_KEY",
                 "AZURE_FOUNDRY_TENANT_ID",

@@ -118,7 +118,8 @@ fn add_provider_slots(
 /// provider; the cloud key is single-slot while direct providers retain their
 /// existing semicolon-separated behavior. Bedrock model admission comes from
 /// the network-selected registry binding snapshot and uses the Anthropic
-/// provider namespace with the measured adapter.
+/// provider namespace with the measured adapter. Configured Bedrock Runtime
+/// credentials add one `amazon` slot derived from the secret access key.
 ///
 /// # Errors
 /// Returns an error when a cloud-backend key contains `;`, or when any direct
@@ -151,7 +152,7 @@ pub fn provider_slots_for_keys(
         add_provider_slots(
             &mut slots,
             "anthropic",
-            keys.bedrock_api_key.as_deref(),
+            keys.bedrock_messages_key(),
             node_secret,
         )?;
     }
@@ -163,6 +164,12 @@ pub fn provider_slots_for_keys(
             node_secret,
         )?;
     }
+    add_provider_slots(
+        &mut slots,
+        "amazon",
+        keys.bedrock_runtime_secret(),
+        node_secret,
+    )?;
     Ok(slots)
 }
 
@@ -171,6 +178,9 @@ pub fn provider_slots_for_keys(
 /// # Errors
 /// Returns an error when a selected Bedrock or Azure key contains `;`.
 pub fn validate_cloud_backend_single_keys(keys: &ProviderKeys) -> Result<()> {
+    if has_semicolon(keys.bedrock_runtime_secret_access_key.as_deref()) {
+        bail!("BEDROCK_RUNTIME_SECRET_ACCESS_KEY cannot contain ';' because Bedrock Runtime uses a single slot");
+    }
     if keys.anthropic_upstream.as_deref() == Some("bedrock")
         && has_semicolon(keys.bedrock_api_key.as_deref())
     {
@@ -320,6 +330,58 @@ mod tests {
         let slots = provider_slots_for_keys(&keys, SECRET).expect("Bedrock slot");
         let expected = derive_slot_id("anthropic", "bedrock-key", SECRET).expect("slot id");
         assert_eq!(slots["anthropic"], [expected]);
+    }
+
+    #[test]
+    fn runtime_only_messages_registers_the_provider_slot_used_by_the_image() {
+        let keys = ProviderKeys {
+            anthropic_upstream: Some("bedrock".to_owned()),
+            bedrock_runtime_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".to_owned()),
+            bedrock_runtime_secret_access_key: Some("runtime/secret+key".to_owned()),
+            ..ProviderKeys::default()
+        };
+        keys.validate_upstreams().expect("Runtime without Mantle");
+        let slots = provider_slots_for_keys(&keys, SECRET).expect("slots");
+        for provider in ["anthropic", "amazon"] {
+            assert_eq!(keys.worker_backends()[provider], "bedrock");
+            assert_eq!(
+                slots[provider],
+                [derive_slot_id(provider, "runtime/secret+key", SECRET).expect("slot")]
+            );
+        }
+    }
+
+    #[test]
+    fn bedrock_runtime_credentials_advertise_one_amazon_slot() {
+        let keys = ProviderKeys {
+            bedrock_runtime_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".to_owned()),
+            bedrock_runtime_secret_access_key: Some("runtime/secret+key".to_owned()),
+            ..ProviderKeys::default()
+        };
+        let slots = provider_slots_for_keys(&keys, SECRET).expect("runtime slot");
+        let expected = derive_slot_id("amazon", "runtime/secret+key", SECRET).expect("slot id");
+        assert_eq!(slots["amazon"], [expected]);
+
+        let secret_only = ProviderKeys {
+            bedrock_runtime_secret_access_key: Some("runtime/secret+key".to_owned()),
+            ..ProviderKeys::default()
+        };
+        let slots = provider_slots_for_keys(&secret_only, SECRET).expect("no runtime slot");
+        assert!(!slots.contains_key("amazon"));
+    }
+
+    #[test]
+    fn bedrock_runtime_rejects_multiple_amazon_slots() {
+        let keys = ProviderKeys {
+            bedrock_runtime_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".to_owned()),
+            bedrock_runtime_secret_access_key: Some("first;second".to_owned()),
+            ..ProviderKeys::default()
+        };
+        let error = provider_slots_for_keys(&keys, SECRET).expect_err("single Runtime slot");
+        assert!(error
+            .to_string()
+            .contains("BEDROCK_RUNTIME_SECRET_ACCESS_KEY"));
+        assert!(keys.validate_upstreams().is_err());
     }
 
     #[test]
