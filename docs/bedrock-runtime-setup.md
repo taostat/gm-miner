@@ -81,7 +81,7 @@ set a mode that is allowed by **every** Runtime row listing that region. In the 
 all three regions require `aws_review`. The mode also applies to any other
 Bedrock traffic of the account in that region.
 
-With AWS CLI v2 and an identity allowed `bedrock:PutAccountDataRetention` (the miner's IAM user
+With a current AWS CLI and an identity allowed `bedrock:PutAccountDataRetention` (the miner's IAM user
 does not need it):
 
 ```sh
@@ -103,6 +103,9 @@ In each verification region the account must have:
 - CloudTrail event history readable by the miner's IAM user (`cloudtrail:LookupEvents`).
 
 The account must have no effective AWS Organizations `BEDROCK_POLICY`.
+
+In each verification region, the last 89 days must be free of account changes that violate
+the Bedrock Runtime requirements. `gmcli doctor` shows when the wait ends for each affected region.
 
 ## 6. Set the keys
 
