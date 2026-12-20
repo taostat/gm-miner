@@ -21,30 +21,42 @@ fn repo_root() -> PathBuf {
 
 /// A service mock: records its start and its SIGTERM. With
 /// `GM_TEST_<NAME>_EXIT` set it exits with that status once the other
-/// services are up; otherwise it runs until terminated.
+/// services are up, except for the forwarder which exits immediately;
+/// otherwise it runs until terminated.
 fn service(name: &str) -> String {
     format!(
         r#"#!/usr/bin/env bash
 if [[ "{name}" == gm-anthropic-forwarder && "${{1:-}}" == --check-ready ]]; then
-  [[ -e "${{GM_TEST_MARKERS}}/{name}" ]] || exit 1
+  [[ "${{GM_TEST_FORWARDER_READY_FAIL:-0}}" != 1 ]] || exit 1
+  [[ -e "${{GM_TEST_MARKERS}}/{name}-active" ]] || exit 1
   touch "${{GM_TEST_MARKERS}}/forwarder-ready"
   exit 0
 fi
-if [[ "{name}" == envoy && ! -e "${{GM_TEST_MARKERS}}/forwarder-ready" ]]; then
-  exit 25
+if [[ "{name}" == gm-miner-attestd && "${{1:-}}" == --verify-azure-once ]]; then
+  exit 0
+fi
+if [[ "{name}" == gm-miner-attestd && "${{1:-}}" == --check-ready ]]; then
+  [[ -e "${{GM_TEST_MARKERS}}/{name}-active" ]] || exit 1
+  exit 0
 fi
 sleeper=""
-trap 'touch "${{GM_TEST_MARKERS}}/{name}-term"; [[ -n "$sleeper" ]] && kill "$sleeper"; exit 0' TERM
+trap 'touch "${{GM_TEST_MARKERS}}/{name}-term"; rm -f "${{GM_TEST_MARKERS}}/{name}-active"; [[ -n "$sleeper" ]] && kill "$sleeper"; exit 0' TERM INT
 touch "${{GM_TEST_MARKERS}}/{name}"
+touch "${{GM_TEST_MARKERS}}/{name}-active"
+printf 'start\n' >> "${{GM_TEST_MARKERS}}/{name}-starts"
 exit_var="GM_TEST_{upper}_EXIT"
-if [[ -n "${{!exit_var:-}}" ]]; then
-  # Exit only once every service is up, so the container stops each of them.
-  for peer in gm-miner-attestd envoy; do
-    for _ in $(seq 200); do
-      [[ -e "${{GM_TEST_MARKERS}}/${{peer}}" ]] && break
-      sleep 0.05
+if [[ -n "${{!exit_var:-}}" && ! -e "${{GM_TEST_MARKERS}}/{name}-exited-once" ]]; then
+  touch "${{GM_TEST_MARKERS}}/{name}-exited-once"
+  rm -f "${{GM_TEST_MARKERS}}/{name}-active"
+  # Keep regular supervised children alive until their peers are up.
+  if [[ "{name}" != gm-anthropic-forwarder ]]; then
+    for peer in gm-miner-attestd envoy; do
+      for _ in $(seq 200); do
+        [[ -e "${{GM_TEST_MARKERS}}/${{peer}}" ]] && break
+        sleep 0.05
+      done
     done
-  done
+  fi
   exit "${{!exit_var}}"
 fi
 sleep 30 </dev/null >/dev/null 2>&1 &
@@ -61,6 +73,14 @@ struct Runtime {
 }
 
 fn runtime(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
+    runtime_with_settings(keys, exits, &[])
+}
+
+fn runtime_with_settings(
+    keys: &[(&str, &str)],
+    exits: &[(&str, u8)],
+    mock_settings: &[(&str, &str)],
+) -> Runtime {
     let root = tempfile::tempdir().expect("temp runtime").keep();
     let bin = root.join("bin");
     let markers = root.join("markers");
@@ -88,11 +108,17 @@ fn runtime(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
             )
         })
         .collect();
-    let mut settings = vec![("GM_TEST_MARKERS", markers.display().to_string())];
+    let mut settings: Vec<(&str, String)> =
+        vec![("GM_TEST_MARKERS", markers.display().to_string())];
     settings.extend(
         exit_vars
             .iter()
             .map(|(name, value)| (name.as_str(), value.clone())),
+    );
+    settings.extend(
+        mock_settings
+            .iter()
+            .map(|(name, value)| (*name, (*value).to_owned())),
     );
     write_test_env(&bin, &settings);
     let mut command = Command::new("bash");
@@ -116,6 +142,25 @@ fn wait_for(markers: &Path, name: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !markers.join(name).exists() {
         assert!(Instant::now() < deadline, "{name} never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_starts(markers: &Path, name: &str, count: usize) {
+    let path = markers.join(format!("{name}-starts"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let starts = fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        if starts >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{name} started {starts} times, wanted {count}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -161,6 +206,10 @@ fn without_its_key_no_proxy_is_started() {
     for (_, proxy, _) in PROXIES {
         assert!(!runtime.markers.join(proxy).exists(), "{proxy} started");
     }
+    assert!(
+        !runtime.markers.join("gm-anthropic-forwarder").exists(),
+        "forwarder started without ANTHROPIC_API_KEY"
+    );
 }
 
 #[test]
@@ -180,24 +229,101 @@ fn a_proxy_exit_brings_down_the_container_and_names_it() {
 }
 
 #[test]
-fn direct_forwarder_exit_stops_the_container_even_on_success() {
-    for (status, expected) in [(0, 1), (23, 23)] {
+fn direct_forwarder_exit_restarts_without_stopping_the_container() {
+    for status in [0, 23] {
         let mut runtime = runtime(
             &[("ANTHROPIC_API_KEY", "anthropic-key")],
             &[("gm-anthropic-forwarder", status)],
         );
-        let output = run(&mut runtime);
+        let mut child = runtime
+            .command
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start start.sh");
+        wait_for_starts(&runtime.markers, "gm-anthropic-forwarder", 2);
+        wait_for(&runtime.markers, "envoy");
+        assert!(
+            child.try_wait().expect("check start.sh").is_none(),
+            "container exited after forwarder status {status}"
+        );
+
+        let output = terminate(child);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(expected), "{stderr}");
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
         assert!(
             stderr.contains(&format!(
-                "Anthropic direct forwarder exited (status {status})"
+                "Anthropic direct forwarder exited (status {status}); restarting in 1s"
             )),
             "{stderr}"
         );
-        assert!(runtime.markers.join("envoy-term").exists());
-        assert!(runtime.markers.join("gm-miner-attestd-term").exists());
+        assert!(runtime.markers.join("gm-anthropic-forwarder-term").exists());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(
+            fs::read_to_string(runtime.markers.join("gm-anthropic-forwarder-starts"))
+                .expect("forwarder starts")
+                .lines()
+                .count(),
+            2,
+            "forwarder restarted after TERM"
+        );
     }
+}
+
+#[test]
+fn direct_forwarder_readiness_failure_does_not_abort_startup() {
+    let mut runtime = runtime_with_settings(
+        &[("ANTHROPIC_API_KEY", "anthropic-key")],
+        &[("envoy", 17), ("gm-anthropic-forwarder", 23)],
+        &[("GM_TEST_FORWARDER_READY_FAIL", "1")],
+    );
+    let output = run(&mut runtime);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(17), "{stderr}");
+    assert!(
+        stderr.contains("not ready; continuing with Envoy"),
+        "{stderr}"
+    );
+    assert!(
+        runtime.markers.join("envoy").exists(),
+        "Envoy did not start"
+    );
+    assert_eq!(
+        fs::read_to_string(runtime.markers.join("gm-anthropic-forwarder-starts"))
+            .expect("forwarder starts")
+            .lines()
+            .count(),
+        2,
+        "forwarder loop did not continue after readiness failed"
+    );
+    assert!(
+        runtime.markers.join("gm-anthropic-forwarder-term").exists(),
+        "forwarder child was not stopped with Envoy"
+    );
+}
+
+#[test]
+fn non_direct_anthropic_does_not_start_forwarder() {
+    let mut runtime = runtime(
+        &[
+            ("ANTHROPIC_API_KEY", "unused-anthropic-key"),
+            ("ANTHROPIC_UPSTREAM", "foundry"),
+            (
+                "AZURE_FOUNDRY_ENDPOINT",
+                "https://acct.services.ai.azure.com",
+            ),
+            ("AZURE_FOUNDRY_API_KEY", "foundry-key"),
+            ("GM_NODE_SECRET", "test-node-secret-0001"),
+        ],
+        &[("envoy", 17)],
+    );
+    let output = run(&mut runtime);
+    assert_eq!(output.status.code(), Some(17));
+    assert!(runtime.markers.join("envoy").exists());
+    assert!(
+        !runtime.markers.join("gm-anthropic-forwarder").exists(),
+        "forwarder started for a non-direct upstream"
+    );
 }
 
 #[test]
@@ -206,6 +332,7 @@ fn sigterm_stops_every_proxy_with_every_other_service() {
         &[
             ("CHUTES_API_KEY", "chutes-key"),
             ("KUBETEE_API_KEY", "kubetee-key"),
+            ("ANTHROPIC_API_KEY", "anthropic-key"),
         ],
         &[],
     );
@@ -234,4 +361,12 @@ fn sigterm_stops_every_proxy_with_every_other_service() {
             "{service} was not stopped"
         );
     }
+    assert_eq!(
+        fs::read_to_string(runtime.markers.join("gm-anthropic-forwarder-starts"))
+            .expect("forwarder starts")
+            .lines()
+            .count(),
+        1,
+        "forwarder loop restarted after TERM"
+    );
 }

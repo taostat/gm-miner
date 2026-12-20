@@ -29,9 +29,10 @@
 #   6. gm-bedrock-mantle-proxy (when ANTHROPIC_UPSTREAM=bedrock) —
 #      accepts registry-bound Anthropic Messages models on 127.0.0.1:8085
 #      and constructs the fixed Mantle request.
-#   7. gm-anthropic-forwarder (when ANTHROPIC_UPSTREAM=direct) —
-#      accepts the direct Anthropic route on a local unix socket and makes
-#      the upstream HTTPS request with the pinned Go net/http defaults.
+#   7. gm-anthropic-forwarder (when ANTHROPIC_UPSTREAM=direct and
+#      ANTHROPIC_API_KEY is set) — runs in a restart loop, accepts the
+#      direct Anthropic route on a local unix socket and makes the upstream
+#      HTTPS request with the pinned Go net/http defaults.
 #   8. envoy — the data plane on :8080. Terminates RA-TLS with the
 #      minted certificate, proxies provider inference traffic and the
 #      registry's x-gm-provider capability probes, and forwards
@@ -53,11 +54,10 @@
 # host into the benchmark upstream file.
 #
 # Process supervision: required servers run in the background; this script
-# stays PID 1 and watches all of them. When any exits the whole container
-# exits non-zero so the runtime's `restart: unless-stopped` policy recreates
-# the stack. A miner missing Envoy, attestd or a configured provider adapter
-# cannot serve the registry. The exit log names which process died and its
-# status, so a genuine crash is diagnosable from `phala logs`.
+# stays PID 1 and watches all of them. When any required server exits the
+# whole container exits non-zero so the runtime's `restart: unless-stopped`
+# policy recreates the stack. The direct Anthropic forwarder has its own
+# restart loop so its failure does not interrupt other providers.
 
 set -euo pipefail
 
@@ -541,6 +541,71 @@ wait_until_ready() {
   return 1
 }
 
+forwarder_restart_loop() {
+  local child_pid=""
+  local delay_pid=""
+  local stop_requested=0
+  local backoff=1
+  local started_at
+  local run_seconds
+  local exit_status
+  local delay_seconds
+
+  # shellcheck disable=SC2317,SC2329 # invoked indirectly by the signal trap.
+  stop_forwarder_loop() {
+    stop_requested=1
+    if [[ -n "${child_pid}" ]]; then
+      kill -TERM "${child_pid}" 2>/dev/null || true
+      wait "${child_pid}" 2>/dev/null || true
+      child_pid=""
+    fi
+    if [[ -n "${delay_pid}" ]]; then
+      kill -TERM "${delay_pid}" 2>/dev/null || true
+      wait "${delay_pid}" 2>/dev/null || true
+      delay_pid=""
+    fi
+  }
+  trap stop_forwarder_loop TERM INT
+
+  while :; do
+    started_at=$SECONDS
+    gm-anthropic-forwarder &
+    child_pid=$!
+    if wait "${child_pid}"; then
+      exit_status=0
+    else
+      exit_status=$?
+    fi
+    child_pid=""
+
+    if [[ "${stop_requested}" -eq 1 ]]; then
+      return 0
+    fi
+
+    run_seconds=$((SECONDS - started_at))
+    if [[ "${run_seconds}" -ge 60 ]]; then
+      backoff=1
+    fi
+    delay_seconds="${backoff}"
+    if [[ "${backoff}" -lt 30 ]]; then
+      backoff=$((backoff * 2))
+      if [[ "${backoff}" -gt 30 ]]; then
+        backoff=30
+      fi
+    fi
+    log "Anthropic direct forwarder exited (status ${exit_status}); restarting in ${delay_seconds}s"
+
+    sleep "${delay_seconds}" &
+    delay_pid=$!
+    wait "${delay_pid}" || true
+    delay_pid=""
+    if [[ "${stop_requested}" -eq 1 ]]; then
+      return 0
+    fi
+
+  done
+}
+
 # shellcheck disable=SC2317,SC2329 # wait_until_ready invokes it as a probe command.
 loopback_port_open() {
   (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
@@ -619,21 +684,22 @@ if [[ "${AZURE_ENABLED}" -eq 1 ]]; then
   done
 fi
 
-# Start after the Azure readiness wait so an early forwarder exit cannot
-# go unnoticed there. A leftover socket file alone does not prove readiness.
-if [[ "${ANTHROPIC_UPSTREAM}" == "direct" ]]; then
+# Start after the Azure readiness wait. The loop remains alive when a child
+# exits, so Envoy and the other providers can keep serving during recovery.
+if [[ "${ANTHROPIC_UPSTREAM}" == "direct" && -n "${ANTHROPIC_API_KEY:-}" ]]; then
   log "starting Anthropic direct forwarder"
-  gm-anthropic-forwarder &
+  forwarder_restart_loop &
   ANTHROPIC_FORWARDER_PID=$!
   if ! wait_until_ready "${ANTHROPIC_FORWARDER_PID}" gm-anthropic-forwarder --check-ready; then
-    shutdown "error: Anthropic direct forwarder failed to bind its unix socket"
+    log "warning: Anthropic direct forwarder is not ready; continuing with Envoy"
   fi
 fi
 
 # ── Launch envoy ──────────────────────────────────────────────────────
 # Not `exec`d: the script stays PID 1 so it can supervise the attestation
 # server, optional provider adapters, and Envoy. SIGTERM
-# from the container runtime is forwarded to every child.
+# from the container runtime is forwarded to every child. The forwarder loop
+# forwards it to its current server process and does not start another one.
 log "starting envoy"
 envoy \
   -c "${RENDERED_CONFIG}" \
@@ -698,8 +764,6 @@ elif [[ -n "${KUBETEE_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${KUBETEE_PROXY_PID
   log "error: KubeTEE verification proxy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ -n "${BEDROCK_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${BEDROCK_PROXY_PID}" ]]; then
   log "error: Bedrock Mantle adapter exited (status ${FIRST_EXIT_STATUS}) — stopping container"
-elif [[ -n "${ANTHROPIC_FORWARDER_PID}" && "${FIRST_EXIT_PID}" == "${ANTHROPIC_FORWARDER_PID}" ]]; then
-  log "error: Anthropic direct forwarder exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ "${FIRST_EXIT_PID}" == "${ENVOY_PID}" ]]; then
   log "error: envoy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 else
