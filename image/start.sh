@@ -36,17 +36,20 @@
 #      checks pass, and again until both tiers pass after a transient error
 #      or binding change. A definitive failure after admission stops the
 #      adapter, which stops the container.
-#   8. envoy — the data plane on :8080. Terminates RA-TLS with the
+#   8. gm-anthropic-forwarder (when ANTHROPIC_UPSTREAM=direct and
+#      ANTHROPIC_API_KEY is set) — runs in a restart loop, accepts the
+#      direct Anthropic route on a local unix socket and makes the upstream
+#      HTTPS request with the pinned Go net/http defaults.
+#   9. envoy — the data plane on :8080. Terminates RA-TLS with the
 #      minted certificate, proxies provider inference traffic and the
 #      registry's x-gm-provider capability probes, and forwards
 #      /attestation/info to the attestation server.
 #
 # Disabled-route handling: envoy's static config carries all direct
-# provider clusters. Routes match on `x-gm-provider`. When the
-# corresponding env var is absent envoy injects an empty key and the
-# upstream returns 401; the registry's probe surfaces that as a
-# capability failure for the affected provider. The 501 fallback in
-# image/envoy/base.yaml fires only when no provider header arrives.
+# provider clusters. Routes match on `x-gm-provider`. Without a key,
+# direct Anthropic has no forwarder, so a probe without a slot gets a
+# local 503. Other direct routes can send an empty key upstream and
+# receive a 401. An unavailable requested slot still gets a local 421.
 #
 # Benchmark route: the `x-gm-provider: benchmark` route proxies to the
 # benchmark upstream URL keyed off GM_NETWORK below. Both the testnet
@@ -57,12 +60,10 @@
 # host into the benchmark upstream file.
 #
 # Process supervision: required servers run in the background; this script
-# stays PID 1 and watches all of them. When any exits the
-# whole container exits non-zero so the runtime's `restart:
-# unless-stopped` policy recreates the stack — a miner missing Envoy,
-# attestd, or a configured NEAR or Chutes verifier cannot serve the registry, so crashing fast and recovering is
-# the correct behaviour. The exit log names which process died and its
-# status, so a genuine crash is diagnosable from `phala logs`.
+# stays PID 1 and watches all of them. When any required server exits the
+# whole container exits non-zero so the runtime's `restart: unless-stopped`
+# policy recreates the stack. The direct Anthropic forwarder has its own
+# restart loop so its failure does not interrupt other providers.
 
 set -euo pipefail
 
@@ -540,6 +541,7 @@ CHUTES_PROXY_PID=""
 KUBETEE_PROXY_PID=""
 BEDROCK_PROXY_PID=""
 BEDROCK_RUNTIME_PID=""
+ANTHROPIC_FORWARDER_PID=""
 ATTESTD_PID=""
 ENVOY_PID=""
 # shellcheck disable=SC2317,SC2329  # invoked indirectly via the trap below.
@@ -548,7 +550,8 @@ shutdown() {
   local -a pids=()
   local pid
   for pid in "${ENVOY_PID}" "${ATTESTD_PID}" "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" \
-    "${KUBETEE_PROXY_PID}" "${BEDROCK_PROXY_PID}" "${BEDROCK_RUNTIME_PID}"; do
+    "${KUBETEE_PROXY_PID}" "${BEDROCK_PROXY_PID}" "${BEDROCK_RUNTIME_PID}" \
+    "${ANTHROPIC_FORWARDER_PID}"; do
     if [[ -n "${pid}" ]]; then
       pids+=("${pid}")
     fi
@@ -575,6 +578,40 @@ wait_for_loopback_port() {
     sleep 0.1
   done
   return 1
+}
+
+forwarder_restart_loop() {
+  local backoff=1 started_at exit_status
+
+  # This subshell has at most one job, either the server or the backoff
+  # timer. Consult Bash's job table so TERM also covers the interval
+  # between starting a job and entering wait.
+  # shellcheck disable=SC2317,SC2329 # invoked by the signal trap
+  stop_forwarder_loop() {
+    trap '' TERM INT
+    local pid
+    for pid in $(jobs -p); do
+      kill -TERM "${pid}" 2>/dev/null || true
+      wait "${pid}" 2>/dev/null || true
+    done
+    exit 0
+  }
+  trap stop_forwarder_loop TERM INT
+
+  while :; do
+    started_at=$SECONDS
+    env -i "$(command -v gm-anthropic-forwarder)" &
+    exit_status=0
+    wait "$!" 2>/dev/null || exit_status=$?
+
+    if ((SECONDS - started_at >= 60)); then
+      backoff=1
+    fi
+    log "Anthropic direct forwarder exited (status ${exit_status}); restarting in ${backoff}s"
+    sleep "${backoff}" &
+    wait "$!" || true
+    backoff=$((backoff * 2 > 30 ? 30 : backoff * 2))
+  done
 }
 
 # ── Launch the NEAR attestation proxy ─────────────────────────────────
@@ -663,10 +700,19 @@ if [[ "${AZURE_ENABLED}" -eq 1 ]]; then
   done
 fi
 
+# Do not gate Envoy on the socket. Only direct Anthropic receives a 503
+# while the forwarder starts or restarts.
+if [[ "${ANTHROPIC_UPSTREAM}" == "direct" && -n "${ANTHROPIC_API_KEY:-}" ]]; then
+  log "starting Anthropic direct forwarder"
+  forwarder_restart_loop &
+  ANTHROPIC_FORWARDER_PID=$!
+fi
+
 # ── Launch envoy ──────────────────────────────────────────────────────
 # Not `exec`d: the script stays PID 1 so it can supervise the attestation
-# server, optional NEAR, Chutes and KubeTEE verifiers, and Envoy. SIGTERM
-# from the container runtime is forwarded to every child.
+# server, optional provider adapters, and Envoy. SIGTERM
+# from the container runtime is forwarded to every child. The forwarder loop
+# forwards it to its current server process and does not start another one.
 log "starting envoy"
 envoy \
   -c "${RENDERED_CONFIG}" \
@@ -681,8 +727,8 @@ ENVOY_PID=$!
 # keeps the startup/supervision integration tests honest. Whichever process
 # exits first, the container must come down so the runtime's
 # `restart: unless-stopped` policy recreates the whole stack: a miner
-# missing Envoy, attestd, or a configured NEAR, Chutes or KubeTEE verifier
-# cannot serve the registry.
+# missing Envoy, attestd or a configured provider adapter cannot serve the
+# registry.
 #
 # `|| FIRST_EXIT_STATUS=$?` captures the exited child's status AND keeps
 # `set -e` from aborting the script the instant a process exits
@@ -705,6 +751,9 @@ if [[ -n "${BEDROCK_PROXY_PID}" ]]; then
 fi
 if [[ -n "${BEDROCK_RUNTIME_PID}" ]]; then
   SUPERVISED_PIDS+=("${BEDROCK_RUNTIME_PID}")
+fi
+if [[ -n "${ANTHROPIC_FORWARDER_PID}" ]]; then
+  SUPERVISED_PIDS+=("${ANTHROPIC_FORWARDER_PID}")
 fi
 while [[ -z "${FIRST_EXIT_PID}" ]]; do
   RUNNING_PIDS=" $(jobs -pr | tr '\n' ' ') "
@@ -733,6 +782,8 @@ elif [[ -n "${BEDROCK_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${BEDROCK_PROXY_PID
   log "error: Bedrock Mantle adapter exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ -n "${BEDROCK_RUNTIME_PID}" && "${FIRST_EXIT_PID}" == "${BEDROCK_RUNTIME_PID}" ]]; then
   log "error: Bedrock Runtime adapter exited (status ${FIRST_EXIT_STATUS}) — stopping container"
+elif [[ -n "${ANTHROPIC_FORWARDER_PID}" && "${FIRST_EXIT_PID}" == "${ANTHROPIC_FORWARDER_PID}" ]]; then
+  log "error: Anthropic direct forwarder supervisor exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ "${FIRST_EXIT_PID}" == "${ENVOY_PID}" ]]; then
   log "error: envoy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 else
