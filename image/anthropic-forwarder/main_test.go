@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -136,5 +139,19 @@ func TestListenUnixRefusesNonSocketPath(t *testing.T) {
 	}
 	if body, err := os.ReadFile(path); err != nil || string(body) != "keep" {
 		t.Fatalf("existing path changed: body %q, error %v", body, err)
+	}
+}
+
+func TestRunLogsWhyTheForwarderStopped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "forwarder.sock")
+	if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if code := run(log.New(&output, "", 0), path); code != 1 {
+		t.Fatalf("run exit code = %d, want 1", code)
+	}
+	if got := output.String(); !strings.Contains(got, "forwarder stopped: socket path is not a socket") {
+		t.Fatalf("log = %q, want the startup error", got)
 	}
 }
