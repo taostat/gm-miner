@@ -122,9 +122,27 @@ def check_kubetee(host, clusters):
         for policy in ("retry_policy", "retry_policy_typed_config", "hedge_policy"):
             assert policy not in host and policy not in item["route"], policy
 
+def check_anthropic_direct(host, clusters):
+    route = route_for(host["routes"], "anthropic", "prefix", "/")
+    assert route["route"]["cluster"] == "anthropic"
+    assert route["route"]["host_rewrite_literal"] == "api.anthropic.com"
+    assert route["route"]["timeout"] == "1800s"
+    assert route["route"]["retry_policy"]["num_retries"] == 1
+    upstream = next(cluster for cluster in clusters if cluster["name"] == "anthropic")
+    assert upstream["type"] == "STATIC"
+    assert "transport_socket" not in upstream
+    address = upstream["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]
+    assert address["pipe"]["path"] == "/var/lib/gm-miner/anthropic-forwarder/forwarder.sock"
+    protocols = upstream["typed_extension_protocol_options"][
+        "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
+    ]
+    assert protocols["explicit_http_config"] == {"http_protocol_options": {}}
+    assert protocols["common_http_protocol_options"]["idle_timeout"] == "60s"
+
 check_kubetee(*provider_config(sys.argv[1]))
 direct, clusters = provider_config(sys.argv[2])
 check_kubetee(direct, clusters)
+check_anthropic_direct(direct, clusters)
 openai = route_for(direct["routes"], "openai", "prefix", "/")
 assert "x-gm-session-id" in openai["request_headers_to_remove"]
 print("ok: session header survives only on the KubeTEE chat route")

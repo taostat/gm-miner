@@ -106,13 +106,13 @@ import json, re, sys
 
 config = json.load(open(sys.argv[1]))
 for cluster in config["static_resources"]["clusters"]:
-    address = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"][
-        "address"]["socket_address"]
-    if address["address"] in ("127.0.0.1", "localhost"):
+    address = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]
+    if address.get("socket_address", {}).get("address") in ("127.0.0.1", "localhost"):
         continue
-    address["address"] = "host.docker.internal"
-    address["port_value"] = int(sys.argv[3])
+    address.clear()
+    address["socket_address"] = {"address": "host.docker.internal", "port_value": int(sys.argv[3])}
     cluster["type"] = "STRICT_DNS"
+    cluster["dns_lookup_family"] = "V4_ONLY"
     cluster.pop("transport_socket", None)
     cluster.pop("typed_extension_protocol_options", None)
 json.dump(config, open(sys.argv[2], "w"))
@@ -159,8 +159,10 @@ send() {
       -H 'cookie: session=1' -H 'openai-organization: org-1' \
       -H 'x-forwarded-for: 192.0.2.1' -H 'x-request-id: caller' \
       -H 'x-envoy-original-path: /other' -d '{}')"
-    [[ "${code}" == "${expected}" ]] ||
+    if [[ "${code}" != "${expected}" ]]; then
+      docker logs "${CONTAINER}" >&2 || true
       die "${variant}: ${provider} ${path} ${proto} answered ${code}, expected ${expected}"
+    fi
   done
 }
 
@@ -187,6 +189,7 @@ send clouds anthropic /v1/messages 200
 
 python3 -I - "${WORK}/upstream.jsonl" <<'PY'
 import json, sys
+from operator import itemgetter
 
 # One row per `send ... 200` above, in order; each was sent over h1 and h2.
 expected = [
@@ -213,8 +216,12 @@ if len(records) != 2 * len(expected):
     failures.append(f"expected {2 * len(expected)} upstream requests, recorded {len(records)}")
 for index, record in enumerate(records[: 2 * len(expected)]):
     path, host, credential, key = expected[index // 2]
-    headers = sorted((name, value) for name, value in record["headers"] if name != "user-agent")
-    want = sorted(forwarded + [("host", host), (credential, key)])
+    # Ignore cross-header order, but keep repeated values in wire order.
+    headers = sorted(
+        [(name, value) for name, value in record["headers"] if name != "user-agent"],
+        key=itemgetter(0),
+    )
+    want = sorted(forwarded + [("host", host), (credential, key)], key=itemgetter(0))
     agents = [value for name, value in record["headers"] if name == "user-agent"]
     if record["path"] != path:
         failures.append(f"request {index}: reached {record['path']}, expected {path}")

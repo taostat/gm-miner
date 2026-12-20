@@ -25,6 +25,14 @@ fn repo_root() -> PathBuf {
 fn service(name: &str) -> String {
     format!(
         r#"#!/usr/bin/env bash
+if [[ "{name}" == gm-anthropic-forwarder && "${{1:-}}" == --check-ready ]]; then
+  [[ -e "${{GM_TEST_MARKERS}}/{name}" ]] || exit 1
+  touch "${{GM_TEST_MARKERS}}/forwarder-ready"
+  exit 0
+fi
+if [[ "{name}" == envoy && ! -e "${{GM_TEST_MARKERS}}/forwarder-ready" ]]; then
+  exit 25
+fi
 sleeper=""
 trap 'touch "${{GM_TEST_MARKERS}}/{name}-term"; [[ -n "$sleeper" ]] && kill "$sleeper"; exit 0' TERM
 touch "${{GM_TEST_MARKERS}}/{name}"
@@ -63,6 +71,7 @@ fn runtime(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
         "gm-miner-attestd",
         "gm-chutes-verify-proxy",
         "gm-kubetee-verify-proxy",
+        "gm-anthropic-forwarder",
         "envoy",
     ] {
         executable(&bin.join(name), &service(name));
@@ -171,6 +180,27 @@ fn a_proxy_exit_brings_down_the_container_and_names_it() {
 }
 
 #[test]
+fn direct_forwarder_exit_stops_the_container_even_on_success() {
+    for (status, expected) in [(0, 1), (23, 23)] {
+        let mut runtime = runtime(
+            &[("ANTHROPIC_API_KEY", "anthropic-key")],
+            &[("gm-anthropic-forwarder", status)],
+        );
+        let output = run(&mut runtime);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(expected), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "Anthropic direct forwarder exited (status {status})"
+            )),
+            "{stderr}"
+        );
+        assert!(runtime.markers.join("envoy-term").exists());
+        assert!(runtime.markers.join("gm-miner-attestd-term").exists());
+    }
+}
+
+#[test]
 fn sigterm_stops_every_proxy_with_every_other_service() {
     let mut runtime = runtime(
         &[
@@ -188,6 +218,7 @@ fn sigterm_stops_every_proxy_with_every_other_service() {
     let services = [
         "gm-chutes-verify-proxy",
         "gm-kubetee-verify-proxy",
+        "gm-anthropic-forwarder",
         "envoy",
         "gm-miner-attestd",
     ];

@@ -29,7 +29,10 @@
 #   6. gm-bedrock-mantle-proxy (when ANTHROPIC_UPSTREAM=bedrock) —
 #      accepts registry-bound Anthropic Messages models on 127.0.0.1:8085
 #      and constructs the fixed Mantle request.
-#   7. envoy — the data plane on :8080. Terminates RA-TLS with the
+#   7. gm-anthropic-forwarder (when ANTHROPIC_UPSTREAM=direct) —
+#      accepts the direct Anthropic route on a local unix socket and makes
+#      the upstream HTTPS request with the pinned Go net/http defaults.
+#   8. envoy — the data plane on :8080. Terminates RA-TLS with the
 #      minted certificate, proxies provider inference traffic and the
 #      registry's x-gm-provider capability probes, and forwards
 #      /attestation/info to the attestation server.
@@ -50,11 +53,10 @@
 # host into the benchmark upstream file.
 #
 # Process supervision: required servers run in the background; this script
-# stays PID 1 and watches all of them. When any exits the
-# whole container exits non-zero so the runtime's `restart:
-# unless-stopped` policy recreates the stack — a miner missing Envoy,
-# attestd, or a configured NEAR or Chutes verifier cannot serve the registry, so crashing fast and recovering is
-# the correct behaviour. The exit log names which process died and its
+# stays PID 1 and watches all of them. When any exits the whole container
+# exits non-zero so the runtime's `restart: unless-stopped` policy recreates
+# the stack. A miner missing Envoy, attestd or a configured provider adapter
+# cannot serve the registry. The exit log names which process died and its
 # status, so a genuine crash is diagnosable from `phala logs`.
 
 set -euo pipefail
@@ -501,15 +503,16 @@ NEAR_PROXY_PID=""
 CHUTES_PROXY_PID=""
 KUBETEE_PROXY_PID=""
 BEDROCK_PROXY_PID=""
+ANTHROPIC_FORWARDER_PID=""
 ATTESTD_PID=""
 ENVOY_PID=""
 # shellcheck disable=SC2317,SC2329  # invoked indirectly via the trap below.
 shutdown() {
-  log "received signal — shutting down"
+  log "${1:-received signal — shutting down}"
   local -a pids=()
   local pid
   for pid in "${ENVOY_PID}" "${ATTESTD_PID}" "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" \
-    "${KUBETEE_PROXY_PID}" "${BEDROCK_PROXY_PID}"; do
+    "${KUBETEE_PROXY_PID}" "${BEDROCK_PROXY_PID}" "${ANTHROPIC_FORWARDER_PID}"; do
     if [[ -n "${pid}" ]]; then
       pids+=("${pid}")
     fi
@@ -522,12 +525,12 @@ shutdown() {
 }
 trap shutdown TERM INT
 
-wait_for_loopback_port() {
-  local port="$1"
-  local pid="$2"
+wait_until_ready() {
+  local pid="$1"
+  shift
   local attempt
   for ((attempt = 0; attempt < 50; attempt++)); do
-    if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+    if "$@"; then
       return 0
     fi
     if ! kill -0 "${pid}" 2>/dev/null; then
@@ -536,6 +539,11 @@ wait_for_loopback_port() {
     sleep 0.1
   done
   return 1
+}
+
+# shellcheck disable=SC2329 # wait_until_ready invokes it as a probe command.
+loopback_port_open() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
 
 # ── Launch the NEAR attestation proxy ─────────────────────────────────
@@ -576,7 +584,7 @@ if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" ]]; then
   log "starting Bedrock Mantle adapter on 127.0.0.1:8085"
   gm-bedrock-mantle-proxy &
   BEDROCK_PROXY_PID=$!
-  if ! wait_for_loopback_port 8085 "${BEDROCK_PROXY_PID}"; then
+  if ! wait_until_ready "${BEDROCK_PROXY_PID}" loopback_port_open 8085; then
     log "error: Bedrock Mantle adapter failed to bind 127.0.0.1:8085"
     exit 1
   fi
@@ -611,9 +619,20 @@ if [[ "${AZURE_ENABLED}" -eq 1 ]]; then
   done
 fi
 
+# Start after the Azure readiness wait so an early forwarder exit cannot
+# go unnoticed there. A leftover socket file alone does not prove readiness.
+if [[ "${ANTHROPIC_UPSTREAM}" == "direct" ]]; then
+  log "starting Anthropic direct forwarder"
+  gm-anthropic-forwarder &
+  ANTHROPIC_FORWARDER_PID=$!
+  if ! wait_until_ready "${ANTHROPIC_FORWARDER_PID}" gm-anthropic-forwarder --check-ready; then
+    shutdown "error: Anthropic direct forwarder failed to bind its unix socket"
+  fi
+fi
+
 # ── Launch envoy ──────────────────────────────────────────────────────
 # Not `exec`d: the script stays PID 1 so it can supervise the attestation
-# server, optional NEAR, Chutes and KubeTEE verifiers, and Envoy. SIGTERM
+# server, optional provider adapters, and Envoy. SIGTERM
 # from the container runtime is forwarded to every child.
 log "starting envoy"
 envoy \
@@ -629,8 +648,8 @@ ENVOY_PID=$!
 # keeps the startup/supervision integration tests honest. Whichever process
 # exits first, the container must come down so the runtime's
 # `restart: unless-stopped` policy recreates the whole stack: a miner
-# missing Envoy, attestd, or a configured NEAR, Chutes or KubeTEE verifier
-# cannot serve the registry.
+# missing Envoy, attestd or a configured provider adapter cannot serve the
+# registry.
 #
 # `|| FIRST_EXIT_STATUS=$?` captures the exited child's status AND keeps
 # `set -e` from aborting the script the instant a process exits
@@ -650,6 +669,9 @@ if [[ -n "${KUBETEE_PROXY_PID}" ]]; then
 fi
 if [[ -n "${BEDROCK_PROXY_PID}" ]]; then
   SUPERVISED_PIDS+=("${BEDROCK_PROXY_PID}")
+fi
+if [[ -n "${ANTHROPIC_FORWARDER_PID}" ]]; then
+  SUPERVISED_PIDS+=("${ANTHROPIC_FORWARDER_PID}")
 fi
 while [[ -z "${FIRST_EXIT_PID}" ]]; do
   RUNNING_PIDS=" $(jobs -pr | tr '\n' ' ') "
@@ -676,6 +698,8 @@ elif [[ -n "${KUBETEE_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${KUBETEE_PROXY_PID
   log "error: KubeTEE verification proxy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ -n "${BEDROCK_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${BEDROCK_PROXY_PID}" ]]; then
   log "error: Bedrock Mantle adapter exited (status ${FIRST_EXIT_STATUS}) — stopping container"
+elif [[ -n "${ANTHROPIC_FORWARDER_PID}" && "${FIRST_EXIT_PID}" == "${ANTHROPIC_FORWARDER_PID}" ]]; then
+  log "error: Anthropic direct forwarder exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ "${FIRST_EXIT_PID}" == "${ENVOY_PID}" ]]; then
   log "error: envoy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 else

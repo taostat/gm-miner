@@ -90,6 +90,12 @@ fn entrypoint_command(root: &Path, markers: &Path) -> Command {
         .env("GM_RENDERED_CONFIG", markers.join("envoy.yaml"))
         .env("GMCLI_BIN", env!("CARGO_BIN_EXE_gmcli"))
         .env("GM_NODE_SECRET", "test-node-secret-0001")
+        .env("ANTHROPIC_UPSTREAM", "foundry")
+        .env(
+            "AZURE_FOUNDRY_ENDPOINT",
+            "https://acct.services.ai.azure.com",
+        )
+        .env("AZURE_FOUNDRY_API_KEY", "anthropic-key")
         .env("OPENAI_UPSTREAM", "azure")
         .env("AZURE_OPENAI_ENDPOINT", "https://acct.openai.azure.com")
         .env("AZURE_OPENAI_API_KEY", "azure-key");

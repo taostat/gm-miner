@@ -133,8 +133,14 @@ These apply to every provider route unless its file says otherwise.
   about 40s instead of sitting idle for up to 30 minutes. The cap limits
   streams per connection, not per cluster: Envoy opens another connection when
   one is full.
-- **The direct Anthropic cluster uses HTTP/1.1.** Anthropic's edge answers
-  some HTTP/2 requests from Envoy with a 429 that HTTP/1.1 does not get.
+- **The direct Anthropic cluster uses a local Go forwarder.** Envoy sends the
+  request over a unix socket, and the forwarder uses the Go `net/http`
+  `DefaultTransport` unchanged, matching the transport defaults of Anthropic's
+  official Go SDK. The Go toolchain is pinned in `image/Dockerfile`; the
+  upstream connection uses HTTP/2 when negotiated and HTTP/1.1 otherwise.
+  The forwarder removes `x-envoy-*`, `x-forwarded-*` and `x-request-id`; every
+  other header keeps its non-empty values byte for byte and in order. Empty
+  header values and the `Content-Length` format follow Go's transport.
 - **Engy opens a new connection for every request.** Its edge closes HTTP/2
   connections with streams in flight, so the `engy` cluster sets
   `max_requests_per_connection: 1`: a close fails only the request it carried.

@@ -74,7 +74,22 @@ RUN touch cli/src/main.rs attestd/src/main.rs attestd/src/lib.rs \
     target/release/gm-chutes-verify-proxy target/release/gm-kubetee-verify-proxy \
     target/release/gm-bedrock-mantle-proxy
 
-## ── Stage 2: Runtime image ────────────────────────────────────────────
+## ── Stage 2: Anthropic forwarder ──────────────────────────────────────
+## Pin the Go toolchain because its net/http defaults define the upstream
+## transport used for Anthropic requests.
+FROM golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437 AS forwarder
+
+ENV GOTOOLCHAIN=local
+ENV CGO_ENABLED=0
+
+WORKDIR /build
+COPY image/anthropic-forwarder/go.mod ./go.mod
+COPY image/anthropic-forwarder/*.go ./
+RUN test "$(go env GOVERSION)" = "go1.25.14" \
+  && mkdir -p /out \
+  && go build -trimpath -ldflags "-s -w -buildid=" -o /out/gm-anthropic-forwarder .
+
+## ── Stage 3: Runtime image ────────────────────────────────────────────
 ## Pin the base by digest so a mutable tag cannot change the attested runtime.
 FROM envoyproxy/envoy:v1.38-latest@sha256:b1f389c3a6148e85e9de364cb867aa2e5802153abb37ad80f1f2241d693da32a
 
@@ -87,9 +102,9 @@ FROM envoyproxy/envoy:v1.38-latest@sha256:b1f389c3a6148e85e9de364cb867aa2e580215
 ## still in the bundle Envoy reads, by SHA-256 fingerprint (AAA
 ## Certificate Services D7:A7:A0:FB..., emSign ECC Root CA - G3
 ## 86:A1:EC:BA...), whatever a later package does.
-## Nothing else needs to be installed — the attestation server talks to
-## the dstack guest agent over a unix socket and is reached by envoy
-## over loopback.
+## The forwarder is statically linked, so it adds no runtime package
+## dependencies. The attestation server talks to the dstack guest agent
+## over a unix socket and is reached by Envoy over loopback.
 ## Update the pin via: apt-cache policy ca-certificates (in this base image)
 RUN apt-get update \
   && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -136,6 +151,9 @@ COPY --from=builder /build/target/release/gm-kubetee-verify-proxy /usr/local/bin
 ## registry-authorized dynamic model bindings.
 COPY --from=builder /build/target/release/gm-bedrock-mantle-proxy /usr/local/bin/gm-bedrock-mantle-proxy
 
+## Copy the statically linked Go forwarder used by the direct Anthropic route.
+COPY --from=forwarder /out/gm-anthropic-forwarder /usr/local/bin/gm-anthropic-forwarder
+
 ## Copy the Envoy config templates; start.sh renders them with gmcli render-envoy.
 COPY image/envoy/ /etc/envoy/
 
@@ -160,15 +178,18 @@ EXPOSE 9901
 ## reach it; the EXPOSE itself is informational.
 EXPOSE 9902
 
-## The KubeTEE verifier stores its signed document head here.
-RUN install -d -m 0700 -o envoy -g envoy /var/lib/gm-miner/kubetee
+## Private directories for the KubeTEE document head and the forwarder socket.
+RUN install -d -m 0700 -o envoy -g envoy \
+    /var/lib/gm-miner/kubetee \
+    /var/lib/gm-miner/anthropic-forwarder
 
-## Drop to non-root. The envoy base image has the envoy user (uid 100).
-## The RA-TLS provisioner and the attestation server run as the same
-## user; they need read access to the bind-mounted /var/run/dstack.sock
-## and write access to /tmp (world-writable) for the RA-TLS PEM files.
+## Drop to the base image's non-root envoy user.
+## The Go forwarder, RA-TLS provisioner and attestation server run as
+## the same user; the latter two need read access to the bind-mounted
+## /var/run/dstack.sock and write access to /tmp for the RA-TLS PEM files.
 USER envoy
-RUN test -w /var/lib/gm-miner/kubetee && test -x /var/lib/gm-miner/kubetee
+RUN test -w /var/lib/gm-miner/kubetee && test -x /var/lib/gm-miner/kubetee \
+  && test "$(stat -c '%a:%U' /var/lib/gm-miner/anthropic-forwarder)" = "700:envoy"
 
 ## gmcli start-env checks every compose variable against its value rule and
 ## runs start.sh with only those and the image's own, so bash never starts

@@ -33,7 +33,16 @@ fn run_start(
     executable(&bin.join("gm-miner-ratls"), "#!/usr/bin/env bash\nexit 0\n");
     executable(
         &bin.join("gm-miner-attestd"),
-        "#!/usr/bin/env bash\ntouch \"${GM_TEST_MARKERS}/attestd\"\nexec sleep 30\n",
+        r#"#!/usr/bin/env bash
+if [[ "${1:-}" == "--verify-azure-once" ]]; then exit 0; fi
+if [[ "${1:-}" == "--check-ready" ]]; then
+  [[ -e "${GM_TEST_MARKERS}/ready" ]]
+  exit $?
+fi
+touch "${GM_TEST_MARKERS}/attestd"
+touch "${GM_TEST_MARKERS}/ready"
+exec sleep 30
+"#,
     );
     executable(
         &bin.join("gm-near-verify-proxy"),
@@ -92,6 +101,13 @@ exec sleep 30
         .env("GM_RENDERED_CONFIG", rendered)
         .env("GMCLI_BIN", env!("CARGO_BIN_EXE_gmcli"))
         .env("GM_NETWORK", "testnet")
+        .env("GM_NODE_SECRET", "test-node-secret-0001")
+        .env("ANTHROPIC_UPSTREAM", "foundry")
+        .env(
+            "AZURE_FOUNDRY_ENDPOINT",
+            "https://acct.services.ai.azure.com",
+        )
+        .env("AZURE_FOUNDRY_API_KEY", "anthropic-key")
         .env("NEAR_API_KEY", "test-key");
     let output = command.output().expect("run start.sh with mocked services");
     (output, markers)
