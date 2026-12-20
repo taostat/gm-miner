@@ -5,19 +5,12 @@ import (
 	"log"
 	"net/http"
 	"net/http/httputil"
-	"regexp"
 	"strings"
 )
 
 const upstreamHost = "api.anthropic.com"
 
 var discardLog = log.New(io.Discard, "", 0)
-
-// RFC 9112 §3.2.1 and RFC 3986 §3.4. After the leading slash, both
-// components allow pchar and slash. The first '?' starts the query,
-// which also permits further '?' characters. Check the raw target
-// because net/url accepts malformed query escapes and can re-escape paths.
-var originForm = regexp.MustCompile(`^/(?:[a-zA-Z0-9._~!$&'()*+,;=:@/?-]|%[[:xdigit:]]{2})*$`)
 
 func newForwarder(transport http.RoundTripper, logger *log.Logger) http.Handler {
 	proxy := &httputil.ReverseProxy{
@@ -52,7 +45,7 @@ func newForwarder(transport http.RoundTripper, logger *log.Logger) http.Handler 
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodConnect || !originForm.MatchString(r.RequestURI) {
+		if !validRequestTarget(r.Method, r.RequestURI) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, `{"error":"invalid request target"}`+"\n")
@@ -60,6 +53,13 @@ func newForwarder(transport http.RoundTripper, logger *log.Logger) http.Handler 
 		}
 		proxy.ServeHTTP(w, r)
 	})
+}
+
+func validRequestTarget(method, target string) bool {
+	return method != http.MethodConnect &&
+		strings.HasPrefix(target, "/") &&
+		!strings.HasPrefix(target, "//") &&
+		!strings.ContainsAny(target, "\\#")
 }
 
 func removeProxyHeaders(headers http.Header) {

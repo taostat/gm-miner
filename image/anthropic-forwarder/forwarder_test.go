@@ -351,13 +351,15 @@ func TestForwarderRejectsNonOriginRequestTargets(t *testing.T) {
 		requestURI string
 	}{
 		{name: "asterisk", method: http.MethodOptions, requestURI: "*"},
+		{name: "asterisk target", method: http.MethodGet, requestURI: "*"},
 		{name: "absolute URI", method: http.MethodGet, requestURI: "https://example.test/v1/messages?key=secret"},
+		{name: "authority target", method: http.MethodGet, requestURI: "example.test:443"},
+		{name: "double slash", method: http.MethodGet, requestURI: "//example.test/v1/messages"},
+		{name: "backslash", method: http.MethodGet, requestURI: "/v1/messages\\extra"},
 		{name: "fragment", method: http.MethodGet, requestURI: "/v1/messages#fragment"},
 		{name: "fragment after query", method: http.MethodGet, requestURI: "/v1/messages?stream=true#fragment"},
-		{name: "unescaped path character", method: http.MethodGet, requestURI: "/v1/{messages}"},
-		{name: "invalid query escape", method: http.MethodGet, requestURI: "/v1/messages?cursor=%xz"},
-		{name: "short query escape", method: http.MethodGet, requestURI: "/v1/messages?cursor=%2"},
 		{name: "CONNECT authority", method: http.MethodConnect, requestURI: "api.anthropic.com:443"},
+		{name: "CONNECT origin target", method: http.MethodConnect, requestURI: "/v1/messages"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			conn, err := net.DialTimeout("tcp", front.Listener.Addr().String(), 2*time.Second)
@@ -383,6 +385,46 @@ func TestForwarderRejectsNonOriginRequestTargets(t *testing.T) {
 	}
 	if got := calls.Load(); got != 0 {
 		t.Fatalf("upstream calls = %d, want 0", got)
+	}
+}
+
+func TestForwarderPreservesUnusualQueryTargets(t *testing.T) {
+	tests := []string{
+		"/v1/messages?x[]=1",
+		"/v1/messages?a={b}",
+	}
+	for _, target := range tests {
+		t.Run(target, func(t *testing.T) {
+			var gotTarget string
+			transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				gotTarget = request.URL.RequestURI()
+				return stubResponse(request, http.StatusOK, "ok"), nil
+			})
+			request := httptest.NewRequest(http.MethodGet, "http://forwarder.test"+target, nil)
+			request.RequestURI = target
+			recorder := httptest.NewRecorder()
+			newForwarder(transport, discardLog).ServeHTTP(recorder, request)
+
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d", recorder.Code, http.StatusOK)
+			}
+			if gotTarget != target {
+				t.Fatalf("upstream request target = %q, want %q", gotTarget, target)
+			}
+		})
+	}
+}
+
+func TestValidRequestTargetAllowsOtherOriginFormBytes(t *testing.T) {
+	for _, target := range []string{
+		"/v1/[messages]",
+		"/v1/{messages}",
+		"/v1/messages|^\"",
+		"/v1/messages?name=é",
+	} {
+		if !validRequestTarget(http.MethodGet, target) {
+			t.Errorf("validRequestTarget(GET, %q) = false", target)
+		}
 	}
 }
 
