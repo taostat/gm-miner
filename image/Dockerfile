@@ -114,18 +114,15 @@ RUN apt-get update \
     ca-certificates=20260816ubuntu0.22.04.1 \
   && rm -rf /var/lib/apt/lists/* \
   && grep -q '^-----BEGIN CERTIFICATE-----' /etc/ssl/certs/ca-certificates.crt \
-  && : > /tmp/ca-digests \
-  && readlink -f /etc/ssl/certs/* /etc/ssl/certs/.* > /tmp/ca-paths \
-  && sort -u /tmp/ca-paths | while IFS= read -r cert_file; do \
-    if [ -f "${cert_file}" ]; then \
-      awk -v digest='bash -o pipefail -c "openssl x509 -outform DER | sha256sum"' \
-        '/^-----BEGIN CERTIFICATE-----/ { if (pem != "") exit 1; pem = $0 "\n"; next } \
-         pem != "" { pem = pem $0 "\n" } \
-         /^-----END CERTIFICATE-----/ { printf "%s", pem | digest; if (close(digest) != 0) exit 1; pem = "" } \
-         END { if (pem != "") exit 1 }' \
-        "${cert_file}" >> /tmp/ca-digests || exit 1; \
-    fi; \
-  done \
+  && find -L /etc/ssl/certs -type f -exec readlink -fz {} + > /tmp/ca-paths \
+  && sort -zu -o /tmp/ca-paths /tmp/ca-paths \
+  && xargs -0 -r -n 1 awk -v digest='bash -o pipefail -c "openssl x509 -outform DER | sha256sum"' \
+    '/^-----BEGIN CERTIFICATE-----/ { if (pem != "") exit 1; pem = $0 "\n"; next } \
+     pem != "" { pem = pem $0 "\n" } \
+     /^-----END CERTIFICATE-----/ { printf "%s", pem | digest; if (close(digest) != 0) exit 1; pem = "" } \
+     END { if (pem != "") exit 1 }' \
+    < /tmp/ca-paths > /tmp/ca-digests \
+  && test -s /tmp/ca-digests \
   && ! grep -i \
     -e 'd7a7a0fb5d7e2731d771e9484ebcdef71d5f0c3e0a2948782bc83ee0ea699ef4' \
     -e '86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b' \
