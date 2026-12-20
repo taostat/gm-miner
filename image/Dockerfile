@@ -114,20 +114,30 @@ RUN apt-get update \
     ca-certificates=20260816ubuntu0.22.04.1 \
   && rm -rf /var/lib/apt/lists/* \
   && grep -q '^-----BEGIN CERTIFICATE-----' /etc/ssl/certs/ca-certificates.crt \
-  && find -L /etc/ssl/certs -type f -exec readlink -fz {} + > /tmp/ca-paths \
-  && sort -zu -o /tmp/ca-paths /tmp/ca-paths \
-  && xargs -0 -r -n 1 awk -v digest='bash -o pipefail -c "openssl x509 -outform DER | sha256sum"' \
-    '/^-----BEGIN CERTIFICATE-----/ { if (pem != "") exit 1; pem = $0 "\n"; next } \
+  && ca_tmp=$(mktemp -d) \
+  && trap 'rm -rf "$ca_tmp" || exit 1' EXIT \
+  && cd "$ca_tmp" \
+  && export LC_ALL=C \
+  && find -L /etc/ssl/certs -type f -exec readlink -fz {} + > paths \
+  && sort -zu -o paths paths \
+  # A DER certificate starts with an ASN.1 SEQUENCE and a long-form length.
+  && xargs -0 -r -I '{}' env cert_file='{}' awk \
+    'BEGIN { digest = "openssl x509 -outform DER > cert.der && test -s cert.der && sha256sum cert.der" } \
+     NR == 1 && /^\x30[\x81-\x84]/ { exit (system("< \"$cert_file\" " digest) != 0) } \
+     /^-----BEGIN (TRUSTED |X509 )?CERTIFICATE-----/ { if (pem != "") exit 1; pem = $0 "\n"; next } \
      pem != "" { pem = pem $0 "\n" } \
-     /^-----END CERTIFICATE-----/ { printf "%s", pem | digest; if (close(digest) != 0) exit 1; pem = "" } \
-     END { if (pem != "") exit 1 }' \
-    < /tmp/ca-paths > /tmp/ca-digests \
-  && test -s /tmp/ca-digests \
-  && ! grep -i \
-    -e 'd7a7a0fb5d7e2731d771e9484ebcdef71d5f0c3e0a2948782bc83ee0ea699ef4' \
-    -e '86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b' \
-    /tmp/ca-digests \
-  && rm /tmp/ca-digests /tmp/ca-paths
+     /^-----END (TRUSTED |X509 )?CERTIFICATE-----/ { \
+       if (pem == "") exit 1; \
+       printf "%s", pem | digest; \
+       if (close(digest) != 0) exit 1; \
+       pem = "" \
+     } \
+     END { if (pem != "") exit 1 }' '{}' \
+    < paths > digests \
+  && awk 'length($1) != 64 || $1 ~ /[^[:xdigit:]]/ || \
+          tolower($1) == "d7a7a0fb5d7e2731d771e9484ebcdef71d5f0c3e0a2948782bc83ee0ea699ef4" || \
+          tolower($1) == "86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b" { exit 1 } \
+          END { if (!NR) exit 1 }' digests
 
 ## Image version — set at build time by the build pipeline.
 ARG GM_IMAGE_VERSION=dev
