@@ -82,7 +82,19 @@ func newUpstreamTransport() *http.Transport {
 		SendPingTimeout: 30 * time.Second,
 		PingTimeout:     15 * time.Second,
 	}
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	transport.DialContext = func(ctx context.Context, _, address string) (net.Conn, error) {
+		return dialIPv4(ctx, dialer, address)
+	}
 	return transport
+}
+
+type contextDialer interface {
+	DialContext(context.Context, string, string) (net.Conn, error)
+}
+
+func dialIPv4(ctx context.Context, dialer contextDialer, address string) (net.Conn, error) {
+	return dialer.DialContext(ctx, "tcp4", address)
 }
 
 func listenUnix(path string) (net.Listener, error) {

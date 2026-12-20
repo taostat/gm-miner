@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"os"
@@ -17,7 +18,7 @@ func TestUpstreamTransportClonesDefaultWithHTTP2Ping(t *testing.T) {
 	}
 	want := defaultTransport.Clone()
 	transport := newUpstreamTransport()
-	assertTransportClone(t, transport, want, "HTTP2")
+	assertTransportClone(t, transport, want, "HTTP2", "DialContext")
 
 	wantHTTP2 := &http.HTTP2Config{
 		SendPingTimeout: 30 * time.Second,
@@ -25,6 +26,30 @@ func TestUpstreamTransportClonesDefaultWithHTTP2Ping(t *testing.T) {
 	}
 	if !reflect.DeepEqual(transport.HTTP2, wantHTTP2) {
 		t.Fatalf("HTTP2 config = %#v, want %#v", transport.HTTP2, wantHTTP2)
+	}
+}
+
+type recordingContextDialer struct {
+	network string
+	address string
+}
+
+func (d *recordingContextDialer) DialContext(_ context.Context, network, address string) (net.Conn, error) {
+	d.network = network
+	d.address = address
+	return nil, nil
+}
+
+func TestDialIPv4(t *testing.T) {
+	dialer := &recordingContextDialer{}
+	if _, err := dialIPv4(context.Background(), dialer, "api.anthropic.com:443"); err != nil {
+		t.Fatal(err)
+	}
+	if dialer.network != "tcp4" {
+		t.Fatalf("network = %q, want tcp4", dialer.network)
+	}
+	if dialer.address != "api.anthropic.com:443" {
+		t.Fatalf("address = %q, want api.anthropic.com:443", dialer.address)
 	}
 }
 

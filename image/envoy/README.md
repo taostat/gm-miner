@@ -137,8 +137,9 @@ These apply to every provider route unless its file says otherwise.
   request over a unix socket, and the forwarder uses the Go `net/http`
   default transport plus an HTTP/2 PING health check (30s interval, 15s
   timeout). It detects a dead HTTP/2 connection instead of waiting for the
-  route timeout. The Go toolchain is pinned in `image/Dockerfile`; the upstream
-  connection uses HTTP/2 when negotiated and HTTP/1.1 otherwise.
+  route timeout. The forwarder connects over IPv4. The Go toolchain is pinned
+  in `image/Dockerfile`; the upstream connection uses HTTP/2 when negotiated
+  and HTTP/1.1 otherwise.
   The forwarder removes hop-by-hop headers, `x-envoy-*`, `x-forwarded-*` and
   `x-request-id`. It preserves non-empty values in order, including
   `traceparent` and repeated `anthropic-beta` values. Go sends only the first
