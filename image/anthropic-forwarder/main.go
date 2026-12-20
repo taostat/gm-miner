@@ -48,7 +48,7 @@ func serve(logger *log.Logger) error {
 		return err
 	}
 
-	server := newServer(newForwarder(http.DefaultTransport, logger))
+	server := newServer(newForwarder(newUpstreamTransport(), logger))
 
 	serverErr := make(chan error, 1)
 	go func() {
@@ -74,6 +74,15 @@ func serve(logger *log.Logger) error {
 	}
 
 	return nil
+}
+
+func newUpstreamTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: 30 * time.Second,
+		PingTimeout:     15 * time.Second,
+	}
+	return transport
 }
 
 func listenUnix(path string) (net.Listener, error) {

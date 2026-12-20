@@ -135,9 +135,10 @@ These apply to every provider route unless its file says otherwise.
   one is full.
 - **The direct Anthropic cluster uses a local Go forwarder.** Envoy sends the
   request over a unix socket, and the forwarder uses the Go `net/http`
-  `DefaultTransport` unchanged, matching the transport defaults of Anthropic's
-  official Go SDK. The Go toolchain is pinned in `image/Dockerfile`; the
-  upstream connection uses HTTP/2 when negotiated and HTTP/1.1 otherwise.
+  default transport plus an HTTP/2 PING health check (30s interval, 15s
+  timeout). It detects a dead HTTP/2 connection instead of waiting for the
+  route timeout. The Go toolchain is pinned in `image/Dockerfile`; the upstream
+  connection uses HTTP/2 when negotiated and HTTP/1.1 otherwise.
   The forwarder removes hop-by-hop headers, `x-envoy-*`, `x-forwarded-*` and
   `x-request-id`. It preserves non-empty values in order, including
   `traceparent` and repeated `anthropic-beta` values. Go sends only the first

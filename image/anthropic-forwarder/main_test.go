@@ -5,9 +5,62 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
+
+func TestUpstreamTransportClonesDefaultWithHTTP2Ping(t *testing.T) {
+	defaultTransport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		t.Fatal("http.DefaultTransport is not *http.Transport")
+	}
+	want := defaultTransport.Clone()
+	transport := newUpstreamTransport()
+	assertTransportClone(t, transport, want, "HTTP2")
+
+	wantHTTP2 := &http.HTTP2Config{
+		SendPingTimeout: 30 * time.Second,
+		PingTimeout:     15 * time.Second,
+	}
+	if !reflect.DeepEqual(transport.HTTP2, wantHTTP2) {
+		t.Fatalf("HTTP2 config = %#v, want %#v", transport.HTTP2, wantHTTP2)
+	}
+}
+
+func assertTransportClone(t *testing.T, got, want *http.Transport, except ...string) {
+	t.Helper()
+	ignored := make(map[string]struct{}, len(except))
+	for _, field := range except {
+		ignored[field] = struct{}{}
+	}
+
+	gotValue := reflect.ValueOf(got).Elem()
+	wantValue := reflect.ValueOf(want).Elem()
+	typeOfTransport := gotValue.Type()
+	for i := 0; i < typeOfTransport.NumField(); i++ {
+		field := typeOfTransport.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		if _, skip := ignored[field.Name]; skip {
+			continue
+		}
+
+		gotField := gotValue.Field(i)
+		wantField := wantValue.Field(i)
+		if gotField.Kind() == reflect.Func {
+			if gotField.IsNil() != wantField.IsNil() ||
+				(!gotField.IsNil() && gotField.Pointer() != wantField.Pointer()) {
+				t.Errorf("%s differs from DefaultTransport clone", field.Name)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(gotField.Interface(), wantField.Interface()) {
+			t.Errorf("%s = %#v, want clone value %#v", field.Name, gotField.Interface(), wantField.Interface())
+		}
+	}
+}
 
 func TestNewServerTimeouts(t *testing.T) {
 	server := newServer(http.NotFoundHandler())
