@@ -222,6 +222,25 @@ enum ModelEchoProbe {
     AnthropicMessages,
 }
 
+impl ModelEchoProbe {
+    // Match the unary usage requirements of the two serving adapters.
+    fn valid_usage(self, usage: &Value) -> bool {
+        let count = |name: &str| usage.get(name).and_then(Value::as_u64);
+        match self {
+            Self::AnthropicMessages => {
+                count("input_tokens").is_some() && count("output_tokens").is_some()
+            }
+            Self::ChatCompletion => count("prompt_tokens")
+                .and_then(|prompt| prompt.checked_add(count("completion_tokens")?))
+                .is_some_and(|total| {
+                    usage
+                        .get("total_tokens")
+                        .is_none_or(|value| value.as_u64() == Some(total))
+                }),
+        }
+    }
+}
+
 fn has_explicit_error(value: &Value) -> bool {
     value.get("type").and_then(Value::as_str) == Some("error")
         || value.get("error").is_some_and(|error| !error.is_null())
@@ -414,7 +433,7 @@ impl BedrockVerifier {
     }
 
     /// Send the one-token Chat Completions probe used by `gmcli doctor` and
-    /// return the raw response model identifier.
+    /// return the raw response model identifier after validating token usage.
     ///
     /// # Errors
     /// Returns an error when the signed request fails, the response is
@@ -435,7 +454,7 @@ impl BedrockVerifier {
     }
 
     /// Send the one-token Anthropic Messages probe used by `gmcli doctor` and
-    /// return the raw response model identifier.
+    /// return the raw response model identifier after validating token usage.
     ///
     /// # Errors
     /// Returns an error when the signed request fails, the response is
@@ -524,6 +543,15 @@ impl BedrockVerifier {
                 ModelEchoProbe::ChatCompletion => VerificationError::MalformedChatCompletion,
                 ModelEchoProbe::AnthropicMessages => VerificationError::MalformedAnthropicMessages,
             }
+            .into());
+        }
+        if !value
+            .get("usage")
+            .is_some_and(|usage| probe.valid_usage(usage))
+        {
+            return Err(VerificationError::Incomplete(
+                "the inference probe did not return valid token usage".to_owned(),
+            )
             .into());
         }
         let model = value

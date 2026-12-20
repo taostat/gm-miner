@@ -136,12 +136,13 @@ impl FixtureResponder {
                 200,
                 json!({"inferenceProfileId":SELECTOR,"type":"SYSTEM_DEFINED","status":"ACTIVE"}),
             ),
-            "POST /openai/v1/chat/completions" => {
-                json_response(200, json!({"model":"us.amazon.sample-model"}))
-            }
+            "POST /openai/v1/chat/completions" => json_response(
+                200,
+                json!({"model":"us.amazon.sample-model","usage":{"prompt_tokens":3,"completion_tokens":1}}),
+            ),
             "POST /anthropic/v1/messages" => json_response(
                 200,
-                json!({"model":"us.anthropic.claude-haiku-5-5"}),
+                json!({"model":"us.anthropic.claude-haiku-5-5","usage":{"input_tokens":3,"output_tokens":1}}),
             ),
             _ => unmatched_request(
                 &self.0,
@@ -1036,7 +1037,10 @@ async fn chat_completion_probe_requires_a_model_echo() {
     put_override(
         &fixture,
         "POST /openai/v1/chat/completions",
-        json_response(200, json!({"id":"chatcmpl-example"})),
+        json_response(
+            200,
+            json!({"id":"chatcmpl-example","usage":{"prompt_tokens":3,"completion_tokens":1}}),
+        ),
     );
     let error = verifier
         .chat_completion_model_echo(&credentials(), REGION, SELECTOR)
@@ -1049,6 +1053,25 @@ async fn chat_completion_probe_requires_a_model_echo() {
 }
 
 #[tokio::test]
+async fn chat_completion_probe_requires_usage_with_the_echo() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    for body in [
+        json!({"model":SELECTOR}),
+        json!({"model":SELECTOR,"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":5}}),
+    ] {
+        put_override(
+            &fixture,
+            "POST /openai/v1/chat/completions",
+            json_response(200, body),
+        );
+        verifier
+            .chat_completion_model_echo(&credentials(), REGION, SELECTOR)
+            .await
+            .expect_err("a matching model requires valid Chat usage");
+    }
+}
+
+#[tokio::test]
 async fn chat_completion_probe_rejects_an_explicit_error_before_model_echo() {
     let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
@@ -1058,6 +1081,7 @@ async fn chat_completion_probe_rejects_an_explicit_error_before_model_echo() {
             200,
             json!({
                 "model": SELECTOR,
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1},
                 "error": {"message": "reported failure"},
             }),
         ),
@@ -1119,7 +1143,10 @@ async fn anthropic_messages_probe_requires_a_model_echo() {
     put_override(
         &fixture,
         "POST /anthropic/v1/messages",
-        json_response(200, json!({"id":"msg_example"})),
+        json_response(
+            200,
+            json!({"id":"msg_example","usage":{"input_tokens":3,"output_tokens":1}}),
+        ),
     );
     let error = verifier
         .anthropic_messages_model_echo(&credentials(), REGION, "us.anthropic.claude-haiku-5-5")
@@ -1132,6 +1159,26 @@ async fn anthropic_messages_probe_requires_a_model_echo() {
 }
 
 #[tokio::test]
+async fn anthropic_messages_probe_requires_usage_with_the_echo() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let model = "us.anthropic.claude-haiku-5-5";
+    for body in [
+        json!({"model":model}),
+        json!({"model":model,"usage":{"input_tokens":3}}),
+    ] {
+        put_override(
+            &fixture,
+            "POST /anthropic/v1/messages",
+            json_response(200, body),
+        );
+        verifier
+            .anthropic_messages_model_echo(&credentials(), REGION, model)
+            .await
+            .expect_err("a matching model requires valid Messages usage");
+    }
+}
+
+#[tokio::test]
 async fn anthropic_messages_probe_rejects_an_error_with_a_matching_model() {
     let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     put_override(
@@ -1141,6 +1188,7 @@ async fn anthropic_messages_probe_rejects_an_error_with_a_matching_model() {
             200,
             json!({
                 "type": "error",
+                "usage": {"input_tokens": 3, "output_tokens": 1},
                 "error": {"type": "api_error", "message": "reported failure"},
                 "model": "us.anthropic.claude-haiku-5-5",
             }),

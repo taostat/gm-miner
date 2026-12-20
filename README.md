@@ -215,8 +215,8 @@ deployment name.
 Bedrock Mantle serves Claude Messages in `us-east-1` with the approved
 `bedrock-mantle-model-bindings-v1` image feature. Existing Mantle miners keep their
 `--bedrock-region` and `--bedrock-api-key` settings and their Anthropic slot.
-This image reads the registry's v2 snapshot for both adapters. Older Mantle-only
-images continue to use the v1 snapshot.
+The Mantle adapter reads the registry's v1 snapshot, so it keeps serving whether or not
+the registry publishes v2. The Runtime adapter reads only the v2 snapshot.
 
 Bedrock Runtime serves Amazon Ergo through Chat Completions and Claude through Messages.
 Use matching releases of `gmcli` and the approved `bedrock-runtime-bindings-v1` image.
