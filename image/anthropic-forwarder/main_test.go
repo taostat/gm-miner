@@ -29,27 +29,16 @@ func TestUpstreamTransportClonesDefaultWithHTTP2Ping(t *testing.T) {
 	}
 }
 
-type recordingContextDialer struct {
-	network string
-	address string
-}
-
-func (d *recordingContextDialer) DialContext(_ context.Context, network, address string) (net.Conn, error) {
-	d.network = network
-	d.address = address
-	return nil, nil
-}
-
-func TestDialIPv4(t *testing.T) {
-	dialer := &recordingContextDialer{}
-	if _, err := dialIPv4(context.Background(), dialer, "api.anthropic.com:443"); err != nil {
-		t.Fatal(err)
+func TestUpstreamTransportDialsIPv4Only(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback: %v", err)
 	}
-	if dialer.network != "tcp4" {
-		t.Fatalf("network = %q, want tcp4", dialer.network)
-	}
-	if dialer.address != "api.anthropic.com:443" {
-		t.Fatalf("address = %q, want api.anthropic.com:443", dialer.address)
+	defer listener.Close()
+	conn, err := newUpstreamTransport().DialContext(context.Background(), "tcp", listener.Addr().String())
+	if err == nil {
+		conn.Close()
+		t.Fatal("dialed an IPv6 address")
 	}
 }
 

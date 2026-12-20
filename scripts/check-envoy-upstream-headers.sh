@@ -157,6 +157,25 @@ for provider, slot in re.findall(r'\\"([a-z]+)\\"\] = \{[^}]*?slots = \{\[\\"([A
 PY
 }
 
+# wait_for_envoy <message>: set ENVOY_URL once Envoy answers, else die.
+wait_for_envoy() {
+  ENVOY_URL="https://$(docker port "${CONTAINER}" 8080/tcp | head -n1)"
+  for _ in $(seq 50); do
+    curl -sk --max-time 2 -o /dev/null "${ENVOY_URL}/attestation/info" && return
+    sleep 0.2
+  done
+  docker logs "${CONTAINER}" >&2
+  die "$1"
+}
+
+# slot_for <variant> <provider>: the key slot the variant rendered.
+slot_for() {
+  local slot
+  slot="$(awk -v p="$2" '$1 == p { print $2; exit }' "${WORK}/$1.slots")"
+  [[ -n "${slot}" ]] || die "$1: no key slot rendered for $2"
+  printf '%s\n' "${slot}"
+}
+
 # serve <name> <VAR=value>...: run the variant's Envoy with the given keys.
 serve() {
   local name="$1"
@@ -168,13 +187,7 @@ serve() {
     -p 127.0.0.1::8080 "${env_args[@]}" \
     -v "${WORK}/ratls:/tmp/gm-ratls:ro" -v "${WORK}/${name}.json:/etc/envoy/envoy.json:ro" \
     "${ENVOY_IMAGE}" envoy -c /etc/envoy/envoy.json --log-level warn >/dev/null
-  ENVOY_URL="https://$(docker port "${CONTAINER}" 8080/tcp | head -n1)"
-  for _ in $(seq 50); do
-    curl -sk --max-time 2 -o /dev/null "${ENVOY_URL}/attestation/info" && return
-    sleep 0.2
-  done
-  docker logs "${CONTAINER}" >&2
-  die "Envoy did not start for the ${name} variant"
+  wait_for_envoy "Envoy did not start for the ${name} variant"
 }
 
 serve_direct() {
@@ -224,13 +237,7 @@ serve_direct() {
       fi
       exec envoy -c /etc/envoy/envoy.json --log-level warn
     ' >/dev/null
-  ENVOY_URL="https://$(docker port "${CONTAINER}" 8080/tcp | head -n1)"
-  for _ in $(seq 50); do
-    curl -sk --max-time 2 -o /dev/null "${ENVOY_URL}/attestation/info" && return
-    sleep 0.2
-  done
-  docker logs "${CONTAINER}" >&2
-  die "Envoy with the direct forwarder did not start"
+  wait_for_envoy "Envoy with the direct forwarder did not start"
 }
 
 wait_for_marker() {
@@ -247,8 +254,7 @@ wait_for_marker() {
 # version, carrying the headers providers need alongside ones they must not get.
 send() {
   local variant="$1" provider="$2" path="$3" expected="$4" slot proto code
-  slot="$(awk -v p="${provider}" '$1 == p { print $2; exit }' "${WORK}/${variant}.slots")"
-  [[ -n "${slot}" ]] || die "${variant}: no key slot rendered for ${provider}"
+  slot="$(slot_for "${variant}" "${provider}")"
   for proto in --http1.1 --http2; do
     code="$(curl -sk --max-time 10 --path-as-is "${proto}" -o /dev/null -w '%{http_code}' -X POST \
       "${ENVOY_URL}${path}" \
@@ -269,8 +275,7 @@ send() {
 
 send_connection_nominated() {
   local slot code
-  slot="$(awk '$1 == "anthropic" { print $2; exit }' "${WORK}/direct.slots")"
-  [[ -n "${slot}" ]] || die "direct: no Anthropic key slot rendered"
+  slot="$(slot_for direct anthropic)"
   code="$(curl -sk --max-time 10 --path-as-is --http1.1 -o /dev/null -w '%{http_code}' -X POST \
     "${ENVOY_URL}/v1/messages?connection-nominated=true" \
     -H "x-gm-provider: anthropic" -H "x-gm-node-key: ${SECRET}" \
@@ -287,8 +292,7 @@ send_connection_nominated() {
 
 exercise_anthropic_streams() {
   local slot
-  slot="$(awk '$1 == "anthropic" { print $2; exit }' "${WORK}/direct.slots")"
-  [[ -n "${slot}" ]] || die "direct: no Anthropic key slot rendered"
+  slot="$(slot_for direct anthropic)"
   python3 -I - "${ENVOY_URL}" "${SECRET}" "${slot}" "${WORK}" <<'PY'
 import http.client, json, pathlib, ssl, sys, time
 from urllib.parse import urlsplit
@@ -333,21 +337,20 @@ def read_event(response):
         if line.strip() == b"":
             return lines
 
+def expect_event(response, name):
+    event = read_event(response)
+    if event[0] != f"event: {name}\n".encode():
+        raise SystemExit(f"expected event {name}, got {event}")
+
 connection, response = start("flush")
-first = read_event(response)
-if not first or first[0] != b"event: first\n":
-    raise SystemExit(f"unexpected first event: {first}")
+expect_event(response, "first")
 client_first_ns = time.time_ns()
 (work / "flush-client-first").write_text(f"{client_first_ns}\n")
-second = read_event(response)
-if not second or second[0] != b"event: second\n":
-    raise SystemExit(f"unexpected second event: {second}")
+expect_event(response, "second")
 connection.close()
 
 connection, response = start("disconnect")
-first = read_event(response)
-if not first or first[0] != b"event: first\n":
-    raise SystemExit(f"unexpected disconnect event: {first}")
+expect_event(response, "first")
 client_disconnect_ns = time.time_ns()
 (work / "disconnect-client-first").write_text(f"{client_disconnect_ns}\n")
 connection.close()

@@ -570,7 +570,7 @@ forwarder_restart_loop() {
     log "Anthropic direct forwarder exited (status ${exit_status}); restarting in ${backoff}s"
     sleep "${backoff}" &
     wait "$!" || true
-    backoff=$((backoff < 15 ? backoff * 2 : 30))
+    backoff=$((backoff * 2 > 30 ? 30 : backoff * 2))
   done
 }
 
@@ -724,6 +724,8 @@ elif [[ -n "${KUBETEE_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${KUBETEE_PROXY_PID
   log "error: KubeTEE verification proxy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ -n "${BEDROCK_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${BEDROCK_PROXY_PID}" ]]; then
   log "error: Bedrock Mantle adapter exited (status ${FIRST_EXIT_STATUS}) — stopping container"
+elif [[ -n "${ANTHROPIC_FORWARDER_PID}" && "${FIRST_EXIT_PID}" == "${ANTHROPIC_FORWARDER_PID}" ]]; then
+  log "error: Anthropic direct forwarder supervisor exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ "${FIRST_EXIT_PID}" == "${ENVOY_PID}" ]]; then
   log "error: envoy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 else

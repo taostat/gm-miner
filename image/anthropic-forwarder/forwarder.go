@@ -43,7 +43,7 @@ func newForwarder(transport http.RoundTripper, logger *log.Logger) http.Handler 
 		FlushInterval: -1,
 		ErrorLog:      discardLog,
 		ErrorHandler: func(w http.ResponseWriter, request *http.Request, err error) {
-			if request.Context().Err() == context.Canceled || errors.Is(err, context.Canceled) {
+			if errors.Is(request.Context().Err(), context.Canceled) {
 				return
 			}
 			logger.Print("upstream request failed")
@@ -54,7 +54,6 @@ func newForwarder(transport http.RoundTripper, logger *log.Logger) http.Handler 
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.RequestURI = originalTarget(r)
 		if !validRequestTarget(r.Method, r.RequestURI) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
@@ -69,7 +68,26 @@ func validRequestTarget(method, target string) bool {
 	return method != http.MethodConnect &&
 		strings.HasPrefix(target, "/") &&
 		!strings.HasPrefix(target, "//") &&
-		!strings.ContainsAny(target, "\\#")
+		!strings.ContainsAny(target, "\\#") &&
+		validPercentEscapes(target)
+}
+
+// RFC 3986 allows % only as the start of a two-hex-digit escape.
+func validPercentEscapes(target string) bool {
+	for i := 0; i < len(target); i++ {
+		if target[i] != '%' {
+			continue
+		}
+		if i+2 >= len(target) || !isHex(target[i+1]) || !isHex(target[i+2]) {
+			return false
+		}
+		i += 2
+	}
+	return true
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
 }
 
 func removeProxyHeaders(headers http.Header) {

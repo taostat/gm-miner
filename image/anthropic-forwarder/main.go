@@ -29,8 +29,6 @@ func main() {
 func newServer(handler http.Handler) *http.Server {
 	return &http.Server{
 		Handler:                      handler,
-		ConnContext:                  targetContext,
-		ConnState:                    targetState,
 		DisableGeneralOptionsHandler: true, // Reject OPTIONS * in the handler.
 		ErrorLog:                     discardLog,
 		ReadHeaderTimeout:            10 * time.Second,
@@ -54,7 +52,7 @@ func serve(logger *log.Logger) error {
 
 	serverErr := make(chan error, 1)
 	go func() {
-		serverErr <- server.Serve(targetListener{listener})
+		serverErr <- server.Serve(listener)
 	}()
 
 	signals := make(chan os.Signal, 1)
@@ -86,17 +84,9 @@ func newUpstreamTransport() *http.Transport {
 	}
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	transport.DialContext = func(ctx context.Context, _, address string) (net.Conn, error) {
-		return dialIPv4(ctx, dialer, address)
+		return dialer.DialContext(ctx, "tcp4", address)
 	}
 	return transport
-}
-
-type contextDialer interface {
-	DialContext(context.Context, string, string) (net.Conn, error)
-}
-
-func dialIPv4(ctx context.Context, dialer contextDialer, address string) (net.Conn, error) {
-	return dialer.DialContext(ctx, "tcp4", address)
 }
 
 func listenUnix(path string) (net.Listener, error) {

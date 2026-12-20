@@ -374,8 +374,13 @@ func TestForwarderRejectsNonOriginRequestTargets(t *testing.T) {
 		{name: "backslash", method: http.MethodGet, requestURI: "/v1/messages\\extra"},
 		{name: "fragment", method: http.MethodGet, requestURI: "/v1/messages#fragment"},
 		{name: "fragment after query", method: http.MethodGet, requestURI: "/v1/messages?stream=true#fragment"},
-		{name: "fragment after percent", method: http.MethodGet, requestURI: "/v1/%a#fragment"},
-		{name: "backslash after percent", method: http.MethodGet, requestURI: "/v1/%a\\more"},
+		{name: "fragment after percent", method: http.MethodGet, requestURI: "/v1/%61#fragment"},
+		{name: "backslash after percent", method: http.MethodGet, requestURI: "/v1/%61\\more"},
+		{name: "trailing percent", method: http.MethodPost, requestURI: "/v1/a%"},
+		{name: "one hex digit", method: http.MethodPost, requestURI: "/v1/%a"},
+		{name: "non-hex escape", method: http.MethodPost, requestURI: "/v1/abc%ss?x=1"},
+		{name: "percent in query", method: http.MethodPost, requestURI: "/v1/b?x=%"},
+		{name: "short escape in query", method: http.MethodPost, requestURI: "/v1/b?x=%2"},
 		{name: "CONNECT authority", method: http.MethodConnect, requestURI: "api.anthropic.com:443"},
 		{name: "CONNECT origin target", method: http.MethodConnect, requestURI: "/v1/messages"},
 	} {
@@ -432,7 +437,7 @@ func TestForwarderPreservesOriginFormTargets(t *testing.T) {
 	}
 }
 
-func TestLiteralPercentOnReusedConnection(t *testing.T) {
+func TestPercentEscapesOnReusedConnection(t *testing.T) {
 	const body = "payload %? /a% b"
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		got, err := io.ReadAll(r.Body)
@@ -452,11 +457,9 @@ func TestLiteralPercentOnReusedConnection(t *testing.T) {
 	}
 	reader := bufio.NewReader(conn)
 	for _, target := range []string{
-		"/v1/a%",
-		"/v1/b?x=%",
-		"/v1/abc%ss?x=1;y=2",
 		"/v1/%25?",
-		"/v1/" + strings.Repeat("x", 8192) + "%", // spans multiple reads
+		"/v1/b?x=%2F;y=%7e",
+		"/v1/" + strings.Repeat("x", 8192) + "%41", // spans multiple reads
 		"/v1/messages",
 	} {
 		_, err := io.WriteString(conn, "POST "+target+" HTTP/1.1\r\nHost: test\r\n"+
@@ -577,7 +580,6 @@ func gzipBytes(t *testing.T, input []byte) []byte {
 func startForwarderServer(t *testing.T, handler http.Handler) *httptest.Server {
 	t.Helper()
 	server := httptest.NewUnstartedServer(nil)
-	server.Listener = targetListener{server.Listener}
 	server.Config = newServer(handler)
 	server.Start()
 	t.Cleanup(server.Close)
