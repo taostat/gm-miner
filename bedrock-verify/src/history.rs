@@ -25,7 +25,7 @@ const MAX_RESULTS: u8 = 50;
 pub(super) const MAX_PAGES: usize = 20;
 const CLOUDTRAIL_EVENT_HISTORY_RETENTION: Duration = Duration::from_hours(2_160);
 const DOCTOR_SAFETY_MARGIN: Duration = Duration::from_hours(24);
-const DOCTOR_LOOKBACK: Duration = Duration::from_secs(
+pub const CLOUDTRAIL_HISTORY_LOOKBACK: Duration = Duration::from_secs(
     CLOUDTRAIL_EVENT_HISTORY_RETENTION.as_secs() - DOCTOR_SAFETY_MARGIN.as_secs(),
 );
 pub const VERIFY_OVERLAP: Duration = Duration::from_mins(15);
@@ -169,6 +169,7 @@ enum EventBehavior {
     Informational,
     LoggingConfiguration,
     AccountRetention,
+    TrustedAccessEnrollment,
     DefaultProject,
 }
 
@@ -315,6 +316,13 @@ const EVENT_RULES: &[EventRule] = &[
         check: "C3",
         scope: EventScope::Regional,
         behavior: EventBehavior::Finding,
+    },
+    EventRule {
+        source: BEDROCK_EVENT_SOURCE,
+        name: "PutTrustedAccessProgramAccountEnrollment",
+        check: "C4",
+        scope: EventScope::Regional,
+        behavior: EventBehavior::TrustedAccessEnrollment,
     },
     EventRule {
         source: BEDROCK_EVENT_SOURCE,
@@ -642,6 +650,30 @@ impl BedrockVerifier {
         allowed_retention_modes: &[&str],
         on_incomplete: &OnIncomplete<'_>,
     ) -> anyhow::Result<BedrockHistoryPoll> {
+        self.verify_since_at_with_retention_modes(
+            credentials,
+            region,
+            anchor,
+            SystemTime::now(),
+            allowed_retention_modes,
+            on_incomplete,
+        )
+        .await
+    }
+
+    /// Verify regional Bedrock history with one caller-supplied time boundary.
+    ///
+    /// # Errors
+    /// Returns an error for a finding, invalid region, future anchor, or incomplete history read.
+    pub async fn verify_since_at_with_retention_modes(
+        &self,
+        credentials: &BedrockCredentials,
+        region: &str,
+        anchor: SystemTime,
+        now: SystemTime,
+        allowed_retention_modes: &[&str],
+        on_incomplete: &OnIncomplete<'_>,
+    ) -> anyhow::Result<BedrockHistoryPoll> {
         if !super::valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
@@ -650,7 +682,7 @@ impl BedrockVerifier {
             region,
             HistoryPollOptions {
                 anchor,
-                now: SystemTime::now(),
+                now,
                 limits: HISTORY_BUDGET,
                 allowed_retention_modes,
                 on_incomplete,
@@ -875,9 +907,18 @@ impl RequestPacer<'_> {
 
 fn doctor_range(now: SystemTime) -> HistoryRange {
     HistoryRange {
-        start: now.checked_sub(DOCTOR_LOOKBACK).unwrap_or(UNIX_EPOCH),
+        start: now
+            .checked_sub(CLOUDTRAIL_HISTORY_LOOKBACK)
+            .unwrap_or(UNIX_EPOCH),
         end: now,
     }
+}
+
+/// Return a poll anchor whose overlap begins at the full history lookback.
+#[must_use]
+pub fn runtime_boot_history_anchor(now: SystemTime) -> SystemTime {
+    let anchor_age = CLOUDTRAIL_HISTORY_LOOKBACK.saturating_sub(VERIFY_OVERLAP);
+    now.checked_sub(anchor_age).unwrap_or(UNIX_EPOCH)
 }
 
 pub(super) fn verify_range(
@@ -888,7 +929,9 @@ pub(super) fn verify_range(
         return Err(VerificationError::CloudTrailFutureAnchor);
     }
     let start = anchor.checked_sub(VERIFY_OVERLAP).unwrap_or(UNIX_EPOCH);
-    let oldest_supported = now.checked_sub(DOCTOR_LOOKBACK).unwrap_or(UNIX_EPOCH);
+    let oldest_supported = now
+        .checked_sub(CLOUDTRAIL_HISTORY_LOOKBACK)
+        .unwrap_or(UNIX_EPOCH);
     if start < oldest_supported {
         return Err(VerificationError::CloudTrailAnchorUnavailable);
     }
@@ -1122,6 +1165,13 @@ fn event_disposition(
             if parameter_value(params, &["mode"])
                 .is_some_and(|mode| allowed_retention_modes.contains(&mode))
             {
+                EventDisposition::Informational
+            } else {
+                EventDisposition::Finding
+            }
+        }
+        EventBehavior::TrustedAccessEnrollment => {
+            if parameter_value(params, &["optIn"]) == Some("disabled") {
                 EventDisposition::Informational
             } else {
                 EventDisposition::Finding

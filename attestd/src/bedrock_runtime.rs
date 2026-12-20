@@ -90,9 +90,7 @@ impl BindingStore for RuntimeSharedState {
         &self.bindings
     }
 
-    fn rejected_payload(&mut self, now: Instant) {
-        self.bindings.renew_freshness(now);
-    }
+    fn rejected_payload(&mut self, _now: Instant) {}
 
     fn apply_snapshot(
         &mut self,
@@ -2361,12 +2359,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_payload_renews_only_the_cached_snapshot() {
+    async fn rejected_payload_preserves_the_cached_snapshot_timestamp() {
         let upstream = MockServer::start().await;
         let registry = MockServer::start().await;
         let state =
             test_state(&upstream, vec![runtime_row()]).with_test_registry_url(&registry.uri());
         let original = snapshot(vec![runtime_row()]);
+        let fetched_at = state
+            .shared
+            .read()
+            .await
+            .bindings
+            .current
+            .as_ref()
+            .expect("last good snapshot")
+            .fetched_at;
         let mut changed = runtime_row();
         changed["retention_modes"] = json!(["default"]);
         let oversized = json!({"bindings":"x".repeat(crate::bedrock_bindings::MAX_BINDINGS_BODY)});
@@ -2375,11 +2382,10 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(rejected))
                 .mount_as_scoped(&registry)
                 .await;
-            let now = Instant::now();
             assert!(state.refresh_bindings().await.is_err());
             let shared = state.shared.read().await;
             let cached = shared.bindings.current.as_ref().expect("last good");
-            assert!(cached.fetched_at >= now);
+            assert_eq!(cached.fetched_at, fetched_at);
             assert_eq!(cached.snapshot, original);
             assert!(!shared
                 .verification_gate
@@ -2388,15 +2394,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_intersection_rejects_snapshot_and_keeps_last_good_serving() {
+    async fn empty_intersection_rejection_does_not_refresh_an_expired_snapshot() {
         let upstream = MockServer::start().await;
+        let registry = MockServer::start().await;
         mount_chat_ok(&upstream).await;
-        let state = test_state(&upstream, vec![runtime_row()]);
-        state.set_region_fresh(REGION, TokioInstant::now()).await;
         let default_only = retention_row("default-only", SELECTOR, &["default"], 42);
         let none_only = retention_row("none-only", "us.amazon.none-only", &["none"], 42);
-        let invalid = payload(vec![default_only, none_only]);
-        let invalid = parse_bindings_payload(&invalid.to_string().into_bytes(), "mainnet")
+        let invalid_payload = payload(vec![default_only, none_only]);
+        Mock::given(method("GET"))
+            .and(path(BEDROCK_BINDINGS_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(invalid_payload.clone()))
+            .mount(&registry)
+            .await;
+        let state = test_state(&upstream, vec![runtime_row()])
+            .with_test_registry_url(&format!("{}{BEDROCK_BINDINGS_PATH}", registry.uri()));
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        let invalid = parse_bindings_payload(&invalid_payload.to_string().into_bytes(), "mainnet")
             .expect("well-formed registry bindings");
 
         let expired_at = Instant::now()
@@ -2411,12 +2424,12 @@ mod tests {
             .as_mut()
             .expect("last good snapshot")
             .fetched_at = expired_at;
-        let refreshed_at = Instant::now();
+        let rejected_at = Instant::now();
         let result = state
             .shared
             .write()
             .await
-            .apply_snapshot(invalid, refreshed_at);
+            .apply_snapshot(invalid, rejected_at);
         assert_eq!(result, Err(EMPTY_RETENTION_INTERSECTION_ERROR));
         assert_eq!(
             state
@@ -2428,14 +2441,14 @@ mod tests {
                 .as_ref()
                 .expect("last good snapshot remains cached")
                 .fetched_at,
-            refreshed_at
+            expired_at
         );
         let response = run_request(
             state.clone(),
             request(&json!({"model":MODEL}).to_string(), REVISION),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         let mut recovered = payload(vec![runtime_row()]);
         recovered["revision"] = json!(42);
@@ -2451,6 +2464,56 @@ mod tests {
             )
             .expect("valid registry snapshot applies");
         assert!(state.shared.read().await.bindings.current.is_some());
+    }
+
+    #[tokio::test]
+    async fn repeated_rejected_payloads_do_not_extend_runtime_admission() {
+        let upstream = MockServer::start().await;
+        let registry = MockServer::start().await;
+        mount_chat_ok(&upstream).await;
+        Mock::given(method("GET"))
+            .and(path(BEDROCK_BINDINGS_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(payload(vec![json!({})])))
+            .mount(&registry)
+            .await;
+        let state = test_state(&upstream, vec![runtime_row()])
+            .with_test_registry_url(&format!("{}{BEDROCK_BINDINGS_PATH}", registry.uri()));
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        let expired_at = Instant::now()
+            .checked_sub(BINDINGS_FRESHNESS_TTL + Duration::from_secs(1))
+            .expect("past cache timestamp");
+        state
+            .shared
+            .write()
+            .await
+            .bindings
+            .current
+            .as_mut()
+            .expect("last good snapshot")
+            .fetched_at = expired_at;
+
+        for _ in 0..3 {
+            assert!(state.refresh_bindings().await.is_err());
+        }
+        assert_eq!(
+            state
+                .shared
+                .read()
+                .await
+                .bindings
+                .current
+                .as_ref()
+                .expect("last good snapshot")
+                .fetched_at,
+            expired_at
+        );
+        let response = run_request(
+            state,
+            request(&json!({"model":MODEL}).to_string(), REVISION),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_no_upstream(&upstream).await;
     }
 
     #[tokio::test]
@@ -3148,6 +3211,24 @@ mod tests {
             .await
             .expect("upstream request count");
         assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reordered_profile_regions_preserve_runtime_admission() {
+        let upstream = MockServer::start().await;
+        mount_chat_ok(&upstream).await;
+        let mut original = runtime_row();
+        original["verify_regions"] = json!([REGION, "us-west-2"]);
+        let state = test_state(&upstream, vec![original]);
+        for region in [REGION, "us-west-2"] {
+            state.set_region_fresh(region, TokioInstant::now()).await;
+        }
+
+        let mut updated = runtime_row_with(MODEL, SELECTOR, 42);
+        updated["verify_regions"] = json!(["us-west-2", REGION]);
+        apply_rows(&state, vec![updated]).await.expect("refresh");
+        let response = run_request(state, request(&json!({"model":MODEL}).to_string(), "42")).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

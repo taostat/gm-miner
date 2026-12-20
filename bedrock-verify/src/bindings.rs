@@ -49,6 +49,7 @@ pub struct BedrockBindingV2 {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegionVerificationInputs {
     pub selectors: Vec<String>,
+    pub selector_verify_regions: BTreeMap<String, Vec<Vec<String>>>,
     pub retention_modes: Vec<String>,
 }
 
@@ -164,6 +165,7 @@ impl RegionVerificationInputs {
 #[derive(Default)]
 struct RegionVerificationAccumulator {
     selectors: BTreeSet<String>,
+    selector_verify_regions: BTreeMap<String, BTreeSet<Vec<String>>>,
     retention_modes: Option<BTreeSet<String>>,
 }
 
@@ -179,6 +181,15 @@ pub fn runtime_verification_inputs<'a>(
         for region in &binding.verify_regions {
             let input = inputs.entry(region.clone()).or_default();
             input.selectors.insert(binding.upstream_model.clone());
+            let routes = input
+                .selector_verify_regions
+                .entry(binding.upstream_model.clone())
+                .or_default();
+            if region == &binding.region {
+                let mut regions = binding.verify_regions.clone();
+                regions.sort_unstable();
+                routes.insert(regions);
+            }
             match &mut input.retention_modes {
                 Some(modes) => {
                     modes.retain(|mode| binding.retention_modes.contains(mode));
@@ -200,6 +211,13 @@ pub fn runtime_verification_inputs<'a>(
                 region,
                 RegionVerificationInputs {
                     selectors: input.selectors.into_iter().collect(),
+                    selector_verify_regions: input
+                        .selector_verify_regions
+                        .into_iter()
+                        .map(|(selector, region_sets)| {
+                            (selector, region_sets.into_iter().collect())
+                        })
+                        .collect(),
                     retention_modes: modes.into_iter().collect(),
                 },
             ))
@@ -628,6 +646,14 @@ mod tests {
         );
         assert_eq!(inputs["eu-west-1"].retention_modes, ["default", "none"]);
         assert_eq!(inputs["eu-west-1"].selectors, ["global.amazon.sample-a"]);
+        assert_eq!(
+            inputs["us-east-1"].selector_verify_regions["global.amazon.sample-a"],
+            [vec!["eu-west-1".to_owned(), "us-east-1".to_owned()]]
+        );
+        assert_eq!(
+            inputs["eu-west-1"].selector_verify_regions["global.amazon.sample-a"],
+            Vec::<Vec<String>>::new()
+        );
     }
 
     #[test]

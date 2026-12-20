@@ -7,14 +7,14 @@ use std::{
         atomic::{AtomicU32, Ordering},
         Arc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 #[cfg(test)]
 use gm_bedrock_verify::VerificationError;
 use gm_bedrock_verify::{
-    classify_verification_error, BedrockCredentials, BedrockVerifier, OnIncomplete,
-    VerificationFailureKind,
+    classify_verification_error, runtime_boot_history_anchor, BedrockCredentials, BedrockVerifier,
+    OnIncomplete, VerificationFailureKind,
 };
 use tokio::{
     sync::{mpsc, Mutex, Notify},
@@ -28,8 +28,6 @@ use gm_bedrock_verify::RegionVerificationInputs;
 const DEFAULT_FAST_INTERVAL: Duration = Duration::from_secs(15);
 const DEFAULT_FULL_INTERVAL: Duration = Duration::from_secs(240);
 const FULL_FRESHNESS_SLACK: Duration = Duration::from_secs(60);
-const MIN_CHANGE_HISTORY_WINDOW: Duration = Duration::from_hours(1);
-const CHANGE_HISTORY_MARGIN: Duration = Duration::from_mins(30);
 const MAX_RETRY_DELAY_SECS: u64 = 30;
 
 /// Runtime verification polling and evidence freshness settings.
@@ -58,9 +56,21 @@ impl BedrockVerificationSettings {
             .saturating_mul(2)
             .saturating_add(FULL_FRESHNESS_SLACK)
     }
+}
 
-    pub(crate) fn change_history_window(self) -> Duration {
-        MIN_CHANGE_HISTORY_WINDOW.max(self.full_freshness().saturating_add(CHANGE_HISTORY_MARGIN))
+#[derive(Default)]
+struct HistoryProgress {
+    last_successful_check: Option<SystemTime>,
+}
+
+impl HistoryProgress {
+    fn anchor(&self, now: SystemTime) -> SystemTime {
+        self.last_successful_check
+            .unwrap_or_else(|| runtime_boot_history_anchor(now))
+    }
+
+    fn record_success(&mut self, at: SystemTime) {
+        self.last_successful_check = Some(at);
     }
 }
 
@@ -281,6 +291,7 @@ pub async fn run_periodic_verification(
                     region,
                     settings,
                     history_lock: Arc::clone(&history_lock),
+                    history_progress: Mutex::new(HistoryProgress::default()),
                     fatal_tx: fatal_tx.clone(),
                 };
                 tokio::spawn(task.run(fast_refresh, full_refresh))
@@ -352,6 +363,7 @@ struct RegionTask {
     region: String,
     settings: BedrockVerificationSettings,
     history_lock: Arc<Mutex<()>>,
+    history_progress: Mutex<HistoryProgress>,
     fatal_tx: mpsc::UnboundedSender<FatalVerificationReason>,
 }
 
@@ -426,27 +438,30 @@ impl RegionTask {
         let inputs = self.inputs().await?;
         let modes = inputs.retention_mode_refs();
         self.verifier
-            .verify_region_with_retention_modes(
+            .verify_region_with_binding_inputs(
                 &self.credentials,
                 &self.region,
-                &inputs.selectors,
-                &modes,
+                &inputs,
                 on_incomplete,
             )
             .await?;
         let _guard = self.history_lock.lock().await;
-        let anchor = SystemTime::now()
-            .checked_sub(self.settings.change_history_window())
-            .unwrap_or(UNIX_EPOCH);
+        let check_started_at = SystemTime::now();
+        let anchor = self.history_progress.lock().await.anchor(check_started_at);
         self.verifier
-            .verify_since_with_retention_modes(
+            .verify_since_at_with_retention_modes(
                 &self.credentials,
                 &self.region,
                 anchor,
+                check_started_at,
                 &modes,
                 on_incomplete,
             )
             .await?;
+        self.history_progress
+            .lock()
+            .await
+            .record_success(check_started_at);
         Ok(inputs.selectors)
     }
 }
@@ -594,7 +609,24 @@ mod tests {
         let settings = BedrockVerificationSettings::default();
         assert_eq!(settings.fast_freshness(), Duration::from_secs(45));
         assert_eq!(settings.full_freshness(), Duration::from_secs(540));
-        assert_eq!(settings.change_history_window(), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn history_checks_start_with_full_lookback_then_use_the_last_success() {
+        let now = SystemTime::now();
+        let mut progress = HistoryProgress::default();
+        let initial_anchor = progress.anchor(now);
+        assert_eq!(
+            initial_anchor.checked_sub(gm_bedrock_verify::VERIFY_OVERLAP),
+            now.checked_sub(gm_bedrock_verify::CLOUDTRAIL_HISTORY_LOOKBACK)
+        );
+
+        progress.record_success(now);
+        let next_check = now + Duration::from_mins(4);
+        assert_eq!(
+            progress.anchor(next_check) - gm_bedrock_verify::VERIFY_OVERLAP,
+            now - Duration::from_mins(15)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -696,6 +728,46 @@ mod tests {
             .try_recv()
             .expect("input retry did not wait for history lookback");
         assert!(retry.duration_since(first) >= Duration::from_secs(1));
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boot_history_lookup_error_keeps_the_region_closed() {
+        let region = "us-east-1";
+        let mut initial_gate = crate::bedrock_runtime::VerificationGate::default();
+        initial_gate.mark_fast_verified(region, Instant::now());
+        let gate = Arc::new(tokio::sync::RwLock::new(initial_gate));
+        let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let gate_for_success = Arc::clone(&gate);
+        let task = tokio::spawn(run_verification_tier_with(VerificationTierTask {
+            tier: VerificationTier::Full,
+            region: region.to_owned(),
+            settings: short_settings(),
+            counters: Arc::new(FailureCounters::default()),
+            refresh: Arc::new(Notify::new()),
+            verify: scripted_check(
+                vec![Err(VerificationError::Incomplete(
+                    "CloudTrail LookupEvents unavailable".to_owned(),
+                ))],
+                Some(started_tx),
+            ),
+            on_success: move |at, ()| {
+                let gate = Arc::clone(&gate_for_success);
+                async move {
+                    gate.write().await.mark_full_verified(region, at, &[]);
+                }
+            },
+            send_fatal: move |_, _| {
+                let _ = fatal_tx.send(FatalVerificationReason::FullDefinitive);
+                async { false }
+            },
+            on_transient: || async {},
+        }));
+        tokio::task::yield_now().await;
+        assert!(started_rx.try_recv().is_ok());
+        assert!(!gate.read().await.region_is_fresh(region, Instant::now()));
+        assert!(fatal_rx.try_recv().is_err());
         task.abort();
     }
 
@@ -852,6 +924,10 @@ mod tests {
     fn region_inputs(selectors: &[&str], retention_modes: &[&str]) -> RegionVerificationInputs {
         RegionVerificationInputs {
             selectors: selectors.iter().map(|value| (*value).to_owned()).collect(),
+            selector_verify_regions: selectors
+                .iter()
+                .map(|selector| ((*selector).to_owned(), vec![vec!["us-east-1".to_owned()]]))
+                .collect(),
             retention_modes: retention_modes
                 .iter()
                 .map(|value| (*value).to_owned())

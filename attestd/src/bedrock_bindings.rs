@@ -49,7 +49,7 @@ pub(crate) struct BindingCache {
 
 impl BindingCache {
     /// Compare complete v2 rows across endpoint changes before either adapter
-    /// uses the new snapshot. A rejection refreshes only the last good snapshot.
+    /// uses the new snapshot. Only an accepted snapshot refreshes freshness.
     pub(crate) fn install(
         &mut self,
         snapshot: BindingsSnapshot,
@@ -57,7 +57,6 @@ impl BindingCache {
     ) -> Result<BTreeMap<String, RegionVerificationInputs>, &'static str> {
         runtime_verification_inputs(snapshot.bindings.values())
             .and_then(|inputs| self.apply(snapshot, now).map(|()| inputs))
-            .inspect_err(|_| self.renew_freshness(now))
     }
 
     #[cfg(test)]
@@ -120,12 +119,6 @@ impl BindingCache {
         Ok(())
     }
 
-    pub(crate) fn renew_freshness(&mut self, now: Instant) {
-        if let Some(current) = &mut self.current {
-            current.fetched_at = now;
-        }
-    }
-
     pub(crate) fn current_binding(
         &self,
         model: &str,
@@ -177,9 +170,7 @@ impl BindingStore for BindingCache {
         self.install(snapshot, now).map(|_| ())
     }
 
-    fn rejected_payload(&mut self, now: Instant) {
-        self.renew_freshness(now);
-    }
+    fn rejected_payload(&mut self, _now: Instant) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -58,16 +58,24 @@ policy when adding a binding.
 The adapter and `gmcli doctor` read `GET /model-bindings/bedrock/v2` from the
 selected network's registry over HTTPS. Every region in a Runtime binding's
 `verify_regions`, including its serving region, must have current verification
-for the selected profile. The regional account mode must belong to every
-applicable row's `retention_modes`. The registry can specify `none`, `default`
-and `aws_review`. Fable 5.x requires a binding with only `aws_review`.
+for the selected profile. Runtime verification and `gmcli doctor` check each
+inference profile's model ARN regions against every applicable binding row's
+`verify_regions`. The regional account mode must belong to every applicable
+row's `retention_modes`. The registry can specify `none`, `default` and
+`aws_review`. Fable 5.x requires a binding with only `aws_review`.
 
 Changed regional inputs close admission for the affected region until fresh
 verification succeeds. The adapter retries while the region is closed and
-returns HTTP 503 for requests that need that region. A rejected snapshot
-renews the last accepted snapshot's freshness only. Account verification
-expires independently. A definitive failure for an admitted region under
-unchanged inputs stops the worker.
+returns HTTP 503 for requests that need that region. Only an accepted registry
+snapshot refreshes binding freshness; a rejected snapshot leaves its timestamp
+unchanged, and the snapshot expires at its normal maximum age. Account
+verification expires independently. A definitive failure for an admitted
+region under unchanged inputs stops the worker.
+
+The first full CloudTrail history check after process start uses the same
+89-day lookback as `gmcli doctor`. Later checks resume from the last successful
+check with the verifier's normal overlap. A CloudTrail lookup that cannot
+complete leaves the region unadmitted.
 
 ## Inference
 

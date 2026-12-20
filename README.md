@@ -16,8 +16,9 @@ both present. Azure Responses is unqualified because its echo is the deployment 
 Bedrock serves registry-bound models through measured Mantle and Runtime adapters.
 The registry selects the transport, model and region for each binding. The adapter verifies
 the binding revision and upstream model identity before releasing content under the
-canonical model name. Runtime also requires current verification in all regions named
-by the binding. See [Bedrock operator requirements](BEDROCK_VERIFY_NOTES.md).
+canonical model name. Runtime requires current verification in all regions named by the
+binding and checks that the inference profile routes only to those regions. See
+[Bedrock operator requirements](BEDROCK_VERIFY_NOTES.md).
 
 Direct Anthropic/OpenAI routes use
 verified key slots enforced by the miner runtime. The `gmcli` tool

@@ -4,7 +4,7 @@
 )]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -15,7 +15,7 @@ use wiremock::{matchers::any, Mock, MockServer, Request, Respond, ResponseTempla
 
 use super::{
     classify_verification_error, BedrockCredentials, BedrockVerifier, Endpoints,
-    VerificationFailureKind,
+    RegionVerificationInputs, VerificationFailureKind,
 };
 
 const REGION: &str = "us-east-2";
@@ -134,7 +134,12 @@ impl FixtureResponder {
             ),
             "GET /inference-profiles/global.amazon.sample-model" => json_response(
                 200,
-                json!({"inferenceProfileId":SELECTOR,"type":"SYSTEM_DEFINED","status":"ACTIVE"}),
+                json!({
+                    "inferenceProfileId":SELECTOR,
+                    "type":"SYSTEM_DEFINED",
+                    "status":"ACTIVE",
+                    "models":[{"modelArn":format!("arn:aws:bedrock:{REGION}::foundation-model/amazon.sample-model")}]
+                }),
             ),
             "POST /openai/v1/chat/completions" => json_response(
                 200,
@@ -532,6 +537,20 @@ fn selectors() -> Vec<String> {
     vec![SELECTOR.to_owned()]
 }
 
+fn binding_inputs(verify_regions: &[&str]) -> RegionVerificationInputs {
+    RegionVerificationInputs {
+        selectors: selectors(),
+        selector_verify_regions: BTreeMap::from([(
+            SELECTOR.to_owned(),
+            vec![verify_regions
+                .iter()
+                .map(|region| (*region).to_owned())
+                .collect()],
+        )]),
+        retention_modes: vec!["none".to_owned()],
+    }
+}
+
 async fn audit(verifier: &BedrockVerifier) -> super::BedrockAudit {
     verifier
         .audit_region_with_retention_modes(&credentials(), REGION, &selectors(), &["none"])
@@ -580,6 +599,133 @@ async fn an_empty_selector_list_does_not_select_a_profile_implicitly() {
         .expect("recorded AWS requests")
         .iter()
         .any(|request| request.url.path().starts_with("/inference-profiles/")));
+}
+
+#[tokio::test]
+async fn inference_profile_regions_must_be_covered_by_binding_rows() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    put_override(
+        &fixture,
+        "GET /inference-profiles/global.amazon.sample-model",
+        json_response(
+            200,
+            json!({
+                "inferenceProfileId":SELECTOR,
+                "type":"SYSTEM_DEFINED",
+                "status":"ACTIVE",
+                "models":[
+                    {"modelArn":format!("arn:aws:bedrock:{REGION}::foundation-model/amazon.sample-a-v1:0")},
+                    {"modelArn":"arn:aws:bedrock:us-west-2::foundation-model/amazon.sample-b-v1:0:24k"}
+                ]
+            }),
+        ),
+    );
+
+    let error = verifier
+        .verify_region_with_binding_inputs(
+            &credentials(),
+            REGION,
+            &binding_inputs(&[REGION]),
+            &|| {},
+        )
+        .await
+        .expect_err("an uncovered inference profile region fails");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    assert!(error.to_string().contains("us-west-2"), "{error:#}");
+
+    verifier
+        .verify_region_with_binding_inputs(
+            &credentials(),
+            REGION,
+            &binding_inputs(&[REGION, "us-west-2"]),
+            &|| {},
+        )
+        .await
+        .expect("the binding covers every profile model region");
+}
+
+#[tokio::test]
+async fn inference_profile_destinations_follow_the_serving_region() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    put_override(
+        &fixture,
+        "GET /inference-profiles/global.amazon.sample-model",
+        json_response(
+            200,
+            json!({
+                "inferenceProfileId":SELECTOR,
+                "type":"SYSTEM_DEFINED",
+                "status":"ACTIVE",
+                "models":[
+                    {"modelArn":format!("arn:aws:bedrock:{REGION}::foundation-model/amazon.sample-model")},
+                    {"modelArn":"arn:aws:bedrock:us-east-1::foundation-model/amazon.sample-model"},
+                    {"modelArn":"arn:aws:bedrock:us-west-2::foundation-model/amazon.sample-model"}
+                ]
+            }),
+        ),
+    );
+    let mut row = super::BedrockBindingV2 {
+        provider: "amazon".into(),
+        model: "sample-model".into(),
+        endpoint: super::BedrockBindingEndpoint::Runtime,
+        api_format: super::BedrockApiFormat::OpenAiChat,
+        upstream_model: SELECTOR.into(),
+        response_model: "amazon.sample-model".into(),
+        region: "us-west-2".into(),
+        verify_regions: vec!["us-west-2".into(), REGION.into()],
+        retention_modes: vec!["none".into()],
+        revision: 1,
+    };
+    let inputs = super::runtime_verification_inputs([&row].into_iter()).expect("regional inputs");
+    let audit = verifier
+        .audit_region_with_binding_inputs(&credentials(), REGION, &inputs[REGION])
+        .await
+        .expect("regional audit");
+    assert!(audit.passed(), "{audit:?}");
+
+    row.region = REGION.into();
+    let updated = super::runtime_verification_inputs([&row].into_iter()).expect("regional inputs");
+    let error = verifier
+        .verify_region_with_binding_inputs(&credentials(), REGION, &updated[REGION], &|| {})
+        .await
+        .expect_err("profile destinations from the new serving region");
+    assert!(error.to_string().contains("us-east-1"), "{error:#}");
+    assert_ne!(inputs[REGION], updated[REGION]);
+}
+
+#[tokio::test]
+async fn inference_profile_with_malformed_model_arn_fails_definitively() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    put_override(
+        &fixture,
+        "GET /inference-profiles/global.amazon.sample-model",
+        json_response(
+            200,
+            json!({
+                "inferenceProfileId":SELECTOR,
+                "type":"SYSTEM_DEFINED",
+                "status":"ACTIVE",
+                "models":[{"modelArn":"not-an-arn"}]
+            }),
+        ),
+    );
+    let error = verifier
+        .verify_region_with_binding_inputs(
+            &credentials(),
+            REGION,
+            &binding_inputs(&[REGION]),
+            &|| {},
+        )
+        .await
+        .expect_err("malformed model ARNs cannot establish covered regions");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    assert!(error.to_string().contains("malformed model list"));
 }
 
 fn put_override(fixture: &Arc<Mutex<Fixture>>, key: &str, response: ResponseTemplate) {
@@ -3063,12 +3209,12 @@ async fn cloudtrail_queries_use_only_closed_event_names() {
         })
         .collect::<Vec<_>>();
     assert_eq!(event_names.len(), audits.lookup_count);
-    assert_eq!(event_names.len(), 9 + 8);
+    assert_eq!(event_names.len(), 9 + 9);
     let distinct_event_names = event_names
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    assert_eq!(distinct_event_names.len(), 17);
+    assert_eq!(distinct_event_names.len(), 18);
     assert!(distinct_event_names.contains("MoveAccount"));
     assert!(distinct_event_names.contains("PutOrganizationDataRetentionStorage"));
     assert!(event_names
@@ -3187,6 +3333,95 @@ async fn history_doctor_keeps_findings_and_gate_stops_after_a_finding() {
         .to_string()
         .contains("PutModelInvocationLoggingConfiguration"));
     assert!(!error.to_string().contains("budget"));
+}
+
+#[tokio::test]
+async fn runtime_boot_history_catches_a_finding_from_two_days_earlier() {
+    let (verifier, fixture, server) = verifier_with_default_fixture().await;
+    let now = SystemTime::now();
+    let event_time = now
+        .checked_sub(Duration::from_hours(48))
+        .expect("two-day-old event")
+        .duration_since(UNIX_EPOCH)
+        .expect("event after Unix epoch")
+        .as_secs_f64();
+    let mut event = bedrock_event(
+        "PutModelInvocationLoggingConfiguration",
+        Some(json!({"loggingConfig":{"s3Config":{}}})),
+    );
+    event["EventTime"] = json!(event_time);
+    put_history_events(&fixture, REGION, [event]);
+
+    let error = verifier
+        .verify_since_at_with_limits(
+            &credentials(),
+            REGION,
+            super::history::HistoryPollOptions {
+                anchor: super::runtime_boot_history_anchor(now),
+                now,
+                limits: super::history::HISTORY_BUDGET,
+                allowed_retention_modes: &["none"],
+                on_incomplete: &|| {},
+            },
+        )
+        .await
+        .expect_err("the boot history scan includes the two-day-old event");
+    assert_eq!(
+        classify_verification_error(&error),
+        VerificationFailureKind::Definitive
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("PutModelInvocationLoggingConfiguration"),
+        "{error:#}"
+    );
+    let requests = server.received_requests().await.expect("recorded requests");
+    let request = requests
+        .iter()
+        .find(|request| request_target(request) == Some(CLOUDTRAIL_TARGET))
+        .expect("CloudTrail request");
+    let body: Value = serde_json::from_slice(&request.body).expect("LookupEvents request JSON");
+    assert!(
+        body["StartTime"].as_f64().expect("start time") <= event_time,
+        "boot history starts before the two-day-old event"
+    );
+}
+
+#[tokio::test]
+async fn trusted_access_account_enrollment_history_classifies_enable_and_disable() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    put_history_events(
+        &fixture,
+        REGION,
+        [bedrock_event(
+            "PutTrustedAccessProgramAccountEnrollment",
+            Some(json!({"optIn":"enabled"})),
+        )],
+    );
+    let enabled = history(&verifier)
+        .await
+        .expect("enabled enrollment history");
+    assert!(enabled[0].findings.iter().any(|event| event.check == "C4"
+        && event.event_name == "PutTrustedAccessProgramAccountEnrollment"));
+
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    put_history_events(
+        &fixture,
+        REGION,
+        [bedrock_event(
+            "PutTrustedAccessProgramAccountEnrollment",
+            Some(json!({"optIn":"disabled"})),
+        )],
+    );
+    let disabled = history(&verifier)
+        .await
+        .expect("disabled enrollment history");
+    assert!(disabled[0].passed());
+    assert!(disabled[0]
+        .informational
+        .iter()
+        .any(|event| event.event_name == "PutTrustedAccessProgramAccountEnrollment"));
 }
 
 #[tokio::test]
@@ -4021,7 +4256,7 @@ async fn verify_since_at_now_sends_the_anchor_start_and_end() {
         )
         .await
         .expect("clean history passes without C7 history");
-    assert_eq!(poll.lookup_count, 6);
+    assert_eq!(poll.lookup_count, 7);
 
     let requests = server.received_requests().await.expect("recorded requests");
     let lookup = requests
@@ -4140,12 +4375,13 @@ async fn verify_since_reads_only_regional_events_in_the_supplied_region() {
         .await
         .expect("regional history completed");
 
-    assert_eq!(poll.lookup_count, 6);
+    assert_eq!(poll.lookup_count, 7);
     let requests = server.received_requests().await.expect("recorded requests");
     let expected = [
         "PutModelInvocationLoggingConfiguration",
         "PutAccountDataRetention",
         "PutAccountDataRetentionStorage",
+        "PutTrustedAccessProgramAccountEnrollment",
         "PutOrganizationDataRetentionStorage",
         "UpdateProject",
         "PutEnforcedGuardrailConfiguration",
@@ -4163,7 +4399,7 @@ async fn verify_since_reads_only_regional_events_in_the_supplied_region() {
                 == Some(CLOUDTRAIL_TARGET)
         })
         .collect::<Vec<_>>();
-    assert_eq!(lookups.len(), 6);
+    assert_eq!(lookups.len(), 7);
     let actual = lookups
         .iter()
         .map(|request| {

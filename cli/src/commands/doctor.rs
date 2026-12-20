@@ -412,7 +412,7 @@ async fn audit_bedrock_region(
 ) -> bool {
     let allowed_modes = input.retention_mode_refs();
     let audit = match verifier
-        .audit_region_with_retention_modes(credentials, region, &input.selectors, &allowed_modes)
+        .audit_region_with_binding_inputs(credentials, region, input)
         .await
     {
         Ok(audit) => audit,
