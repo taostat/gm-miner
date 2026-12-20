@@ -118,9 +118,9 @@ struct SignedHead {
 /// The live, supplier-signed document head pinned for initial boot.
 /// Later documents may advance this version and replace its digest.
 const INITIAL_SIGNED_HEAD: SignedHead = SignedHead {
-    version: 163,
+    version: 166,
     digest: Some(decode_const_hex(
-        "617025a5f744d8891157fb1fd187677a4099de3404f6545aec64501bb4dc0fef",
+        "f20c22084ae4097cacbc8f8e5292249eb543af076f382e1df219f4e58c7ac887",
     )),
 };
 
@@ -130,23 +130,17 @@ const APPROVED_MEASUREMENT: [u8; 48] = decode_const_hex(
 
 /// Production releases reviewed by GM. Keep the release source behind this
 /// list so a registry-served policy can supply the same pair shape later.
-pub(crate) const GM_APPROVED_RELEASES: [ReferenceMeasurement; 4] = [
+pub(crate) const GM_APPROVED_RELEASES: [ReferenceMeasurement; 3] = [
+    ReferenceMeasurement {
+        measurement: APPROVED_MEASUREMENT,
+        host_data: decode_const_hex(
+            "a42e97edff3da5fbb09d706d7e9ab5c4b70b35f23d6342c6688880fd41e09798",
+        ),
+    },
     ReferenceMeasurement {
         measurement: APPROVED_MEASUREMENT,
         host_data: decode_const_hex(
             "45d7db21d7972ad8354903ffbb3791759e391ba4883304babc86c091a61ef62d",
-        ),
-    },
-    ReferenceMeasurement {
-        measurement: APPROVED_MEASUREMENT,
-        host_data: decode_const_hex(
-            "a2b348e17a2c0e6051511b0556707f26a7f6cadb29432bc4647771eab78218de",
-        ),
-    },
-    ReferenceMeasurement {
-        measurement: APPROVED_MEASUREMENT,
-        host_data: decode_const_hex(
-            "f5cbf741050dadf540164264b6a12d17aff8211b4794a89315c4e09a2a50b8c3",
         ),
     },
     ReferenceMeasurement {
@@ -3504,8 +3498,8 @@ mod tests {
 
     const PUBLIC_V17: &[u8] =
         include_bytes!("../../tests/fixtures/kubetee/snp/tee-measurements-v17.json");
-    const PUBLIC_V163: &[u8] =
-        include_bytes!("../../tests/fixtures/kubetee/snp/tee-measurements-v163.json");
+    const PINNED_HEAD_DOCUMENT: &[u8] =
+        include_bytes!("../../tests/fixtures/kubetee/snp/tee-measurements-v166.json");
     const SYNTHETIC_CHIP: &str =
         "6675475b98dd9dd7d495c3177cbd867aec663ff1f1a0df9333349d54bbcc166f9bd3fd64d195e8ef553f587f6339ce0de26117386b7f23b819fb8de832e37f3f";
 
@@ -3521,7 +3515,8 @@ mod tests {
     #[test]
     fn gm_release_allowlist_matches_production_entries_from_the_latest_fixture() {
         let signed =
-            SignedDocument::authenticate(PUBLIC_V163, &pinned_verifying_key().unwrap()).unwrap();
+            SignedDocument::authenticate(PINNED_HEAD_DOCUMENT, &pinned_verifying_key().unwrap())
+                .unwrap();
         assert_eq!(signed.version, Some(INITIAL_SIGNED_HEAD.version));
         assert_eq!(signed.canonical_sha256, INITIAL_SIGNED_HEAD.digest.unwrap());
         let production: BTreeSet<_> = signed.document["release_measurements"]
@@ -3542,7 +3537,7 @@ mod tests {
             .collect();
         let reviewed: BTreeSet<_> = GM_APPROVED_RELEASES.into_iter().collect();
 
-        assert_eq!(production.len(), 4);
+        assert_eq!(production.len(), GM_APPROVED_RELEASES.len());
         assert_eq!(reviewed, production);
     }
 
@@ -3761,10 +3756,10 @@ mod tests {
     }
 
     #[test]
-    fn the_signed_v163_document_admits_only_production_pairs() {
-        let now = "2026-12-16T19:11:00Z".parse().unwrap();
+    fn the_pinned_head_document_admits_only_production_pairs() {
+        let now = "2026-12-18T08:00:00Z".parse().unwrap();
         let document = AuthenticatedDocument::parse_at(
-            PUBLIC_V163,
+            PINNED_HEAD_DOCUMENT,
             &pinned_verifying_key().unwrap(),
             now,
             &GM_APPROVED_RELEASES,
@@ -3773,8 +3768,8 @@ mod tests {
         let mut report = reviewed_report();
         report.chip_id = *document.machine_identities.active.iter().next().unwrap();
         let matched = document.appraise_snp(&report).unwrap();
-        assert_eq!(matched.version, 163);
-        assert_eq!(matched.document, PUBLIC_V163);
+        assert_eq!(matched.version, INITIAL_SIGNED_HEAD.version);
+        assert_eq!(matched.document, PINNED_HEAD_DOCUMENT);
         assert_eq!(matched.measurement(), &report.measurement);
         assert_eq!(matched.host_data(), &report.host_data);
         assert_eq!(document.measurements.len(), 6);

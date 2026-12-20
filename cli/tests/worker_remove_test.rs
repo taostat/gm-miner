@@ -57,6 +57,7 @@ const FAKE_PHALA: &str = "#!/bin/sh\n\
 #[derive(Clone, Copy)]
 enum Registry {
     Deletes,
+    NotFound,
     Refuses,
     Unused,
 }
@@ -108,6 +109,7 @@ impl Fixture {
             .await;
         let (status, expected_calls) = match registry {
             Registry::Deletes => (204, 1..=1),
+            Registry::NotFound => (404, 1..=1),
             Registry::Refuses => (500, 1..=1),
             Registry::Unused => (204, 0..=0),
         };
@@ -127,16 +129,42 @@ impl Fixture {
 
     /// Have the registry list `WORKER_ID` as served from `endpoint`.
     async fn registered_at(&self, endpoint: &str) {
+        self.worker_list_response(ResponseTemplate::new(200).set_body_json(json!({
+            "workers": [{
+                "worker_id": WORKER_ID, "endpoint": endpoint,
+                "status": "active", "last_attestation_at": null,
+            }],
+        })))
+        .await;
+    }
+
+    async fn worker_list_response(&self, response: ResponseTemplate) {
         Mock::given(method("GET"))
             .and(path(format!("/miners/{HOTKEY}/workers")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "workers": [{
-                    "worker_id": WORKER_ID, "endpoint": endpoint,
-                    "status": "active", "last_attestation_at": null,
-                }],
-            })))
+            .respond_with(response)
             .mount(&self.server)
             .await;
+    }
+
+    fn without_worker_app_id(&self) {
+        let file = self.dir.path().join("config.json");
+        let raw = std::fs::read_to_string(&file).expect("config");
+        let mut config: Value = serde_json::from_str(&raw).expect("config is JSON");
+        let workers = config["networks"]["testnet"]["workers"]
+            .as_array_mut()
+            .expect("workers array");
+        workers[0]["app_id"] = json!("");
+        std::fs::write(file, config.to_string()).expect("rewrite config");
+    }
+
+    fn has_worker(&self, worker_id: &str) -> bool {
+        let raw = std::fs::read_to_string(self.dir.path().join("config.json")).expect("config");
+        let config: Value = serde_json::from_str(&raw).expect("config is JSON");
+        config["networks"]["testnet"]["workers"]
+            .as_array()
+            .expect("workers array")
+            .iter()
+            .any(|worker| worker["worker_id"] == worker_id)
     }
 
     fn run(&self, args: &[&str], phala_delete: &str) -> std::process::Output {
@@ -303,6 +331,78 @@ async fn a_registry_failure_leaves_the_cvm_and_record_alone() {
         "no CVM delete before deregistration"
     );
     assert!(fixture.tracked_app_ids().contains(&APP_ID.to_owned()));
+}
+
+#[tokio::test]
+async fn a_404_drops_only_the_record_when_the_worker_list_confirms_absence() {
+    #[derive(Clone, Copy)]
+    enum ListState {
+        Absent,
+        Present,
+        Unreadable,
+    }
+
+    for (name, state, succeeds) in [
+        ("absent", ListState::Absent, true),
+        ("present", ListState::Present, false),
+        ("unreadable", ListState::Unreadable, false),
+    ] {
+        let fixture = Fixture::new(Registry::NotFound).await;
+        match state {
+            ListState::Absent => {
+                fixture
+                    .worker_list_response(
+                        ResponseTemplate::new(200).set_body_json(json!({"workers": []})),
+                    )
+                    .await;
+            }
+            ListState::Present => {
+                fixture
+                    .registered_at(&format!(
+                        "https://{APP_ID}-8080s.dstack-prod5.phala.network"
+                    ))
+                    .await;
+            }
+            ListState::Unreadable => {
+                fixture.without_worker_app_id();
+                fixture
+                    .worker_list_response(
+                        ResponseTemplate::new(500).set_body_string("registry unavailable"),
+                    )
+                    .await;
+            }
+        }
+
+        let out = fixture.run(&[WORKER_ID], "ok");
+        let stdout = text(&out.stdout);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.success(), succeeds, "{name}: {stderr}");
+        assert_eq!(
+            fixture.has_worker(WORKER_ID),
+            !succeeds,
+            "{name}: local record"
+        );
+        assert!(
+            !fixture.phala_calls().contains("cvms delete"),
+            "{name}: a 404 never deletes the CVM"
+        );
+        if succeeds {
+            assert!(
+                stdout.contains(&format!("does not list worker {WORKER_ID}")),
+                "{stdout}"
+            );
+            assert!(
+                stdout.contains("Dropped its local worker record."),
+                "{stdout}"
+            );
+            assert!(
+                stdout.contains(&format!("phala cvms delete {APP_ID}")),
+                "{stdout}"
+            );
+        } else {
+            assert!(stderr.contains("worker remove failed (404"), "{stderr}");
+        }
+    }
 }
 
 #[tokio::test]

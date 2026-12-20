@@ -107,7 +107,9 @@ their presence here does not establish registry admission.
 | `claude-sonnet-5-5` | Anthropic API: `anthropic/claude-sonnet-5-5` (`--anthropic`) |
 | `DeepSeek V4 Flash 0731` | Engy: `engy/deepseek-v4-flash-0731` (`--engy`); DeepInfra: `deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731` (`--deepinfra`) |
 | `DeepSeek V4.1 Flash` | DeepInfra: `deepinfra/deepseek-ai/DeepSeek-V4.1-Flash` (`--deepinfra`); Engy: `engy/deepseek-v4.1-flash` (`--engy`) |
+| `DeepSeek V4.1 Flash 1214` | Engy: `engy/deepseek-v4.1-flash-1214` (`--engy`) |
 | `DeepSeek V4.1 Flash 1214 TEE` | Chutes: `chutes/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE` (`--chutes`) |
+| `DeepSeek V4.1 Flash 1214 Uncensored TEE` (`deepseek/deepseek-v4.1-flash-1214-uncensored-tee`) | Chutes: `chutes/dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE` (`--chutes`) |
 | `Ergo 1.0` | Engy: `engy/ergo-1.0` (`--engy`) |
 | `Ergo 1.0 TEE` | Chutes: `chutes/Amazon-FMR/Ergo-TEE` (`--chutes`) |
 | `FLUX.2 klein 4B` | DeepInfra: `deepinfra/black-forest-labs/FLUX-2-klein-4b` (`--deepinfra`); NEAR confidential inference (**disabled in catalog**): `near/black-forest-labs/FLUX.2-klein-4B` (`--near`) |
@@ -120,6 +122,7 @@ their presence here does not establish registry admission.
 | `Gemini 3.8 Flash` | Google: `gemini/gemini-3.8-flash` (`--google`) |
 | `Gemini 4 Carbon` | Google: `gemini/gemini-4-carbon` (`--google`) |
 | `Gemma 4 26B A4B TEE` | Chutes: `chutes/google/gemma-4-26B-A4B-it-TEE` (`--chutes`) |
+| `Gemma 4 31B Heretic TEE` (`google/gemma-4-31b-heretic-tee`) | Chutes: `chutes/coder3101/gemma-4-31B-it-heretic-TEE` (`--chutes`) |
 | `Gemma 4 31B Turbo TEE` | Chutes: `chutes/google/gemma-4-31B-turbo-TEE` (`--chutes`) |
 | `GLM-5.1 TEE` | Chutes: `chutes/zai-org/GLM-5.1-TEE` (`--chutes`) |
 | `GLM-5.2` | Z.ai API: `zai/glm-5.2` (`--zai`); DeepInfra: `deepinfra/zai-org/GLM-5.2` (`--deepinfra`); Engy: `engy/glm-5.2` (`--engy`); Moonmath ZRO: `moonmath/glm-5.2` (`--moonmath`); Chutes (TEE sibling): `chutes/zai-org/GLM-5.2-TEE` (`--chutes`) |
@@ -127,6 +130,7 @@ their presence here does not establish registry admission.
 | `GLM-5.3` | Z.ai API: `zai/glm-5.3` (`--zai`); Engy: `engy/glm-5.3` (`--engy`); DeepInfra: `deepinfra/zai-org/GLM-5.3` (`--deepinfra`) |
 | `GLM-5.3-Flash` | Z.ai API: `zai/glm-5.3-flash` (`--zai`); Engy: `engy/glm-5.3-flash` (`--engy`); DeepInfra: `deepinfra/zai-org/GLM-5.3-Flash` (`--deepinfra`) |
 | `GLM-5.3-Flash TEE` | NEAR confidential inference: `near/z-ai/glm-5.3-flash` (`--near`) |
+| `GLM 5.3 Flash Uncensored TEE` (`zai/glm-5.3-flash-uncensored-tee`) | Chutes: `chutes/dealignai/GLM-5.3-Flash-UNCENSORED-TEE` (`--chutes`) |
 | `GPT-5.4` | OpenAI API: `openai/gpt-5.4` (`--openai`); Azure OpenAI: ARM-verified transport |
 | `GPT-5.4 mini` | OpenAI API: `openai/gpt-5.4-mini` (`--openai`); Azure OpenAI: ARM-verified transport |
 | `GPT-5.4 nano` | OpenAI API: `openai/gpt-5.4-nano` (`--openai`); Azure OpenAI: ARM-verified transport |
@@ -152,14 +156,13 @@ their presence here does not establish registry admission.
 | `Nano Banana 3` | Google native `generateContent`: `gemini/gemini-nano-banana-3` (`--google`) |
 | `Nano Banana Pro` | Google native `generateContent`: `gemini/gemini-3-pro-image` (`--google`) |
 | `Nemotron 3 Nano Omni 30B TEE` | Chutes: `chutes/Nemotron-3-Nano-Omni-30B-TEE` (`--chutes`) |
-| `o3` | OpenAI API: `openai/o3` (`--openai`); Azure OpenAI: ARM-verified transport |
-| `o4-mini` | OpenAI API: `openai/o4-mini` (`--openai`); Azure OpenAI: ARM-verified transport |
 | `Qwen3 235B A22B Thinking 2507 TEE` | Chutes: `chutes/Qwen/Qwen3-235B-A22B-Thinking-2507-TEE` (`--chutes`) |
 | `Qwen3 32B TEE` | Chutes: `chutes/Qwen/Qwen3-32B-TEE` (`--chutes`) |
 | `Qwen3.5 27B TEE` | Chutes: `chutes/Qwen/Qwen3.5-27B-TEE` (`--chutes`) |
 | `Qwen3.6 27B TEE` | Chutes: `chutes/Qwen/Qwen3.6-27B-TEE` (`--chutes`) |
 | `Qwen3.6 35B A3B` | Engy: `engy/qwen3.6-35b-a3b` (`--engy`); DeepInfra: `deepinfra/Qwen/Qwen3.6-35B-A3B` (`--deepinfra`) |
 | `Qwen3.8 27B` | Engy: `engy/qwen3.8-27b` (`--engy`); DeepInfra: `deepinfra/Qwen/Qwen3.8-27B` (`--deepinfra`) |
+| `Qwen3.8 27B Uncensored TEE` (`qwen/qwen3.8-27b-uncensored-tee`) | Chutes: `chutes/orcarouter/Qwen3.8-27B-Uncensored-TEE` (`--chutes`) |
 | `Veo 3.1 Fast` | DeepInfra (**disabled in catalog**): `deepinfra/google/veo-3.1-fast` (`--deepinfra`) |
 | `Wan 2.6 T2V` | DeepInfra (**disabled in catalog**): `deepinfra/Wan-AI/Wan2.6-T2V` (`--deepinfra`) |
 

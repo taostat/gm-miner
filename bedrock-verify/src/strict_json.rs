@@ -18,7 +18,8 @@ pub fn parse_unique_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     Ok(value)
 }
 
-struct UniqueValue(Value);
+/// A JSON value decoded with unique field names at every depth.
+pub struct UniqueValue(pub Value);
 
 impl<'de> Deserialize<'de> for UniqueValue {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>

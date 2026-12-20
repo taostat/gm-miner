@@ -13,13 +13,6 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use strum::EnumIter;
 
-/// The two Gemini image-generation buyer products.
-///
-/// These identifiers are part of the universal product/catalog vocabulary:
-/// they remain deserialisable, renderable, and offerable on every network.
-pub const GEMINI_IMAGE_MODELS: [&str; 2] =
-    ["gemini-3.1-flash-lite-image", "gemini-3.1-flash-image"];
-
 /// Provider identifier — must match the canonical enum in product.json.
 ///
 /// `Benchmark` exists so a serde decode of any payload that mentions the

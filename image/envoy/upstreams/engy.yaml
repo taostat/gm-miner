@@ -91,6 +91,9 @@ clusters:
         "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
         sni: api.engy.ai
         common_tls_context:
+          tls_params:
+            tls_minimum_protocol_version: TLSv1_2
+            tls_maximum_protocol_version: TLSv1_3
           validation_context:
             trusted_ca:
               filename: /etc/ssl/certs/ca-certificates.crt

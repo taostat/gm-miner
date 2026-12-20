@@ -26,10 +26,13 @@ explains the table and how to set each upstream up.
 | `qwen/qwen3.5-397b-a17b-tee` | `chutes/Qwen/Qwen3.5-397B-A17B-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
 | `qwen/qwen3.5-27b-tee` | `chutes/Qwen/Qwen3.5-27B-TEE` | `llm.chutes.ai` | `--chutes` |
 | `qwen/qwen3.6-27b-tee` | `chutes/Qwen/Qwen3.6-27B-TEE` | `llm.chutes.ai` | `--chutes` |
+| `qwen/qwen3.8-27b-uncensored-tee` | `chutes/orcarouter/Qwen3.8-27B-Uncensored-TEE` | `llm.chutes.ai` | `--chutes` |
 | `deepseek/deepseek-v3.2-tee` | `chutes/deepseek-ai/DeepSeek-V3.2-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
 | `deepseek/deepseek-v4-flash-0731-tee` | `chutes/deepseek-ai/DeepSeek-V4-Flash-0731-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
 | `deepseek/deepseek-v4.1-flash-1214-tee` | `chutes/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE` | `llm.chutes.ai` | `--chutes` |
+| `deepseek/deepseek-v4.1-flash-1214-uncensored-tee` | `chutes/dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE` | `llm.chutes.ai` | `--chutes` |
 | `google/gemma-4-26b-a4b-it-tee` | `chutes/google/gemma-4-26B-A4B-it-TEE` | `llm.chutes.ai` | `--chutes` |
+| `google/gemma-4-31b-heretic-tee` | `chutes/coder3101/gemma-4-31B-it-heretic-TEE` | `llm.chutes.ai` | `--chutes` |
 | `google/gemma-4-31b-turbo-tee` | `chutes/google/gemma-4-31B-turbo-TEE` | `llm.chutes.ai` | `--chutes` |
 | `moonshot/kimi-k2.6-tee` | `chutes/moonshotai/Kimi-K2.6-TEE` | retired by Chutes (2026-12-15) | `--chutes` |
 | `moonshot/kimi-k3-tee` | `chutes/moonshotai/Kimi-K3-TEE` | `llm.chutes.ai` | `--chutes` |
@@ -37,6 +40,7 @@ explains the table and how to set each upstream up.
 | `mistral/mistral-nemo-instruct-2407-tee` | `chutes/unsloth/Mistral-Nemo-Instruct-2407-TEE` | retired by Chutes (2026-10-28) | `--chutes` |
 | `zai/glm-5.1-tee` | `chutes/zai-org/GLM-5.1-TEE` | `llm.chutes.ai` | `--chutes` |
 | `zai/glm-5.2-tee` | `chutes/zai-org/GLM-5.2-TEE` | `llm.chutes.ai` | `--chutes` |
+| `zai/glm-5.3-flash-uncensored-tee` | `chutes/dealignai/GLM-5.3-Flash-UNCENSORED-TEE` | `llm.chutes.ai` | `--chutes` |
 | `zai/glm-5.2` | `deepinfra/zai-org/GLM-5.2` | `api.deepinfra.com` | `--deepinfra` |
 | `zai/glm-5.3` | `deepinfra/zai-org/GLM-5.3` | `api.deepinfra.com` | `--deepinfra` |
 | `zai/glm-5.3-flash` | `deepinfra/zai-org/GLM-5.3-Flash` | `api.deepinfra.com` | `--deepinfra` |
@@ -53,6 +57,7 @@ explains the table and how to set each upstream up.
 | `deepseek/deepseek-v4-flash-0731` | `engy/deepseek-v4-flash-0731` | `api.engy.ai` | `--engy` |
 | `deepseek/deepseek-v4.1-flash` | `engy/deepseek-v4.1-flash` | `api.engy.ai` | `--engy` |
 | `deepseek/deepseek-v4.1-flash-1017` | `engy/deepseek-v4.1-flash-1017` | `api.engy.ai` | `--engy` |
+| `deepseek/deepseek-v4.1-flash-1214` | `engy/deepseek-v4.1-flash-1214` | `api.engy.ai` | `--engy` |
 | `qwen/qwen3.6-35b-a3b` | `engy/qwen3.6-35b-a3b` | `api.engy.ai` | `--engy` |
 | `qwen/qwen3.8-27b` | `engy/qwen3.8-27b` | `api.engy.ai` | `--engy` |
 | `ornith/ornith-1.5-397b` | `engy/ornith-1.5-397b` | retired by Engy | `--engy` |
@@ -303,7 +308,7 @@ the fresh nonce. The verifier checks the launcher identity, compose and
 OS measurements, verifies the same instance's quoted compose-manager log,
 and requires signed NVIDIA NRAS verdicts for the reported GPUs. Verified
 keys last up to ten minutes, bounded by the earliest expiry of the Intel
-collateral, NVIDIA verdicts and deployment checkpoint.
+collateral, NVIDIA verdicts, deployment checkpoint and any registry lease.
 
 #### Deployment checkpoints and rollout
 
@@ -346,6 +351,25 @@ the resulting history.
    require review and approval of a new miner image. Model keys live in
    `TARGETS` in `attestd/src/near_verify/mod.rs`, and gateway and launcher
    measurements in `attestd/src/near_verify/evidence.rs`.
+
+#### Registry leases
+
+After authenticating a replica's log and reconciling its checkpoint
+history, the verifier checks for staged or started compose versions
+missing from the signed policy. It requests leases from
+`GET /attestations/tee/lease` on the checkpoint's origin. Each lease
+describes the version's services and serving chains. The verifier adds
+leased versions to a private copy of the policy for that report. The
+key expires by the earliest lease deadline and at most ten minutes
+after lookup begins.
+
+A lease is used only within seven days of the version's earliest quoted
+staging or start, in the live log or the signed history. The verifier
+skips all lookups if the report has more than 16 unknown versions.
+Otherwise it queries eligible versions concurrently, retrying once on
+transport errors or a status other than 200 or 404. A refusal, failed
+lookup or mismatched answer leaves the version unreviewed. Clients
+require wire version 1 and ignore unknown fields.
 
 #### Requests, responses and billing
 
@@ -484,8 +508,8 @@ Refreshing the same version requires the same canonical digest.
   directory for the `envoy` user.
   State survives process restarts within the same container. A fresh container
   starts from the pinned head unless it retains the directory. The initial pinned
-  head is supplier-signed version 163 with digest
-  `617025a5f744d8891157fb1fd187677a4099de3404f6545aec64501bb4dc0fef`. This
+  head is supplier-signed version 166 with digest
+  `f20c22084ae4097cacbc8f8e5292249eb543af076f382e1df219f4e58c7ac887`. This
   bounds first boot as well as later restarts. A document below the stored
   version is refused, and the same version must have the same canonical
   digest. Signed withdrawals and expired documents also advance the stored

@@ -31,11 +31,7 @@ clusters:
       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
         explicit_http_config:
-          http2_protocol_options:
-            max_concurrent_streams: 32
-            connection_keepalive:
-              interval: 30s
-              timeout: 10s
+          http_protocol_options: {}
     load_assignment:
       cluster_name: anthropic
       endpoints:
@@ -51,6 +47,9 @@ clusters:
         "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
         sni: api.anthropic.com
         common_tls_context:
+          tls_params:
+            tls_minimum_protocol_version: TLSv1_2
+            tls_maximum_protocol_version: TLSv1_3
           validation_context:
             trusted_ca:
               filename: /etc/ssl/certs/ca-certificates.crt
