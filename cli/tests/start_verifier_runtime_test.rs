@@ -129,6 +129,15 @@ fn run(runtime: &mut Runtime) -> Output {
     runtime.command.output().expect("run start.sh")
 }
 
+fn spawn(runtime: &mut Runtime) -> Child {
+    runtime
+        .command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start start.sh")
+}
+
 fn wait_for(markers: &Path, name: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !markers.join(name).exists() {
@@ -226,12 +235,7 @@ fn direct_forwarder_exit_restarts_without_stopping_the_container() {
             &[("ANTHROPIC_API_KEY", "anthropic-key")],
             &[("gm-anthropic-forwarder", status)],
         );
-        let mut child = runtime
-            .command
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start start.sh");
+        let mut child = spawn(&mut runtime);
         wait_for_starts(&runtime.markers, "gm-anthropic-forwarder", 2);
         wait_for(&runtime.markers, "envoy");
         assert!(
@@ -264,12 +268,7 @@ fn direct_forwarder_exit_restarts_without_stopping_the_container() {
 #[test]
 fn direct_forwarder_starts_with_an_empty_environment() {
     let mut runtime = runtime(&[("ANTHROPIC_API_KEY", "anthropic-key")], &[]);
-    let child = runtime
-        .command
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start start.sh");
+    let child = spawn(&mut runtime);
     wait_for(&runtime.markers, "gm-anthropic-forwarder");
     let output = terminate(child);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -294,12 +293,7 @@ touch "${GM_TEST_MARKERS}/backoff"
 for _ in $(seq 200); do /bin/sleep 0.05; done
 "#,
     );
-    let child = runtime
-        .command
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start start.sh");
+    let child = spawn(&mut runtime);
     wait_for(&runtime.markers, "envoy");
     wait_for(&runtime.markers, "backoff");
     let output = terminate(child);
@@ -355,12 +349,7 @@ fn sigterm_stops_every_proxy_with_every_other_service() {
         ],
         &[],
     );
-    let child = runtime
-        .command
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start start.sh");
+    let child = spawn(&mut runtime);
     let services = [
         "gm-chutes-verify-proxy",
         "gm-kubetee-verify-proxy",
