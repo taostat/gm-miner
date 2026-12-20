@@ -5,7 +5,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc,
+        Arc, Mutex as StdMutex,
     },
     time::{Duration, SystemTime},
 };
@@ -13,8 +13,8 @@ use std::{
 #[cfg(test)]
 use gm_bedrock_verify::VerificationError;
 use gm_bedrock_verify::{
-    classify_verification_error, runtime_boot_history_anchor, BedrockCredentials, BedrockVerifier,
-    OnIncomplete, VerificationFailureKind,
+    classify_verification_error, BedrockCredentials, BedrockVerifier, OnIncomplete,
+    VerificationFailureKind,
 };
 use tokio::{
     sync::{mpsc, Mutex, Notify},
@@ -55,22 +55,6 @@ impl BedrockVerificationSettings {
         self.full_interval
             .saturating_mul(2)
             .saturating_add(FULL_FRESHNESS_SLACK)
-    }
-}
-
-#[derive(Default)]
-struct HistoryProgress {
-    last_successful_check: Option<SystemTime>,
-}
-
-impl HistoryProgress {
-    fn anchor(&self, now: SystemTime) -> SystemTime {
-        self.last_successful_check
-            .unwrap_or_else(|| runtime_boot_history_anchor(now))
-    }
-
-    fn record_success(&mut self, at: SystemTime) {
-        self.last_successful_check = Some(at);
     }
 }
 
@@ -291,7 +275,7 @@ pub async fn run_periodic_verification(
                     region,
                     settings,
                     history_lock: Arc::clone(&history_lock),
-                    history_progress: Mutex::new(HistoryProgress::default()),
+                    history_progress: StdMutex::new(None),
                     fatal_tx: fatal_tx.clone(),
                 };
                 tokio::spawn(task.run(fast_refresh, full_refresh))
@@ -363,7 +347,7 @@ struct RegionTask {
     region: String,
     settings: BedrockVerificationSettings,
     history_lock: Arc<Mutex<()>>,
-    history_progress: Mutex<HistoryProgress>,
+    history_progress: StdMutex<Option<SystemTime>>,
     fatal_tx: mpsc::UnboundedSender<FatalVerificationReason>,
 }
 
@@ -436,7 +420,6 @@ impl RegionTask {
 
     async fn verify_full(&self, on_incomplete: &OnIncomplete<'_>) -> anyhow::Result<Vec<String>> {
         let inputs = self.inputs().await?;
-        let modes = inputs.retention_mode_refs();
         self.verifier
             .verify_region_with_binding_inputs(
                 &self.credentials,
@@ -447,21 +430,24 @@ impl RegionTask {
             .await?;
         let _guard = self.history_lock.lock().await;
         let check_started_at = SystemTime::now();
-        let anchor = self.history_progress.lock().await.anchor(check_started_at);
+        let anchor = *self
+            .history_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.verifier
-            .verify_since_at_with_retention_modes(
+            .verify_since_at_with_binding_inputs(
                 &self.credentials,
                 &self.region,
                 anchor,
                 check_started_at,
-                &modes,
+                &inputs,
                 on_incomplete,
             )
             .await?;
-        self.history_progress
+        *self
+            .history_progress
             .lock()
-            .await
-            .record_success(check_started_at);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(check_started_at);
         Ok(inputs.selectors)
     }
 }
@@ -609,24 +595,6 @@ mod tests {
         let settings = BedrockVerificationSettings::default();
         assert_eq!(settings.fast_freshness(), Duration::from_secs(45));
         assert_eq!(settings.full_freshness(), Duration::from_secs(540));
-    }
-
-    #[test]
-    fn history_checks_start_with_full_lookback_then_use_the_last_success() {
-        let now = SystemTime::now();
-        let mut progress = HistoryProgress::default();
-        let initial_anchor = progress.anchor(now);
-        assert_eq!(
-            initial_anchor.checked_sub(gm_bedrock_verify::VERIFY_OVERLAP),
-            now.checked_sub(gm_bedrock_verify::CLOUDTRAIL_HISTORY_LOOKBACK)
-        );
-
-        progress.record_success(now);
-        let next_check = now + Duration::from_mins(4);
-        assert_eq!(
-            progress.anchor(next_check) - gm_bedrock_verify::VERIFY_OVERLAP,
-            now - Duration::from_mins(15)
-        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -926,12 +894,18 @@ mod tests {
             selectors: selectors.iter().map(|value| (*value).to_owned()).collect(),
             selector_verify_regions: selectors
                 .iter()
-                .map(|selector| ((*selector).to_owned(), vec![vec!["us-east-1".to_owned()]]))
+                .map(|selector| {
+                    (
+                        (*selector).to_owned(),
+                        Some(std::iter::once("us-east-1".to_owned()).collect()),
+                    )
+                })
                 .collect(),
             retention_modes: retention_modes
                 .iter()
                 .map(|value| (*value).to_owned())
                 .collect(),
+            ..RegionVerificationInputs::default()
         }
     }
 }

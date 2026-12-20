@@ -49,7 +49,10 @@ pub struct BedrockBindingV2 {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegionVerificationInputs {
     pub selectors: Vec<String>,
-    pub selector_verify_regions: BTreeMap<String, Vec<Vec<String>>>,
+    pub selector_verify_regions: BTreeMap<String, Option<BTreeSet<String>>>,
+    /// Admission must reset when a selector's distinct serving-row sets change,
+    /// even if their intersection stays the same.
+    pub serving_region_sets: BTreeSet<(String, BTreeSet<String>)>,
     pub retention_modes: Vec<String>,
 }
 
@@ -165,7 +168,8 @@ impl RegionVerificationInputs {
 #[derive(Default)]
 struct RegionVerificationAccumulator {
     selectors: BTreeSet<String>,
-    selector_verify_regions: BTreeMap<String, BTreeSet<Vec<String>>>,
+    selector_verify_regions: BTreeMap<String, Option<BTreeSet<String>>>,
+    serving_region_sets: BTreeSet<(String, BTreeSet<String>)>,
     retention_modes: Option<BTreeSet<String>>,
 }
 
@@ -181,14 +185,23 @@ pub fn runtime_verification_inputs<'a>(
         for region in &binding.verify_regions {
             let input = inputs.entry(region.clone()).or_default();
             input.selectors.insert(binding.upstream_model.clone());
-            let routes = input
+            let allowed_regions = input
                 .selector_verify_regions
                 .entry(binding.upstream_model.clone())
                 .or_default();
             if region == &binding.region {
-                let mut regions = binding.verify_regions.clone();
-                regions.sort_unstable();
-                routes.insert(regions);
+                let regions = binding
+                    .verify_regions
+                    .iter()
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                input
+                    .serving_region_sets
+                    .insert((binding.upstream_model.clone(), regions.clone()));
+                match allowed_regions {
+                    Some(current) => current.retain(|region| regions.contains(region)),
+                    None => *allowed_regions = Some(regions),
+                }
             }
             match &mut input.retention_modes {
                 Some(modes) => {
@@ -211,13 +224,8 @@ pub fn runtime_verification_inputs<'a>(
                 region,
                 RegionVerificationInputs {
                     selectors: input.selectors.into_iter().collect(),
-                    selector_verify_regions: input
-                        .selector_verify_regions
-                        .into_iter()
-                        .map(|(selector, region_sets)| {
-                            (selector, region_sets.into_iter().collect())
-                        })
-                        .collect(),
+                    selector_verify_regions: input.selector_verify_regions,
+                    serving_region_sets: input.serving_region_sets,
                     retention_modes: modes.into_iter().collect(),
                 },
             ))
@@ -636,8 +644,22 @@ mod tests {
                 &["us-east-1"],
                 &["default"],
             ),
+            runtime_binding(
+                "third-model",
+                "global.amazon.sample-a",
+                &["us-east-1", "us-west-2"],
+                &["default"],
+            ),
         ];
 
+        let initial = runtime_verification_inputs(bindings[..2].iter()).expect("shared modes");
+        assert_eq!(
+            initial["us-east-1"].selector_verify_regions["global.amazon.sample-a"],
+            Some(BTreeSet::from([
+                "eu-west-1".to_owned(),
+                "us-east-1".to_owned()
+            ]))
+        );
         let inputs = runtime_verification_inputs(bindings.iter()).expect("shared modes");
         assert_eq!(inputs["us-east-1"].retention_modes, ["default"]);
         assert_eq!(
@@ -648,11 +670,11 @@ mod tests {
         assert_eq!(inputs["eu-west-1"].selectors, ["global.amazon.sample-a"]);
         assert_eq!(
             inputs["us-east-1"].selector_verify_regions["global.amazon.sample-a"],
-            [vec!["eu-west-1".to_owned(), "us-east-1".to_owned()]]
+            Some(BTreeSet::from(["us-east-1".to_owned()]))
         );
         assert_eq!(
             inputs["eu-west-1"].selector_verify_regions["global.amazon.sample-a"],
-            Vec::<Vec<String>>::new()
+            None
         );
     }
 

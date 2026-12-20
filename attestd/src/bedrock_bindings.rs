@@ -153,8 +153,6 @@ pub(crate) trait BindingStore: Send + Sync + 'static {
         snapshot: BindingsSnapshot,
         now: Instant,
     ) -> Result<(), &'static str>;
-
-    fn rejected_payload(&mut self, now: Instant);
 }
 
 impl BindingStore for BindingCache {
@@ -169,8 +167,6 @@ impl BindingStore for BindingCache {
     ) -> Result<(), &'static str> {
         self.install(snapshot, now).map(|_| ())
     }
-
-    fn rejected_payload(&mut self, _now: Instant) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,7 +336,6 @@ where
         let snapshot = match parsed {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                self.bindings.write().await.rejected_payload(Instant::now());
                 return Err(error);
             }
         };

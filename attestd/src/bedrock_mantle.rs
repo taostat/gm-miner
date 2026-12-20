@@ -208,8 +208,6 @@ impl BindingStore for MantleBindingStore {
     ) -> Result<(), &'static str> {
         self.0.apply(snapshot, now)
     }
-
-    fn rejected_payload(&mut self, _now: Instant) {}
 }
 
 /// Build the fixed production transport with an explicit TLS crypto provider.

@@ -9,7 +9,7 @@ pub mod strict_json;
 mod sts;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -22,7 +22,7 @@ use error::{classify, is_permission_denial};
 use futures_util::StreamExt as _;
 use reqwest::{header::HeaderValue, Client, Method, StatusCode, Url};
 use serde_json::Value;
-use sts::parse_identity as parse_sts_identity;
+use sts::{parse_identity as parse_sts_identity, valid_account_id, valid_partition};
 
 pub use bindings::{
     parse_bindings_v1, parse_bindings_v2, runtime_verification_inputs, BedrockApiFormat,
@@ -31,9 +31,8 @@ pub use bindings::{
 };
 pub use error::{classify_verification_error, VerificationError, VerificationFailureKind};
 pub use history::{
-    runtime_boot_history_anchor, BedrockHistoryAudit, BedrockHistoryAuditReport,
-    BedrockHistoryEvent, BedrockHistoryPoll, BedrockHistoryReadError, CLOUDTRAIL_HISTORY_LOOKBACK,
-    VERIFY_OVERLAP,
+    BedrockHistoryAudit, BedrockHistoryAuditReport, BedrockHistoryEvent, BedrockHistoryPoll,
+    BedrockHistoryReadError, CLOUDTRAIL_HISTORY_LOOKBACK, VERIFY_OVERLAP,
 };
 pub use signing::{sign_request, sign_request_with_payload_checksum, SigningRequest};
 
@@ -41,6 +40,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_MODEL_ID_BYTES: usize = 256;
 const DENIAL_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PAGES: usize = 100;
+const MALFORMED_PROFILE_MODEL_LIST_ERROR: &str = "has an empty or malformed model list";
 const KNOWN_LOGGING_FIELDS: &[&str] = &[
     "audioDataDeliveryEnabled",
     "cloudWatchConfig",
@@ -294,30 +294,6 @@ impl BedrockVerifier {
         self
     }
 
-    /// Audit a region using the retention modes shared by its active Runtime bindings.
-    ///
-    /// # Errors
-    /// Returns an error if `region` is invalid or an endpoint cannot be constructed.
-    pub async fn audit_region_with_retention_modes(
-        &self,
-        credentials: &BedrockCredentials,
-        region: &str,
-        selectors: &[String],
-        allowed_retention_modes: &[&str],
-    ) -> Result<BedrockAudit> {
-        let on_incomplete = || {};
-        let gate = Gate::new(false, &on_incomplete);
-        self.audit_region(
-            credentials,
-            region,
-            selectors,
-            allowed_retention_modes,
-            None,
-            &gate,
-        )
-        .await
-    }
-
     /// Audit a Runtime region with the selector regions from its binding rows.
     ///
     /// # Errors
@@ -330,30 +306,21 @@ impl BedrockVerifier {
     ) -> Result<BedrockAudit> {
         let on_incomplete = || {};
         let gate = Gate::new(false, &on_incomplete);
-        self.audit_region(
-            credentials,
-            region,
-            &inputs.selectors,
-            &inputs.retention_mode_refs(),
-            Some(&inputs.selector_verify_regions),
-            &gate,
-        )
-        .await
+        self.audit_region(credentials, region, inputs, &gate).await
     }
 
     async fn audit_region(
         &self,
         credentials: &BedrockCredentials,
         region: &str,
-        selectors: &[String],
-        allowed_retention_modes: &[&str],
-        selector_verify_regions: Option<&BTreeMap<String, Vec<Vec<String>>>>,
+        inputs: &RegionVerificationInputs,
         gate: &Gate<'_>,
     ) -> Result<BedrockAudit> {
         if !valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
         let mut audit = BedrockAudit::new(region);
+        let retention_modes = inputs.retention_mode_refs();
 
         self.check_identity(credentials, region, &mut audit).await;
         if gate.stops(&audit) {
@@ -363,7 +330,7 @@ impl BedrockVerifier {
         if gate.stops(&audit) {
             return Ok(audit);
         }
-        self.check_account_retention(credentials, region, allowed_retention_modes, &mut audit)
+        self.check_account_retention(credentials, region, &retention_modes, &mut audit)
             .await;
         if gate.stops(&audit) {
             return Ok(audit);
@@ -378,14 +345,8 @@ impl BedrockVerifier {
         if gate.stops(&audit) {
             return Ok(audit);
         }
-        self.check_default_project(
-            credentials,
-            region,
-            allowed_retention_modes,
-            &mut audit,
-            gate,
-        )
-        .await;
+        self.check_default_project(credentials, region, &retention_modes, &mut audit, gate)
+            .await;
         if gate.stops(&audit) {
             return Ok(audit);
         }
@@ -398,45 +359,14 @@ impl BedrockVerifier {
         if gate.stops(&audit) {
             return Ok(audit);
         }
-        self.check_inference_profiles(
-            credentials,
-            selectors,
-            selector_verify_regions,
-            &mut audit,
-            gate,
-        )
-        .await;
+        self.check_inference_profiles(credentials, inputs, &mut audit, gate)
+            .await;
         gate.stops(&audit);
 
         if !gate.fail_fast || audit.findings.is_empty() {
             audit.finish();
         }
         Ok(audit)
-    }
-
-    /// Verify a region using the retention modes shared by its active Runtime bindings.
-    ///
-    /// # Errors
-    /// Returns an error for a finding, incomplete sweep, invalid region, or invalid endpoint.
-    pub async fn verify_region_with_retention_modes(
-        &self,
-        credentials: &BedrockCredentials,
-        region: &str,
-        selectors: &[String],
-        allowed_retention_modes: &[&str],
-        on_incomplete: &OnIncomplete<'_>,
-    ) -> Result<()> {
-        let gate = Gate::new(true, on_incomplete);
-        self.audit_region(
-            credentials,
-            region,
-            selectors,
-            allowed_retention_modes,
-            None,
-            &gate,
-        )
-        .await?
-        .into_result()
     }
 
     /// Verify a Runtime region using the complete selector data from its binding rows.
@@ -451,16 +381,9 @@ impl BedrockVerifier {
         on_incomplete: &OnIncomplete<'_>,
     ) -> Result<()> {
         let gate = Gate::new(true, on_incomplete);
-        self.audit_region(
-            credentials,
-            region,
-            &inputs.selectors,
-            &inputs.retention_mode_refs(),
-            Some(&inputs.selector_verify_regions),
-            &gate,
-        )
-        .await?
-        .into_result()
+        self.audit_region(credentials, region, inputs, &gate)
+            .await?
+            .into_result()
     }
 
     /// Verify invocation logging and account retention against the active Runtime bindings.
@@ -1158,12 +1081,12 @@ impl BedrockVerifier {
     async fn check_inference_profiles(
         &self,
         credentials: &BedrockCredentials,
-        selectors: &[String],
-        selector_verify_regions: Option<&BTreeMap<String, Vec<Vec<String>>>>,
+        inputs: &RegionVerificationInputs,
         audit: &mut BedrockAudit,
         gate: &Gate<'_>,
     ) {
         let region = audit.region.clone();
+        let selectors = &inputs.selectors;
         if selectors.is_empty() {
             add_finding(
                 audit,
@@ -1207,15 +1130,14 @@ impl BedrockVerifier {
                     }
                     match Self::inference_profile_regions(&value) {
                         Ok(profile_regions) => {
-                            let configured_sets = selector_verify_regions
-                                .and_then(|regions| regions.get(selector));
+                            let configured_regions = inputs.selector_verify_regions.get(selector);
                             let missing_regions = profile_regions
                                 .iter()
-                                .filter(|profile_region| {
-                                    !configured_sets.map_or_else(
-                                        || profile_region.as_str() == region,
-                                        |sets| sets.iter().all(|allowed| allowed.contains(profile_region)),
-                                    )
+                                .filter(|profile_region| match configured_regions {
+                                    Some(Some(allowed)) => !allowed.contains(*profile_region),
+                                    // Only an explicit non-serving entry is unconstrained.
+                                    Some(None) => false,
+                                    None => profile_region.as_str() != region,
                                 })
                                 .cloned()
                                 .collect::<Vec<_>>();
@@ -1257,15 +1179,15 @@ impl BedrockVerifier {
             .get("models")
             .and_then(Value::as_array)
             .filter(|models| !models.is_empty())
-            .ok_or("has an empty or malformed model list")?;
+            .ok_or(MALFORMED_PROFILE_MODEL_LIST_ERROR)?;
         let mut regions = BTreeSet::new();
         for model in models {
             let model_arn = model
                 .get("modelArn")
                 .and_then(Value::as_str)
-                .ok_or("has an empty or malformed model list")?;
+                .ok_or(MALFORMED_PROFILE_MODEL_LIST_ERROR)?;
             let region =
-                Self::model_arn_region(model_arn).ok_or("has an empty or malformed model list")?;
+                Self::model_arn_region(model_arn).ok_or(MALFORMED_PROFILE_MODEL_LIST_ERROR)?;
             regions.insert(region.to_owned());
         }
         Ok(regions)
@@ -1292,14 +1214,10 @@ impl BedrockVerifier {
             }
         }
         if parts.next().is_some()
-            || !partition.starts_with("aws")
-            || !partition
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+            || !valid_partition(partition)
             || service != "bedrock"
             || !valid_region(region)
-            || (!account.is_empty()
-                && (account.len() != 12 || !account.bytes().all(|byte| byte.is_ascii_digit())))
+            || (!account.is_empty() && !valid_account_id(account))
             || !resource
                 .split_once('/')
                 .is_some_and(|(kind, name)| !kind.is_empty() && !name.is_empty())

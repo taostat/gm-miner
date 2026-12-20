@@ -4,7 +4,7 @@
 )]
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -538,22 +538,41 @@ fn selectors() -> Vec<String> {
 }
 
 fn binding_inputs(verify_regions: &[&str]) -> RegionVerificationInputs {
+    binding_inputs_for(&selectors(), verify_regions, &["none"])
+}
+
+fn binding_inputs_for(
+    selectors: &[String],
+    verify_regions: &[&str],
+    retention_modes: &[&str],
+) -> RegionVerificationInputs {
     RegionVerificationInputs {
-        selectors: selectors(),
-        selector_verify_regions: BTreeMap::from([(
-            SELECTOR.to_owned(),
-            vec![verify_regions
-                .iter()
-                .map(|region| (*region).to_owned())
-                .collect()],
-        )]),
-        retention_modes: vec!["none".to_owned()],
+        selectors: selectors.to_vec(),
+        selector_verify_regions: selectors
+            .iter()
+            .map(|selector| {
+                (
+                    selector.clone(),
+                    Some(
+                        verify_regions
+                            .iter()
+                            .map(|region| (*region).to_owned())
+                            .collect(),
+                    ),
+                )
+            })
+            .collect(),
+        retention_modes: retention_modes
+            .iter()
+            .map(|mode| (*mode).to_owned())
+            .collect(),
+        ..RegionVerificationInputs::default()
     }
 }
 
 async fn audit(verifier: &BedrockVerifier) -> super::BedrockAudit {
     verifier
-        .audit_region_with_retention_modes(&credentials(), REGION, &selectors(), &["none"])
+        .audit_region_with_binding_inputs(&credentials(), REGION, &binding_inputs(&[REGION]))
         .await
         .expect("valid test region and endpoints")
 }
@@ -571,12 +590,14 @@ async fn capture(verifier: &BedrockVerifier, modes: &[&str]) -> anyhow::Result<(
 }
 
 async fn poll(verifier: &BedrockVerifier) -> anyhow::Result<super::BedrockHistoryPoll> {
+    let now = SystemTime::now();
     verifier
-        .verify_since_with_retention_modes(
+        .verify_since_at_with_binding_inputs(
             &credentials(),
             REGION,
-            SystemTime::now() - Duration::from_secs(60),
-            &["none"],
+            Some(now - Duration::from_secs(60)),
+            now,
+            &binding_inputs(&[REGION]),
             &|| {},
         )
         .await
@@ -586,7 +607,11 @@ async fn poll(verifier: &BedrockVerifier) -> anyhow::Result<super::BedrockHistor
 async fn an_empty_selector_list_does_not_select_a_profile_implicitly() {
     let (verifier, _fixture, server) = verifier_with_default_fixture().await;
     let audit = verifier
-        .audit_region_with_retention_modes(&credentials(), REGION, &[], &["none"])
+        .audit_region_with_binding_inputs(
+            &credentials(),
+            REGION,
+            &binding_inputs_for(&[], &[REGION], &["none"]),
+        )
         .await
         .expect("valid region audit");
     assert!(audit
@@ -604,21 +629,13 @@ async fn an_empty_selector_list_does_not_select_a_profile_implicitly() {
 #[tokio::test]
 async fn inference_profile_regions_must_be_covered_by_binding_rows() {
     let (verifier, fixture, _server) = verifier_with_default_fixture().await;
-    put_override(
+    let local_model = format!("arn:aws:bedrock:{REGION}::foundation-model/amazon.sample-a-v1:0");
+    put_profile_models(
         &fixture,
-        "GET /inference-profiles/global.amazon.sample-model",
-        json_response(
-            200,
-            json!({
-                "inferenceProfileId":SELECTOR,
-                "type":"SYSTEM_DEFINED",
-                "status":"ACTIVE",
-                "models":[
-                    {"modelArn":format!("arn:aws:bedrock:{REGION}::foundation-model/amazon.sample-a-v1:0")},
-                    {"modelArn":"arn:aws:bedrock:us-west-2::foundation-model/amazon.sample-b-v1:0:24k"}
-                ]
-            }),
-        ),
+        &[
+            &local_model,
+            "arn:aws:bedrock:us-west-2::foundation-model/amazon.sample-b-v1:0:24k",
+        ],
     );
 
     let error = verifier
@@ -648,24 +665,37 @@ async fn inference_profile_regions_must_be_covered_by_binding_rows() {
 }
 
 #[tokio::test]
+async fn a_missing_selector_entry_allows_only_the_local_region() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let mut inputs = binding_inputs(&[REGION]);
+    inputs.selector_verify_regions.clear();
+    verifier
+        .verify_region_with_binding_inputs(&credentials(), REGION, &inputs, &|| {})
+        .await
+        .expect("the default profile routes locally");
+
+    put_profile_models(
+        &fixture,
+        &["arn:aws:bedrock:us-west-2::foundation-model/amazon.sample-model"],
+    );
+    let error = verifier
+        .verify_region_with_binding_inputs(&credentials(), REGION, &inputs, &|| {})
+        .await
+        .expect_err("a missing entry does not authorize other destinations");
+    assert!(error.to_string().contains("us-west-2"), "{error:#}");
+}
+
+#[tokio::test]
 async fn inference_profile_destinations_follow_the_serving_region() {
     let (verifier, fixture, _server) = verifier_with_default_fixture().await;
-    put_override(
+    let local_model = format!("arn:aws:bedrock:{REGION}::foundation-model/amazon.sample-model");
+    put_profile_models(
         &fixture,
-        "GET /inference-profiles/global.amazon.sample-model",
-        json_response(
-            200,
-            json!({
-                "inferenceProfileId":SELECTOR,
-                "type":"SYSTEM_DEFINED",
-                "status":"ACTIVE",
-                "models":[
-                    {"modelArn":format!("arn:aws:bedrock:{REGION}::foundation-model/amazon.sample-model")},
-                    {"modelArn":"arn:aws:bedrock:us-east-1::foundation-model/amazon.sample-model"},
-                    {"modelArn":"arn:aws:bedrock:us-west-2::foundation-model/amazon.sample-model"}
-                ]
-            }),
-        ),
+        &[
+            &local_model,
+            "arn:aws:bedrock:us-east-1::foundation-model/amazon.sample-model",
+            "arn:aws:bedrock:us-west-2::foundation-model/amazon.sample-model",
+        ],
     );
     let mut row = super::BedrockBindingV2 {
         provider: "amazon".into(),
@@ -699,19 +729,7 @@ async fn inference_profile_destinations_follow_the_serving_region() {
 #[tokio::test]
 async fn inference_profile_with_malformed_model_arn_fails_definitively() {
     let (verifier, fixture, _server) = verifier_with_default_fixture().await;
-    put_override(
-        &fixture,
-        "GET /inference-profiles/global.amazon.sample-model",
-        json_response(
-            200,
-            json!({
-                "inferenceProfileId":SELECTOR,
-                "type":"SYSTEM_DEFINED",
-                "status":"ACTIVE",
-                "models":[{"modelArn":"not-an-arn"}]
-            }),
-        ),
-    );
+    put_profile_models(&fixture, &["not-an-arn"]);
     let error = verifier
         .verify_region_with_binding_inputs(
             &credentials(),
@@ -725,7 +743,27 @@ async fn inference_profile_with_malformed_model_arn_fails_definitively() {
         classify_verification_error(&error),
         VerificationFailureKind::Definitive
     );
-    assert!(error.to_string().contains("malformed model list"));
+    assert!(error.to_string().contains("empty or malformed model list"));
+}
+
+fn put_profile_models(fixture: &Arc<Mutex<Fixture>>, model_arns: &[&str]) {
+    let models = model_arns
+        .iter()
+        .map(|model_arn| json!({"modelArn": *model_arn}))
+        .collect::<Vec<_>>();
+    put_override(
+        fixture,
+        "GET /inference-profiles/global.amazon.sample-model",
+        json_response(
+            200,
+            json!({
+                "inferenceProfileId":SELECTOR,
+                "type":"SYSTEM_DEFINED",
+                "status":"ACTIVE",
+                "models":models
+            }),
+        ),
+    );
 }
 
 fn put_override(fixture: &Arc<Mutex<Fixture>>, key: &str, response: ResponseTemplate) {
@@ -953,11 +991,10 @@ async fn default_account_and_project_retention_pass_when_both_modes_are_allowed(
         ),
     );
     verifier
-        .verify_region_with_retention_modes(
+        .verify_region_with_binding_inputs(
             &credentials(),
             REGION,
-            &selectors(),
-            &["default", "none"],
+            &binding_inputs_for(&selectors(), &[REGION], &["default", "none"]),
             &|| {},
         )
         .await
@@ -1001,7 +1038,12 @@ async fn default_project_retention_names_the_region_allowed_modes() {
         ),
     );
     let error = verifier
-        .verify_region_with_retention_modes(&credentials(), REGION, &selectors(), &["none"], &|| {})
+        .verify_region_with_binding_inputs(
+            &credentials(),
+            REGION,
+            &binding_inputs(&[REGION]),
+            &|| {},
+        )
         .await
         .expect_err("default project retention must use an allowed mode");
     assert!(error.to_string().contains("C5"));
@@ -2149,7 +2191,12 @@ async fn an_sts_error_document_under_a_success_status_is_a_denial() {
         ),
     );
     let error = verifier
-        .verify_region_with_retention_modes(&credentials(), REGION, &selectors(), &["none"], &|| {})
+        .verify_region_with_binding_inputs(
+            &credentials(),
+            REGION,
+            &binding_inputs(&[REGION]),
+            &|| {},
+        )
         .await
         .expect_err("a denied identity read cannot pass");
     assert_eq!(
@@ -2213,11 +2260,10 @@ async fn an_incomplete_check_is_reported_before_the_sweep_returns() {
     );
     assert_reported_before_the_sweep_returns(|report| async move {
         verifier
-            .verify_region_with_retention_modes(
+            .verify_region_with_binding_inputs(
                 &credentials(),
                 REGION,
-                &selectors(),
-                &["none"],
+                &binding_inputs(&[REGION]),
                 &*report,
             )
             .await
@@ -2243,11 +2289,10 @@ async fn an_incomplete_call_inside_a_multi_call_check_is_reported_at_once() {
     );
     assert_reported_before_the_sweep_returns(|report| async move {
         verifier
-            .verify_region_with_retention_modes(
+            .verify_region_with_binding_inputs(
                 &credentials(),
                 REGION,
-                &selectors(),
-                &["none"],
+                &binding_inputs(&[REGION]),
                 &*report,
             )
             .await
@@ -2273,11 +2318,12 @@ async fn an_incomplete_history_lookup_is_reported_before_the_poll_returns() {
     );
     assert_reported_before_the_sweep_returns(|report| async move {
         verifier
-            .verify_since_with_retention_modes(
+            .verify_since_at_with_binding_inputs(
                 &credentials(),
                 REGION,
-                SystemTime::now() - Duration::from_secs(60),
-                &["none"],
+                Some(SystemTime::now() - Duration::from_secs(60)),
+                SystemTime::now(),
+                &binding_inputs(&[REGION]),
                 &*report,
             )
             .await
@@ -2332,11 +2378,10 @@ async fn region_gate_returns_before_a_delayed_retention_read() {
     );
     let error = tokio::time::timeout(
         Duration::from_millis(250),
-        verifier.verify_region_with_retention_modes(
+        verifier.verify_region_with_binding_inputs(
             &credentials(),
             REGION,
-            &selectors(),
-            &["none"],
+            &binding_inputs(&[REGION]),
             &|| {},
         ),
     )
@@ -2377,7 +2422,12 @@ async fn a_later_finding_remains_definitive_after_an_earlier_transient_read() {
     );
 
     let error = verifier
-        .verify_region_with_retention_modes(&credentials(), REGION, &selectors(), &["none"], &|| {})
+        .verify_region_with_binding_inputs(
+            &credentials(),
+            REGION,
+            &binding_inputs(&[REGION]),
+            &|| {},
+        )
         .await
         .expect_err("the C1 finding is definitive after a transient C0 read");
     assert_eq!(
@@ -2412,11 +2462,10 @@ async fn region_gate_stops_paginated_reads_after_a_finding() {
 
     let error = tokio::time::timeout(
         Duration::from_millis(250),
-        verifier.verify_region_with_retention_modes(
+        verifier.verify_region_with_binding_inputs(
             &credentials(),
             REGION,
-            &selectors(),
-            &["none"],
+            &binding_inputs(&[REGION]),
             &|| {},
         ),
     )
@@ -2449,7 +2498,12 @@ async fn transient_error_on_clean_account_stays_retryable() {
         json_response(429, json!({"__type":"TooManyRequestsException"})),
     );
     let error = verifier
-        .verify_region_with_retention_modes(&credentials(), REGION, &selectors(), &["none"], &|| {})
+        .verify_region_with_binding_inputs(
+            &credentials(),
+            REGION,
+            &binding_inputs(&[REGION]),
+            &|| {},
+        )
         .await
         .expect_err("the account could not be fully read");
     assert_eq!(
@@ -2865,7 +2919,7 @@ async fn cloudtrail_denial_headers_remain_definitive_when_body_exceeds_history_d
             &credentials(),
             REGION,
             super::history::HistoryPollOptions {
-                anchor: now - Duration::from_hours(1),
+                anchor: Some(now - Duration::from_hours(1)),
                 now,
                 limits: super::history::HistoryBudgetLimits {
                     deadline: Duration::from_millis(250),
@@ -3316,7 +3370,7 @@ async fn history_doctor_keeps_findings_and_gate_stops_after_a_finding() {
             &credentials(),
             REGION,
             super::history::HistoryPollOptions {
-                anchor: now - Duration::from_hours(1),
+                anchor: Some(now - Duration::from_hours(1)),
                 now,
                 limits: poll_limits,
                 allowed_retention_modes: &["none"],
@@ -3353,16 +3407,13 @@ async fn runtime_boot_history_catches_a_finding_from_two_days_earlier() {
     put_history_events(&fixture, REGION, [event]);
 
     let error = verifier
-        .verify_since_at_with_limits(
+        .verify_since_at_with_binding_inputs(
             &credentials(),
             REGION,
-            super::history::HistoryPollOptions {
-                anchor: super::runtime_boot_history_anchor(now),
-                now,
-                limits: super::history::HISTORY_BUDGET,
-                allowed_retention_modes: &["none"],
-                on_incomplete: &|| {},
-            },
+            None,
+            now,
+            &binding_inputs(&[REGION]),
+            &|| {},
         )
         .await
         .expect_err("the boot history scan includes the two-day-old event");
@@ -3444,11 +3495,12 @@ async fn verify_since_stops_after_a_definitive_read_error_before_the_next_lookup
 
     let error = tokio::time::timeout(
         Duration::from_secs(1),
-        verifier.verify_since_with_retention_modes(
+        verifier.verify_since_at_with_binding_inputs(
             &credentials(),
             REGION,
-            SystemTime::now() - Duration::from_hours(2),
-            &["none"],
+            Some(SystemTime::now() - Duration::from_hours(2)),
+            SystemTime::now(),
+            &binding_inputs(&[REGION]),
             &|| {},
         ),
     )
@@ -3500,11 +3552,12 @@ async fn verify_since_stops_after_a_finding_without_reading_the_next_page() {
 
     let error = tokio::time::timeout(
         Duration::from_millis(250),
-        verifier.verify_since_with_retention_modes(
+        verifier.verify_since_at_with_binding_inputs(
             &credentials(),
             REGION,
-            anchor,
-            &["none"],
+            Some(anchor),
+            SystemTime::now(),
+            &binding_inputs(&[REGION]),
             &|| {},
         ),
     )
@@ -3540,7 +3593,7 @@ async fn clean_history_poll_budget_exhaustion_is_transient() {
             &credentials(),
             REGION,
             super::history::HistoryPollOptions {
-                anchor: now - Duration::from_hours(1),
+                anchor: Some(now - Duration::from_hours(1)),
                 now,
                 limits,
                 allowed_retention_modes: &["none"],
@@ -3703,11 +3756,12 @@ async fn a_throttled_lookup_is_reported_even_when_its_retry_succeeds() {
     let reported = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::clone(&reported);
     verifier
-        .verify_since_with_retention_modes(
+        .verify_since_at_with_binding_inputs(
             &credentials(),
             REGION,
-            SystemTime::now() - Duration::from_secs(60),
-            &["none"],
+            Some(SystemTime::now() - Duration::from_secs(60)),
+            SystemTime::now(),
+            &binding_inputs(&[REGION]),
             &move || {
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
@@ -3737,11 +3791,12 @@ async fn recovered_throttles_each_advance_the_verification_cutoff() {
     // A fast check can run between two throttles in one successful poll.
     let reports = std::sync::atomic::AtomicUsize::new(0);
     verifier
-        .verify_since_with_retention_modes(
+        .verify_since_at_with_binding_inputs(
             &credentials(),
             REGION,
-            SystemTime::now() - Duration::from_secs(60),
-            &["none"],
+            Some(SystemTime::now() - Duration::from_secs(60)),
+            SystemTime::now(),
+            &binding_inputs(&[REGION]),
             &|| {
                 reports.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
@@ -4142,7 +4197,14 @@ async fn verify_since_reads_from_its_anchor() {
         )],
     );
     let error = verifier
-        .verify_since_with_retention_modes(&credentials(), REGION, anchor, &["none"], &|| {})
+        .verify_since_at_with_binding_inputs(
+            &credentials(),
+            REGION,
+            Some(anchor),
+            SystemTime::now(),
+            &binding_inputs(&[REGION]),
+            &|| {},
+        )
         .await
         .expect_err("a change in the queried history fails verification");
     assert_eq!(
@@ -4185,7 +4247,7 @@ async fn verify_since_accepts_account_retention_changes_allowed_by_bindings() {
             &credentials(),
             REGION,
             super::history::HistoryPollOptions {
-                anchor: now - Duration::from_hours(1),
+                anchor: Some(now - Duration::from_hours(1)),
                 now,
                 limits: super::history::HISTORY_BUDGET,
                 allowed_retention_modes: &["default", "none"],
@@ -4247,7 +4309,7 @@ async fn verify_since_at_now_sends_the_anchor_start_and_end() {
             &credentials(),
             REGION,
             super::history::HistoryPollOptions {
-                anchor,
+                anchor: Some(anchor),
                 now,
                 limits: super::history::HISTORY_BUDGET,
                 allowed_retention_modes: &["none"],
@@ -4284,29 +4346,43 @@ fn cloudtrail_anchor_limits_are_enforced() {
     let now = UNIX_EPOCH + Duration::from_hours(500_000);
     let oldest_supported = now - Duration::from_hours(2_136);
     let anchor_at_boundary = oldest_supported + Duration::from_mins(15);
-    let range = super::history::verify_range(anchor_at_boundary, now)
+    let initial_range = super::history::verify_range(None, now)
+        .expect("an absent anchor starts at the full history lookback");
+    assert_eq!(initial_range.start, oldest_supported);
+    assert_eq!(initial_range.end, now);
+    let last_success = now - Duration::from_mins(4);
+    let incremental_range = super::history::verify_range(Some(last_success), now)
+        .expect("a successful poll advances the anchor");
+    assert_eq!(
+        incremental_range.start,
+        last_success - Duration::from_mins(15)
+    );
+    assert_eq!(incremental_range.end, now);
+    let range = super::history::verify_range(Some(anchor_at_boundary), now)
         .expect("anchor is at the supported boundary");
     assert_eq!(range.start, oldest_supported);
     assert_eq!(range.end, now);
     let equal_anchor =
-        super::history::verify_range(now, now).expect("an anchor equal to now is valid");
+        super::history::verify_range(Some(now), now).expect("an anchor equal to now is valid");
     assert_eq!(equal_anchor.start, now - Duration::from_mins(15));
     assert_eq!(equal_anchor.end, now);
     assert!(
-        super::history::verify_range(anchor_at_boundary - Duration::from_secs(1), now).is_err()
+        super::history::verify_range(Some(anchor_at_boundary - Duration::from_secs(1)), now)
+            .is_err()
     );
-    assert!(super::history::verify_range(now + Duration::from_secs(1), now).is_err());
+    assert!(super::history::verify_range(Some(now + Duration::from_secs(1)), now).is_err());
 }
 
 #[tokio::test]
 async fn verify_since_rejects_a_future_anchor_without_reading_history() {
     let (verifier, _fixture, server) = verifier_with_default_fixture().await;
     let error = verifier
-        .verify_since_with_retention_modes(
+        .verify_since_at_with_binding_inputs(
             &credentials(),
             REGION,
-            SystemTime::now() + Duration::from_secs(5),
-            &["none"],
+            Some(SystemTime::now() + Duration::from_secs(5)),
+            SystemTime::now(),
+            &binding_inputs(&[REGION]),
             &|| {},
         )
         .await
@@ -4365,7 +4441,7 @@ async fn verify_since_reads_only_regional_events_in_the_supplied_region() {
             &credentials(),
             REGION,
             super::history::HistoryPollOptions {
-                anchor: now - Duration::from_hours(1),
+                anchor: Some(now - Duration::from_hours(1)),
                 now,
                 limits: super::history::HISTORY_BUDGET,
                 allowed_retention_modes: &["none"],
@@ -4418,14 +4494,22 @@ async fn account_identity_cache_is_bound_to_the_access_key() {
     let (verifier, fixture, _server) = verifier_with_default_fixture().await;
     let selectors = vec![SELECTOR.to_owned()];
     verifier
-        .audit_region_with_retention_modes(&credentials(), REGION, &selectors, &["none"])
+        .audit_region_with_binding_inputs(
+            &credentials(),
+            REGION,
+            &binding_inputs_for(&selectors, &[REGION], &["none"]),
+        )
         .await
         .expect("first account audit");
 
     fixture.lock().expect("fixture lock").account_id = "210987654321".to_owned();
     let other_credentials = BedrockCredentials::new("AKIAOTHER", "other-secret");
     let other_account = verifier
-        .audit_region_with_retention_modes(&other_credentials, REGION, &selectors, &["none"])
+        .audit_region_with_binding_inputs(
+            &other_credentials,
+            REGION,
+            &binding_inputs_for(&selectors, &[REGION], &["none"]),
+        )
         .await
         .expect("another access key can audit its account");
     assert!(!other_account
@@ -4435,7 +4519,11 @@ async fn account_identity_cache_is_bound_to_the_access_key() {
 
     fixture.lock().expect("fixture lock").account_id = "345678901234".to_owned();
     let changed_same_key = verifier
-        .audit_region_with_retention_modes(&other_credentials, REGION, &selectors, &["none"])
+        .audit_region_with_binding_inputs(
+            &other_credentials,
+            REGION,
+            &binding_inputs_for(&selectors, &[REGION], &["none"]),
+        )
         .await
         .expect("identity changes are reported in the audit");
     assert!(changed_same_key

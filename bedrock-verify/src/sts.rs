@@ -201,7 +201,7 @@ impl IdentityDocument {
     }
 }
 
-fn valid_account_id(account: &str) -> bool {
+pub(crate) fn valid_account_id(account: &str) -> bool {
     account.len() == 12 && account.bytes().all(|byte| byte.is_ascii_digit())
 }
 
@@ -238,7 +238,7 @@ fn valid_principal_arn(arn: &str, account: &str) -> bool {
     }
 }
 
-fn valid_partition(partition: &str) -> bool {
+pub(crate) fn valid_partition(partition: &str) -> bool {
     if partition == "aws" {
         return true;
     }

@@ -48,7 +48,7 @@ pub(super) const HISTORY_BUDGET: HistoryBudgetLimits = HistoryBudgetLimits {
 };
 
 pub(super) struct HistoryPollOptions<'a> {
-    pub(super) anchor: SystemTime,
+    pub(super) anchor: Option<SystemTime>,
     pub(super) now: SystemTime,
     pub(super) limits: HistoryBudgetLimits,
     pub(super) allowed_retention_modes: &'a [&'a str],
@@ -638,45 +638,23 @@ impl BedrockVerifier {
         }
     }
 
-    /// Verify regional Bedrock history using the retention modes shared by its Runtime bindings.
+    /// Verify Runtime history from an optional last-success anchor.
     ///
     /// # Errors
     /// Returns an error for a finding, invalid region, future anchor, or incomplete history read.
-    pub async fn verify_since_with_retention_modes(
+    pub async fn verify_since_at_with_binding_inputs(
         &self,
         credentials: &BedrockCredentials,
         region: &str,
-        anchor: SystemTime,
-        allowed_retention_modes: &[&str],
-        on_incomplete: &OnIncomplete<'_>,
-    ) -> anyhow::Result<BedrockHistoryPoll> {
-        self.verify_since_at_with_retention_modes(
-            credentials,
-            region,
-            anchor,
-            SystemTime::now(),
-            allowed_retention_modes,
-            on_incomplete,
-        )
-        .await
-    }
-
-    /// Verify regional Bedrock history with one caller-supplied time boundary.
-    ///
-    /// # Errors
-    /// Returns an error for a finding, invalid region, future anchor, or incomplete history read.
-    pub async fn verify_since_at_with_retention_modes(
-        &self,
-        credentials: &BedrockCredentials,
-        region: &str,
-        anchor: SystemTime,
+        anchor: Option<SystemTime>,
         now: SystemTime,
-        allowed_retention_modes: &[&str],
+        inputs: &super::RegionVerificationInputs,
         on_incomplete: &OnIncomplete<'_>,
     ) -> anyhow::Result<BedrockHistoryPoll> {
         if !super::valid_region(region) {
             return Err(VerificationError::InvalidRegion.into());
         }
+        let retention_modes = inputs.retention_mode_refs();
         self.verify_since_at_with_limits(
             credentials,
             region,
@@ -684,7 +662,7 @@ impl BedrockVerifier {
                 anchor,
                 now,
                 limits: HISTORY_BUDGET,
-                allowed_retention_modes,
+                allowed_retention_modes: &retention_modes,
                 on_incomplete,
             },
         )
@@ -914,24 +892,23 @@ fn doctor_range(now: SystemTime) -> HistoryRange {
     }
 }
 
-/// Return a poll anchor whose overlap begins at the full history lookback.
-#[must_use]
-pub fn runtime_boot_history_anchor(now: SystemTime) -> SystemTime {
-    let anchor_age = CLOUDTRAIL_HISTORY_LOOKBACK.saturating_sub(VERIFY_OVERLAP);
-    now.checked_sub(anchor_age).unwrap_or(UNIX_EPOCH)
-}
-
 pub(super) fn verify_range(
-    anchor: SystemTime,
+    anchor: Option<SystemTime>,
     now: SystemTime,
 ) -> Result<HistoryRange, VerificationError> {
+    let oldest_supported = now
+        .checked_sub(CLOUDTRAIL_HISTORY_LOOKBACK)
+        .unwrap_or(UNIX_EPOCH);
+    let Some(anchor) = anchor else {
+        return Ok(HistoryRange {
+            start: oldest_supported,
+            end: now,
+        });
+    };
     if anchor > now {
         return Err(VerificationError::CloudTrailFutureAnchor);
     }
     let start = anchor.checked_sub(VERIFY_OVERLAP).unwrap_or(UNIX_EPOCH);
-    let oldest_supported = now
-        .checked_sub(CLOUDTRAIL_HISTORY_LOOKBACK)
-        .unwrap_or(UNIX_EPOCH);
     if start < oldest_supported {
         return Err(VerificationError::CloudTrailAnchorUnavailable);
     }

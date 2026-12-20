@@ -90,8 +90,6 @@ impl BindingStore for RuntimeSharedState {
         &self.bindings
     }
 
-    fn rejected_payload(&mut self, _now: Instant) {}
-
     fn apply_snapshot(
         &mut self,
         snapshot: BindingsSnapshot,
@@ -1748,6 +1746,34 @@ mod tests {
             .expect("valid v2 binding snapshot")
     }
 
+    async fn cached_fetched_at(state: &BedrockRuntimeState) -> Instant {
+        state
+            .shared
+            .read()
+            .await
+            .bindings
+            .current
+            .as_ref()
+            .expect("cached snapshot")
+            .fetched_at
+    }
+
+    async fn expire_cached_snapshot(state: &BedrockRuntimeState) -> Instant {
+        let expired_at = Instant::now()
+            .checked_sub(BINDINGS_FRESHNESS_TTL + Duration::from_secs(1))
+            .expect("past cache timestamp");
+        state
+            .shared
+            .write()
+            .await
+            .bindings
+            .current
+            .as_mut()
+            .expect("cached snapshot")
+            .fetched_at = expired_at;
+        expired_at
+    }
+
     async fn apply_rows(state: &BedrockRuntimeState, rows: Vec<Value>) -> Result<(), &'static str> {
         state
             .shared
@@ -2365,15 +2391,7 @@ mod tests {
         let state =
             test_state(&upstream, vec![runtime_row()]).with_test_registry_url(&registry.uri());
         let original = snapshot(vec![runtime_row()]);
-        let fetched_at = state
-            .shared
-            .read()
-            .await
-            .bindings
-            .current
-            .as_ref()
-            .expect("last good snapshot")
-            .fetched_at;
+        let fetched_at = cached_fetched_at(&state).await;
         let mut changed = runtime_row();
         changed["retention_modes"] = json!(["default"]);
         let oversized = json!({"bindings":"x".repeat(crate::bedrock_bindings::MAX_BINDINGS_BODY)});
@@ -2404,6 +2422,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path(BEDROCK_BINDINGS_PATH))
             .respond_with(ResponseTemplate::new(200).set_body_json(invalid_payload.clone()))
+            .expect(1)
             .mount(&registry)
             .await;
         let state = test_state(&upstream, vec![runtime_row()])
@@ -2412,18 +2431,7 @@ mod tests {
         let invalid = parse_bindings_payload(&invalid_payload.to_string().into_bytes(), "mainnet")
             .expect("well-formed registry bindings");
 
-        let expired_at = Instant::now()
-            .checked_sub(BINDINGS_FRESHNESS_TTL + Duration::from_secs(1))
-            .expect("past cache timestamp");
-        state
-            .shared
-            .write()
-            .await
-            .bindings
-            .current
-            .as_mut()
-            .expect("last good snapshot")
-            .fetched_at = expired_at;
+        let expired_at = expire_cached_snapshot(&state).await;
         let rejected_at = Instant::now();
         let result = state
             .shared
@@ -2431,24 +2439,14 @@ mod tests {
             .await
             .apply_snapshot(invalid, rejected_at);
         assert_eq!(result, Err(EMPTY_RETENTION_INTERSECTION_ERROR));
-        assert_eq!(
-            state
-                .shared
-                .read()
-                .await
-                .bindings
-                .current
-                .as_ref()
-                .expect("last good snapshot remains cached")
-                .fetched_at,
-            expired_at
-        );
+        assert_eq!(cached_fetched_at(&state).await, expired_at);
         let response = run_request(
             state.clone(),
             request(&json!({"model":MODEL}).to_string(), REVISION),
         )
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(cached_fetched_at(&state).await, expired_at);
 
         let mut recovered = payload(vec![runtime_row()]);
         recovered["revision"] = json!(42);
@@ -2479,34 +2477,12 @@ mod tests {
         let state = test_state(&upstream, vec![runtime_row()])
             .with_test_registry_url(&format!("{}{BEDROCK_BINDINGS_PATH}", registry.uri()));
         state.set_region_fresh(REGION, TokioInstant::now()).await;
-        let expired_at = Instant::now()
-            .checked_sub(BINDINGS_FRESHNESS_TTL + Duration::from_secs(1))
-            .expect("past cache timestamp");
-        state
-            .shared
-            .write()
-            .await
-            .bindings
-            .current
-            .as_mut()
-            .expect("last good snapshot")
-            .fetched_at = expired_at;
+        let expired_at = expire_cached_snapshot(&state).await;
 
         for _ in 0..3 {
             assert!(state.refresh_bindings().await.is_err());
         }
-        assert_eq!(
-            state
-                .shared
-                .read()
-                .await
-                .bindings
-                .current
-                .as_ref()
-                .expect("last good snapshot")
-                .fetched_at,
-            expired_at
-        );
+        assert_eq!(cached_fetched_at(&state).await, expired_at);
         let response = run_request(
             state,
             request(&json!({"model":MODEL}).to_string(), REVISION),
@@ -3229,6 +3205,29 @@ mod tests {
         apply_rows(&state, vec![updated]).await.expect("refresh");
         let response = run_request(state, request(&json!({"model":MODEL}).to_string(), "42")).await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn changed_serving_rows_reset_admission_even_with_the_same_intersection() {
+        let upstream = MockServer::start().await;
+        mount_chat_ok(&upstream).await;
+        let mut wider = runtime_row_with("other-model", SELECTOR, 41);
+        wider["verify_regions"] = json!([REGION, "us-west-2"]);
+        let state = test_state(&upstream, vec![runtime_row(), wider]);
+        state.set_region_fresh(REGION, TokioInstant::now()).await;
+        assert_eq!(
+            chat_status(state.clone(), MODEL, REVISION).await,
+            StatusCode::OK
+        );
+
+        // Removing the wider row leaves the same selector and intersection.
+        apply_rows(&state, vec![runtime_row_with(MODEL, SELECTOR, 42)])
+            .await
+            .expect("remove wider binding");
+        assert_eq!(
+            chat_status(state, MODEL, "42").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[tokio::test]
