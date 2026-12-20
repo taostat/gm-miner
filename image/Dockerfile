@@ -98,10 +98,10 @@ FROM envoyproxy/envoy:v1.38-latest@sha256:b1f389c3a6148e85e9de364cb867aa2e580215
 ## ca-certificates 20240203~22.04.1; pin the jammy-security release that
 ## carries Mozilla's 2.90 root store. Its postinst drops the roots that
 ## release removed, including AAA Certificate Services and emSign ECC
-## Root CA - G3. The check after it fails the build if either root is
-## still in the bundle Envoy reads, by SHA-256 fingerprint (AAA
-## Certificate Services D7:A7:A0:FB..., emSign ECC Root CA - G3
-## 86:A1:EC:BA...), whatever a later package does.
+## Root CA - G3. The check after it fails the build if either root remains
+## in the bundle or any certificate file under /etc/ssl/certs/. The SHA-256
+## certificate digests are AAA Certificate Services D7:A7:A0:FB... and
+## emSign ECC Root CA - G3 86:A1:EC:BA..., independent of later package changes.
 ## The forwarder is statically linked, so it adds no runtime package
 ## dependencies. The attestation server talks to the dstack guest agent
 ## over a unix socket and is reached by Envoy over loopback.
@@ -110,16 +110,23 @@ RUN apt-get update \
   && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates=20260816ubuntu0.22.04.1 \
   && rm -rf /var/lib/apt/lists/* \
-  && bundle=/etc/ssl/certs/ca-certificates.crt \
-  && awk -v fp='openssl x509 -noout -fingerprint -sha256' \
-    '/BEGIN CERT/ { pem = "" } { pem = pem $0 "\n" } /END CERT/ { printf "%s", pem | fp; close(fp) }' \
-    "${bundle}" > /tmp/ca-fingerprints \
-  && test "$(wc -l < /tmp/ca-fingerprints)" -eq "$(grep -c 'BEGIN CERT' "${bundle}")" \
+  && : > /tmp/ca-digests \
+  && for cert_file in /etc/ssl/certs/* /etc/ssl/certs/.*; do \
+    if [ -f "${cert_file}" ]; then \
+      expected="$(grep -c 'BEGIN CERT' "${cert_file}" || true)"; \
+      before="$(wc -l < /tmp/ca-digests)"; \
+      awk -v digest='openssl x509 -outform DER | sha256sum' \
+        '/BEGIN CERT/ { pem = "" } { pem = pem $0 "\n" } /END CERT/ { printf "%s", pem | digest; close(digest) }' \
+        "${cert_file}" >> /tmp/ca-digests; \
+      after="$(wc -l < /tmp/ca-digests)"; \
+      test "$((after - before))" -eq "${expected}"; \
+    fi; \
+  done \
   && ! grep -i \
-    -e 'D7:A7:A0:FB:5D:7E:27:31:D7:71:E9:48:4E:BC:DE:F7:1D:5F:0C:3E:0A:29:48:78:2B:C8:3E:E0:EA:69:9E:F4' \
-    -e '86:A1:EC:BA:08:9C:4A:8D:3B:BE:27:34:C6:12:BA:34:1D:81:3E:04:3C:F9:E8:A8:62:CD:5C:57:A3:6B:BE:6B' \
-    /tmp/ca-fingerprints \
-  && rm /tmp/ca-fingerprints
+    -e 'd7a7a0fb5d7e2731d771e9484ebcdef71d5f0c3e0a2948782bc83ee0ea699ef4' \
+    -e '86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b' \
+    /tmp/ca-digests \
+  && rm /tmp/ca-digests
 
 ## Image version — set at build time by the build pipeline.
 ARG GM_IMAGE_VERSION=dev
