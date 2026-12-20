@@ -60,9 +60,10 @@
 # stays PID 1 and watches all of them. When any exits the
 # whole container exits non-zero so the runtime's `restart:
 # unless-stopped` policy recreates the stack — a miner missing Envoy,
-# attestd, or a configured NEAR or Chutes verifier cannot serve the registry, so crashing fast and recovering is
-# the correct behaviour. The exit log names which process died and its
-# status, so a genuine crash is diagnosable from `phala logs`.
+# attestd or a configured provider adapter cannot serve the registry, so
+# crashing fast and recovering is the correct behaviour. The exit log names
+# which process died and its status, so a genuine crash is diagnosable from
+# `phala logs`.
 
 set -euo pipefail
 
@@ -665,7 +666,7 @@ fi
 
 # ── Launch envoy ──────────────────────────────────────────────────────
 # Not `exec`d: the script stays PID 1 so it can supervise the attestation
-# server, optional NEAR, Chutes and KubeTEE verifiers, and Envoy. SIGTERM
+# server, optional provider adapters, and Envoy. SIGTERM
 # from the container runtime is forwarded to every child.
 log "starting envoy"
 envoy \
@@ -681,8 +682,8 @@ ENVOY_PID=$!
 # keeps the startup/supervision integration tests honest. Whichever process
 # exits first, the container must come down so the runtime's
 # `restart: unless-stopped` policy recreates the whole stack: a miner
-# missing Envoy, attestd, or a configured NEAR, Chutes or KubeTEE verifier
-# cannot serve the registry.
+# missing Envoy, attestd or a configured provider adapter cannot serve the
+# registry.
 #
 # `|| FIRST_EXIT_STATUS=$?` captures the exited child's status AND keeps
 # `set -e` from aborting the script the instant a process exits

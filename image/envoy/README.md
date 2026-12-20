@@ -136,8 +136,7 @@ These apply to every provider route unless its file says otherwise.
   about 40s instead of sitting idle for up to 30 minutes. The cap limits
   streams per connection, not per cluster: Envoy opens another connection when
   one is full.
-- **The direct Anthropic cluster uses HTTP/1.1.** Anthropic's edge answers
-  some HTTP/2 requests from Envoy with a 429 that HTTP/1.1 does not get.
+- **The direct Anthropic cluster uses HTTP/1.1.**
 - **Engy opens a new connection for every request.** Its edge closes HTTP/2
   connections with streams in flight, so the `engy` cluster sets
   `max_requests_per_connection: 1`: a close fails only the request it carried.
