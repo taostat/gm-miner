@@ -171,24 +171,6 @@ static_resources:
                           error:
                             type: "gm_chutes_verifier_unavailable"
                             message: "Chutes verifier unavailable"
-                    ## Keep 503 while the direct forwarder is unavailable. Foundry
-                    ## shares its cluster name, so match the socket address.
-                    - filter:
-                        and_filter:
-                          filters:
-                            - response_flag_filter:
-                                flags: ["UF", "UC", "UR", "URX"]
-                            - extension_filter:
-                                name: envoy.access_loggers.extension_filters.cel
-                                typed_config:
-                                  "@type": type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter
-                                  expression: 'upstream.address == "/var/lib/gm-miner/anthropic-forwarder/forwarder.sock"'
-                      status_code: 503
-                      body_format_override:
-                        json_format:
-                          error:
-                            type: "envoy_upstream_error"
-                            message: "upstream request failed"
                     ## Envoy's own plain-text 503 for an upstream that never answered becomes a
                     ## JSON 502. Never put a provider-drain phrase (quota, credit, billing,
                     ## account, api key) in this body: see README.md.

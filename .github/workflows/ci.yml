@@ -14,42 +14,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  anthropic-forwarder:
-    name: Go forwarder (vet + test)
-    runs-on: ubuntu-24.04
-    container:
-      image: golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437
-    env:
-      GOTOOLCHAIN: local
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Check pinned Go toolchain
-        run: test "$(go env GOVERSION)" = "go1.25.14"
-
-      - name: Check static forwarder binary
-        working-directory: image/anthropic-forwarder
-        run: |
-          binary="${RUNNER_TEMP}/gm-anthropic-forwarder"
-          headers="${RUNNER_TEMP}/gm-anthropic-forwarder.program-headers"
-          CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags "-s -w -buildid=" -o "${binary}" .
-          readelf -l "${binary}" >"${headers}"
-          if grep -q ' INTERP ' "${headers}"; then
-            echo "forwarder binary has an ELF interpreter" >&2
-            exit 1
-          fi
-
-      - name: Vet
-        working-directory: image/anthropic-forwarder
-        run: go vet ./...
-
-      - name: Test
-        working-directory: image/anthropic-forwarder
-        run: go test ./...
-
   rust:
     name: Rust (lint + build + test)
     runs-on: ubuntu-24.04
