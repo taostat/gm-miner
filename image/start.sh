@@ -39,11 +39,10 @@
 #      /attestation/info to the attestation server.
 #
 # Disabled-route handling: envoy's static config carries all direct
-# provider clusters. Routes match on `x-gm-provider`. When the
-# corresponding env var is absent envoy injects an empty key and the
-# upstream returns 401; the registry's probe surfaces that as a
-# capability failure for the affected provider. The 501 fallback in
-# image/envoy/base.yaml fires only when no provider header arrives.
+# provider clusters. Routes match on `x-gm-provider`. Without a key,
+# direct Anthropic has no forwarder, so a probe without a slot gets a
+# local 503. Other direct routes can send an empty key upstream and
+# receive a 401. An unavailable requested slot still gets a local 421.
 #
 # Benchmark route: the `x-gm-provider: benchmark` route proxies to the
 # benchmark upstream URL keyed off GM_NETWORK below. Both the testnet

@@ -187,7 +187,6 @@ serve_direct() {
     --add-host host.docker.internal:host-gateway \
     --add-host api.anthropic.com:127.0.0.1 \
     -p 127.0.0.1::8080 "${env_args[@]}" \
-    -e SSL_CERT_FILE=/tmp/upstream-ca.pem \
     -v "${WORK}:/test" \
     -v "${WORK}/gm-anthropic-forwarder:/tmp/gm-anthropic-forwarder:ro" \
     -v "${WORK}/anthropic-upstream-stub:/tmp/anthropic-upstream-stub:ro" \
@@ -208,7 +207,9 @@ serve_direct() {
         sleep 0.1
       done
       [ -s /test/upstream-ready ] || exit 1
-      /tmp/gm-anthropic-forwarder &
+      # As in gmcli start-env, exclude Docker proxy settings so the
+      # forwarder resolves api.anthropic.com inside this container.
+      env -i SSL_CERT_FILE=/tmp/upstream-ca.pem /tmp/gm-anthropic-forwarder &
       forwarder_pid=$!
       echo "$forwarder_pid" >/tmp/forwarder.pid
       for _ in $(seq 50); do

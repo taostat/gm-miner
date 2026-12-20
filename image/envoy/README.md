@@ -138,16 +138,19 @@ These apply to every provider route unless its file says otherwise.
   `DefaultTransport` unchanged, matching the transport defaults of Anthropic's
   official Go SDK. The Go toolchain is pinned in `image/Dockerfile`; the
   upstream connection uses HTTP/2 when negotiated and HTTP/1.1 otherwise.
-  The forwarder removes `x-envoy-*`, `x-forwarded-*` and `x-request-id`; every
-  other header keeps its non-empty values byte for byte and in order. Empty
-  header values and the `Content-Length` format follow Go's transport.
+  The forwarder removes hop-by-hop headers, `x-envoy-*`, `x-forwarded-*` and
+  `x-request-id`. It preserves non-empty values in order, including
+  `traceparent` and repeated `anthropic-beta` values. Go sends only the first
+  `User-Agent` and handles empty values and `Content-Length` formatting.
 - **Engy opens a new connection for every request.** Its edge closes HTTP/2
   connections with streams in flight, so the `engy` cluster sets
   `max_requests_per_connection: 1`: a close fails only the request it carried.
   The cost is a TCP and TLS handshake per request.
-- **Keyless probes see a 401.** A direct route stays in place when its key is
-  unset. Lua then sends an empty key, the upstream answers 401, and the
-  registry reads "no key" the same way it reads "key revoked".
+- **Keyless probes.** Direct routes stay in place when their keys are unset.
+  Without `ANTHROPIC_API_KEY`, the direct Anthropic forwarder stays off and
+  Envoy returns 503 for a probe without a slot. Other direct routes can
+  send an empty key upstream and receive 401. A request naming an
+  unavailable slot still receives 421 from Lua.
 
 ## Data plane design
 
