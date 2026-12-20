@@ -19,7 +19,8 @@ fn repo_root() -> PathBuf {
         .to_owned()
 }
 
-/// A service mock: records its start and its SIGTERM. With
+/// A service mock: records its start and its SIGTERM. The forwarder also
+/// records the names of the variables start.sh passed it. With
 /// `GM_TEST_<NAME>_EXIT` set it exits with that status once the other
 /// services are up, except for the forwarder which exits immediately;
 /// otherwise it runs until terminated.
@@ -36,6 +37,12 @@ fi
 if [[ "{name}" == gm-miner-attestd && "${{1:-}}" == --check-ready ]]; then
   [[ -e "${{GM_TEST_MARKERS}}/{name}-active" ]] || exit 1
   exit 0
+fi
+if [[ "{name}" == gm-anthropic-forwarder ]]; then
+  # Skip the mock's own settings and the variables bash sets itself.
+  for var in $(compgen -e); do
+    case "$var" in GM_TEST_*|PWD|SHLVL|OLDPWD|_) ;; *) printf '%s\n' "$var" ;; esac
+  done > "${{GM_TEST_MARKERS}}/{name}-env"
 fi
 sleeper=""
 trap 'touch "${{GM_TEST_MARKERS}}/{name}-term"; rm -f "${{GM_TEST_MARKERS}}/{name}-active"; [[ -n "$sleeper" ]] && kill "$sleeper"; exit 0' TERM INT
@@ -252,6 +259,23 @@ fn direct_forwarder_exit_restarts_without_stopping_the_container() {
             "forwarder restarted after TERM"
         );
     }
+}
+
+#[test]
+fn direct_forwarder_starts_with_an_empty_environment() {
+    let mut runtime = runtime(&[("ANTHROPIC_API_KEY", "anthropic-key")], &[]);
+    let child = runtime
+        .command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start start.sh");
+    wait_for(&runtime.markers, "gm-anthropic-forwarder");
+    let output = terminate(child);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let inherited = fs::read_to_string(runtime.markers.join("gm-anthropic-forwarder-env"))
+        .expect("forwarder environment");
+    assert_eq!(inherited, "", "forwarder inherited variables; {stderr}");
 }
 
 #[test]
