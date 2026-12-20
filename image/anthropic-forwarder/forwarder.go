@@ -31,10 +31,6 @@ func newForwarder(transport http.RoundTripper, logger *log.Logger) http.Handler 
 			// queries containing semicolons and drops affected parameters.
 			request.Out.URL.RawQuery = request.In.URL.RawQuery
 
-			// Rewrite runs after ReverseProxy removes Connection-nominated fields.
-			if values := request.In.Header.Values("Traceparent"); values != nil {
-				request.Out.Header["Traceparent"] = values
-			}
 			// Transport rebuilds Trailer from the separate request field
 			// even after ReverseProxy has stripped the hop-by-hop header.
 			request.Out.Trailer = nil

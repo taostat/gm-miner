@@ -263,6 +263,24 @@ send() {
   done
 }
 
+send_connection_nominated() {
+  local slot code
+  slot="$(awk '$1 == "anthropic" { print $2; exit }' "${WORK}/direct.slots")"
+  [[ -n "${slot}" ]] || die "direct: no Anthropic key slot rendered"
+  code="$(curl -sk --max-time 10 --path-as-is --http1.1 -o /dev/null -w '%{http_code}' -X POST \
+    "${ENVOY_URL}/v1/messages?connection-nominated=true" \
+    -H "x-gm-provider: anthropic" -H "x-gm-node-key: ${SECRET}" \
+    -H "x-gm-upstream-slot: ${slot}" -H 'x-gm-request-id: request-connection' \
+    -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
+    -H 'anthropic-beta: beta-one' -H 'anthropic-beta: beta-two' \
+    -H 'traceparent: 00-00000000000000000000000000000001-0000000000000001-00' \
+    -H 'Connection: traceparent, anthropic-beta' -d '{}')"
+  if [[ "${code}" != "200" ]]; then
+    docker logs "${CONTAINER}" >&2 || true
+    die "direct: connection-nominated request answered ${code}, expected 200"
+  fi
+}
+
 exercise_anthropic_streams() {
   local slot
   slot="$(awk '$1 == "anthropic" { print $2; exit }' "${WORK}/direct.slots")"
@@ -347,6 +365,7 @@ serve_direct OPENAI_API_KEY=o GM_OPENAI_KEY_SLOT_1=o ZAI_API_KEY=z GM_ZAI_KEY_SL
 send direct openai /v1/responses 200
 send direct zai /v1/chat/completions 200
 send direct anthropic /v1/messages 200
+send_connection_nominated
 exercise_anthropic_streams
 send direct anthropic /v1//refused 400
 
@@ -399,14 +418,24 @@ forwarded = [
 ]
 records = [json.loads(line) for line in open(sys.argv[1])]
 direct = [json.loads(line) for line in open(sys.argv[2])]
+failures = []
+nominated_path = "/v1/messages?connection-nominated=true"
+nominated = [record for record in direct if record["path"] == nominated_path]
+if len(nominated) != 1:
+    failures.append(f"expected one connection-nominated Anthropic request, recorded {len(nominated)}")
+else:
+    headers = nominated[0]["headers"]
+    for name in ("connection", "traceparent", "anthropic-beta"):
+        if name in headers:
+            failures.append(f"connection-nominated {name} reached the Anthropic upstream: {headers[name]}")
+direct = [record for record in direct if record["path"] != nominated_path]
 if len(direct) != 2:
-    sys.exit(f"expected two direct Anthropic requests, recorded {len(direct)}")
+    failures.append(f"expected two standard direct Anthropic requests, recorded {len(direct)}")
 for record in direct:
     record["headers"] = [("host", record["host"])] + [
         (name, value) for name, values in record["headers"].items() for value in values
     ]
 records.extend(direct)
-failures = []
 if len(records) != 2 * len(expected):
     failures.append(f"expected {2 * len(expected)} upstream requests, recorded {len(records)}")
 for index, record in enumerate(records[: 2 * len(expected)]):

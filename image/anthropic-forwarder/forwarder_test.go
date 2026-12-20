@@ -56,7 +56,7 @@ func TestForwarderPreservesGatewayHeadersAndRemovesProxyHeaders(t *testing.T) {
 		"X-Forwarded-Proto":     {"https"},
 		"X-Envoy-Attempt-Count": {"1"},
 		"X-Request-Id":          {"request-id"},
-		"Connection":            {"keep-alive, X-Hop-By-Hop, Upgrade, Traceparent"},
+		"Connection":            {"keep-alive, X-Hop-By-Hop, Upgrade"},
 		"Keep-Alive":            {"timeout=5"},
 		"Proxy-Authenticate":    {"Basic realm=upstream"},
 		"Proxy-Connection":      {"keep-alive"},
