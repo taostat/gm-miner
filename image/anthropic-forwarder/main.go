@@ -17,13 +17,18 @@ const socketPath = "/var/lib/gm-miner/anthropic-forwarder/forwarder.sock"
 
 func main() {
 	// net/http can log raw bytes received on an idle connection. Only
-	// emit the forwarder's fixed messages through its own logger.
+	// emit the forwarder's own messages through its own logger.
 	log.SetOutput(io.Discard)
-	logger := log.New(os.Stderr, "", log.LstdFlags)
-	if err := serve(logger); err != nil {
-		// The supervisor logs each restart once.
-		os.Exit(1)
+	os.Exit(run(log.New(os.Stderr, "", log.LstdFlags), socketPath))
+}
+
+func run(logger *log.Logger, path string) int {
+	if err := serve(logger, path); err != nil {
+		// Startup and shutdown errors name only the socket path, never request data.
+		logger.Printf("forwarder stopped: %v", err)
+		return 1
 	}
+	return 0
 }
 
 func newServer(handler http.Handler) *http.Server {
@@ -36,14 +41,14 @@ func newServer(handler http.Handler) *http.Server {
 	}
 }
 
-func serve(logger *log.Logger) error {
-	listener, err := listenUnix(socketPath)
+func serve(logger *log.Logger, path string) error {
+	listener, err := listenUnix(path)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(socketPath)
+	defer os.Remove(path)
 
-	if err := os.Chmod(socketPath, 0o600); err != nil {
+	if err := os.Chmod(path, 0o600); err != nil {
 		_ = listener.Close()
 		return err
 	}
