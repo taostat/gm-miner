@@ -560,7 +560,7 @@ forwarder_restart_loop() {
 
   while :; do
     started_at=$SECONDS
-    gm-anthropic-forwarder &
+    env -i "$(command -v gm-anthropic-forwarder)" &
     exit_status=0
     wait "$!" 2>/dev/null || exit_status=$?
 

@@ -218,6 +218,10 @@ serve_direct() {
         sleep 0.1
       done
       [ -S "$socket" ] || exit 1
+      if grep -zqE '^[A-Za-z_][A-Za-z0-9_]*_API_KEY=' "/proc/$forwarder_pid/environ"; then
+        echo "forwarder inherited a provider key" >&2
+        exit 1
+      fi
       exec envoy -c /etc/envoy/envoy.json --log-level warn
     ' >/dev/null
   ENVOY_URL="https://$(docker port "${CONTAINER}" 8080/tcp | head -n1)"
