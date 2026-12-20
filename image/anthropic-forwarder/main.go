@@ -46,7 +46,7 @@ func newServer(handler http.Handler) *http.Server {
 		Handler:                      handler,
 		DisableGeneralOptionsHandler: true, // Reject OPTIONS * in the handler.
 		ErrorLog:                     discardLog,
-		ReadHeaderTimeout:            31 * time.Minute,
+		ReadHeaderTimeout:            10 * time.Second,
 		IdleTimeout:                  75 * time.Second,
 	}
 }

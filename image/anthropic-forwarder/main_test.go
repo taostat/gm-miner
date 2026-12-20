@@ -2,10 +2,28 @@ package main
 
 import (
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestNewServerTimeouts(t *testing.T) {
+	server := newServer(http.NotFoundHandler())
+	if server.ReadHeaderTimeout != 10*time.Second {
+		t.Fatalf("ReadHeaderTimeout = %s, want 10s", server.ReadHeaderTimeout)
+	}
+	if server.ReadTimeout != 0 {
+		t.Fatalf("ReadTimeout = %s, want unset", server.ReadTimeout)
+	}
+	if server.WriteTimeout != 0 {
+		t.Fatalf("WriteTimeout = %s, want unset", server.WriteTimeout)
+	}
+	if server.IdleTimeout != 75*time.Second {
+		t.Fatalf("IdleTimeout = %s, want 75s", server.IdleTimeout)
+	}
+}
 
 func TestListenUnixReplacesStaleSocket(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "forwarder.sock")
