@@ -47,19 +47,15 @@ chmod 644 "${WORK}/ratls/key.pem"
 # Build both test binaries with the exact Go image and production build flags.
 docker run --rm \
   -v "${ROOT}/image/anthropic-forwarder:/src:ro" \
+  -v "${ROOT}/scripts/testdata:/testdata:ro" \
   -v "${WORK}:/out" \
   -w /src \
   -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
-  "${FORWARDER_GO_IMAGE}" sh -ec \
-  'test "$(go env GOVERSION)" = "$1" && go build -trimpath -ldflags "-s -w -buildid=" -o /out/gm-anthropic-forwarder .' \
-  go-build "${FORWARDER_GO_VERSION}"
-docker run --rm \
-  -v "${ROOT}/scripts/testdata:/src:ro" \
-  -v "${WORK}:/out" \
-  -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
-  "${FORWARDER_GO_IMAGE}" \
-  go build -trimpath -o /out/anthropic-upstream-stub /src/anthropic-upstream-stub.go
-chmod 755 "${WORK}/gm-anthropic-forwarder" "${WORK}/anthropic-upstream-stub"
+  "${FORWARDER_GO_IMAGE}" sh -ec '
+    test "$(go env GOVERSION)" = "$1"
+    go build -trimpath -ldflags "-s -w -buildid=" -o /out/gm-anthropic-forwarder .
+    go build -trimpath -o /out/anthropic-upstream-stub /testdata/anthropic-upstream-stub.go
+  ' go-build "${FORWARDER_GO_VERSION}"
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
   -subj "/CN=upstream-test-root" \
@@ -202,7 +198,8 @@ serve_direct() {
     -v "${WORK}/${name}.json:/etc/envoy/envoy.json:ro" \
     --entrypoint /bin/sh "${ENVOY_IMAGE}" -c '
       set -eu
-      mkdir -p /var/lib/gm-miner/anthropic-forwarder
+      socket=/var/lib/gm-miner/anthropic-forwarder/forwarder.sock
+      mkdir -p -m 0700 /var/lib/gm-miner/anthropic-forwarder
       /tmp/anthropic-upstream-stub -dir /test -cert /tmp/upstream-server.pem -key /tmp/upstream-server.key &
       stub_pid=$!
       for _ in $(seq 50); do
@@ -213,16 +210,13 @@ serve_direct() {
       [ -s /test/upstream-ready ] || exit 1
       /tmp/gm-anthropic-forwarder &
       forwarder_pid=$!
-      ready=0
+      echo "$forwarder_pid" >/tmp/forwarder.pid
       for _ in $(seq 50); do
-        if /tmp/gm-anthropic-forwarder --check-ready >/dev/null 2>&1; then
-          ready=1
-          break
-        fi
+        [ -S "$socket" ] && break
         kill -0 "$forwarder_pid" 2>/dev/null || exit 1
         sleep 0.1
       done
-      [ "$ready" -eq 1 ] || exit 1
+      [ -S "$socket" ] || exit 1
       exec envoy -c /etc/envoy/envoy.json --log-level warn
     ' >/dev/null
   ENVOY_URL="https://$(docker port "${CONTAINER}" 8080/tcp | head -n1)"
@@ -342,15 +336,7 @@ PY
   [[ ! -e "${WORK}/flush-timeout" ]] || die "client did not receive the first SSE event before the stub timeout"
   [[ -s "${WORK}/flush-client-first" ]] || die "client did not timestamp the first SSE event"
 
-  for _ in $(seq 120); do
-    if [[ -e "${WORK}/disconnect-cancelled" || -e "${WORK}/disconnect-write-failure" ]]; then
-      break
-    fi
-    sleep 0.05
-  done
-  if [[ ! -e "${WORK}/disconnect-cancelled" && ! -e "${WORK}/disconnect-write-failure" ]]; then
-    die "stub did not observe the disconnected client"
-  fi
+  wait_for_marker "${WORK}/disconnect-cancelled" "stub did not observe upstream cancellation"
   [[ ! -e "${WORK}/disconnect-end" ]] || die "stub reached the end after the client disconnected"
 }
 
@@ -360,36 +346,22 @@ serve_direct OPENAI_API_KEY=o GM_OPENAI_KEY_SLOT_1=o ZAI_API_KEY=z GM_ZAI_KEY_SL
 send direct openai /v1/responses 200
 send direct zai /v1/chat/completions 200
 send direct anthropic /v1/messages 200
-python3 -I - "${WORK}/anthropic-requests.jsonl" <<'PY'
-import json, sys
-
-expected_trace = "00-00000000000000000000000000000001-0000000000000001-00"
-records = [json.loads(line) for line in open(sys.argv[1])]
-if len(records) != 2:
-    raise SystemExit(f"expected two requests through the forwarder, recorded {len(records)}")
-for record in records:
-    headers = record["headers"]
-    if record["path"] != "/v1/messages":
-        raise SystemExit(f"forwarder sent path {record['path']}")
-    if headers.get("traceparent") != [expected_trace]:
-        raise SystemExit(f"traceparent changed: {headers.get('traceparent')}")
-    if headers.get("anthropic-beta") != ["beta-one", "beta-two"]:
-        raise SystemExit(f"anthropic-beta values changed: {headers.get('anthropic-beta')}")
-    if headers.get("x-api-key") != ["a"]:
-        raise SystemExit(f"x-api-key was not injected: {headers.get('x-api-key')}")
-    forbidden = [
-        name for name in headers
-        if name.startswith("x-envoy-") or name.startswith("x-forwarded-") or name == "x-request-id"
-    ]
-    if forbidden:
-        raise SystemExit(f"proxy headers reached the stub: {forbidden}")
-print("ok: forwarder preserved Anthropic headers and removed proxy headers")
-PY
 exercise_anthropic_streams
+send direct anthropic /v1//refused 400
+
+# Keep the TLS stub running. Loss of the socket must affect only Anthropic.
+docker exec "${CONTAINER}" sh -ec '
+  kill -TERM "$(cat /tmp/forwarder.pid)"
+  for _ in $(seq 50); do
+    [ -S /var/lib/gm-miner/anthropic-forwarder/forwarder.sock ] || exit 0
+    sleep 0.1
+  done
+  exit 1
+'
+send direct anthropic /v1/messages 503
 send direct deepinfra /v1/inference/black-forest-labs/FLUX.1-dev 200
 send direct zai /v1/../../refused 400
 send direct deepinfra /v1/./inference/refused 400
-send direct anthropic /v1//refused 400
 send direct deepinfra /v1/inference%2frefused 400
 
 render clouds OPENAI_UPSTREAM=azure \
@@ -401,11 +373,11 @@ serve clouds AZURE_OPENAI_API_KEY=az GM_OPENAI_KEY_SLOT_1=az \
 send clouds openai /v1/chat/completions 200
 send clouds anthropic /v1/messages 200
 
-python3 -I - "${WORK}/upstream.jsonl" <<'PY'
+python3 -I - "${WORK}/upstream.jsonl" "${WORK}/anthropic-requests.jsonl" <<'PY'
 import json, sys
 from operator import itemgetter
 
-# One row per `send ... 200` above, in order; each was sent over h1 and h2.
+# Each successful send was issued over h1 and h2. Append the TLS records last.
 expected = [
     ("/v1/responses", "api.openai.com", "authorization", "Bearer o"),
     ("/api/paas/v4/chat/completions", "api.z.ai", "authorization", "Bearer z"),
@@ -413,6 +385,7 @@ expected = [
      "Bearer d"),
     ("/openai/v1/chat/completions", "gm-resource.openai.azure.com", "api-key", "az"),
     ("/anthropic/v1/messages", "gm-resource.services.ai.azure.com", "x-api-key", "f"),
+    ("/v1/messages", "api.anthropic.com", "x-api-key", "a"),
 ]
 forwarded = [
     ("accept", "*/*"),
@@ -424,6 +397,14 @@ forwarded = [
     ("traceparent", "00-00000000000000000000000000000001-0000000000000001-00"),
 ]
 records = [json.loads(line) for line in open(sys.argv[1])]
+direct = [json.loads(line) for line in open(sys.argv[2])]
+if len(direct) != 2:
+    sys.exit(f"expected two direct Anthropic requests, recorded {len(direct)}")
+for record in direct:
+    record["headers"] = [("host", record["host"])] + [
+        (name, value) for name, values in record["headers"].items() for value in values
+    ]
+records.extend(direct)
 failures = []
 if len(records) != 2 * len(expected):
     failures.append(f"expected {2 * len(expected)} upstream requests, recorded {len(records)}")
@@ -434,7 +415,11 @@ for index, record in enumerate(records[: 2 * len(expected)]):
         [(name, value) for name, value in record["headers"] if name != "user-agent"],
         key=itemgetter(0),
     )
-    want = sorted(forwarded + [("host", host), (credential, key)], key=itemgetter(0))
+    want = forwarded + [("host", host), (credential, key)]
+    if host == "api.anthropic.com":
+        # DefaultTransport requests gzip when curl sent no Accept-Encoding.
+        want.append(("accept-encoding", "gzip"))
+    want.sort(key=itemgetter(0))
     agents = [value for name, value in record["headers"] if name == "user-agent"]
     if record["path"] != path:
         failures.append(f"request {index}: reached {record['path']}, expected {path}")

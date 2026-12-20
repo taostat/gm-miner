@@ -186,8 +186,9 @@ These apply to every provider route unless its file says otherwise.
   1800s idle and route timeouts apply.
 - **Error bodies.** Local replies are JSON: 401 for the node key, 421 for an
   unavailable key slot, 429 when rate limited or the upstream pool is full,
-  501 for an unknown provider, and 502 for an upstream that failed before
-  responding. Provider error responses pass through byte for byte. Keep
+  501 for an unknown provider, 503 when the direct Anthropic socket is
+  unavailable, and 502 for general upstream failures before a response.
+  Provider error responses pass through byte for byte. Keep
   provider account, quota, credit, billing and API key errors out of the
   local 502 body so it cannot signal an exhausted account.
 - **Bedrock Mantle errors.** The adapter keeps AWS's status but replaces the

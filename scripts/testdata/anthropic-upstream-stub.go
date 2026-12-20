@@ -19,6 +19,7 @@ import (
 
 type requestRecord struct {
 	Path    string              `json:"path"`
+	Host    string              `json:"host"`
 	Headers map[string][]string `json:"headers"`
 }
 
@@ -58,6 +59,7 @@ func main() {
 
 		if err := appendRecord(*dir, requestRecord{
 			Path:    r.URL.RequestURI(),
+			Host:    r.Host,
 			Headers: snapshotHeaders(r.Header),
 		}); err != nil {
 			http.Error(w, "record request", http.StatusInternalServerError)

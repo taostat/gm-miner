@@ -508,7 +508,7 @@ ATTESTD_PID=""
 ENVOY_PID=""
 # shellcheck disable=SC2317,SC2329  # invoked indirectly via the trap below.
 shutdown() {
-  log "${1:-received signal — shutting down}"
+  log "received signal — shutting down"
   local -a pids=()
   local pid
   for pid in "${ENVOY_PID}" "${ATTESTD_PID}" "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" \
@@ -525,12 +525,12 @@ shutdown() {
 }
 trap shutdown TERM INT
 
-wait_until_ready() {
-  local pid="$1"
-  shift
+wait_for_loopback_port() {
+  local port="$1"
+  local pid="$2"
   local attempt
   for ((attempt = 0; attempt < 50; attempt++)); do
-    if "$@"; then
+    if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
       return 0
     fi
     if ! kill -0 "${pid}" 2>/dev/null; then
@@ -542,73 +542,37 @@ wait_until_ready() {
 }
 
 forwarder_restart_loop() {
-  local child_pid=""
-  local delay_pid=""
-  local stop_requested=0
-  local backoff=1
-  local started_at
-  local run_seconds
-  local exit_status
-  local delay_seconds
+  local backoff=1 started_at exit_status
 
-  # shellcheck disable=SC2317,SC2329 # invoked indirectly by the signal trap.
+  # This subshell has at most one job, either the server or the backoff
+  # timer. Consult Bash's job table so TERM also covers the interval
+  # between starting a job and entering wait.
+  # shellcheck disable=SC2317,SC2329 # invoked by the signal trap
   stop_forwarder_loop() {
-    stop_requested=1
-    if [[ -n "${child_pid}" ]]; then
-      kill -TERM "${child_pid}" 2>/dev/null || true
-      wait "${child_pid}" 2>/dev/null || true
-      child_pid=""
-    fi
-    if [[ -n "${delay_pid}" ]]; then
-      kill -TERM "${delay_pid}" 2>/dev/null || true
-      wait "${delay_pid}" 2>/dev/null || true
-      delay_pid=""
-    fi
+    trap '' TERM INT
+    local pid
+    for pid in $(jobs -p); do
+      kill -TERM "${pid}" 2>/dev/null || true
+      wait "${pid}" 2>/dev/null || true
+    done
+    exit 0
   }
   trap stop_forwarder_loop TERM INT
 
   while :; do
     started_at=$SECONDS
     gm-anthropic-forwarder &
-    child_pid=$!
-    if wait "${child_pid}"; then
-      exit_status=0
-    else
-      exit_status=$?
-    fi
-    child_pid=""
+    exit_status=0
+    wait "$!" 2>/dev/null || exit_status=$?
 
-    if [[ "${stop_requested}" -eq 1 ]]; then
-      return 0
-    fi
-
-    run_seconds=$((SECONDS - started_at))
-    if [[ "${run_seconds}" -ge 60 ]]; then
+    if ((SECONDS - started_at >= 60)); then
       backoff=1
     fi
-    delay_seconds="${backoff}"
-    if [[ "${backoff}" -lt 30 ]]; then
-      backoff=$((backoff * 2))
-      if [[ "${backoff}" -gt 30 ]]; then
-        backoff=30
-      fi
-    fi
-    log "Anthropic direct forwarder exited (status ${exit_status}); restarting in ${delay_seconds}s"
-
-    sleep "${delay_seconds}" &
-    delay_pid=$!
-    wait "${delay_pid}" || true
-    delay_pid=""
-    if [[ "${stop_requested}" -eq 1 ]]; then
-      return 0
-    fi
-
+    log "Anthropic direct forwarder exited (status ${exit_status}); restarting in ${backoff}s"
+    sleep "${backoff}" &
+    wait "$!" || true
+    backoff=$((backoff < 15 ? backoff * 2 : 30))
   done
-}
-
-# shellcheck disable=SC2317,SC2329 # wait_until_ready invokes it as a probe command.
-loopback_port_open() {
-  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
 
 # ── Launch the NEAR attestation proxy ─────────────────────────────────
@@ -649,7 +613,7 @@ if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" ]]; then
   log "starting Bedrock Mantle adapter on 127.0.0.1:8085"
   gm-bedrock-mantle-proxy &
   BEDROCK_PROXY_PID=$!
-  if ! wait_until_ready "${BEDROCK_PROXY_PID}" loopback_port_open 8085; then
+  if ! wait_for_loopback_port 8085 "${BEDROCK_PROXY_PID}"; then
     log "error: Bedrock Mantle adapter failed to bind 127.0.0.1:8085"
     exit 1
   fi
@@ -684,15 +648,12 @@ if [[ "${AZURE_ENABLED}" -eq 1 ]]; then
   done
 fi
 
-# Start after the Azure readiness wait. The loop remains alive when a child
-# exits, so Envoy and the other providers can keep serving during recovery.
+# Do not gate Envoy on the socket. Only direct Anthropic receives a 503
+# while the forwarder starts or restarts.
 if [[ "${ANTHROPIC_UPSTREAM}" == "direct" && -n "${ANTHROPIC_API_KEY:-}" ]]; then
   log "starting Anthropic direct forwarder"
   forwarder_restart_loop &
   ANTHROPIC_FORWARDER_PID=$!
-  if ! wait_until_ready "${ANTHROPIC_FORWARDER_PID}" gm-anthropic-forwarder --check-ready; then
-    log "warning: Anthropic direct forwarder is not ready; continuing with Envoy"
-  fi
 fi
 
 # ── Launch envoy ──────────────────────────────────────────────────────

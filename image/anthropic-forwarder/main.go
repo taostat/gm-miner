@@ -20,25 +20,10 @@ func main() {
 	// emit the forwarder's fixed messages through its own logger.
 	log.SetOutput(io.Discard)
 	logger := log.New(os.Stderr, "", log.LstdFlags)
-	if len(os.Args) == 2 && os.Args[1] == "--check-ready" {
-		if !socketReady(socketPath) {
-			os.Exit(1)
-		}
-		return
-	}
 	if err := serve(logger); err != nil {
-		logger.Print("forwarder stopped unexpectedly")
+		// The supervisor logs each restart once.
 		os.Exit(1)
 	}
-}
-
-func socketReady(path string) bool {
-	conn, err := net.DialTimeout("unix", path, time.Second)
-	if err != nil {
-		return false
-	}
-	conn.Close()
-	return true
 }
 
 func newServer(handler http.Handler) *http.Server {

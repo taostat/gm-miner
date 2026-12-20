@@ -25,6 +25,15 @@ func TestNewServerTimeouts(t *testing.T) {
 	}
 }
 
+func socketReady(path string) bool {
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
 func TestListenUnixReplacesStaleSocket(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "forwarder.sock")
 	stale, err := net.Listen("unix", path)

@@ -27,10 +27,8 @@ fn service(name: &str) -> String {
     format!(
         r#"#!/usr/bin/env bash
 if [[ "{name}" == gm-anthropic-forwarder && "${{1:-}}" == --check-ready ]]; then
-  [[ "${{GM_TEST_FORWARDER_READY_FAIL:-0}}" != 1 ]] || exit 1
-  [[ -e "${{GM_TEST_MARKERS}}/{name}-active" ]] || exit 1
-  touch "${{GM_TEST_MARKERS}}/forwarder-ready"
-  exit 0
+  touch "${{GM_TEST_MARKERS}}/forwarder-probed"
+  exit 1
 fi
 if [[ "{name}" == gm-miner-attestd && "${{1:-}}" == --verify-azure-once ]]; then
   exit 0
@@ -73,14 +71,6 @@ struct Runtime {
 }
 
 fn runtime(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
-    runtime_with_settings(keys, exits, &[])
-}
-
-fn runtime_with_settings(
-    keys: &[(&str, &str)],
-    exits: &[(&str, u8)],
-    mock_settings: &[(&str, &str)],
-) -> Runtime {
     let root = tempfile::tempdir().expect("temp runtime").keep();
     let bin = root.join("bin");
     let markers = root.join("markers");
@@ -108,17 +98,11 @@ fn runtime_with_settings(
             )
         })
         .collect();
-    let mut settings: Vec<(&str, String)> =
-        vec![("GM_TEST_MARKERS", markers.display().to_string())];
+    let mut settings = vec![("GM_TEST_MARKERS", markers.display().to_string())];
     settings.extend(
         exit_vars
             .iter()
             .map(|(name, value)| (name.as_str(), value.clone())),
-    );
-    settings.extend(
-        mock_settings
-            .iter()
-            .map(|(name, value)| (*name, (*value).to_owned())),
     );
     write_test_env(&bin, &settings);
     let mut command = Command::new("bash");
@@ -271,34 +255,45 @@ fn direct_forwarder_exit_restarts_without_stopping_the_container() {
 }
 
 #[test]
-fn direct_forwarder_readiness_failure_does_not_abort_startup() {
-    let mut runtime = runtime_with_settings(
+fn envoy_starts_without_probing_the_forwarder_and_term_stops_backoff() {
+    let mut runtime = runtime(
         &[("ANTHROPIC_API_KEY", "anthropic-key")],
-        &[("envoy", 17), ("gm-anthropic-forwarder", 23)],
-        &[("GM_TEST_FORWARDER_READY_FAIL", "1")],
+        &[("gm-anthropic-forwarder", 23)],
     );
-    let output = run(&mut runtime);
+    // Hold the first backoff until TERM, independent of host scheduling.
+    executable(
+        &runtime.markers.with_file_name("bin").join("sleep"),
+        r#"#!/usr/bin/env bash
+if [[ "$1" != 1 ]]; then exec /bin/sleep "$@"; fi
+trap 'touch "${GM_TEST_MARKERS}/backoff-term"; exit 0' TERM
+touch "${GM_TEST_MARKERS}/backoff"
+for _ in $(seq 200); do /bin/sleep 0.05; done
+"#,
+    );
+    let child = runtime
+        .command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start start.sh");
+    wait_for(&runtime.markers, "envoy");
+    wait_for(&runtime.markers, "backoff");
+    let output = terminate(child);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(17), "{stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains("not ready; continuing with Envoy"),
+        !runtime.markers.join("forwarder-probed").exists(),
         "{stderr}"
     );
-    assert!(
-        runtime.markers.join("envoy").exists(),
-        "Envoy did not start"
-    );
+    assert!(runtime.markers.join("envoy-term").exists(), "{stderr}");
+    assert!(runtime.markers.join("backoff-term").exists(), "{stderr}");
     assert_eq!(
         fs::read_to_string(runtime.markers.join("gm-anthropic-forwarder-starts"))
             .expect("forwarder starts")
             .lines()
             .count(),
-        2,
-        "forwarder loop did not continue after readiness failed"
-    );
-    assert!(
-        runtime.markers.join("gm-anthropic-forwarder-term").exists(),
-        "forwarder child was not stopped with Envoy"
+        1,
+        "forwarder restarted during shutdown"
     );
 }
 
