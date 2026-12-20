@@ -30,6 +30,18 @@ jobs:
       - name: Check pinned Go toolchain
         run: test "$(go env GOVERSION)" = "go1.25.14"
 
+      - name: Check static forwarder binary
+        working-directory: image/anthropic-forwarder
+        run: |
+          binary="${RUNNER_TEMP}/gm-anthropic-forwarder"
+          headers="${RUNNER_TEMP}/gm-anthropic-forwarder.program-headers"
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid=" -o "${binary}" .
+          readelf -l "${binary}" >"${headers}"
+          if grep -q ' INTERP ' "${headers}"; then
+            echo "forwarder binary has an ELF interpreter" >&2
+            exit 1
+          fi
+
       - name: Vet
         working-directory: image/anthropic-forwarder
         run: go vet ./...

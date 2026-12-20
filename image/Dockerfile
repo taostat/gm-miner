@@ -87,7 +87,10 @@ COPY image/anthropic-forwarder/go.mod ./go.mod
 COPY image/anthropic-forwarder/*.go ./
 RUN test "$(go env GOVERSION)" = "go1.25.14" \
   && mkdir -p /out \
-  && go build -trimpath -ldflags "-s -w -buildid=" -o /out/gm-anthropic-forwarder .
+  && go build -trimpath -ldflags "-s -w -buildid=" -o /out/gm-anthropic-forwarder . \
+  && readelf -l /out/gm-anthropic-forwarder > /tmp/gm-anthropic-forwarder.program-headers \
+  && ! grep -q ' INTERP ' /tmp/gm-anthropic-forwarder.program-headers \
+  && rm /tmp/gm-anthropic-forwarder.program-headers
 
 ## ── Stage 3: Runtime image ────────────────────────────────────────────
 ## Pin the base by digest so a mutable tag cannot change the attested runtime.
