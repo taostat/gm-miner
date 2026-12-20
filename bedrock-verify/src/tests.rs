@@ -4180,7 +4180,12 @@ async fn history_events_follow_supplied_regions_and_organizations_scope() {
 #[tokio::test]
 async fn verify_since_reads_from_its_anchor() {
     let (verifier, fixture, server) = verifier_with_default_fixture().await;
-    let anchor = SystemTime::now() - Duration::from_hours(2);
+    // Whole seconds keep StartTime exact through the JSON float round trip.
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs();
+    let anchor = UNIX_EPOCH + Duration::from_secs(now_secs) - Duration::from_hours(2);
     put_history_responses(
         &fixture,
         REGION,
@@ -4544,9 +4549,18 @@ async fn doctor_history_report_labels_the_requested_range() {
                 == format!("{REGION}:PutModelInvocationLoggingConfiguration")
         })
         .expect("regional Bedrock LookupEvents request");
-    let body: Value = serde_json::from_slice(&lookup.body).expect("LookupEvents request JSON");
-    let start = body["StartTime"].as_f64().expect("LookupEvents start");
-    let end = body["EndTime"].as_f64().expect("LookupEvents end");
+    // Parse the wire numbers directly. A one-bit change in serde_json's default
+    // float parser can round a timestamp to the other side of a millisecond boundary.
+    let body: HashMap<String, &serde_json::value::RawValue> =
+        serde_json::from_slice(&lookup.body).expect("LookupEvents request JSON");
+    let start = body["StartTime"]
+        .get()
+        .parse::<f64>()
+        .expect("LookupEvents start");
+    let end = body["EndTime"]
+        .get()
+        .parse::<f64>()
+        .expect("LookupEvents end");
     let expected =
         format!("CloudTrail history range requested: {start:.3} through {end:.3} Unix seconds UTC");
     assert!(report.informational.iter().any(|note| note == &expected));
