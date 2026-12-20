@@ -142,11 +142,11 @@ fn validate_bedrock_offer_selector(
     provider: &Provider,
     upstream_model: Option<&str>,
 ) -> Result<()> {
-    if provider == &Provider::Anthropic
-        && configured_cloud_backend(config, provider.as_str()) == Some("bedrock")
-        && upstream_model.is_some()
+    if upstream_model.is_some()
+        && (provider == &Provider::Amazon
+            || configured_cloud_backend(config, provider.as_str()) == Some("bedrock"))
     {
-        bail!("Bedrock Mantle uses the canonical Anthropic model selector; omit --upstream-model");
+        bail!("Bedrock uses the registry model selector; omit --upstream-model");
     }
     Ok(())
 }
@@ -1043,6 +1043,13 @@ mod tests {
             ..Config::default()
         };
         assert!(validate_bedrock_offer_selector(&config, &Provider::Anthropic, None).is_ok());
+        assert!(validate_bedrock_offer_selector(
+            &config,
+            &Provider::Amazon,
+            Some("global.amazon.sample")
+        )
+        .is_err());
+        assert!(validate_bedrock_offer_selector(&config, &Provider::Amazon, None).is_ok());
         for selector in [
             "anthropic.claude-opus-4-8",
             "claude-sonnet-4-6",

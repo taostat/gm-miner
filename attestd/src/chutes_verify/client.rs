@@ -1,5 +1,10 @@
 //! The live Chutes API: discovery, evidence admission and encrypted invoke.
 
+#![expect(
+    clippy::duration_suboptimal_units,
+    reason = "retain pre-existing second-based durations outside this change"
+)]
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;

@@ -10,7 +10,10 @@
 //! registry's single attestation checker verifies both services.
 
 mod attested_pool;
+mod bedrock_bindings;
 pub mod bedrock_mantle;
+pub mod bedrock_runtime;
+pub mod bedrock_runtime_verify;
 pub mod chutes_verify;
 pub mod eventlog;
 mod gateway_contract;
@@ -25,7 +28,7 @@ pub mod phala_verify;
 pub mod provider;
 pub mod ratls;
 pub mod report_data;
-mod strict_json;
+use gm_bedrock_verify::strict_json;
 pub mod tee_evidence;
 pub mod upstream_proxy;
 mod usage;

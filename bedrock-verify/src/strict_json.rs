@@ -7,14 +7,19 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
 
-pub(crate) fn parse_unique_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+/// Parse a single JSON value with unique field names at every depth.
+///
+/// # Errors
+/// Returns an error for invalid JSON or repeated object keys.
+pub fn parse_unique_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let value = UniqueValue::deserialize(&mut deserializer)?.0;
     deserializer.end()?;
     Ok(value)
 }
 
-pub(crate) struct UniqueValue(pub(crate) Value);
+/// A JSON value decoded with unique field names at every depth.
+pub struct UniqueValue(pub Value);
 
 impl<'de> Deserialize<'de> for UniqueValue {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>

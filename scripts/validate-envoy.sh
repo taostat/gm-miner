@@ -73,8 +73,14 @@ render azure-clouds GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" \
   OPENAI_UPSTREAM=azure \
   AZURE_OPENAI_ENDPOINT=https://gm-resource.openai.azure.com/ \
   AZURE_OPENAI_API_KEY=az
-render bedrock GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" \
+render bedrock-mantle GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" \
   ANTHROPIC_UPSTREAM=bedrock BEDROCK_REGION=us-east-1 BEDROCK_API_KEY=b
+render bedrock-runtime GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" \
+  ANTHROPIC_UPSTREAM=bedrock \
+  BEDROCK_RUNTIME_ACCESS_KEY_ID=AKIAEXAMPLE BEDROCK_RUNTIME_SECRET_ACCESS_KEY=r
+render bedrock GM_NETWORK=testnet GM_NODE_SECRET="${SECRET}" \
+  ANTHROPIC_UPSTREAM=bedrock BEDROCK_REGION=us-east-1 BEDROCK_API_KEY=b \
+  BEDROCK_RUNTIME_ACCESS_KEY_ID=AKIAEXAMPLE BEDROCK_RUNTIME_SECRET_ACCESS_KEY=r
 
 python3 - "${WORK}/configs/kubetee-runtime.yaml" "${WORK}/configs/direct-all.yaml" <<'PY'
 import json

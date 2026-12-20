@@ -9,6 +9,10 @@ use std::{
     process::Command,
 };
 
+#[path = "common/ingress.rs"]
+mod ingress;
+
+use ingress::ingress;
 use mlua::Lua;
 use serde_json::{json, Value};
 
@@ -68,15 +72,6 @@ fn config(rendered: &str) -> Value {
     serde_json::from_str(rendered).expect("rendered Envoy config must be valid JSON")
 }
 
-fn ingress(config: &Value) -> &Value {
-    &config["static_resources"]["listeners"]
-        .as_array()
-        .expect("listeners")
-        .iter()
-        .find(|listener| listener["name"] == "ingress")
-        .expect("ingress")["filter_chains"][0]["filters"][0]["typed_config"]
-}
-
 fn data_plane_lua(rendered: &str) -> String {
     ingress(&config(rendered))["http_filters"]
         .as_array()
@@ -110,7 +105,7 @@ fn route<'a>(config: &'a Value, provider: &str, path: &str) -> &'a Value {
                     });
             path_matches
                 && target["headers"].as_array().is_none_or(|headers| {
-                    headers.iter().all(|header| {
+                    headers.iter().any(|header| {
                         header["name"] == "x-gm-provider"
                             && header["string_match"]["exact"] == provider
                     })
@@ -450,6 +445,130 @@ fn bedrock_mantle_routes_through_adapter_with_an_authenticated_slot() {
         .get::<Option<String>>("x-envoy-retry-on")
         .expect("retry header")
         .is_none());
+}
+
+const RUNTIME_SECRET: &str = "runtime/secret+key";
+
+#[test]
+fn runtime_only_messages_uses_the_anthropic_slot() {
+    let (status, _, stderr, rendered) = render_envoy([
+        ("ANTHROPIC_UPSTREAM", "bedrock"),
+        ("BEDROCK_RUNTIME_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+        ("BEDROCK_RUNTIME_SECRET_ACCESS_KEY", RUNTIME_SECRET),
+    ]);
+    assert!(status.success(), "render failed: {stderr}");
+    assert!(!rendered.contains(RUNTIME_SECRET));
+    assert_eq!(
+        route(&config(&rendered), "anthropic", "/v1/messages")["route"]["cluster"],
+        "bedrock_runtime_adapter"
+    );
+    execute_cloud_slot_fixture(
+        &rendered,
+        "anthropic",
+        "/v1/messages",
+        "GM_ANTHROPIC_KEY_SLOT_1",
+        RUNTIME_SECRET,
+    );
+}
+
+fn runtime_request(rendered: &str, method: &str, path: &str) -> Lua {
+    let slot =
+        gm_miner_cli::slots::derive_slot_id("amazon", RUNTIME_SECRET, "test-node-secret-0001")
+            .expect("Bedrock Runtime slot");
+    run_request(
+        rendered,
+        &[
+            (":method", method),
+            (":path", path),
+            ("x-gm-provider", "amazon"),
+            ("x-gm-node-key", "test-node-secret-0001"),
+            ("x-gm-upstream-slot", &slot),
+            ("x-gm-execution-policy", "exact-canonical-no-replay-v1"),
+            ("x-gm-model-binding-revision", "17"),
+            ("authorization", "caller-secret"),
+            ("x-envoy-retry-on", "5xx"),
+        ],
+        &[("GM_AMAZON_KEY_SLOT_1", RUNTIME_SECRET)],
+    )
+}
+
+#[test]
+fn bedrock_runtime_routes_through_its_adapter_with_an_authenticated_slot() {
+    let (status, _, stderr, rendered) = render_envoy([
+        ("BEDROCK_RUNTIME_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+        ("BEDROCK_RUNTIME_SECRET_ACCESS_KEY", RUNTIME_SECRET),
+    ]);
+    assert!(status.success(), "render failed: {stderr}");
+    let parsed = config(&rendered);
+    let runtime_routes: Vec<&Value> = ingress(&parsed)["route_config"]["virtual_hosts"][0]
+        ["routes"]
+        .as_array()
+        .expect("routes")
+        .iter()
+        .filter(|candidate| candidate["route"]["cluster"] == "bedrock_runtime_adapter")
+        .collect();
+    assert_eq!(runtime_routes.len(), 1, "{runtime_routes:?}");
+    let selected = runtime_routes[0];
+    assert_eq!(selected["match"]["path"], "/v1/chat/completions");
+    assert_eq!(
+        selected["match"]["headers"],
+        json!([
+            {"name": ":method", "string_match": {"exact": "POST"}},
+            {"name": "x-gm-provider", "string_match": {"exact": "amazon"}},
+        ])
+    );
+    assert!(selected["route"]["retry_policy"].is_null());
+    let removed = selected["request_headers_to_remove"]
+        .as_array()
+        .expect("removed headers");
+    for header in ["authorization", "x-envoy-retry-on"] {
+        assert!(removed.contains(&json!(header)), "{header} not removed");
+    }
+    assert_eq!(
+        route(&parsed, "amazon", "/v1/messages")["direct_response"]["status"],
+        501
+    );
+    execute_cloud_slot_fixture(
+        &rendered,
+        "amazon",
+        "/v1/chat/completions",
+        "GM_AMAZON_KEY_SLOT_1",
+        RUNTIME_SECRET,
+    );
+
+    let lua = runtime_request(&rendered, "POST", "/v1/chat/completions");
+    lua.load(
+        r#"
+        assert(response_status == nil)
+        assert(input_headers["x-gm-execution-policy"] == "exact-canonical-no-replay-v1")
+        assert(input_headers["x-gm-model-binding-revision"] == "17")
+        assert(input_headers.authorization == nil)
+        assert(input_headers["x-envoy-retry-on"] == nil)
+        assert(output_metadata.authenticated == true)
+    "#,
+    )
+    .exec()
+    .expect("runtime request keeps the execution headers");
+
+    let lua = runtime_request(&rendered, "GET", "/v1/chat/completions");
+    lua.load(
+        r#"
+        assert(input_headers["x-gm-execution-policy"] == nil)
+        assert(input_headers["x-gm-model-binding-revision"] == nil)
+    "#,
+    )
+    .exec()
+    .expect("only the POST route keeps the execution headers");
+}
+
+#[test]
+fn without_runtime_credentials_amazon_is_not_configured() {
+    let (status, _, stderr, rendered) = render_envoy([("GOOGLE_API_KEY", "google-key")]);
+    assert!(status.success(), "render failed: {stderr}");
+    let parsed = config(&rendered);
+    let unrouted = route(&parsed, "amazon", "/v1/chat/completions");
+    assert_eq!(unrouted["direct_response"]["status"], 501);
+    assert!(!rendered.contains("bedrock_runtime_adapter"));
 }
 
 #[test]

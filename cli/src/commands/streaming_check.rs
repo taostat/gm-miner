@@ -422,7 +422,7 @@ fn configured_providers(keys: Option<&ProviderKeys>) -> Result<Vec<Provider>> {
     let mut providers = Vec::new();
     let anthropic_upstream = keys.anthropic_upstream.as_deref().unwrap_or("direct");
     if (anthropic_upstream == "direct" && non_empty(keys.anthropic.as_deref()))
-        || (anthropic_upstream == "bedrock" && non_empty(keys.bedrock_api_key.as_deref()))
+        || anthropic_upstream == "bedrock"
         || (anthropic_upstream == "foundry" && non_empty(keys.azure_foundry_api_key.as_deref()))
     {
         providers.push(Provider::Anthropic);
@@ -459,6 +459,9 @@ fn configured_providers(keys: Option<&ProviderKeys>) -> Result<Vec<Provider>> {
     }
     if non_empty(keys.near.as_deref()) {
         providers.push(Provider::Near);
+    }
+    if keys.bedrock_runtime_access_key_id.is_some() {
+        providers.push(Provider::Amazon);
     }
     Ok(providers)
 }

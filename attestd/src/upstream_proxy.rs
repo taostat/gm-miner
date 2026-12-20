@@ -2,6 +2,11 @@
 //! and then forward inference on it: connecting, bounded attestation
 //! retries, header hygiene and the 502 every refusal becomes.
 
+#![expect(
+    clippy::duration_suboptimal_units,
+    reason = "retain pre-existing second-based durations outside this change"
+)]
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};

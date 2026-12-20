@@ -49,6 +49,12 @@ pub fn normalize_hash(hash: &str) -> String {
     }
 }
 
+/// Whether a hash is exactly 32 bytes of hexadecimal SHA-256 text.
+#[must_use]
+pub fn is_sha256_hex(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Verify that the actual hashes from Phala Cloud match the
 /// registry-approved version, returning the normalized actual hashes.
 ///
@@ -167,6 +173,14 @@ mod tests {
         assert_eq!(normalize_hash("sha256:ABCDEF"), "abcdef");
         assert_eq!(normalize_hash("SHA256:abcdef"), "abcdef");
         assert_eq!(normalize_hash("abcdef"), "abcdef");
+    }
+
+    #[test]
+    fn sha256_hex_requires_exactly_64_hexadecimal_bytes() {
+        assert!(is_sha256_hex(&"a".repeat(64)));
+        assert!(is_sha256_hex(&"A".repeat(64)));
+        assert!(!is_sha256_hex(&"a".repeat(63)));
+        assert!(!is_sha256_hex(&format!("{}g", "a".repeat(63))));
     }
 
     #[test]

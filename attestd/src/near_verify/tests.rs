@@ -2,6 +2,10 @@
     clippy::unwrap_used,
     reason = "test fixtures intentionally fail hard on malformed local values"
 )]
+#![expect(
+    clippy::duration_suboptimal_units,
+    reason = "retain pre-existing second-based durations outside this change"
+)]
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

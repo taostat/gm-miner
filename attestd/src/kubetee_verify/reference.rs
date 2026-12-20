@@ -17,6 +17,11 @@
 //!   disk by default, so process restarts cannot be served older signed
 //!   documents. A pinned initial head also bounds first boot.
 
+#![expect(
+    clippy::duration_suboptimal_units,
+    reason = "retain pre-existing second-based durations outside this change"
+)]
+
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};

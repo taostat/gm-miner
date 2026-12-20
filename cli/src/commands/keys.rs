@@ -15,16 +15,16 @@ pub(crate) struct SetApiKeysArgs {
 
     /// Anthropic transport selector: direct, bedrock, or foundry.
     /// Foundry uses the ARM-verified model binding; cloud operations also require
-    /// the registry capability `upstream-model-echo`. Bedrock uses the approved
-    /// Mantle image and the network's registry-authorized model bindings.
+    /// the registry capability `upstream-model-echo`. Bedrock uses registry bindings
+    /// to select Mantle or Runtime for each model.
     #[arg(long)]
     anthropic_upstream: Option<String>,
 
-    /// AWS Bedrock region for `ANTHROPIC_UPSTREAM=bedrock`.
+    /// AWS Bedrock Mantle region for `ANTHROPIC_UPSTREAM=bedrock`.
     #[arg(long)]
     bedrock_region: Option<String>,
 
-    /// AWS Bedrock API key for `ANTHROPIC_UPSTREAM=bedrock`.
+    /// AWS Bedrock Mantle API key for `ANTHROPIC_UPSTREAM=bedrock`.
     #[arg(long)]
     bedrock_api_key: Option<String>,
 

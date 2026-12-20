@@ -26,10 +26,17 @@
 #      checks nonce-bound SNP evidence, TLS key possession and release
 #      approval before sending chat, media or model-list requests on each
 #      upstream connection.
-#   6. gm-bedrock-mantle-proxy (when ANTHROPIC_UPSTREAM=bedrock) —
+#   6. gm-bedrock-mantle-proxy (when a Bedrock API key is configured) —
 #      accepts registry-bound Anthropic Messages models on 127.0.0.1:8085
 #      and constructs the fixed Mantle request.
-#   7. envoy — the data plane on :8080. Terminates RA-TLS with the
+#   7. gm-bedrock-runtime-proxy (when Bedrock Runtime credentials are
+#      configured) — accepts registry-bound Chat Completions and Anthropic
+#      Messages models on
+#      127.0.0.1:8086 and refuses each region until that region's account
+#      checks pass, and again until both tiers pass after a transient error
+#      or binding change. A definitive failure after admission stops the
+#      adapter, which stops the container.
+#   8. envoy — the data plane on :8080. Terminates RA-TLS with the
 #      minted certificate, proxies provider inference traffic and the
 #      registry's x-gm-provider capability probes, and forwards
 #      /attestation/info to the attestation server.
@@ -207,18 +214,20 @@ AZURE_ENABLED=0
 case "${ANTHROPIC_UPSTREAM}" in
   direct) ;;
   bedrock)
-    if [[ -z "${BEDROCK_REGION:-}" ]]; then
-      log "error: BEDROCK_REGION must be set when ANTHROPIC_UPSTREAM=bedrock"
+    if [[ -z "${BEDROCK_API_KEY:-}" && (-z "${BEDROCK_RUNTIME_ACCESS_KEY_ID:-}" || -z "${BEDROCK_RUNTIME_SECRET_ACCESS_KEY:-}") ]]; then
+      log "error: set BEDROCK_API_KEY or both Bedrock Runtime credentials when ANTHROPIC_UPSTREAM=bedrock"
       exit 1
     fi
-    if [[ -z "${BEDROCK_API_KEY:-}" ]]; then
-      log "error: BEDROCK_API_KEY must be set when ANTHROPIC_UPSTREAM=bedrock"
-      exit 1
-    fi
-    require_single_slot BEDROCK_API_KEY "${BEDROCK_API_KEY}" "ANTHROPIC_UPSTREAM=bedrock"
-    if [[ "${BEDROCK_REGION}" != "us-east-1" ]]; then
-      log "error: BEDROCK_REGION: Bedrock Mantle Messages is qualified only in us-east-1"
-      exit 1
+    if [[ -n "${BEDROCK_API_KEY:-}" ]]; then
+      if [[ -z "${BEDROCK_REGION:-}" ]]; then
+        log "error: BEDROCK_REGION must be set when BEDROCK_API_KEY is set"
+        exit 1
+      fi
+      require_single_slot BEDROCK_API_KEY "${BEDROCK_API_KEY}" "ANTHROPIC_UPSTREAM=bedrock"
+      if [[ "${BEDROCK_REGION}" != "us-east-1" ]]; then
+        log "error: BEDROCK_REGION: Bedrock Mantle Messages is qualified only in us-east-1"
+        exit 1
+      fi
     fi
     # Envoy only reaches the loopback adapter. The adapter pins the Mantle
     # hostname, TLS roots, path and model mapping in measured Rust code.
@@ -249,6 +258,17 @@ case "${ANTHROPIC_UPSTREAM}" in
     exit 1
     ;;
 esac
+
+BEDROCK_RUNTIME_UPSTREAM=none
+if [[ -n "${BEDROCK_RUNTIME_ACCESS_KEY_ID:-}" || -n "${BEDROCK_RUNTIME_SECRET_ACCESS_KEY:-}" ]]; then
+  if [[ -z "${BEDROCK_RUNTIME_ACCESS_KEY_ID:-}" || -z "${BEDROCK_RUNTIME_SECRET_ACCESS_KEY:-}" ]]; then
+    log "error: BEDROCK_RUNTIME_ACCESS_KEY_ID and BEDROCK_RUNTIME_SECRET_ACCESS_KEY must be set together"
+    exit 1
+  fi
+  require_single_slot BEDROCK_RUNTIME_SECRET_ACCESS_KEY "${BEDROCK_RUNTIME_SECRET_ACCESS_KEY}" \
+    "Bedrock Runtime credentials are set"
+  BEDROCK_RUNTIME_UPSTREAM=bedrock
+fi
 
 OPENAI_HOST=api.openai.com
 OPENAI_SAN_SUFFIX=
@@ -293,6 +313,10 @@ fi
 if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" && -n "${BEDROCK_API_KEY:-}" ]]; then
   HAS_KEY=1
   log "BEDROCK_API_KEY set"
+fi
+if [[ "${BEDROCK_RUNTIME_UPSTREAM}" == "bedrock" ]]; then
+  HAS_KEY=1
+  log "Bedrock Runtime credentials set"
 fi
 if [[ "${ANTHROPIC_UPSTREAM}" == "foundry" && -n "${AZURE_FOUNDRY_API_KEY:-}" ]]; then
   HAS_KEY=1
@@ -354,7 +378,8 @@ fi
 
 # ── Fan direct provider keys out into per-slot process env ────────────
 validate_node_secret
-if [[ ("${AZURE_ENABLED}" -eq 1 || "${ANTHROPIC_UPSTREAM}" == "bedrock") && -z "${GM_NODE_SECRET:-}" ]]; then
+if [[ ("${AZURE_ENABLED}" -eq 1 || "${ANTHROPIC_UPSTREAM}" == "bedrock" ||
+  "${BEDROCK_RUNTIME_UPSTREAM}" == "bedrock") && -z "${GM_NODE_SECRET:-}" ]]; then
   log "error: GM_NODE_SECRET must be set when cloud key-slot routing is enabled"
   exit 1
 fi
@@ -363,6 +388,8 @@ if [[ "${ANTHROPIC_UPSTREAM}" == "direct" && -n "${ANTHROPIC_API_KEY:-}" ]]; the
 fi
 if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" && -n "${BEDROCK_API_KEY:-}" ]]; then
   fan_out_slots anthropic BEDROCK_API_KEY
+elif [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" ]]; then
+  fan_out_slots anthropic BEDROCK_RUNTIME_SECRET_ACCESS_KEY
 fi
 if [[ "${OPENAI_UPSTREAM}" == "direct" && -n "${OPENAI_API_KEY:-}" ]]; then
   fan_out_slots openai OPENAI_API_KEY
@@ -399,6 +426,9 @@ if [[ "${ANTHROPIC_UPSTREAM}" == "foundry" && -n "${AZURE_FOUNDRY_API_KEY:-}" ]]
 fi
 if [[ "${OPENAI_UPSTREAM}" == "azure" && -n "${AZURE_OPENAI_API_KEY:-}" ]]; then
   fan_out_slots openai AZURE_OPENAI_API_KEY
+fi
+if [[ "${BEDROCK_RUNTIME_UPSTREAM}" == "bedrock" ]]; then
+  fan_out_slots amazon BEDROCK_RUNTIME_SECRET_ACCESS_KEY
 fi
 
 # ── Resolve the benchmark upstream ────────────────────────────────────
@@ -442,6 +472,10 @@ fi
 # The rendered config goes to a writable path; the baked-in templates
 # stay untouched.
 RENDERED_CONFIG="${GM_RENDERED_CONFIG:-/tmp/envoy.rendered.yaml}"
+ENVOY_ANTHROPIC_UPSTREAM="${ANTHROPIC_UPSTREAM}"
+if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" && "${BEDROCK_RUNTIME_UPSTREAM}" == "bedrock" ]]; then
+  ENVOY_ANTHROPIC_UPSTREAM=bedrock-runtime
+fi
 GM_NODE_SECRET="${GM_NODE_SECRET:-}" \
   GM_BENCHMARK_HOST="${BENCHMARK_HOST}" \
   GM_ANTHROPIC_HOST="${ANTHROPIC_HOST}" \
@@ -450,8 +484,9 @@ GM_NODE_SECRET="${GM_NODE_SECRET:-}" \
   "${GMCLI_BIN:-gmcli}" render-envoy \
   --template-dir "${GM_ENVOY_TEMPLATE_DIR:-/etc/envoy}" \
   --out "${RENDERED_CONFIG}" \
-  --select "anthropic=${ANTHROPIC_UPSTREAM}" \
-  --select "openai=${OPENAI_UPSTREAM}"
+  --select "anthropic=${ENVOY_ANTHROPIC_UPSTREAM}" \
+  --select "openai=${OPENAI_UPSTREAM}" \
+  --select "amazon=${BEDROCK_RUNTIME_UPSTREAM}"
 
 if [[ -n "${GM_NODE_SECRET:-}" ]]; then
   log "GM_NODE_SECRET set — envoy enforces x-gm-node-key on inbound requests"
@@ -462,10 +497,13 @@ fi
 log "benchmark route proxies to https://${BENCHMARK_HOST} (GM_NETWORK=${GM_NETWORK})"
 
 if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" ]]; then
-  log "anthropic Bedrock Mantle adapter uses fixed us-east-1 provider and network-selected model bindings"
+  log "anthropic Bedrock route uses network-selected model bindings"
 fi
 if [[ "${OPENAI_UPSTREAM}" == "azure" ]]; then
   log "openai route proxies to Azure OpenAI at https://${OPENAI_HOST}"
+fi
+if [[ "${BEDROCK_RUNTIME_UPSTREAM}" == "bedrock" ]]; then
+  log "amazon Bedrock Runtime adapter uses network-selected model bindings and serves a region only after its account checks pass"
 fi
 
 GM_IMAGE_VERSION="${GM_IMAGE_VERSION:-unknown}"
@@ -501,6 +539,7 @@ NEAR_PROXY_PID=""
 CHUTES_PROXY_PID=""
 KUBETEE_PROXY_PID=""
 BEDROCK_PROXY_PID=""
+BEDROCK_RUNTIME_PID=""
 ATTESTD_PID=""
 ENVOY_PID=""
 # shellcheck disable=SC2317,SC2329  # invoked indirectly via the trap below.
@@ -509,7 +548,7 @@ shutdown() {
   local -a pids=()
   local pid
   for pid in "${ENVOY_PID}" "${ATTESTD_PID}" "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" \
-    "${KUBETEE_PROXY_PID}" "${BEDROCK_PROXY_PID}"; do
+    "${KUBETEE_PROXY_PID}" "${BEDROCK_PROXY_PID}" "${BEDROCK_RUNTIME_PID}"; do
     if [[ -n "${pid}" ]]; then
       pids+=("${pid}")
     fi
@@ -572,12 +611,24 @@ fi
 
 # Start the adapter before Envoy can accept Bedrock requests. It fixes the
 # model selector, Mantle hostname, path, TLS roots and configured credential.
-if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" ]]; then
+if [[ "${ANTHROPIC_UPSTREAM}" == "bedrock" && -n "${BEDROCK_API_KEY:-}" ]]; then
   log "starting Bedrock Mantle adapter on 127.0.0.1:8085"
   gm-bedrock-mantle-proxy &
   BEDROCK_PROXY_PID=$!
   if ! wait_for_loopback_port 8085 "${BEDROCK_PROXY_PID}"; then
     log "error: Bedrock Mantle adapter failed to bind 127.0.0.1:8085"
+    exit 1
+  fi
+fi
+
+# The Runtime adapter answers 503 for a region until that region's account
+# checks pass, so it may start before any check has run.
+if [[ "${BEDROCK_RUNTIME_UPSTREAM}" == "bedrock" ]]; then
+  log "starting Bedrock Runtime adapter on 127.0.0.1:8086"
+  gm-bedrock-runtime-proxy &
+  BEDROCK_RUNTIME_PID=$!
+  if ! wait_for_loopback_port 8086 "${BEDROCK_RUNTIME_PID}"; then
+    log "error: Bedrock Runtime adapter failed to bind 127.0.0.1:8086"
     exit 1
   fi
 fi
@@ -600,7 +651,8 @@ if [[ "${AZURE_ENABLED}" -eq 1 ]]; then
     if ! kill -0 "${ATTESTD_PID}" 2>/dev/null; then
       wait "${ATTESTD_PID}" || true
       log "error: attestation server exited before Azure readiness"
-      for pid in "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" "${KUBETEE_PROXY_PID}" "${BEDROCK_PROXY_PID}"; do
+      for pid in "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" "${KUBETEE_PROXY_PID}" \
+        "${BEDROCK_PROXY_PID}" "${BEDROCK_RUNTIME_PID}"; do
         if [[ -n "${pid}" ]]; then
           kill -TERM "${pid}" 2>/dev/null || true
         fi
@@ -651,6 +703,9 @@ fi
 if [[ -n "${BEDROCK_PROXY_PID}" ]]; then
   SUPERVISED_PIDS+=("${BEDROCK_PROXY_PID}")
 fi
+if [[ -n "${BEDROCK_RUNTIME_PID}" ]]; then
+  SUPERVISED_PIDS+=("${BEDROCK_RUNTIME_PID}")
+fi
 while [[ -z "${FIRST_EXIT_PID}" ]]; do
   RUNNING_PIDS=" $(jobs -pr | tr '\n' ' ') "
   for pid in "${SUPERVISED_PIDS[@]}"; do
@@ -676,6 +731,8 @@ elif [[ -n "${KUBETEE_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${KUBETEE_PROXY_PID
   log "error: KubeTEE verification proxy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ -n "${BEDROCK_PROXY_PID}" && "${FIRST_EXIT_PID}" == "${BEDROCK_PROXY_PID}" ]]; then
   log "error: Bedrock Mantle adapter exited (status ${FIRST_EXIT_STATUS}) — stopping container"
+elif [[ -n "${BEDROCK_RUNTIME_PID}" && "${FIRST_EXIT_PID}" == "${BEDROCK_RUNTIME_PID}" ]]; then
+  log "error: Bedrock Runtime adapter exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 elif [[ "${FIRST_EXIT_PID}" == "${ENVOY_PID}" ]]; then
   log "error: envoy exited (status ${FIRST_EXIT_STATUS}) — stopping container"
 else
