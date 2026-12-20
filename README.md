@@ -238,6 +238,8 @@ slot. With both credential sets, the v2 binding selects Mantle or Runtime per Me
 request. Runtime requests always use the Runtime credentials for signing.
 
 Run `gmcli doctor` before deployment. It can send billable one-token probes.
+Follow the [Bedrock Runtime setup checklist](docs/bedrock-runtime-setup.md) for a new Claude
+Runtime miner.
 See [Bedrock operator requirements](BEDROCK_VERIFY_NOTES.md) for permissions and regional
 admission.
 
@@ -618,6 +620,7 @@ See [Bedrock operator requirements](BEDROCK_VERIFY_NOTES.md).
 | "hotkey isn't registered" | Run `gmcli register-hotkey`, then re-deploy |
 | "a Phala CVM named '…' already exists" on deploy | The worker is still running; see [Updating a running worker](#updating-a-running-worker) |
 | Foundry miner restart-loops right after deploy | Azure attached an Application Insights connection to the resource; delete it — see [Foundry setup](docs/foundry-setup.md) |
+| Bedrock Runtime doctor check fails | Follow the [Bedrock Runtime setup checklist](docs/bedrock-runtime-setup.md) |
 | Token expired prompt on every command | Run `gmcli login` to refresh |
 | Wrong network (testnet vs mainnet) | Pass `--network mainnet` or `--network testnet` |
 

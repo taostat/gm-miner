@@ -2,7 +2,7 @@
 
 The measured Runtime adapter signs verification and inference requests with
 the same IAM credentials. Set both `BEDROCK_RUNTIME_ACCESS_KEY_ID` and
-`BEDROCK_RUNTIME_SECRET_ACCESS_KEY` as described in the [setup guide](README.md).
+`BEDROCK_RUNTIME_SECRET_ACCESS_KEY` as described in the [Runtime setup guide](docs/bedrock-runtime-setup.md).
 Select `--anthropic-upstream bedrock` to serve Claude Messages.
 
 ## Credential and least-privilege policy
@@ -49,18 +49,25 @@ verification actions:
 }
 ```
 
-`Resource: "*"` on inference actions lets a new registry binding work without
-an IAM policy edit. An operator who scopes these resources must update the
-policy when adding a binding.
+If you scope the two inference actions, include the inference profile and
+its foundation model in the serving region. Also include the following
+resources for each binding.
+
+- For [geographic profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/geographic-cross-region-inference.html),
+  include the foundation model in every destination region.
+- For [global profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html),
+  include the global foundation model ARN with empty region and account fields.
 
 ## Regional admission
 
 The adapter and `gmcli doctor` read `GET /model-bindings/bedrock/v2` from the
 selected network's registry over HTTPS. Every region in a Runtime binding's
 `verify_regions`, including its serving region, must have current verification
-for the selected profile. Runtime verification and `gmcli doctor` check each
-inference profile's model ARN regions against every applicable binding row's
-`verify_regions`. The regional account mode must belong to every applicable
+for the selected profile. The profile must be `ACTIVE` and `SYSTEM_DEFINED`
+in each of those regions, with a nonempty list of valid regional model ARNs.
+From the serving region, every model ARN region for that profile must be in
+the row's `verify_regions`.
+The regional account mode must belong to every applicable
 row's `retention_modes`. The registry can specify `none`, `default` and
 `aws_review`. Fable 5.x requires a binding with only `aws_review`.
 
@@ -74,8 +81,9 @@ region under unchanged inputs stops the worker.
 
 The first full CloudTrail history check after process start uses the same
 89-day lookback as `gmcli doctor`. Later checks resume from the last successful
-check with the verifier's normal overlap. A CloudTrail lookup that cannot
-complete leaves the region unadmitted.
+check with the verifier's normal overlap. Required regional CloudTrail
+lookups must complete and regional history must pass. Organizations history
+in `us-east-1` is informational in `gmcli doctor`.
 
 ## Inference
 
