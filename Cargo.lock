@@ -3093,6 +3093,7 @@ dependencies = [
  "anyhow",
  "aws-credential-types",
  "aws-sigv4",
+ "chrono",
  "futures-util",
  "hex",
  "hyper",

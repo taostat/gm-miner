@@ -622,7 +622,10 @@ fn bedrock_history_checks(report: &BedrockHistoryAuditReport) -> Vec<Check> {
     for event in &report.organization_events {
         organization_notes.push(format!(
             "not a complete record: {} at {} in {} by {}",
-            event.event_name, event.timestamp, event.region, event.caller_arn
+            event.event_name,
+            event.timestamp_text(),
+            event.region,
+            event.caller_arn
         ));
     }
     checks.push(Check::info(
@@ -656,17 +659,29 @@ fn bedrock_regional_history_check(audit: &BedrockHistoryAudit) -> Check {
     let mut notes = vec!["checks regional capture-setting history".to_owned()];
     for finding in &audit.findings {
         notes.push(format!(
-            "{} at {} in {} by {}\nreview: deleting the current setting cannot remove this historical event; confirm the current state in the Bedrock runtime checks",
+            "{} at {} in {} by {}",
             finding.event_name,
-            finding.timestamp,
+            finding.timestamp_text(),
             finding.region,
             finding.caller_arn,
+        ));
+    }
+    if let Some(clear_at) = audit.findings_clear_at() {
+        notes.push(format!(
+            "fix: Runtime serving in {} stays closed until {}. Serve from an AWS account with no \
+             such change in the last {} days, or wait until then.",
+            audit.region,
+            clear_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            gm_bedrock_verify::CLOUDTRAIL_HISTORY_LOOKBACK.as_secs() / 86_400,
         ));
     }
     for event in &audit.informational {
         notes.push(format!(
             "informational: {} at {} in {} by {}",
-            event.event_name, event.timestamp, event.region, event.caller_arn
+            event.event_name,
+            event.timestamp_text(),
+            event.region,
+            event.caller_arn
         ));
     }
     for error in &audit.read_errors {
@@ -1359,7 +1374,7 @@ mod tests {
                 region: "us-east-2".to_owned(),
                 findings: vec![BedrockHistoryEvent {
                     check: "C1",
-                    timestamp: "2026-12-08T10:00:00Z".to_owned(),
+                    timestamp: history_time("2026-12-08T10:00:00Z"),
                     region: "us-east-2".to_owned(),
                     event_name: "PutModelInvocationLoggingConfiguration".to_owned(),
                     caller_arn: "arn:aws:iam::123456789012:user/operator".to_owned(),
@@ -1385,11 +1400,9 @@ mod tests {
         assert!(rendered.contains("[!!] Bedrock change history us-east-2"));
         assert!(rendered.contains("checks regional capture-setting history"));
         assert!(rendered.contains("2026-12-08T10:00:00Z"));
+        assert!(rendered.contains("stays closed until 2027-03-07T10:00:00Z."));
         assert!(rendered.contains("PutModelInvocationLoggingConfiguration"));
         assert!(rendered.contains("arn:aws:iam::123456789012:user/operator"));
-        assert!(
-            rendered.contains("deleting the current setting cannot remove this historical event")
-        );
         assert!(rendered.contains("Grant cloudtrail:LookupEvents"));
         assert!(rendered.contains("[--] Bedrock C7 Organizations history"));
         assert!(rendered.contains("not a complete record"));
@@ -1402,13 +1415,82 @@ mod tests {
         assert!(!rendered.contains("delete-model-invocation-logging-configuration"));
     }
 
+    fn history_time(text: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(text)
+            .expect("RFC 3339 fixture")
+            .with_timezone(&chrono::Utc)
+    }
+
+    fn history_with_findings(region: &str, timestamps: &[&str]) -> BedrockHistoryAudit {
+        let mut audit = empty_history(region);
+        audit.findings = timestamps
+            .iter()
+            .map(|timestamp| BedrockHistoryEvent {
+                check: "C1",
+                timestamp: history_time(timestamp),
+                region: region.to_owned(),
+                event_name: "PutModelInvocationLoggingConfiguration".to_owned(),
+                caller_arn: "arn:aws:iam::123456789012:user/operator".to_owned(),
+            })
+            .collect();
+        audit
+    }
+
+    #[test]
+    fn bedrock_history_doctor_reports_the_latest_clear_date_per_region() {
+        let report = BedrockHistoryAuditReport {
+            audits: vec![
+                history_with_findings(
+                    "us-east-2",
+                    &["2026-12-07T15:05:05Z", "2026-12-07T15:05:05.125Z"],
+                ),
+                history_with_findings("us-west-2", &["2024-02-29T00:00:00Z"]),
+            ],
+            organization_events: Vec::new(),
+            informational: Vec::new(),
+            lookup_count: 2,
+        };
+        let rendered = super::bedrock_history_checks(&report)
+            .iter()
+            .map(super::Check::render_text)
+            .collect::<String>();
+
+        for time in [
+            "2026-12-07T15:05:05Z",
+            "2026-12-07T15:05:05.125Z",
+            "2024-02-29T00:00:00Z",
+        ] {
+            assert!(rendered.contains(&format!(" at {time} ")), "{rendered}");
+        }
+        let requirements = rendered
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains("Runtime serving"))
+            .collect::<Vec<_>>();
+        let tail = "Serve from an AWS account with no such change in the last 89 days, or wait \
+                    until then.";
+        assert_eq!(
+            requirements,
+            [
+                format!(
+                    "fix: Runtime serving in us-east-2 stays closed until \
+                     2027-03-06T15:05:05.125Z. {tail}"
+                ),
+                format!(
+                    "fix: Runtime serving in us-west-2 stays closed until \
+                     2024-05-28T00:00:00Z. {tail}"
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn c7_history_event_is_always_rendered_as_incomplete_information() {
         let report = BedrockHistoryAuditReport {
             audits: vec![empty_history("us-east-2")],
             organization_events: vec![BedrockHistoryEvent {
                 check: "C7",
-                timestamp: "2026-12-08T10:00:00Z".to_owned(),
+                timestamp: history_time("2026-12-08T10:00:00Z"),
                 region: "us-east-1".to_owned(),
                 event_name: "AttachPolicy".to_owned(),
                 caller_arn: "arn:aws:iam::123456789012:user/operator".to_owned(),
@@ -1437,7 +1519,7 @@ mod tests {
                 region: "us-east-2".to_owned(),
                 findings: vec![BedrockHistoryEvent {
                     check: "C1",
-                    timestamp: "1796655905.25".to_owned(),
+                    timestamp: history_time("2026-12-07T15:05:05.25Z"),
                     region: "us-east-2".to_owned(),
                     event_name: "PutModelInvocationLoggingConfiguration".to_owned(),
                     caller_arn: "arn:aws:iam::123456789012:user/operator".to_owned(),

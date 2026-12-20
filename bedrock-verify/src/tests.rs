@@ -2674,11 +2674,11 @@ async fn redacted_live_cloudtrail_samples_use_the_observed_event_shapes() {
     assert_eq!(audits[0].informational.len(), 2);
     assert!(audits[0].findings.iter().any(|event| {
         event.event_name == "PutEnforcedGuardrailConfiguration"
-            && event.timestamp == "1796666931.125"
+            && event.timestamp_text() == "2026-12-07T18:08:51.125Z"
     }));
     assert!(audits[0].informational.iter().any(|event| {
         event.event_name == "DeleteEnforcedGuardrailConfiguration"
-            && event.timestamp == "1796666936.875"
+            && event.timestamp_text() == "2026-12-07T18:08:56.875Z"
     }));
 }
 
@@ -4677,4 +4677,86 @@ async fn c7_informational_budget_exhaustion_does_not_fail_audit() {
         .informational
         .iter()
         .any(|note| { note.contains("C7 Organizations history") && note.contains("budget") }));
+}
+
+#[tokio::test]
+async fn history_rejects_event_times_outside_the_rfc3339_clear_date_range() {
+    let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+    let event = |seconds: f64| {
+        let mut event = bedrock_event(
+            "PutModelInvocationLoggingConfiguration",
+            Some(json!({"loggingConfig":{"s3Config":{}}})),
+        );
+        event["EventTime"] = json!(seconds);
+        event
+    };
+    put_history_events(
+        &fixture,
+        REGION,
+        [
+            event(0.0),
+            event(253_394_611_199.999), // Last millisecond that clears in 9999.
+            event(253_394_611_200.0),   // Clears in 10000.
+            event(253_402_300_800.0),   // Event itself is in 10000.
+            event(-0.000_1),
+            event(-0.0),
+            event(f64::MAX),
+        ],
+    );
+    let report = history(&verifier).await.expect("history audit");
+    let audit = &report[0];
+    assert_eq!(audit.findings.len(), 2);
+    assert!(audit
+        .findings
+        .iter()
+        .any(|event| event.timestamp_text() == "1970-01-01T00:00:00Z"));
+    assert_eq!(
+        audit
+            .findings_clear_at()
+            .expect("valid clear date")
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        "9999-12-31T23:59:59.999Z"
+    );
+    assert_eq!(audit.read_errors.len(), 1);
+    assert_eq!(
+        audit.read_errors[0].kind,
+        VerificationFailureKind::Definitive
+    );
+    assert!(audit.read_errors[0].message.contains("malformed"));
+}
+
+#[test]
+fn history_findings_clear_after_the_latest_finding_leaves_the_lookback() {
+    let event = |text: &str| super::BedrockHistoryEvent {
+        check: "C1",
+        timestamp: chrono::DateTime::parse_from_rfc3339(text)
+            .expect("RFC 3339 fixture")
+            .with_timezone(&chrono::Utc),
+        region: REGION.to_owned(),
+        event_name: "PutModelInvocationLoggingConfiguration".to_owned(),
+        caller_arn: "arn:aws:iam::123456789012:user/operator".to_owned(),
+    };
+    let mut audit = super::BedrockHistoryAudit {
+        region: REGION.to_owned(),
+        findings: Vec::new(),
+        informational: vec![event("2026-12-20T00:00:00Z")],
+        read_errors: Vec::new(),
+    };
+    assert_eq!(audit.findings_clear_at(), None);
+
+    audit.findings = vec![
+        event("2026-12-07T15:05:05.125Z"),
+        event("2026-12-01T00:00:00Z"),
+    ];
+    let clear_at = audit
+        .findings_clear_at()
+        .expect("findings have a clear date");
+    assert_eq!(
+        clear_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        "2027-03-06T15:05:05.125Z"
+    );
+    assert_eq!(
+        audit.findings[0].timestamp_text(),
+        "2026-12-07T15:05:05.125Z"
+    );
 }

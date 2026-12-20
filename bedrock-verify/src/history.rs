@@ -9,6 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout_at, Instant, Instant as TokioInstant};
@@ -65,7 +66,7 @@ struct HistoryBudget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BedrockHistoryEvent {
     pub check: &'static str,
-    pub timestamp: String,
+    pub timestamp: DateTime<Utc>,
     pub region: String,
     pub event_name: String,
     pub caller_arn: String,
@@ -84,6 +85,22 @@ pub struct BedrockHistoryAudit {
     pub findings: Vec<BedrockHistoryEvent>,
     pub informational: Vec<BedrockHistoryEvent>,
     pub read_errors: Vec<BedrockHistoryReadError>,
+}
+
+impl BedrockHistoryEvent {
+    #[must_use]
+    pub fn timestamp_text(&self) -> String {
+        self.timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+    }
+}
+
+impl BedrockHistoryAudit {
+    /// The time the latest finding leaves the history window, or `None` without findings.
+    #[must_use]
+    pub fn findings_clear_at(&self) -> Option<DateTime<Utc>> {
+        let latest = self.findings.iter().map(|event| event.timestamp).max()?;
+        finding_clear_at(latest)
+    }
 }
 
 /// Results from one `verify_since` call.
@@ -1021,14 +1038,9 @@ fn parse_cloudtrail_event(
     }
     let timestamp = event
         .get("EventTime")
-        .and_then(Value::as_number)
-        .filter(|timestamp| {
-            timestamp
-                .as_f64()
-                .is_some_and(|value| value.is_finite() && value >= 0.0)
-        })
-        .ok_or(VerificationError::CloudTrailMalformed("invalid EventTime"))?
-        .to_string();
+        .and_then(Value::as_f64)
+        .and_then(event_time_from_seconds)
+        .ok_or(VerificationError::CloudTrailMalformed("invalid EventTime"))?;
     let cloudtrail_event = event.get("CloudTrailEvent").and_then(Value::as_str).ok_or(
         VerificationError::CloudTrailMalformed("missing CloudTrailEvent"),
     )?;
@@ -1309,8 +1321,34 @@ fn is_throttling(error: &VerificationError) -> bool {
 fn format_finding(event: &BedrockHistoryEvent) -> String {
     format!(
         "{} {} at {} in {} by {}",
-        event.check, event.event_name, event.timestamp, event.region, event.caller_arn
+        event.check,
+        event.event_name,
+        event.timestamp_text(),
+        event.region,
+        event.caller_arn
     )
+}
+
+fn event_time_from_seconds(seconds: f64) -> Option<DateTime<Utc>> {
+    // A negative JSON number can underflow to -0.0, which compares equal to zero.
+    if !seconds.is_finite() || seconds.is_sign_negative() {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "from_timestamp_millis rejects values outside chrono's range"
+    )]
+    let timestamp = DateTime::from_timestamp_millis((seconds * 1000.0).round() as i64)?;
+    // Both the event and its later clear date must fit RFC 3339's four-digit year.
+    finding_clear_at(timestamp)?;
+    Some(timestamp)
+}
+
+fn finding_clear_at(timestamp: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let lookback = chrono::Duration::from_std(CLOUDTRAIL_HISTORY_LOOKBACK).ok()?;
+    timestamp
+        .checked_add_signed(lookback)
+        .filter(|date| date.year() <= 9999)
 }
 
 fn format_read_error(error: &BedrockHistoryReadError) -> String {
