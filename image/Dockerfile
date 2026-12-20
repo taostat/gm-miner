@@ -125,10 +125,13 @@ RUN apt-get update \
         "${cert_file}" >> /tmp/ca-digests || exit 1; \
     fi; \
   done \
-  && ! grep -i \
-    -e 'd7a7a0fb5d7e2731d771e9484ebcdef71d5f0c3e0a2948782bc83ee0ea699ef4' \
-    -e '86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b' \
-    /tmp/ca-digests \
+  && { \
+    grep -i \
+      -e 'd7a7a0fb5d7e2731d771e9484ebcdef71d5f0c3e0a2948782bc83ee0ea699ef4' \
+      -e '86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b' \
+      /tmp/ca-digests; \
+    test "$?" -eq 1; \
+  } \
   && rm /tmp/ca-digests
 
 ## Image version — set at build time by the build pipeline.
