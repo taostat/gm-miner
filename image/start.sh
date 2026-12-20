@@ -541,7 +541,7 @@ wait_until_ready() {
   return 1
 }
 
-# shellcheck disable=SC2329 # wait_until_ready invokes it as a probe command.
+# shellcheck disable=SC2317,SC2329 # wait_until_ready invokes it as a probe command.
 loopback_port_open() {
   (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
