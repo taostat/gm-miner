@@ -26,7 +26,7 @@ use gm_bedrock_verify::{
 #[cfg(test)]
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
-use serde_json::{Map, Value};
+use serde_json::{value::to_raw_value, value::RawValue, Map, Value};
 use tokio::{
     net::TcpListener,
     sync::{watch, Notify, RwLock},
@@ -42,13 +42,15 @@ use crate::{
         BoundedBodyError, ModelBinding,
     },
     bedrock_mantle::{
-        is_upstream_error, production_http_client_with_user_agent, response as mantle_response,
-        response_with_binding_revision, signals_prompt_too_long, validate_execution_headers,
-        ERROR_BODY_WAIT, MAX_ERROR_BODY, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, MAX_STREAM_FRAME,
-        MAX_STREAM_PREAMBLE, MODEL_BINDING_REVISION_HEADER,
+        find_sse_frame, is_upstream_error, partial_frame_too_large,
+        production_http_client_with_user_agent, response as mantle_response,
+        response_with_binding_revision, rewrite_model, signals_prompt_too_long,
+        validate_execution_headers, ERROR_BODY_WAIT, MAX_ERROR_BODY, MAX_REQUEST_BODY,
+        MAX_RESPONSE_BODY, MAX_STREAM_FRAME, MAX_STREAM_PREAMBLE, MODEL_BINDING_REVISION_HEADER,
     },
     strict_json::parse_unique_json,
     upstream_proxy::retry_after_secs,
+    usage::{require_billable, Counts},
 };
 
 /// Loopback address used by the Runtime adapter.
@@ -596,7 +598,7 @@ async fn handle_messages_request(
 ) -> Response<Body> {
     match forward_messages_request(state.0, request).await {
         Ok(response) => response,
-        Err(error) => error.into_response(),
+        Err(error) => error.into_response(BedrockBindingEndpoint::Runtime),
     }
 }
 
@@ -622,9 +624,9 @@ async fn forward_messages_request(
         .await
         .map_err(|_| crate::bedrock_mantle::Reject::BodyTooLarge)?;
     let crate::bedrock_mantle::PreparedRequestBody {
-        mut fields,
         model,
         stream_response,
+        ..
     } = crate::bedrock_mantle::prepare_request_body(&bytes)?;
 
     let (binding, shared) = state
@@ -643,12 +645,8 @@ async fn forward_messages_request(
     if !binding_verification_is_current(&binding, &shared.verification_gate, TokioInstant::now()) {
         return Err(crate::bedrock_mantle::Reject::BindingsUnavailable);
     }
-    fields.insert(
-        "model".to_owned(),
-        Value::String(binding.upstream_model.clone()),
-    );
-    let upstream_body =
-        serde_json::to_vec(&fields).map_err(|_| crate::bedrock_mantle::Reject::InvalidBody)?;
+    let upstream_body = rewrite_model(&bytes, &binding.upstream_model, false)
+        .map_err(|_| crate::bedrock_mantle::Reject::InvalidBody)?;
     let accept = if stream_response {
         "text/event-stream"
     } else {
@@ -679,6 +677,7 @@ async fn forward_messages_request(
     crate::bedrock_mantle::finish_anthropic_response(
         upstream,
         crate::bedrock_mantle::ResponseIdentity {
+            endpoint: binding.endpoint,
             response_model: &binding.response_model,
             canonical_model: &binding.model,
             revision: binding.revision,
@@ -985,9 +984,9 @@ async fn forward_request(
         .await
         .map_err(|_| Reject::BodyTooLarge)?;
     let crate::bedrock_mantle::PreparedRequestBody {
-        mut fields,
         model,
         stream_response: streaming,
+        ..
     } = prepare_request_body(&bytes)?;
     let (binding, shared) = state
         .refresh
@@ -1000,21 +999,7 @@ async fn forward_request(
     if !binding_verification_is_current(&binding, &shared.verification_gate, TokioInstant::now()) {
         return Ok(Reject::VerificationNotCurrent.into_response(Some(binding.revision)));
     }
-    fields.insert(
-        "model".to_owned(),
-        Value::String(binding.upstream_model.clone()),
-    );
-    if streaming {
-        let options = fields.entry("stream_options").or_insert(Value::Null);
-        if options.is_null() {
-            *options = Value::Object(Map::new());
-        }
-        let Some(options) = options.as_object_mut() else {
-            return Ok(Reject::InvalidBody.into_response(Some(binding.revision)));
-        };
-        options.insert("include_usage".to_owned(), Value::Bool(true));
-    }
-    let Ok(upstream_body) = serde_json::to_vec(&fields) else {
+    let Ok(upstream_body) = rewrite_model(&bytes, &binding.upstream_model, streaming) else {
         return Ok(Reject::InvalidBody.into_response(Some(binding.revision)));
     };
     let accept = if streaming {
@@ -1253,19 +1238,13 @@ fn canonicalize_chat_response(
     expected_model: &str,
     canonical_model: &str,
 ) -> Result<Vec<u8>, Reject> {
-    let mut value = parse_unique_json(bytes).map_err(|_| Reject::Upstream)?;
-    let object = value.as_object_mut().ok_or(Reject::Upstream)?;
+    let value = parse_unique_json(bytes).map_err(|_| Reject::Upstream)?;
+    let object = value.as_object().ok_or(Reject::Upstream)?;
     if object.get("model").and_then(Value::as_str) != Some(expected_model) {
         return Err(Reject::ModelIdentityMismatch);
     }
-    if !check_chat_result(object)? {
-        return Err(Reject::Upstream);
-    }
-    object.insert(
-        "model".to_owned(),
-        Value::String(canonical_model.to_owned()),
-    );
-    serde_json::to_vec(&value).map_err(|_| Reject::Upstream)
+    check_chat_result(object)?.ok_or(Reject::Upstream)?;
+    rewrite_model(bytes, canonical_model, false).map_err(|_| Reject::Upstream)
 }
 
 async fn upstream_rejection(upstream: reqwest::Response) -> Reject {
@@ -1289,26 +1268,8 @@ async fn upstream_rejection(upstream: reqwest::Response) -> Reject {
 
 #[derive(Default)]
 struct StreamUsage {
-    received: bool,
-}
-
-fn find_runtime_sse_frame(bytes: &[u8]) -> Option<(usize, usize)> {
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte != b'\n' {
-            continue;
-        }
-        let rest = &bytes[index + 1..];
-        let end = if rest.starts_with(b"\n") {
-            index + 2
-        } else if rest.starts_with(b"\r\n") {
-            index + 3
-        } else {
-            continue;
-        };
-        let cr = usize::from(bytes[..index].ends_with(b"\r"));
-        return Some((index - cr, end));
-    }
-    None
+    previous: Counts,
+    current: bool,
 }
 
 async fn prime_chat_stream(
@@ -1321,8 +1282,8 @@ async fn prime_chat_stream(
     let mut pending = BytesMut::new();
     let mut preamble_bytes = 0usize;
     loop {
-        while let Some((frame_end, separator_end)) = find_runtime_sse_frame(&pending) {
-            if separator_end > MAX_STREAM_FRAME {
+        while let Some((frame_end, separator_end)) = find_sse_frame(&pending) {
+            if frame_end > MAX_STREAM_FRAME {
                 return Err(Reject::Upstream);
             }
             let rewritten = rewrite_chat_sse_frame(
@@ -1350,7 +1311,7 @@ async fn prime_chat_stream(
                 }
             }
         }
-        if pending.len() > MAX_STREAM_FRAME {
+        if partial_frame_too_large(&pending) {
             return Err(Reject::Upstream);
         }
         let Some(chunk) = source.next().await else {
@@ -1375,28 +1336,15 @@ fn splice_frame(frame: &[u8], consumed: &[u8], frame_end: usize) -> Bytes {
     output.freeze()
 }
 
-/// Check the token counters on a Bedrock Chat Completions usage object.
-#[must_use]
-fn valid_chat_usage(usage: &Value) -> bool {
-    let count = |name: &str| usage.get(name).and_then(Value::as_u64);
-    let Some(total) =
-        count("prompt_tokens").and_then(|prompt| prompt.checked_add(count("completion_tokens")?))
-    else {
-        return false;
-    };
-    usage
-        .get("total_tokens")
-        .is_none_or(|value| value.as_u64() == Some(total))
-}
-
-fn check_chat_result(object: &Map<String, Value>) -> Result<bool, Reject> {
+fn check_chat_result(object: &Map<String, Value>) -> Result<Option<Counts>, Reject> {
     if is_upstream_error(object) {
         return Err(Reject::Upstream);
     }
     match object.get("usage") {
-        None | Some(Value::Null) => Ok(false),
-        Some(usage) if valid_chat_usage(usage) => Ok(true),
-        Some(_) => Err(Reject::Upstream),
+        None | Some(Value::Null) => Ok(None),
+        Some(usage) => require_billable(usage)
+            .map(Some)
+            .map_err(|_| Reject::Upstream),
     }
 }
 
@@ -1411,7 +1359,7 @@ fn rewrite_chat_sse_frame(
     };
     let data = &frame[start..end];
     if data == b"[DONE]" {
-        if !usage.received {
+        if !usage.current {
             return Err(Reject::Upstream);
         }
         return Ok(ChatSseFrame::Done);
@@ -1419,27 +1367,37 @@ fn rewrite_chat_sse_frame(
     if data.is_empty() {
         return Ok(ChatSseFrame::Other);
     }
-    let mut value = parse_unique_json(data).map_err(|_| Reject::Upstream)?;
-    let object = value.as_object_mut().ok_or(Reject::Upstream)?;
-    // Earlier counts cannot cover later deltas. Only the final JSON chunk
-    // before [DONE] can satisfy a request for usage.
-    usage.received = check_chat_result(object)?;
+    let value = parse_unique_json(data).map_err(|_| Reject::Upstream)?;
+    let object = value.as_object().ok_or(Reject::Upstream)?;
+    // A delta without usage needs a later report, but does not reset the
+    // cumulative counts already reported for this completion.
+    if let Some(counts) = check_chat_result(object)? {
+        if counts.prompt < usage.previous.prompt || counts.completion < usage.previous.completion {
+            return Err(Reject::Upstream);
+        }
+        usage.previous = counts;
+        usage.current = true;
+    } else {
+        usage.current = false;
+    }
     // The gateway treats the presence of an error key as terminal, even
     // when null. check_chat_result has already refused non-null errors.
-    let removed_null_error = object.remove("error").is_some();
     let has_model = object.contains_key("model");
-    if has_model {
-        if object.get("model").and_then(Value::as_str) != Some(expected_model) {
-            return Err(Reject::ModelIdentityMismatch);
-        }
-        object.insert(
-            "model".to_owned(),
-            Value::String(canonical_model.to_owned()),
-        );
-    } else if !removed_null_error {
+    if has_model && object.get("model").and_then(Value::as_str) != Some(expected_model) {
+        return Err(Reject::ModelIdentityMismatch);
+    }
+    if !has_model && !object.contains_key("error") {
         return Ok(ChatSseFrame::ObjectWithoutModel(None));
     }
-    let rewritten = serde_json::to_vec(&value).map_err(|_| Reject::Upstream)?;
+    let mut fields: BTreeMap<String, &RawValue> =
+        serde_json::from_slice(data).map_err(|_| Reject::Upstream)?;
+    fields.remove("error");
+    let model;
+    if has_model {
+        model = to_raw_value(canonical_model).map_err(|_| Reject::Upstream)?;
+        fields.insert("model".to_owned(), &model);
+    }
+    let rewritten = serde_json::to_vec(&fields).map_err(|_| Reject::Upstream)?;
     let mut output = Vec::with_capacity(frame.len() - data.len() + rewritten.len());
     output.extend_from_slice(&frame[..start]);
     output.extend_from_slice(&rewritten);
@@ -1519,8 +1477,8 @@ fn transform_chat_stream(
                 return None;
             }
             loop {
-                if let Some((frame_end, separator_end)) = find_runtime_sse_frame(&state.buffer) {
-                    if separator_end > MAX_STREAM_FRAME {
+                if let Some((frame_end, separator_end)) = find_sse_frame(&state.buffer) {
+                    if frame_end > MAX_STREAM_FRAME {
                         return Some(failed_chat_stream(state, invalid_stream_error()));
                     }
                     let Ok(rewritten) = rewrite_chat_sse_frame(
@@ -1553,7 +1511,7 @@ fn transform_chat_stream(
                     };
                     return Some((Ok(output), state));
                 }
-                if state.buffer.len() > MAX_STREAM_FRAME {
+                if partial_frame_too_large(&state.buffer) {
                     return Some(failed_chat_stream(state, invalid_stream_error()));
                 }
                 match state.source.next().await {
@@ -1614,7 +1572,9 @@ async fn clean_stream_end(pending: &[u8], source: &mut BoxBodyStream) -> Result<
 mod tests {
     use super::*;
     use crate::bedrock_bindings::BINDINGS_FRESHNESS_TTL;
-    use crate::bedrock_mantle::{EXACT_CANONICAL_NO_REPLAY_POLICY, EXECUTION_POLICY_HEADER};
+    use crate::bedrock_mantle::{
+        capture_log, EXACT_CANONICAL_NO_REPLAY_POLICY, EXECUTION_POLICY_HEADER,
+    };
     use axum::{body::to_bytes, http::HeaderMap};
     use serde_json::json;
     use tokio::{
@@ -1837,9 +1797,7 @@ mod tests {
         state: BedrockRuntimeState,
         request: Request<Body>,
     ) -> Response<Body> {
-        forward_messages_request(state, request)
-            .await
-            .unwrap_or_else(crate::bedrock_mantle::Reject::into_response)
+        handle_messages_request(State(AppState(state)), request).await
     }
 
     fn test_state(server: &MockServer, rows: Vec<Value>) -> BedrockRuntimeState {
@@ -2106,6 +2064,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_messages_stream_identifies_the_runtime_adapter() {
+        let upstream = MockServer::start().await;
+        let start = json!({
+            "type": "message_start",
+            "message": {"model": ANTHROPIC_RESPONSE_MODEL, "usage": {"input_tokens": 3}}
+        });
+        Mock::given(method("POST"))
+            .and(path(BEDROCK_RUNTIME_MESSAGES_UPSTREAM_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!("event: message_start\ndata: {start}\n\n"),
+                "text/event-stream",
+            ))
+            .mount(&upstream)
+            .await;
+        let response = send_haiku(&upstream, Some(true)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let ((_, failed), log) = capture_log(read_stream(response.into_body())).await;
+        assert!(failed);
+        assert!(
+            log.contains("missing_terminal") && log.contains("adapter=Runtime"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
     async fn messages_error_with_model_and_usage_is_never_relayed() {
         let upstream = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2118,8 +2101,13 @@ mod tests {
             })))
             .mount(&upstream)
             .await;
-        let response = send_haiku(&upstream, None).await;
+        let (response, log) = capture_log(send_haiku(&upstream, None)).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            log.contains("upstream_response_invalid") && log.contains("adapter=Runtime"),
+            "{log}"
+        );
+        assert!(!log.contains("private diagnostic"));
         let bytes = to_bytes(response.into_body(), 1024)
             .await
             .expect("public error");
@@ -2637,6 +2625,14 @@ mod tests {
             prepare_request_body(br#"{"model":"sample-model","model":"other"}"#).err(),
             Some(Reject::InvalidBody)
         );
+    }
+
+    #[test]
+    fn chat_request_body_accepts_large_tool_schema_integers() {
+        let body = br#"{"model":"sample-model","messages":[{"role":"user","content":"hello"}],"tools":[{"name":"check_value","input_schema":{"type":"object","properties":{"value":{"type":"number","exclusiveMaximum":18446744073709551616}}}}]}"#;
+        let prepared = prepare_request_body(body).expect("chat body");
+        let default_value: Value = serde_json::from_slice(body).expect("serde_json body");
+        assert_eq!(Value::Object(prepared.fields), default_value);
     }
 
     #[test]
@@ -3419,6 +3415,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_preserves_large_tool_schema_bounds_on_the_wire() {
+        let upstream = MockServer::start().await;
+        mount_chat_ok(&upstream).await;
+        Mock::given(method("POST"))
+            .and(path(BEDROCK_RUNTIME_MESSAGES_UPSTREAM_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model":ANTHROPIC_RESPONSE_MODEL,
+                "usage":{"input_tokens":1,"output_tokens":1}
+            })))
+            .mount(&upstream)
+            .await;
+        let schema = r#"{"type":"object","properties":{"id":{"type":"integer","exclusiveMaximum":18446744073709551617}}}"#;
+        let chat = test_state(&upstream, vec![runtime_row()]);
+        chat.set_region_fresh(REGION, TokioInstant::now()).await;
+        let body = format!(
+            r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hello"}}],"tools":[{{"type":"function","function":{{"name":"lookup","parameters":{schema}}}}}]}}"#
+        );
+        assert_eq!(
+            run_request(chat, request(&body, REVISION)).await.status(),
+            StatusCode::OK
+        );
+
+        let messages = messages_test_state(&upstream, vec![anthropic_runtime_row()]);
+        messages
+            .set_region_fresh("us-east-1", TokioInstant::now())
+            .await;
+        let body = format!(
+            r#"{{"model":"{ANTHROPIC_MODEL}","max_tokens":32,"messages":[{{"role":"user","content":"hello"}}],"tools":[{{"name":"lookup","input_schema":{schema}}}]}}"#
+        );
+        assert_eq!(
+            run_messages_request(messages, messages_request(&body, ANTHROPIC_REVISION))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let requests = upstream.received_requests().await.expect("recorded bodies");
+        assert_eq!(requests.len(), 2);
+        for req in requests {
+            let wire = std::str::from_utf8(&req.body).expect("JSON body");
+            assert!(wire.contains("18446744073709551617"), "{wire}");
+        }
+    }
+
+    #[tokio::test]
     async fn rewrites_only_model_and_sends_the_signed_runtime_header_set() {
         let upstream = MockServer::start().await;
         mount_response(
@@ -3620,6 +3661,81 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn chat_frame_limit_excludes_preceding_blank_lines() {
+        let mut frame = format!(r#"data: {{"model":"{RESPONSE_MODEL}","padding":""#).into_bytes();
+        frame.resize(MAX_STREAM_FRAME - 2, b'x');
+        frame.extend_from_slice(b"\"}\n\n");
+        let source = stream::iter([
+            Ok(Bytes::from_static(b"\r")),
+            Ok(Bytes::from_static(b"\n")),
+            Ok(Bytes::from(frame.clone())),
+            Ok(Bytes::from_static(b"\n")),
+            Ok(Bytes::from(frame)),
+            Ok(Bytes::from_static(b"data: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n")),
+        ]).boxed();
+        let mut usage = StreamUsage::default();
+        let (first, pending, source) = prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut usage)
+            .await
+            .expect("first frame at the limit");
+        assert!(first.starts_with(b"\r\ndata: "));
+        let rest = transform_chat_stream(
+            source,
+            pending,
+            RESPONSE_MODEL.to_owned(),
+            MODEL.to_owned(),
+            usage,
+        );
+        let (bytes, failed) = read_stream(Body::from_stream(rest)).await;
+        assert!(!failed);
+        assert!(bytes.starts_with(&first[1..]));
+        assert!(bytes.ends_with(b"data: [DONE]\n\n"));
+    }
+
+    #[tokio::test]
+    async fn chat_frame_limit_excludes_complete_and_split_separators() {
+        let prefix = format!(r#"data: {{"model":"{RESPONSE_MODEL}","padding":""#);
+        let mut frame = prefix.into_bytes();
+        frame.resize(MAX_STREAM_FRAME - 2, b'x');
+        frame.extend_from_slice(b"\"}");
+        for separator in ["\n\n", "\r\n\r\n"] {
+            let mut usage = StreamUsage::default();
+            let mut chunk = frame.clone();
+            chunk.extend_from_slice(separator.as_bytes());
+            let chunk = Bytes::from(chunk);
+            let source = stream::iter([
+                Ok(chunk.clone()),
+                Ok(chunk.slice(..chunk.len() - 1)),
+                Ok(chunk.slice(chunk.len() - 1..)),
+                Ok(Bytes::from_static(b"data: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n")),
+            ]).boxed();
+            let (first, pending, source) =
+                prime_chat_stream(source, RESPONSE_MODEL, MODEL, &mut usage)
+                    .await
+                    .expect("complete first frame at the limit");
+            assert!(first.ends_with(separator.as_bytes()));
+            let mut rest = transform_chat_stream(
+                source,
+                pending,
+                RESPONSE_MODEL.to_owned(),
+                MODEL.to_owned(),
+                usage,
+            );
+            let second = rest
+                .next()
+                .await
+                .expect("second frame")
+                .expect("split separator");
+            assert!(first == second);
+            assert!(rest.next().await.expect("usage").is_ok());
+            assert_eq!(
+                rest.next().await.expect("end").expect("done"),
+                "data: [DONE]\n\n"
+            );
+            assert!(rest.next().await.is_none());
+        }
+    }
+
     async fn assert_incomplete_stream(last: &str, include_usage: bool) {
         let upstream = MockServer::start().await;
         let stream = format!("{}{last}data: [DONE]\n\n", stream_frame(RESPONSE_MODEL));
@@ -3665,7 +3781,10 @@ mod tests {
                 pending,
                 RESPONSE_MODEL.to_owned(),
                 MODEL.to_owned(),
-                StreamUsage { received: true },
+                StreamUsage {
+                    current: true,
+                    ..StreamUsage::default()
+                },
             );
             assert_eq!(
                 rest.next().await.expect("done").expect("empty lines"),
@@ -3674,6 +3793,33 @@ mod tests {
             assert!(rest.next().await.is_none());
         }
         assert_incomplete_stream("data: [DONE]\n\n\n", false).await;
+    }
+
+    #[tokio::test]
+    async fn chat_stream_preserves_numeric_fields_when_rewriting_frames() {
+        let choices = r#""choices":[{"logprobs":{"content":[{"token":"word","logprob":-0.1234567890123456789}]}}]"#;
+        let body = format!(
+            "data: {{\"model\":\"{RESPONSE_MODEL}\",{choices}}}\n\ndata: {{\"error\":null,{choices}}}\n\ndata: {{\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":2}}}}\n\ndata: [DONE]\n\n"
+        );
+        let mut frames = transform_chat_stream(
+            stream::empty().boxed(),
+            BytesMut::from(body.as_bytes()),
+            RESPONSE_MODEL.to_owned(),
+            MODEL.to_owned(),
+            StreamUsage::default(),
+        );
+        for has_model in [true, false] {
+            let frame = frames.next().await.expect("frame").expect("valid delta");
+            let wire = std::str::from_utf8(&frame).expect("UTF-8");
+            assert_eq!(wire.contains(&format!(r#""model":"{MODEL}""#)), has_model);
+            assert!(!wire.contains("\"error\""));
+            assert!(wire.contains("-0.1234567890123456789"), "{wire}");
+        }
+        assert!(frames.next().await.expect("usage").is_ok());
+        assert_eq!(
+            frames.next().await.expect("end").expect("done"),
+            "data: [DONE]\n\n"
+        );
     }
 
     #[tokio::test]
@@ -3752,6 +3898,33 @@ mod tests {
         let (bytes, failed) = read_stream(response.into_body()).await;
         assert!(!failed);
         assert_eq!(bytes, stream.replace(RESPONSE_MODEL, MODEL).as_bytes());
+    }
+
+    #[tokio::test]
+    async fn runtime_stream_keeps_cumulative_counts_across_deltas() {
+        for (prompt, completion, valid) in
+            [(3, 1, false), (1, 4, false), (3, 2, true), (3, 4, true)]
+        {
+            let first =
+                json!({"model":RESPONSE_MODEL,"usage":{"prompt_tokens":3,"completion_tokens":2}});
+            let last = json!({"choices":[],"usage":{"prompt_tokens":prompt,"completion_tokens":completion}});
+            let body = format!(
+                "data: {first}\n\ndata: {{\"usage\":null}}\n\ndata: {last}\n\ndata: [DONE]\n\n"
+            );
+            let upstream = MockServer::start().await;
+            mount_response(&upstream, 200, "text/event-stream", &body).await;
+            let state = test_state(&upstream, vec![runtime_row()]);
+            state.set_region_fresh(REGION, TokioInstant::now()).await;
+            let response = run_request(
+                state,
+                request(&json!({"model":MODEL,"stream":true}).to_string(), REVISION),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let (bytes, failed) = read_stream(response.into_body()).await;
+            assert_eq!(failed, !valid, "{last}");
+            assert_eq!(String::from_utf8_lossy(&bytes).contains("[DONE]"), valid);
+        }
     }
 
     #[tokio::test]

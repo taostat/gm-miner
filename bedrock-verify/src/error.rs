@@ -59,6 +59,11 @@ impl VerificationError {
         decodable: bool,
         body_is_object: bool,
     ) -> Self {
+        // Show the denial that determined the outcome even when the header
+        // suggests throttling. Otherwise keep the usual header precedence.
+        let code = permission_denial_code(code.as_deref(), &body_codes)
+            .map(str::to_owned)
+            .or(code);
         Self::HttpStatus {
             status,
             code,
@@ -190,10 +195,13 @@ pub(crate) fn is_permission_denial(
     body_codes: &[String],
 ) -> bool {
     matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-        || code
-            .into_iter()
-            .chain(body_codes.iter().map(String::as_str))
-            .any(|value| PERMISSION_DENIAL_CODES.contains(&value))
+        || permission_denial_code(code, body_codes).is_some()
+}
+
+fn permission_denial_code<'a>(code: Option<&'a str>, body_codes: &'a [String]) -> Option<&'a str> {
+    code.into_iter()
+        .chain(body_codes.iter().map(String::as_str))
+        .find(|value| PERMISSION_DENIAL_CODES.contains(value))
 }
 
 fn service_code_is_transient(code: Option<&str>) -> bool {

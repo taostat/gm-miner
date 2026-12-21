@@ -1026,6 +1026,16 @@ async fn account_retention_fails_when_binding_intersection_is_empty() {
         .any(|request| request.url.path() == "/data-retention"));
 }
 
+#[test]
+fn retention_fix_keeps_explanatory_text_outside_the_command() {
+    let modes = ["default", "none"];
+    let command = "aws bedrock put-account-data-retention --mode default --region us-east-2";
+    assert_eq!(super::retention_modes_fix(REGION, &modes), command);
+    let project = super::default_project_fix(REGION, &modes);
+    assert!(project.contains(&format!("`{command}`")));
+    assert!(project.contains("default, none"));
+}
+
 #[tokio::test]
 async fn default_project_retention_names_the_region_allowed_modes() {
     let (verifier, fixture, _server) = verifier_with_default_fixture().await;
@@ -1278,6 +1288,9 @@ async fn chat_completion_probe_rejects_an_explicit_error_before_model_echo() {
         .chat_completion_model_echo(&credentials(), REGION, SELECTOR)
         .await
         .expect_err("an explicit Chat error is not a successful probe");
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains("reported an error"), "{diagnostic}");
+    assert!(!diagnostic.contains("reported failure"));
     assert_eq!(
         classify_verification_error(&error),
         VerificationFailureKind::Transient
@@ -1386,10 +1399,56 @@ async fn anthropic_messages_probe_rejects_an_error_with_a_matching_model() {
         .anthropic_messages_model_echo(&credentials(), REGION, "us.anthropic.claude-haiku-5-5")
         .await
         .expect_err("a typed Anthropic error is not a successful probe");
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains("reported an error"), "{diagnostic}");
+    assert!(!diagnostic.contains("reported failure"));
     assert_eq!(
         classify_verification_error(&error),
         VerificationFailureKind::Transient
     );
+}
+
+#[tokio::test]
+async fn runtime_inference_probes_require_status_200_and_json_media_type() {
+    let probes = [
+        (
+            "POST /openai/v1/chat/completions",
+            r#"{"model":"us.amazon.sample-model","usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+            false,
+        ),
+        (
+            "POST /anthropic/v1/messages",
+            r#"{"model":"us.anthropic.claude-haiku-5-5","usage":{"input_tokens":3,"output_tokens":1}}"#,
+            true,
+        ),
+    ];
+    for (path, body, anthropic) in probes {
+        for (status, media_type) in [(201, "application/json"), (200, "text/plain")] {
+            let (verifier, fixture, _server) = verifier_with_default_fixture().await;
+            put_override(
+                &fixture,
+                path,
+                ResponseTemplate::new(status).set_body_raw(body, media_type),
+            );
+            let result = if anthropic {
+                verifier
+                    .anthropic_messages_model_echo(
+                        &credentials(),
+                        REGION,
+                        "us.anthropic.claude-haiku-5-5",
+                    )
+                    .await
+            } else {
+                verifier
+                    .chat_completion_model_echo(&credentials(), REGION, SELECTOR)
+                    .await
+            };
+            assert!(
+                result.is_err(),
+                "the {path} probe must reject HTTP {status} with {media_type}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -3657,9 +3716,14 @@ async fn unrelated_event_source_is_skipped_and_pagination_continues() {
 
 #[tokio::test]
 async fn cloudtrail_access_denial_is_definitive_and_names_the_permission() {
-    for code in ["AccessDeniedException", "UnrecognizedClientException"] {
+    for (status, code) in [
+        (400, "AccessDeniedException"),
+        (400, "UnrecognizedClientException"),
+        (403, "UnrecognizedClientException"),
+        (403, "ExpiredTokenException"),
+    ] {
         let (verifier, fixture, _server) = verifier_with_default_fixture().await;
-        let response = ResponseTemplate::new(400)
+        let response = ResponseTemplate::new(status)
             .insert_header("x-amzn-errortype", code)
             .set_body_json(json!({"__type":code,"message":"denied"}));
         put_history_responses(
@@ -3674,6 +3738,12 @@ async fn cloudtrail_access_denial_is_definitive_and_names_the_permission() {
         let read_error = &audits[0].read_errors[0];
         assert_eq!(read_error.kind, VerificationFailureKind::Definitive);
         assert!(read_error.fix.contains("cloudtrail:LookupEvents"));
+        if code == "AccessDeniedException" {
+            assert!(read_error.fix.contains("Grant cloudtrail:LookupEvents"));
+        } else {
+            assert!(read_error.fix.contains("credentials"), "{read_error:?}");
+            assert!(!read_error.fix.contains("Grant"), "{read_error:?}");
+        }
         let verify_error = poll(&verifier)
             .await
             .expect_err("the gate cannot pass a denied history read");
@@ -3820,10 +3890,10 @@ async fn cloudtrail_denial_under_a_throttling_code_is_not_retried() {
         vec![denied, cloudtrail_response(Vec::new(), None)],
     );
     let audits = history(&verifier).await.expect("valid history region");
-    assert_eq!(
-        audits[0].read_errors[0].kind,
-        VerificationFailureKind::Definitive
-    );
+    let error = &audits[0].read_errors[0];
+    assert_eq!(error.kind, VerificationFailureKind::Definitive);
+    assert!(error.message.contains("AccessDeniedException"), "{error:?}");
+    assert!(!error.message.contains("ThrottlingException"), "{error:?}");
     let fixture = fixture.lock().expect("fixture lock");
     assert_eq!(
         fixture.history_calls.get(&format!("{REGION}:{event_name}")),
@@ -3881,6 +3951,10 @@ async fn malformed_cloudtrail_event_fails_closed() {
         !audits[0].read_errors.is_empty(),
         "a malformed recognized event must not be ignored"
     );
+    assert!(!audits[0].read_errors[0]
+        .fix
+        .to_lowercase()
+        .contains("grant"));
     assert_eq!(
         audits[0].read_errors[0].kind,
         VerificationFailureKind::Definitive

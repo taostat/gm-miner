@@ -524,7 +524,11 @@ fn image_is_approved_with(args: &DeployArgs, approved: &ImageVersion, feature: &
     {
         return false;
     }
-    let Some(image_ref) = approved.image_ref.as_deref() else {
+    let Some(image_ref) = approved
+        .image_ref
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    else {
         return false;
     };
     if args
@@ -2568,6 +2572,14 @@ mod tests {
             .features
             .push("bedrock-mantle-model-bindings-v1".to_owned());
         assert!(image_is_bedrock_mantle_capable(&deploy_args(), &approved));
+        let empty_image_ref = ImageVersion {
+            image_ref: Some(String::new()),
+            ..approved.clone()
+        };
+        assert!(!image_is_bedrock_mantle_capable(
+            &deploy_args(),
+            &empty_image_ref
+        ));
 
         let mut args = deploy_args();
         args.image_ref.clone_from(&approved.image_ref);

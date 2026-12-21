@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use reqwest::{Method, StatusCode};
+use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout_at, Instant, Instant as TokioInstant};
 
@@ -1257,42 +1257,41 @@ fn append_read(audit: &mut BedrockHistoryAudit, read: HistoryRead) {
 
 fn history_read_error(error: VerificationError, lookup_region: &str) -> BedrockHistoryReadError {
     let kind = classify(&error);
-    let code = match &error {
-        VerificationError::HttpStatus { code, .. } => code.as_deref(),
-        _ => None,
-    };
-    let denied = matches!(
-        code,
-        Some("AccessDeniedException" | "UnrecognizedClientException")
-    ) || matches!(
-        &error,
+    let (message, fix) = match error {
         VerificationError::HttpStatus {
-            status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+            status,
+            code,
+            body_codes,
             ..
+        } if super::is_permission_denial(status, code.as_deref(), &body_codes) =>
+        {
+            let fix = match code.as_deref() {
+                Some(
+                    "AccessDenied" | "AccessDeniedException" | "NotAuthorized"
+                    | "NotAuthorizedException" | "UnauthorizedOperation",
+                ) => format!(
+                    "Grant cloudtrail:LookupEvents to the verification IAM user for {lookup_region}."
+                ),
+                _ => format!(
+                    "Check the AWS credentials used for cloudtrail:LookupEvents in {lookup_region} \
+                     and confirm the IAM user has permission."
+                ),
+            };
+            let reason = code.unwrap_or_else(|| format!("HTTP {status}"));
+            (format!("AWS denied CloudTrail LookupEvents ({reason})"), fix)
         }
-    );
-    if denied {
-        let code = code.unwrap_or("AccessDenied");
-        return BedrockHistoryReadError {
-            message: format!("AWS denied CloudTrail LookupEvents ({code})"),
-            fix: format!(
-                "Grant cloudtrail:LookupEvents to the verification IAM user for {lookup_region}."
-            ),
-            kind: VerificationFailureKind::Definitive,
-        };
-    }
-    let message = match error {
-        VerificationError::CloudTrailMalformed(_) => {
-            "CloudTrail LookupEvents returned a malformed response".to_owned()
-        }
-        error => format!("CloudTrail LookupEvents could not complete: {error}"),
-    };
-    let fix = if kind == VerificationFailureKind::Transient {
-        "Retry the CloudTrail history check when AWS is available.".to_owned()
-    } else {
-        format!(
-            "Check the CloudTrail LookupEvents response and grant cloudtrail:LookupEvents to the verification IAM user for {lookup_region}."
-        )
+        VerificationError::CloudTrailMalformed(_) => (
+            "CloudTrail LookupEvents returned a malformed response".to_owned(),
+            format!("Inspect the CloudTrail LookupEvents response in {lookup_region} and retry the history check."),
+        ),
+        error => (
+            format!("CloudTrail LookupEvents could not complete: {error}"),
+            if kind == VerificationFailureKind::Transient {
+                "Retry the CloudTrail history check when AWS is available.".to_owned()
+            } else {
+                format!("Check the CloudTrail LookupEvents request and response in {lookup_region}.")
+            },
+        ),
     };
     BedrockHistoryReadError { message, fix, kind }
 }

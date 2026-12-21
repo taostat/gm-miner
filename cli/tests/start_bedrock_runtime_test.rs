@@ -55,12 +55,20 @@ fn start_command(root: &Path) -> Command {
 
 /// A service mock that records its start and its SIGTERM. Given a `port`, it
 /// listens there first, as the adapters do. With `GM_TEST_<NAME>_EXIT` set it
-/// exits with that status once attestd and Envoy are up.
+/// exits with that status once attestd and Envoy are up, or during Azure readiness.
 fn service(name: &str, port: Option<u16>) -> String {
     let upper = name.to_ascii_uppercase().replace('-', "_");
     let port = port.map_or_else(|| "0".to_owned(), |port| port.to_string());
     format!(
         r#"#!/usr/bin/env bash
+if [[ "${{1:-}}" == "--verify-azure-once" ]]; then exit 0; fi
+if [[ "${{1:-}}" == "--check-ready" ]]; then
+    # Report ready only once the adapter has exited.
+    read -r pid < "$GM_TEST_MARKERS/gm-bedrock-runtime-proxy" || exit 1
+    touch "$GM_TEST_MARKERS/check-ready"
+    ! kill -0 "$pid" 2>/dev/null
+    exit $?
+fi
 exec python3 -I -c '
 import os, signal, socket, sys, time
 markers = os.environ["GM_TEST_MARKERS"]
@@ -74,10 +82,12 @@ if {port}:
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", {port}))
     listener.listen()
-open(os.path.join(markers, name), "w").close()
+with open(os.path.join(markers, name), "w") as marker:
+    print(os.getpid(), file=marker)
 status = os.environ.get("GM_TEST_{upper}_EXIT")
 if status:
-    for peer in ("gm-miner-attestd", "envoy"):
+    ready = "check-ready" if os.environ.get("OPENAI_UPSTREAM") == "azure" else "envoy"
+    for peer in ("gm-miner-attestd", ready):
         for _ in range(400):
             if os.path.exists(os.path.join(markers, peer)):
                 break
@@ -188,6 +198,24 @@ fn runtime_adapter_exit_stops_the_container_and_names_it() {
     for service in ["envoy", "gm-miner-attestd", "gm-bedrock-mantle-proxy"] {
         assert!(runtime.stopped(service), "{service} not stopped: {stderr}");
     }
+}
+
+#[test]
+fn runtime_exit_during_azure_readiness_prevents_envoy_start() {
+    let keys: Vec<_> = RUNTIME_KEYS
+        .into_iter()
+        .chain([
+            ("OPENAI_UPSTREAM", "azure"),
+            ("AZURE_OPENAI_ENDPOINT", "https://acct.openai.azure.com"),
+            ("AZURE_OPENAI_API_KEY", "azure-key"),
+        ])
+        .collect();
+    let runtime = run(&keys, &[("gm-bedrock-runtime-proxy", 17)]);
+    let stderr = runtime.stderr();
+    assert!(runtime.started("check-ready"), "{stderr}");
+    assert_eq!(runtime.output.status.code(), Some(17), "{stderr}");
+    assert!(!stderr.contains("starting envoy"), "{stderr}");
+    assert!(runtime.stopped("gm-miner-attestd"), "{stderr}");
 }
 
 #[test]
