@@ -40,6 +40,7 @@ use crate::bedrock_bindings::{
 use crate::mantle_rejection::{self, MantleRejection, PublicRejection};
 use crate::strict_json::parse_unique_json;
 use crate::upstream_proxy;
+use crate::usage::Counts;
 use gm_bedrock_verify::{
     parse_bindings_v1, valid_model_id, BedrockBindingEndpoint, BEDROCK_MANTLE_BINDINGS_PATH,
 };
@@ -500,7 +501,7 @@ async fn forward_request(
         return Err(Reject::UnsupportedModel);
     }
     let upstream_body =
-        rewrite_model(&bytes, &binding.upstream_model, false).map_err(|_| Reject::InvalidBody)?;
+        rewrite_model(&bytes, &binding.upstream_model).map_err(|_| Reject::InvalidBody)?;
     let mut upstream_request = state
         .client
         .post(url)
@@ -787,24 +788,20 @@ pub(crate) fn prepare_request_body(bytes: &[u8]) -> Result<PreparedRequestBody, 
 
 /// Use only after duplicate-aware validation. Serializing the parsed Value
 /// would round large integers in tool schemas and tool arguments through f64.
-pub(crate) fn rewrite_model(
-    bytes: &[u8],
-    model: &str,
-    include_chat_usage: bool,
-) -> serde_json::Result<Vec<u8>> {
-    let mut fields: BTreeMap<String, &RawValue> = serde_json::from_slice(bytes)?;
-    let model = to_raw_value(model)?;
-    fields.insert("model".to_owned(), &model);
-    let stream_options;
-    if include_chat_usage {
-        let mut options: BTreeMap<String, &RawValue> = match fields.get("stream_options") {
-            Some(raw) if raw.get() != "null" => serde_json::from_str(raw.get())?,
-            _ => BTreeMap::new(),
-        };
-        options.insert("include_usage".to_owned(), RawValue::TRUE);
-        stream_options = to_raw_value(&options)?;
-        fields.insert("stream_options".to_owned(), &stream_options);
-    }
+pub(crate) fn rewrite_model(bytes: &[u8], model: &str) -> serde_json::Result<Vec<u8>> {
+    rewrite_raw_fields(bytes, |fields| {
+        let model = to_raw_value(model)?;
+        fields.insert("model".to_owned(), model);
+        Ok(())
+    })
+}
+
+pub(crate) fn rewrite_raw_fields<F>(bytes: &[u8], rewrite: F) -> serde_json::Result<Vec<u8>>
+where
+    F: FnOnce(&mut BTreeMap<String, Box<RawValue>>) -> serde_json::Result<()>,
+{
+    let mut fields: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(bytes)?;
+    rewrite(&mut fields)?;
     serde_json::to_vec(&fields)
 }
 
@@ -817,11 +814,15 @@ fn valid_anthropic_usage(usage: Option<&Value>, require_input: bool, require_out
     let Some(usage) = usage.and_then(Value::as_object) else {
         return false;
     };
-    let valid_count = |name: &str, required: bool| match usage.get(name) {
-        Some(value) => value.as_u64().is_some(),
-        None => !required,
+    // MessageDeltaUsage permits null when the input count is not updated.
+    let input_valid = match usage.get("input_tokens") {
+        None | Some(Value::Null) => !require_input,
+        Some(value) => value.is_u64(),
     };
-    valid_count("input_tokens", require_input) && valid_count("output_tokens", require_output)
+    input_valid
+        && usage
+            .get("output_tokens")
+            .map_or(!require_output, Value::is_u64)
 }
 
 pub(crate) fn canonicalize_response_identity(
@@ -841,81 +842,285 @@ pub(crate) fn canonicalize_response_identity(
     if raw_model != expected_raw_model {
         return Err(Reject::ModelIdentityMismatch);
     }
-    rewrite_model(bytes, canonical_model, false).map_err(|_| Reject::Upstream)
+    rewrite_model(bytes, canonical_model).map_err(|_| Reject::Upstream)
 }
 
 pub(crate) type BoxBodyStream = futures_util::stream::BoxStream<'static, Result<Bytes, io::Error>>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct SseFrame {
+    pub start: usize,
+    pub end: usize,
+    pub consumed: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SseFrameError {
+    TooLarge,
+}
+
+/// Incrementally finds SSE events while excluding their blank-line separator
+/// and any preceding blank lines from the event size.
+pub(crate) struct SseFramer {
+    buf: bytes::BytesMut,
+    frame_start: usize,
+    line_start: usize,
+    scanned: usize,
+    limit: usize,
+}
+
+impl SseFramer {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            buf: bytes::BytesMut::new(),
+            frame_start: 0,
+            line_start: 0,
+            scanned: 0,
+            limit,
+        }
+    }
+
+    pub(crate) fn with_buffer(buf: bytes::BytesMut, limit: usize) -> Self {
+        Self {
+            buf,
+            frame_start: 0,
+            line_start: 0,
+            scanned: 0,
+            limit,
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    pub(crate) fn buffer(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub(crate) fn into_buffer(self) -> bytes::BytesMut {
+        self.buf
+    }
+
+    pub(crate) fn take(&mut self, len: usize) -> Bytes {
+        if len == 0 {
+            return Bytes::new();
+        }
+        let taken = self.buf.split_to(len).freeze();
+        self.frame_start -= len;
+        self.line_start -= len;
+        self.scanned -= len;
+        taken
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
+        self.frame_start = 0;
+        self.line_start = 0;
+        self.scanned = 0;
+    }
+
+    pub(crate) fn pending_event_bytes(&self) -> usize {
+        let line = &self.buf[self.line_start..];
+        if line.is_empty() || line == b"\r" {
+            if self.line_start == self.frame_start {
+                return 0;
+            }
+            let previous_lf = self.line_start - 1;
+            let end =
+                previous_lf - usize::from(previous_lf > 0 && self.buf[previous_lf - 1] == b'\r');
+            return end.saturating_sub(self.frame_start);
+        }
+        self.buf
+            .len()
+            .saturating_sub(self.frame_start)
+            .saturating_sub(usize::from(self.buf.last() == Some(&b'\r')))
+    }
+
+    pub(crate) fn next_frame(&mut self) -> Result<Option<SseFrame>, SseFrameError> {
+        let initial_start = self.frame_start;
+        while self.scanned < self.buf.len() {
+            let Some(offset) = memchr::memchr(b'\n', &self.buf[self.scanned..]) else {
+                self.scanned = self.buf.len();
+                break;
+            };
+            let index = self.scanned + offset;
+            let blank_line = index == self.line_start
+                || (index == self.line_start + 1 && self.buf[self.line_start] == b'\r');
+            self.scanned = index + 1;
+
+            if blank_line {
+                if self.frame_start == self.line_start {
+                    self.frame_start = index + 1;
+                    self.line_start = index + 1;
+                    continue;
+                }
+
+                let previous_lf = self.line_start - 1;
+                let end = previous_lf
+                    - usize::from(previous_lf > 0 && self.buf[previous_lf - 1] == b'\r');
+                let frame = SseFrame {
+                    start: self.frame_start,
+                    end,
+                    consumed: index + 1,
+                };
+                if frame.end - frame.start > self.limit {
+                    return Err(SseFrameError::TooLarge);
+                }
+                self.frame_start = frame.consumed;
+                self.line_start = frame.consumed;
+                self.scanned = frame.consumed;
+                return Ok(Some(frame));
+            }
+
+            let line_end =
+                index - usize::from(index > self.line_start && self.buf[index - 1] == b'\r');
+            self.line_start = index + 1;
+            if line_end.saturating_sub(self.frame_start) > self.limit {
+                return Err(SseFrameError::TooLarge);
+            }
+        }
+
+        if self.pending_event_bytes() > self.limit {
+            return Err(SseFrameError::TooLarge);
+        }
+        if self.frame_start > initial_start {
+            return Ok(Some(SseFrame {
+                start: self.frame_start,
+                end: self.frame_start,
+                consumed: self.frame_start,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+impl Default for SseFramer {
+    fn default() -> Self {
+        Self::new(MAX_STREAM_FRAME)
+    }
+}
+
+pub(crate) fn is_blank_sse(bytes: &[u8]) -> bool {
+    bytes.iter().all(|byte| matches!(byte, b'\r' | b'\n'))
+}
 
 pub(crate) async fn validate_stream_identity(
     mut source: BoxBodyStream,
     expected_raw_model: &str,
     canonical_model: &str,
 ) -> Result<(Bytes, BoxBodyStream), Reject> {
-    let mut buffer = Vec::new();
-    let mut scanned = 0usize;
+    let mut framer = SseFramer::new(MAX_STREAM_FRAME);
+    let mut preamble = Vec::new();
     let mut preamble_bytes = 0usize;
     loop {
         let Some(next) = source.next().await else {
             return Err(Reject::Upstream);
         };
         let chunk = next.map_err(|_| Reject::UpstreamTransport)?;
-        buffer.extend_from_slice(&chunk);
+        framer.push(&chunk);
         loop {
-            let Some((frame_end, separator_end)) = find_sse_frame(&buffer[scanned..]) else {
-                if buffer.len().saturating_sub(scanned) > MAX_STREAM_PREAMBLE
-                    || preamble_bytes.saturating_add(buffer.len().saturating_sub(scanned))
-                        > MAX_STREAM_PREAMBLE
-                {
+            let Some(frame) = framer.next_frame().map_err(|_| Reject::Upstream)? else {
+                if preamble_bytes.saturating_add(framer.buffer().len()) > MAX_STREAM_PREAMBLE {
                     return Err(Reject::Upstream);
                 }
                 break;
             };
-            let frame_start = scanned;
-            let frame_end = scanned + frame_end;
-            let after_frame = scanned + separator_end;
-            let frame = &buffer[frame_start..frame_end];
-            preamble_bytes = preamble_bytes.saturating_add(after_frame - frame_start);
+            if frame.start == frame.end {
+                preamble_bytes = preamble_bytes.saturating_add(frame.consumed);
+                if preamble_bytes > MAX_STREAM_PREAMBLE {
+                    return Err(Reject::Upstream);
+                }
+                preamble.extend_from_slice(&framer.take(frame.consumed));
+                continue;
+            }
+            preamble_bytes = preamble_bytes.saturating_add(frame.consumed);
             if preamble_bytes > MAX_STREAM_PREAMBLE {
                 return Err(Reject::Upstream);
             }
-            match parse_sse_preamble_frame(frame, expected_raw_model, canonical_model)? {
-                StreamPreambleEvent::Other => scanned = after_frame,
+            match parse_sse_preamble_frame(
+                &framer.buffer()[frame.start..frame.end],
+                expected_raw_model,
+                canonical_model,
+            )? {
+                StreamPreambleEvent::Other => {
+                    preamble.extend_from_slice(&framer.take(frame.consumed));
+                }
                 StreamPreambleEvent::MessageStart(canonical_frame) => {
-                    let capacity = buffer
+                    let original = framer.buffer();
+                    let capacity = preamble
                         .len()
-                        .saturating_sub(after_frame - frame_start)
+                        .saturating_add(frame.start)
                         .saturating_add(canonical_frame.len());
-                    let mut preamble = Vec::with_capacity(capacity);
-                    preamble.extend_from_slice(&buffer[..frame_start]);
-                    preamble.extend_from_slice(&canonical_frame);
-                    preamble.extend_from_slice(&buffer[after_frame..]);
-                    return Ok((Bytes::from(preamble), source));
+                    let capacity = capacity.saturating_add(original.len() - frame.consumed);
+                    let mut output = Vec::with_capacity(capacity);
+                    output.extend_from_slice(&preamble);
+                    output.extend_from_slice(&original[..frame.start]);
+                    output.extend_from_slice(&canonical_frame);
+                    output.extend_from_slice(&original[frame.consumed..]);
+                    return Ok((Bytes::from(output), source));
                 }
             }
-        }
-        if buffer.len().saturating_sub(scanned) > MAX_STREAM_PREAMBLE {
-            return Err(Reject::Upstream);
         }
     }
 }
 
 #[derive(Default)]
+enum OutputUsage {
+    #[default]
+    Missing,
+    Stale(Counts),
+    Current(Counts),
+}
+
+impl OutputUsage {
+    fn counts(&self) -> Counts {
+        match self {
+            Self::Missing => Counts::default(),
+            Self::Stale(counts) | Self::Current(counts) => *counts,
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        matches!(self, Self::Current(_))
+    }
+
+    fn mark_stale(&mut self) {
+        if let Self::Current(counts) = self {
+            *self = Self::Stale(*counts);
+        }
+    }
+
+    fn advance(&mut self, next: Counts) -> Result<(), StreamEnd> {
+        let mut counts = self.counts();
+        counts.advance(next).map_err(|_| StreamEnd::InvalidEvent)?;
+        *self = Self::Current(counts);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+enum MessageTerminal {
+    #[default]
+    Open,
+    HeldStop(Bytes),
+    Done,
+}
+
+#[derive(Default)]
 struct MessageStream {
-    pending: bytes::BytesMut,
+    framer: SseFramer,
     total: usize,
     started: bool,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    output_usage_current: bool,
-    terminal: bool,
-    terminal_frame: Option<Bytes>,
+    output_usage: OutputUsage,
+    terminal: MessageTerminal,
 }
 
 impl MessageStream {
     fn check_event(&mut self, event: &StreamEvent) -> Result<(), StreamEnd> {
         match event {
             StreamEvent::Empty | StreamEvent::Ping | StreamEvent::Unknown => {}
-            StreamEvent::MessageStart(value, _) if !self.started => {
+            StreamEvent::MessageStart(value) if !self.started => {
                 self.started = true;
                 value
                     .pointer("/message/usage/input_tokens")
@@ -923,39 +1128,27 @@ impl MessageStream {
                     .ok_or(StreamEnd::InvalidEvent)?;
             }
             StreamEvent::Other if self.started => {
-                if self.output_tokens.is_some() {
-                    self.output_usage_current = false;
-                }
+                self.output_usage.mark_stale();
             }
             StreamEvent::MessageDelta(value) if self.started => {
                 if !valid_anthropic_usage(value.get("usage"), false, true) {
                     return Err(StreamEnd::InvalidEvent);
                 }
-                if let Some(count) = value.pointer("/usage/input_tokens").and_then(Value::as_u64) {
-                    if self.input_tokens.is_some_and(|previous| count < previous) {
-                        return Err(StreamEnd::InvalidEvent);
-                    }
-                    self.input_tokens = Some(count);
-                }
                 let output_tokens = value
                     .pointer("/usage/output_tokens")
                     .and_then(Value::as_u64)
                     .ok_or(StreamEnd::InvalidEvent)?;
-                if self
-                    .output_tokens
-                    .is_some_and(|previous| output_tokens < previous)
-                {
-                    return Err(StreamEnd::InvalidEvent);
-                }
-                self.output_tokens = Some(output_tokens);
-                self.output_usage_current = true;
+                let counts = self.output_usage.counts();
+                self.output_usage.advance(Counts {
+                    prompt: value
+                        .pointer("/usage/input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(counts.prompt),
+                    completion: output_tokens,
+                })?;
             }
-            StreamEvent::MessageStop
-                if self.output_tokens.is_some() && self.output_usage_current =>
-            {
-                self.terminal = true;
-            }
-            StreamEvent::Error if self.started => self.terminal = true,
+            StreamEvent::MessageStop if self.output_usage.is_current() => {}
+            StreamEvent::Error if self.started => {}
             _ => return Err(StreamEnd::InvalidEvent),
         }
         Ok(())
@@ -966,57 +1159,52 @@ impl MessageStream {
         if self.total > MAX_RESPONSE_BODY {
             return Err(StreamEnd::ResponseBodyLimit);
         }
-        // Blank SSE lines dispatch no event, including across chunk boundaries.
-        let empty_lines = |bytes: &[u8]| bytes.iter().all(|byte| matches!(byte, b'\r' | b'\n'));
-        if self.terminal {
-            return if empty_lines(chunk) {
+        if !matches!(self.terminal, MessageTerminal::Open) {
+            return if is_blank_sse(chunk) {
                 Ok(Bytes::new())
             } else {
                 Err(StreamEnd::DataAfterTerminal)
             };
         }
-        let scanned = self.pending.len().saturating_sub(3);
-        self.pending.extend_from_slice(chunk);
+        self.framer.push(chunk);
         let mut consumed = 0usize;
-        while let Some((frame_end, separator_end)) =
-            find_sse_frame_from(&self.pending[consumed..], scanned.saturating_sub(consumed))
+        while let Some(frame) = self
+            .framer
+            .next_frame()
+            .map_err(|_| StreamEnd::FrameLimit)?
         {
-            if frame_end > MAX_STREAM_FRAME {
-                return Err(StreamEnd::FrameLimit);
+            if frame.start == frame.end {
+                consumed = frame.consumed;
+                continue;
             }
-            let frame_start = consumed;
-            let frame = &self.pending[frame_start..frame_start + frame_end];
-            let event = parse_stream_event(frame).map_err(|_| StreamEnd::InvalidEvent)?;
+            let event_frame = &self.framer.buffer()[frame.start..frame.end];
+            let event = parse_stream_event(event_frame).map_err(|_| StreamEnd::InvalidEvent)?;
             self.check_event(&event)?;
-            let terminal_end = frame_start + separator_end;
-            if self.terminal {
-                if !empty_lines(&self.pending[terminal_end..]) {
+            let terminal = matches!(event, StreamEvent::MessageStop | StreamEvent::Error);
+            if terminal {
+                if !is_blank_sse(&self.framer.buffer()[frame.consumed..]) {
                     return Err(StreamEnd::DataAfterTerminal);
                 }
-                self.pending.truncate(terminal_end);
                 if matches!(event, StreamEvent::Error) {
-                    return Ok(self.pending.split().freeze());
+                    self.terminal = MessageTerminal::Done;
+                    return Ok(self.framer.take(frame.consumed));
                 }
                 let terminal_frame =
-                    Bytes::copy_from_slice(&self.pending[frame_start..terminal_end]);
-                let preceding = self.pending.split_to(frame_start).freeze();
-                self.pending.clear();
-                self.terminal_frame = Some(terminal_frame);
+                    Bytes::copy_from_slice(&self.framer.buffer()[frame.start..frame.consumed]);
+                let preceding = Bytes::copy_from_slice(&self.framer.buffer()[..frame.start]);
+                self.framer.clear();
+                self.terminal = MessageTerminal::HeldStop(terminal_frame);
                 return Ok(preceding);
             }
-            consumed = terminal_end;
+            consumed = frame.consumed;
         }
-        if partial_frame_too_large(&self.pending[consumed..]) {
-            return Err(StreamEnd::FrameLimit);
-        }
-        let validated = self.pending.split_to(consumed);
-        Ok(validated.freeze())
+        Ok(self.framer.take(consumed))
     }
 }
 
 /// Release complete validated events and require output usage before success.
 fn guard_stream_for(source: BoxBodyStream, adapter: BedrockBindingEndpoint) -> BoxBodyStream {
-    // Releasing message_stop at EOF leaves one final poll of the guarded body.
+    // Hold message_stop until EOF confirms no later event follows it.
     stream::try_unfold(
         (source.fuse(), MessageStream::default()),
         move |(mut source, mut state)| async move {
@@ -1030,12 +1218,10 @@ fn guard_stream_for(source: BoxBodyStream, adapter: BedrockBindingEndpoint) -> B
                     return Ok(Some((validated, (source, state))));
                 }
             }
-            if let Some(terminal_frame) = state.terminal_frame.take() {
-                Ok(Some((terminal_frame, (source, state))))
-            } else if state.terminal {
-                Ok(None)
-            } else {
-                Err(StreamEnd::MissingTerminal.into_error(adapter))
+            match std::mem::replace(&mut state.terminal, MessageTerminal::Done) {
+                MessageTerminal::HeldStop(frame) => Ok(Some((frame, (source, state)))),
+                MessageTerminal::Done => Ok(None),
+                MessageTerminal::Open => Err(StreamEnd::MissingTerminal.into_error(adapter)),
             }
         },
     )
@@ -1067,7 +1253,12 @@ impl StreamEnd {
     }
 
     fn into_error(self, adapter: BedrockBindingEndpoint) -> io::Error {
-        tracing::warn!(target: MESSAGES_LOG_TARGET, ?adapter, reason = self.reason(), "Bedrock Messages stream ended early");
+        tracing::warn!(
+            target: MESSAGES_LOG_TARGET,
+            ?adapter,
+            reason = self.reason(),
+            "Bedrock Messages stream ended early"
+        );
         let (kind, message) = match self {
             Self::ResponseBodyLimit | Self::InvalidEvent => {
                 (io::ErrorKind::InvalidData, "invalid upstream event stream")
@@ -1093,7 +1284,7 @@ impl StreamEnd {
 enum StreamEvent {
     Empty,
     Ping,
-    MessageStart(Value, Vec<u8>),
+    MessageStart(Value),
     MessageDelta(Value),
     MessageStop,
     Error,
@@ -1103,38 +1294,99 @@ enum StreamEvent {
 
 fn parse_stream_event(frame: &[u8]) -> Result<StreamEvent, Reject> {
     let text = std::str::from_utf8(frame).map_err(|_| Reject::Upstream)?;
+    let mut lines = text
+        .trim_end_matches('\r')
+        .lines()
+        .flat_map(|line| {
+            let comment = line.starts_with(':');
+            // A bare CR ends a comment. Keep JSON together for the start rewrite.
+            line.splitn(if comment { usize::MAX } else { 1 }, '\r')
+                .map(move |part| (part, comment))
+        })
+        .peekable();
+    let mut primary = StreamEvent::Empty;
+    while lines.peek().is_some() {
+        let (event, visible) = parse_message_fields(&mut lines)?;
+        // LF-based readers see a whole comment line. Only independent,
+        // optional events may be invisible to them.
+        match event {
+            StreamEvent::Empty => {}
+            _ if matches!(primary, StreamEvent::MessageStop | StreamEvent::Error) => {
+                return Err(Reject::Upstream);
+            }
+            StreamEvent::Ping | StreamEvent::Unknown if !visible => {}
+            _ if visible && matches!(primary, StreamEvent::Empty) => primary = event,
+            _ => return Err(Reject::Upstream),
+        }
+    }
+    Ok(primary)
+}
+
+fn parse_message_fields<'a>(
+    lines: &mut impl Iterator<Item = (&'a str, bool)>,
+) -> Result<(StreamEvent, bool), Reject> {
     let mut event = None;
-    let mut data: Option<Vec<u8>> = None;
-    for line in text.lines() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.is_empty() || line.starts_with(':') {
+    let mut data = None;
+    let mut field_after_comment = false;
+    let mut visible = false;
+    for (line, after_comment) in lines {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(':') {
             continue;
         }
-        if let Some(value) = line.strip_prefix("event:") {
-            if event.replace(value.trim_start()).is_some() {
+        // LF-based readers see only the comment. SSE metadata and unknown
+        // fields cannot change the dispatched event name or data.
+        if after_comment && !matches!(line.split(':').next(), Some("event" | "data")) {
+            continue;
+        }
+        field_after_comment |= after_comment;
+        visible |= !after_comment;
+        let field = line.trim_end_matches('\r');
+        if let Some(value) = field.strip_prefix("event:") {
+            // SSE removes at most one ASCII space after the colon.
+            if value.contains('\r')
+                || event
+                    .replace(value.strip_prefix(' ').unwrap_or(value))
+                    .is_some()
+            {
                 return Err(Reject::Upstream);
             }
-        } else if let Some(value) = line.strip_prefix("data:") {
-            if data.is_some() {
+        } else if let Some(value) = field.strip_prefix("data:") {
+            if data.is_some() || value.contains("\r\r") {
                 return Err(Reject::Upstream);
             }
-            data = Some(value.trim_start().as_bytes().to_vec());
+            data = Some(value.trim_start_matches([' ', '\t']).as_bytes());
         } else {
             return Err(Reject::Upstream);
         }
+        // lines() consumed CRLF, so another CR ends this event.
+        if field.len() != line.len() {
+            break;
+        }
+    }
+    // Only a ping can omit one of its fields from the LF-based view.
+    if field_after_comment && visible && event != Some("ping") {
+        return Err(Reject::Upstream);
+    }
+    // A bare CR ends an SSE line even where JSON accepts it as whitespace.
+    // Only message_start is rewritten onto a fresh data line before release.
+    if data.is_some_and(|bytes| bytes.contains(&b'\r')) && event != Some("message_start") {
+        return Err(Reject::Upstream);
     }
     let Some(event) = event else {
         return if data.is_none() {
-            Ok(StreamEvent::Empty)
+            Ok((StreamEvent::Empty, false))
         } else {
             Err(Reject::Upstream)
         };
     };
-    if event == "ping" && data.as_ref().is_none_or(Vec::is_empty) {
-        return Ok(StreamEvent::Ping);
+    if event == "ping" && data.is_none_or(<[u8]>::is_empty) {
+        return Ok((StreamEvent::Ping, visible));
     }
     let data = data.ok_or(Reject::Upstream)?;
-    let value = parse_unique_json(&data).map_err(|_| Reject::Upstream)?;
+    let value = parse_unique_json(data).map_err(|_| Reject::Upstream)?;
     let object = value.as_object().ok_or(Reject::Upstream)?;
     if event.is_empty()
         || object.get("type").and_then(Value::as_str) != Some(event)
@@ -1142,17 +1394,16 @@ fn parse_stream_event(frame: &[u8]) -> Result<StreamEvent, Reject> {
     {
         return Err(Reject::Upstream);
     }
-    match event {
-        "ping" => Ok(StreamEvent::Ping),
-        "message_start" => Ok(StreamEvent::MessageStart(value, data)),
-        "message_stop" => Ok(StreamEvent::MessageStop),
-        "error" => Ok(StreamEvent::Error),
-        "message_delta" => Ok(StreamEvent::MessageDelta(value)),
-        "content_block_start" | "content_block_delta" | "content_block_stop" => {
-            Ok(StreamEvent::Other)
-        }
-        _ => Ok(StreamEvent::Unknown),
-    }
+    let parsed = match event {
+        "ping" => StreamEvent::Ping,
+        "message_start" => StreamEvent::MessageStart(value),
+        "message_stop" => StreamEvent::MessageStop,
+        "error" => StreamEvent::Error,
+        "message_delta" => StreamEvent::MessageDelta(value),
+        "content_block_start" | "content_block_delta" | "content_block_stop" => StreamEvent::Other,
+        _ => StreamEvent::Unknown,
+    };
+    Ok((parsed, visible))
 }
 
 enum StreamPreambleEvent {
@@ -1165,8 +1416,8 @@ fn parse_sse_preamble_frame(
     expected_raw_model: &str,
     canonical_model: &str,
 ) -> Result<StreamPreambleEvent, Reject> {
-    let (value, data) = match parse_stream_event(frame)? {
-        StreamEvent::MessageStart(value, data) => (value, data),
+    let value = match parse_stream_event(frame)? {
+        StreamEvent::MessageStart(value) => value,
         StreamEvent::Empty | StreamEvent::Ping | StreamEvent::Unknown => {
             return Ok(StreamPreambleEvent::Other);
         }
@@ -1187,16 +1438,23 @@ fn parse_sse_preamble_frame(
         return Err(Reject::ModelIdentityMismatch);
     }
     // Preserve the original JSON values at both levels of the start event.
-    let mut event: BTreeMap<String, &RawValue> =
-        serde_json::from_slice(&data).map_err(|_| Reject::Upstream)?;
+    let data = stream_data_payload(frame)?;
+    let event: BTreeMap<String, Box<RawValue>> =
+        serde_json::from_slice(data).map_err(|_| Reject::Upstream)?;
     let raw = event.get("message").ok_or(Reject::Upstream)?;
-    let mut fields: BTreeMap<String, &RawValue> =
-        serde_json::from_str(raw.get()).map_err(|_| Reject::Upstream)?;
-    let model = to_raw_value(canonical_model).map_err(|_| Reject::Upstream)?;
-    fields.insert("model".to_owned(), &model);
-    let message = to_raw_value(&fields).map_err(|_| Reject::Upstream)?;
-    event.insert("message".to_owned(), &message);
-    let mut data = serde_json::to_string(&event).map_err(|_| Reject::Upstream)?;
+    let message = rewrite_raw_fields(raw.get().as_bytes(), |fields| {
+        let model = to_raw_value(canonical_model)?;
+        fields.insert("model".to_owned(), model);
+        Ok(())
+    })
+    .map_err(|_| Reject::Upstream)?;
+    let message: Box<RawValue> = serde_json::from_slice(&message).map_err(|_| Reject::Upstream)?;
+    let data = rewrite_raw_fields(data, |fields| {
+        fields.insert("message".to_owned(), message);
+        Ok(())
+    })
+    .map_err(|_| Reject::Upstream)?;
+    let mut data = String::from_utf8(data).map_err(|_| Reject::Upstream)?;
     // RawValue preserves JSON whitespace. A literal CR ends the SSE data
     // line, while a CR inside a JSON string is escaped and stays intact.
     data.retain(|ch| ch != '\r');
@@ -1205,45 +1463,19 @@ fn parse_sse_preamble_frame(
     ))
 }
 
-/// The frame bound excludes its blank-line separator. Until the next
-/// chunk arrives, allow only an unfinished LF/CRLF separator past it.
-pub(crate) fn partial_frame_too_large(partial: &[u8]) -> bool {
-    partial.len() > MAX_STREAM_FRAME
-        && !matches!(
-            &partial[MAX_STREAM_FRAME..],
-            b"\r" | b"\n" | b"\r\n" | b"\n\r" | b"\r\n\r"
-        )
-}
-
-/// Return the end of the first SSE frame and the offset after its blank line.
-#[must_use]
-pub(crate) fn find_sse_frame(bytes: &[u8]) -> Option<(usize, usize)> {
-    find_sse_frame_from(bytes, 0)
-}
-
-fn find_sse_frame_from(bytes: &[u8], scanned: usize) -> Option<(usize, usize)> {
-    // A blank line at the frame boundary dispatches nothing. Check the
-    // actual start, since a resumed scan can begin at an internal newline.
-    if bytes.starts_with(b"\n") {
-        return Some((0, 1));
+fn stream_data_payload(frame: &[u8]) -> Result<&[u8], Reject> {
+    let text = std::str::from_utf8(frame).map_err(|_| Reject::Upstream)?;
+    let mut data = None;
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(value) = line.strip_prefix("data:") {
+            if data.is_some() {
+                return Err(Reject::Upstream);
+            }
+            data = Some(value.trim_start_matches([' ', '\t']).as_bytes());
+        }
     }
-    if bytes.starts_with(b"\r\n") {
-        return Some((0, 2));
-    }
-    for offset in memchr::memchr_iter(b'\n', &bytes[scanned..]) {
-        let index = scanned + offset;
-        let rest = &bytes[index + 1..];
-        let end = if rest.starts_with(b"\n") {
-            index + 2
-        } else if rest.starts_with(b"\r\n") {
-            index + 3
-        } else {
-            continue;
-        };
-        let cr = usize::from(bytes[..index].ends_with(b"\r"));
-        return Some((index - cr, end));
-    }
-    None
+    data.ok_or(Reject::Upstream)
 }
 
 pub(crate) fn response(
@@ -1278,9 +1510,6 @@ fn upstream_url(test_override: Option<&str>) -> &str {
 }
 
 #[cfg(test)]
-pub(crate) use tests::capture_log;
-
-#[cfg(test)]
 #[expect(
     clippy::expect_used,
     reason = "test assertions use known-valid fixtures"
@@ -1293,6 +1522,7 @@ mod tests {
     };
     use crate::gateway_contract::signals_drain;
     use crate::mantle_rejection::{FieldProblem, SUPPLIER_NAMES};
+    use crate::test_support::capture_log;
     use axum::{
         body::to_bytes,
         routing::{get, post},
@@ -2763,6 +2993,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn messages_require_output_usage_on_one_json_data_line() {
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n";
+        let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        for data in [
+            "\u{a0}{\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}",
+            "{\"type\":\"message_delta\",\"usage\":{\r\"output_tokens\":2}}",
+        ] {
+            let body = format!("{start}event: message_delta\ndata: {data}\n\n{stop}");
+            for size in [1, body.len()] {
+                let events = guard_stream(in_chunks(body.as_bytes(), size))
+                    .collect::<Vec<_>>()
+                    .await;
+                assert!(matches!(events.last(), Some(Err(_))), "{data:?}");
+                assert!(events.iter().flatten().all(|bytes| bytes == start));
+            }
+        }
+        // A CR after the complete data line only adds a blank line.
+        let body = format!(
+            "{start}event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":2}}}}\r\r\n\n{stop}"
+        );
+        for size in [1, body.len()] {
+            let forwarded = guard_result(body.as_bytes(), size)
+                .await
+                .expect("complete usage");
+            assert_eq!(forwarded, body.as_bytes());
+        }
+    }
+
+    #[tokio::test]
     async fn escaped_message_delta_usage_key_is_forwarded_unchanged() {
         let body = concat!(
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
@@ -2802,6 +3061,219 @@ mod tests {
             assert!(text.contains("\"model\":\"canonical\""));
             assert!(text.ends_with(body.split_once("\n\r\n").expect("start boundary").1));
         }
+    }
+
+    #[tokio::test]
+    async fn messages_cr_boundary_preserves_complete_usage_before_a_comment() {
+        let delta = r#"data: {"type":"message_delta","usage":{"output_tokens":2}}"#;
+        let event = "event: message_delta";
+        for fields in [format!("{event}\n{delta}"), format!("{delta}\n{event}")] {
+            let body = format!(
+                "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":1}}}}}}\n\n\
+                 {fields}\r\r\n: keepalive\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            );
+            for size in [1, body.len()] {
+                let bytes = guard_result(body.as_bytes(), size)
+                    .await
+                    .expect("complete usage");
+                assert_eq!(bytes, body.as_bytes());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_cr_boundary_cannot_join_separate_events_into_a_start() {
+        let message = r#""message":{"model":"raw","usage":{"input_tokens":1}}"#;
+        for body in [
+            format!("data: {{\"type\":\"message_start\",{message}}}\r\r\nevent: message_start\n\n"),
+            format!("event: message_start\ndata: {{\"type\":\"message_start\",\r\r{message}}}\n\n"),
+        ] {
+            for size in [1, body.len()] {
+                assert!(
+                    matches!(
+                        validate_stream_identity(
+                            in_chunks(body.as_bytes(), size),
+                            "raw",
+                            "canonical"
+                        )
+                        .await,
+                        Err(Reject::Upstream)
+                    ),
+                    "{body:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_accept_cr_separated_sse_comments() {
+        for comments in [
+            ": first\r: second\n\n",
+            ": first\r\r: second\n\n",
+            "event: ping\r\r\n: keepalive\n\n",
+            "event: ping\n: first\r\r: second\n\n",
+        ] {
+            let body = stream_with_frame(comments.as_bytes());
+            for size in [1, body.len()] {
+                assert_eq!(guard_result(&body, size).await.expect("comments"), body);
+            }
+        }
+        let split = b"event: ping\n: first\r\r: second\ndata: {\"type\":\"ping\"}\n\n";
+        assert!(guard_result(&stream_with_frame(split), 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn messages_accept_ping_fields_after_cr_terminated_comments() {
+        for ping in [
+            "event: ping\n: keepalive\rdata: {\"type\":\"ping\"}\n\n",
+            ": keepalive\revent: ping\rdata: {\"type\":\"ping\"}\r\n\r\n",
+        ] {
+            let body = stream_with_frame(ping.as_bytes());
+            for size in [1, body.len()] {
+                assert_eq!(guard_result(&body, size).await.expect("valid ping"), body);
+            }
+        }
+        for invalid in [
+            "event: ping\n: keepalive\rdata: {\"type\":\"error\"}\n\n",
+            "event: ping\n: keepalive\r\rdata: {\"type\":\"ping\"}\n\n",
+            "event: ping\n: keepalive\rdata: {\"type\":\"ping\"}\ndata: {}\n\n",
+            "event: message_delta\n: keepalive\rdata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
+        ] {
+            assert!(guard_result(&stream_with_frame(invalid.as_bytes()), 1)
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_preserve_optional_sse_fields_after_a_cr_comment() {
+        for frame in [
+            ": keepalive\rid: 42\rretry: 1000\n\n",
+            ": keepalive\revent: future_event\rdata: {\"type\":\"future_event\"}\n\n",
+        ] {
+            let body = stream_with_frame(frame.as_bytes());
+            for size in [1, body.len()] {
+                assert_eq!(guard_result(&body, size).await.expect(frame), body);
+            }
+        }
+        for invalid in [
+            ": keepalive\revent: future_event\rdata: {\"type\":\"error\"}",
+            ": keepalive\rid: 42\revent: error\rdata: {\"type\":\"error\"}",
+            ": keepalive\revent: message_delta\rdata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}",
+            ": keepalive\revent: message_stop\rdata: {\"type\":\"message_stop\"}",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\r\r\n: keepalive\revent: ping",
+        ] {
+            assert!(parse_stream_event(invalid.as_bytes()).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_preserve_extension_fields_after_a_cr_comment() {
+        let metadata = ": keepalive\rx-sequence: 42\rheartbeat";
+        let body = format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":1}}}}}}\n\n\
+             {metadata}\n\nevent: message_delta\n{metadata}\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":2}}}}\n\n\
+             event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        );
+        for size in [1, body.len()] {
+            let bytes = guard_result(body.as_bytes(), size)
+                .await
+                .expect("valid usage");
+            assert_eq!(bytes, body.as_bytes());
+        }
+        for field in ["event", "data", "event: error\rdata: {\"type\":\"error\"}"] {
+            let frame = format!("{metadata}\r{field}");
+            assert!(parse_stream_event(frame.as_bytes()).is_err(), "{frame:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_keep_cr_delimited_pings_separate_from_usage() {
+        let ping = ": keepalive\revent: ping\rdata: {\"type\":\"ping\"}";
+        let delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}";
+        for frame in [
+            format!("{ping}\r\r\n{delta}"),
+            format!("{delta}\r\r\n{ping}"),
+            format!("{ping}\r\r{ping}\r\r\n{delta}"),
+        ] {
+            let body = format!(
+                "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":1}}}}}}\n\n\
+                 {frame}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            );
+            for size in [1, body.len()] {
+                let bytes = guard_result(body.as_bytes(), size)
+                    .await
+                    .expect("valid usage");
+                assert_eq!(bytes, body.as_bytes());
+                let invalid = body.replace(r#""type":"ping""#, r#""type":"error""#);
+                assert!(guard_result(invalid.as_bytes(), size).await.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn message_start_rewrite_cannot_discard_an_earlier_error() {
+        let body = concat!(
+            ": comment\revent: error\rdata: {\"type\":\"error\"}\r\r\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"raw\",\"usage\":{\"input_tokens\":1}}}\n\n"
+        );
+        for size in [1, body.len()] {
+            assert!(matches!(
+                validate_stream_identity(in_chunks(body.as_bytes(), size), "raw", "canonical")
+                    .await,
+                Err(Reject::Upstream)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_match_the_dispatched_event_name() {
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n";
+        let delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\n";
+        for space in ["", " ", "  ", "\t", "\u{a0}"] {
+            let body = format!(
+                "{start}{delta}event:{space}message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            );
+            for size in [1, body.len()] {
+                assert_eq!(
+                    guard_result(body.as_bytes(), size).await.is_ok(),
+                    matches!(space, "" | " "),
+                    "event prefix {space:?}, chunk size {size}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nullable_delta_input_keeps_the_previous_count() {
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n";
+        let first = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}\n\n";
+        let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        for (input, output, valid) in [
+            ("null", "2", true),
+            ("-1", "2", false),
+            ("\"3\"", "2", false),
+            ("3", "null", false),
+        ] {
+            let body = format!(
+                "{start}{first}event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"input_tokens\":{input},\"output_tokens\":{output}}}}}\n\n{stop}"
+            );
+            for size in [1, body.len()] {
+                let result = guard_result(body.as_bytes(), size).await;
+                assert_eq!(
+                    result.is_ok(),
+                    valid,
+                    "{input}, {output}, chunk size {size}"
+                );
+                if let Ok(bytes) = result {
+                    assert_eq!(bytes, body.as_bytes());
+                }
+            }
+        }
+        let lower = format!(
+            "{start}{first}event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"input_tokens\":null,\"output_tokens\":2}}}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"input_tokens\":2,\"output_tokens\":3}}}}\n\n{stop}"
+        );
+        assert!(guard_result(lower.as_bytes(), 1).await.is_err());
     }
 
     #[tokio::test]
@@ -3006,49 +3478,6 @@ mod tests {
             .expect_err("an oversized frame must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(collected.iter().filter(|chunk| chunk.is_err()).count(), 1);
-    }
-
-    thread_local! {
-        static THREAD_LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    /// Writes into the calling thread's buffer. A `#[tokio::test]` runs on
-    /// its own thread, so each test reads only what it logged.
-    struct ThreadLog;
-
-    impl io::Write for ThreadLog {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            THREAD_LOG.with(|log| log.borrow_mut().extend_from_slice(bytes));
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A process-wide subscriber: a scoped default races callsite interest
-    /// caching against parallel tests that log under no subscriber.
-    fn install_thread_log() {
-        static INSTALL: std::sync::Once = std::sync::Once::new();
-        INSTALL.call_once(|| {
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(|| ThreadLog)
-                .with_ansi(false)
-                .finish();
-            tracing::subscriber::set_global_default(subscriber)
-                .expect("no other global subscriber in this test binary");
-        });
-    }
-
-    pub(crate) async fn capture_log<T>(
-        future: impl std::future::Future<Output = T>,
-    ) -> (T, String) {
-        install_thread_log();
-        THREAD_LOG.with(|log| log.borrow_mut().clear());
-        let output = future.await;
-        let bytes = THREAD_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()));
-        (output, String::from_utf8(bytes).expect("UTF-8 log"))
     }
 
     async fn guard_log(body: &[u8]) -> String {

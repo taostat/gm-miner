@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tokio::time::{sleep, timeout_at, Instant, Instant as TokioInstant};
 
 use crate::{
-    error::{classify, VerificationError},
+    error::{classify, is_explicit_authorization_denial_code, VerificationError},
     BedrockCredentials, BedrockVerifier, Gate, OnIncomplete, VerificationFailureKind,
 };
 
@@ -1263,33 +1263,43 @@ fn history_read_error(error: VerificationError, lookup_region: &str) -> BedrockH
             code,
             body_codes,
             ..
-        } if super::is_permission_denial(status, code.as_deref(), &body_codes) =>
-        {
-            let fix = match code.as_deref() {
-                Some(
-                    "AccessDenied" | "AccessDeniedException" | "NotAuthorized"
-                    | "NotAuthorizedException" | "UnauthorizedOperation",
-                ) => format!(
-                    "Grant cloudtrail:LookupEvents to the verification IAM user for {lookup_region}."
-                ),
-                _ => format!(
+        } if super::is_permission_denial(status, code.as_deref(), &body_codes) => {
+            let fix = if code
+                .as_deref()
+                .is_some_and(is_explicit_authorization_denial_code)
+            {
+                format!(
+                    "Grant cloudtrail:LookupEvents to the verification IAM user for \
+                     {lookup_region}."
+                )
+            } else {
+                format!(
                     "Check the AWS credentials used for cloudtrail:LookupEvents in {lookup_region} \
                      and confirm the IAM user has permission."
-                ),
+                )
             };
             let reason = code.unwrap_or_else(|| format!("HTTP {status}"));
-            (format!("AWS denied CloudTrail LookupEvents ({reason})"), fix)
+            (
+                format!("AWS denied CloudTrail LookupEvents ({reason})"),
+                fix,
+            )
         }
         VerificationError::CloudTrailMalformed(_) => (
             "CloudTrail LookupEvents returned a malformed response".to_owned(),
-            format!("Inspect the CloudTrail LookupEvents response in {lookup_region} and retry the history check."),
+            format!(
+                "Inspect the CloudTrail LookupEvents response in {lookup_region} and \
+                 retry the history check."
+            ),
         ),
         error => (
             format!("CloudTrail LookupEvents could not complete: {error}"),
             if kind == VerificationFailureKind::Transient {
                 "Retry the CloudTrail history check when AWS is available.".to_owned()
             } else {
-                format!("Check the CloudTrail LookupEvents request and response in {lookup_region}.")
+                format!(
+                    "Check the CloudTrail LookupEvents request and response in \
+                     {lookup_region}."
+                )
             },
         ),
     };

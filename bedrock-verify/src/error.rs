@@ -187,6 +187,21 @@ const PERMISSION_DENIAL_CODES: &[&str] = &[
     "UnrecognizedClientException",
 ];
 
+pub(crate) fn is_named_permission_denial_code(code: &str) -> bool {
+    PERMISSION_DENIAL_CODES.contains(&code)
+}
+
+pub(crate) fn is_explicit_authorization_denial_code(code: &str) -> bool {
+    matches!(
+        code,
+        "AccessDenied"
+            | "AccessDeniedException"
+            | "NotAuthorized"
+            | "NotAuthorizedException"
+            | "UnauthorizedOperation"
+    )
+}
+
 /// Whether an AWS error response refuses the credential: HTTP 401 or 403, or
 /// a permission-denial code in the error type header or the body.
 pub(crate) fn is_permission_denial(
@@ -201,7 +216,7 @@ pub(crate) fn is_permission_denial(
 fn permission_denial_code<'a>(code: Option<&'a str>, body_codes: &'a [String]) -> Option<&'a str> {
     code.into_iter()
         .chain(body_codes.iter().map(String::as_str))
-        .find(|value| PERMISSION_DENIAL_CODES.contains(value))
+        .find(|value| is_named_permission_denial_code(value))
 }
 
 fn service_code_is_transient(code: Option<&str>) -> bool {

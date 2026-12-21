@@ -42,11 +42,11 @@ use crate::{
         BoundedBodyError, ModelBinding,
     },
     bedrock_mantle::{
-        find_sse_frame, is_upstream_error, partial_frame_too_large,
-        production_http_client_with_user_agent, response as mantle_response,
-        response_with_binding_revision, rewrite_model, signals_prompt_too_long,
-        validate_execution_headers, ERROR_BODY_WAIT, MAX_ERROR_BODY, MAX_REQUEST_BODY,
-        MAX_RESPONSE_BODY, MAX_STREAM_FRAME, MAX_STREAM_PREAMBLE, MODEL_BINDING_REVISION_HEADER,
+        is_blank_sse, is_upstream_error, production_http_client_with_user_agent,
+        response as mantle_response, response_with_binding_revision, rewrite_model,
+        rewrite_raw_fields, signals_prompt_too_long, validate_execution_headers, SseFrame,
+        SseFramer, ERROR_BODY_WAIT, MAX_ERROR_BODY, MAX_REQUEST_BODY, MAX_RESPONSE_BODY,
+        MAX_STREAM_FRAME, MAX_STREAM_PREAMBLE, MODEL_BINDING_REVISION_HEADER,
     },
     strict_json::parse_unique_json,
     upstream_proxy::retry_after_secs,
@@ -645,7 +645,7 @@ async fn forward_messages_request(
     if !binding_verification_is_current(&binding, &shared.verification_gate, TokioInstant::now()) {
         return Err(crate::bedrock_mantle::Reject::BindingsUnavailable);
     }
-    let upstream_body = rewrite_model(&bytes, &binding.upstream_model, false)
+    let upstream_body = rewrite_model(&bytes, &binding.upstream_model)
         .map_err(|_| crate::bedrock_mantle::Reject::InvalidBody)?;
     let accept = if stream_response {
         "text/event-stream"
@@ -999,7 +999,20 @@ async fn forward_request(
     if !binding_verification_is_current(&binding, &shared.verification_gate, TokioInstant::now()) {
         return Ok(Reject::VerificationNotCurrent.into_response(Some(binding.revision)));
     }
-    let Ok(upstream_body) = rewrite_model(&bytes, &binding.upstream_model, streaming) else {
+    let upstream_body = rewrite_raw_fields(&bytes, |fields| {
+        let model = to_raw_value(&binding.upstream_model)?;
+        fields.insert("model".to_owned(), model);
+        if streaming {
+            let mut options: BTreeMap<String, Box<RawValue>> = match fields.get("stream_options") {
+                Some(raw) if raw.get() != "null" => serde_json::from_str(raw.get())?,
+                _ => BTreeMap::new(),
+            };
+            options.insert("include_usage".to_owned(), to_raw_value(&true)?);
+            fields.insert("stream_options".to_owned(), to_raw_value(&options)?);
+        }
+        Ok(())
+    });
+    let Ok(upstream_body) = upstream_body else {
         return Ok(Reject::InvalidBody.into_response(Some(binding.revision)));
     };
     let accept = if streaming {
@@ -1244,7 +1257,7 @@ fn canonicalize_chat_response(
         return Err(Reject::ModelIdentityMismatch);
     }
     check_chat_result(object)?.ok_or(Reject::Upstream)?;
-    rewrite_model(bytes, canonical_model, false).map_err(|_| Reject::Upstream)
+    rewrite_model(bytes, canonical_model).map_err(|_| Reject::Upstream)
 }
 
 async fn upstream_rejection(upstream: reqwest::Response) -> Reject {
@@ -1279,15 +1292,20 @@ async fn prime_chat_stream(
     usage: &mut StreamUsage,
 ) -> Result<(Bytes, BytesMut, BoxBodyStream), Reject> {
     let mut output = Vec::new();
-    let mut pending = BytesMut::new();
+    let mut framer = SseFramer::new(MAX_STREAM_FRAME);
     let mut preamble_bytes = 0usize;
     loop {
-        while let Some((frame_end, separator_end)) = find_sse_frame(&pending) {
-            if frame_end > MAX_STREAM_FRAME {
-                return Err(Reject::Upstream);
+        while let Some(frame) = framer.next_frame().map_err(|_| Reject::Upstream)? {
+            if frame.start == frame.end {
+                preamble_bytes = preamble_bytes.saturating_add(frame.consumed);
+                if preamble_bytes > MAX_STREAM_PREAMBLE {
+                    return Err(Reject::Upstream);
+                }
+                output.extend_from_slice(&framer.take(frame.consumed));
+                continue;
             }
             let rewritten = rewrite_chat_sse_frame(
-                &pending[..frame_end],
+                &framer.buffer()[frame.start..frame.end],
                 expected_model,
                 canonical_model,
                 usage,
@@ -1297,28 +1315,28 @@ async fn prime_chat_stream(
                     return Err(Reject::Upstream)
                 }
                 ChatSseFrame::Other => {
-                    preamble_bytes = preamble_bytes.saturating_add(separator_end);
+                    preamble_bytes = preamble_bytes.saturating_add(frame.consumed);
                     if preamble_bytes > MAX_STREAM_PREAMBLE {
                         return Err(Reject::Upstream);
                     }
-                    let consumed = pending.split_to(separator_end).freeze();
+                    let consumed = framer.take(frame.consumed);
                     output.extend_from_slice(&consumed);
                 }
-                ChatSseFrame::Model(frame) => {
-                    let consumed = pending.split_to(separator_end).freeze();
-                    output.extend_from_slice(&splice_frame(&frame, &consumed, frame_end));
-                    return Ok((Bytes::from(output), pending, source));
+                ChatSseFrame::Model(rewritten) => {
+                    if preamble_bytes.saturating_add(frame.start) > MAX_STREAM_PREAMBLE {
+                        return Err(Reject::Upstream);
+                    }
+                    output.extend_from_slice(&splice_frame(&rewritten, framer.buffer(), frame));
+                    framer.take(frame.consumed);
+                    return Ok((Bytes::from(output), framer.into_buffer(), source));
                 }
             }
-        }
-        if partial_frame_too_large(&pending) {
-            return Err(Reject::Upstream);
         }
         let Some(chunk) = source.next().await else {
             return Err(Reject::Upstream);
         };
         let chunk = chunk.map_err(|_| Reject::UpstreamTransport)?;
-        pending.extend_from_slice(&chunk);
+        framer.push(&chunk);
     }
 }
 
@@ -1329,10 +1347,12 @@ enum ChatSseFrame {
     Done,
 }
 
-fn splice_frame(frame: &[u8], consumed: &[u8], frame_end: usize) -> Bytes {
-    let mut output = BytesMut::with_capacity(frame.len() + consumed.len() - frame_end);
+fn splice_frame(frame: &[u8], original: &[u8], bounds: SseFrame) -> Bytes {
+    let capacity = bounds.start + frame.len() + bounds.consumed - bounds.end;
+    let mut output = BytesMut::with_capacity(capacity);
+    output.extend_from_slice(&original[..bounds.start]);
     output.extend_from_slice(frame);
-    output.extend_from_slice(&consumed[frame_end..]);
+    output.extend_from_slice(&original[bounds.end..bounds.consumed]);
     output.freeze()
 }
 
@@ -1372,10 +1392,10 @@ fn rewrite_chat_sse_frame(
     // A delta without usage needs a later report, but does not reset the
     // cumulative counts already reported for this completion.
     if let Some(counts) = check_chat_result(object)? {
-        if counts.prompt < usage.previous.prompt || counts.completion < usage.previous.completion {
-            return Err(Reject::Upstream);
-        }
-        usage.previous = counts;
+        usage
+            .previous
+            .advance(counts)
+            .map_err(|_| Reject::Upstream)?;
         usage.current = true;
     } else {
         usage.current = false;
@@ -1389,15 +1409,15 @@ fn rewrite_chat_sse_frame(
     if !has_model && !object.contains_key("error") {
         return Ok(ChatSseFrame::ObjectWithoutModel(None));
     }
-    let mut fields: BTreeMap<String, &RawValue> =
-        serde_json::from_slice(data).map_err(|_| Reject::Upstream)?;
-    fields.remove("error");
-    let model;
-    if has_model {
-        model = to_raw_value(canonical_model).map_err(|_| Reject::Upstream)?;
-        fields.insert("model".to_owned(), &model);
-    }
-    let rewritten = serde_json::to_vec(&fields).map_err(|_| Reject::Upstream)?;
+    let rewritten = rewrite_raw_fields(data, |fields| {
+        fields.remove("error");
+        if has_model {
+            let model = to_raw_value(canonical_model)?;
+            fields.insert("model".to_owned(), model);
+        }
+        Ok(())
+    })
+    .map_err(|_| Reject::Upstream)?;
     let mut output = Vec::with_capacity(frame.len() - data.len() + rewritten.len());
     output.extend_from_slice(&frame[..start]);
     output.extend_from_slice(&rewritten);
@@ -1449,7 +1469,7 @@ fn runtime_sse_lines(frame: &[u8]) -> Result<impl Iterator<Item = (usize, &str)>
 
 struct ChatStreamState {
     source: BoxBodyStream,
-    buffer: BytesMut,
+    framer: SseFramer,
     expected_model: String,
     canonical_model: String,
     usage: StreamUsage,
@@ -1466,7 +1486,7 @@ fn transform_chat_stream(
     stream::unfold(
         ChatStreamState {
             source,
-            buffer,
+            framer: SseFramer::with_buffer(buffer, MAX_STREAM_FRAME),
             expected_model,
             canonical_model,
             usage,
@@ -1477,12 +1497,18 @@ fn transform_chat_stream(
                 return None;
             }
             loop {
-                if let Some((frame_end, separator_end)) = find_sse_frame(&state.buffer) {
-                    if frame_end > MAX_STREAM_FRAME {
+                if let Some(frame) = match state.framer.next_frame() {
+                    Ok(frame) => frame,
+                    Err(_) => {
                         return Some(failed_chat_stream(state, invalid_stream_error()));
                     }
+                } {
+                    if frame.start == frame.end {
+                        let output = state.framer.take(frame.consumed);
+                        return Some((Ok(output), state));
+                    }
                     let Ok(rewritten) = rewrite_chat_sse_frame(
-                        &state.buffer[..frame_end],
+                        &state.framer.buffer()[frame.start..frame.end],
                         &state.expected_model,
                         &state.canonical_model,
                         &mut state.usage,
@@ -1491,31 +1517,38 @@ fn transform_chat_stream(
                     };
                     let output = match rewritten {
                         ChatSseFrame::Done => {
-                            let output = state.buffer.split_to(separator_end).freeze();
-                            if let Err(error) =
-                                clean_stream_end(&state.buffer, &mut state.source).await
-                            {
-                                return Some(failed_chat_stream(state, error));
+                            let output = state.framer.take(frame.consumed);
+                            if !is_blank_sse(state.framer.buffer()) {
+                                return Some(failed_chat_stream(state, invalid_stream_error()));
+                            }
+                            while let Some(chunk) = state.source.next().await {
+                                let chunk = match chunk {
+                                    Ok(chunk) => chunk,
+                                    Err(error) => {
+                                        return Some(failed_chat_stream(state, error));
+                                    }
+                                };
+                                if !is_blank_sse(&chunk) {
+                                    return Some(failed_chat_stream(state, invalid_stream_error()));
+                                }
                             }
                             state.finished = true;
                             return Some((Ok(output), state));
                         }
                         ChatSseFrame::Other | ChatSseFrame::ObjectWithoutModel(None) => {
-                            state.buffer.split_to(separator_end).freeze()
+                            state.framer.take(frame.consumed)
                         }
-                        ChatSseFrame::Model(frame)
-                        | ChatSseFrame::ObjectWithoutModel(Some(frame)) => {
-                            let consumed = state.buffer.split_to(separator_end).freeze();
-                            splice_frame(&frame, &consumed, frame_end)
+                        ChatSseFrame::Model(rewritten)
+                        | ChatSseFrame::ObjectWithoutModel(Some(rewritten)) => {
+                            let output = splice_frame(&rewritten, state.framer.buffer(), frame);
+                            state.framer.take(frame.consumed);
+                            output
                         }
                     };
                     return Some((Ok(output), state));
                 }
-                if partial_frame_too_large(&state.buffer) {
-                    return Some(failed_chat_stream(state, invalid_stream_error()));
-                }
                 match state.source.next().await {
-                    Some(Ok(chunk)) => state.buffer.extend_from_slice(&chunk),
+                    Some(Ok(chunk)) => state.framer.push(&chunk),
                     Some(Err(_)) => {
                         return Some(failed_chat_stream(
                             state,
@@ -1550,20 +1583,6 @@ fn invalid_stream_error() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Bedrock Runtime stream")
 }
 
-async fn clean_stream_end(pending: &[u8], source: &mut BoxBodyStream) -> Result<(), io::Error> {
-    // Empty SSE lines dispatch no event, even across transport chunks.
-    let empty_lines = |bytes: &[u8]| bytes.iter().all(|byte| matches!(byte, b'\r' | b'\n'));
-    if !empty_lines(pending) {
-        return Err(invalid_stream_error());
-    }
-    while let Some(chunk) = source.next().await {
-        if !empty_lines(&chunk?) {
-            return Err(invalid_stream_error());
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -1572,9 +1591,8 @@ async fn clean_stream_end(pending: &[u8], source: &mut BoxBodyStream) -> Result<
 mod tests {
     use super::*;
     use crate::bedrock_bindings::BINDINGS_FRESHNESS_TTL;
-    use crate::bedrock_mantle::{
-        capture_log, EXACT_CANONICAL_NO_REPLAY_POLICY, EXECUTION_POLICY_HEADER,
-    };
+    use crate::bedrock_mantle::{EXACT_CANONICAL_NO_REPLAY_POLICY, EXECUTION_POLICY_HEADER};
+    use crate::test_support::capture_log;
     use axum::{body::to_bytes, http::HeaderMap};
     use serde_json::json;
     use tokio::{
@@ -3582,6 +3600,14 @@ mod tests {
         format!("data: {{\"id\":\"chatcmpl-1\",\"model\":\"{model}\"}}\n\n")
     }
 
+    fn padded_chat_frame() -> Vec<u8> {
+        let prefix = format!(r#"data: {{"model":"{RESPONSE_MODEL}","padding":""#);
+        let mut frame = prefix.into_bytes();
+        frame.resize(MAX_STREAM_FRAME - 2, b'x');
+        frame.extend_from_slice(b"\"}");
+        frame
+    }
+
     async fn read_stream(body: Body) -> (Vec<u8>, bool) {
         let mut source = body.into_data_stream();
         let mut bytes = Vec::new();
@@ -3663,9 +3689,8 @@ mod tests {
 
     #[tokio::test]
     async fn chat_frame_limit_excludes_preceding_blank_lines() {
-        let mut frame = format!(r#"data: {{"model":"{RESPONSE_MODEL}","padding":""#).into_bytes();
-        frame.resize(MAX_STREAM_FRAME - 2, b'x');
-        frame.extend_from_slice(b"\"}\n\n");
+        let mut frame = padded_chat_frame();
+        frame.extend_from_slice(b"\n\n");
         let source = stream::iter([
             Ok(Bytes::from_static(b"\r")),
             Ok(Bytes::from_static(b"\n")),
@@ -3694,10 +3719,7 @@ mod tests {
 
     #[tokio::test]
     async fn chat_frame_limit_excludes_complete_and_split_separators() {
-        let prefix = format!(r#"data: {{"model":"{RESPONSE_MODEL}","padding":""#);
-        let mut frame = prefix.into_bytes();
-        frame.resize(MAX_STREAM_FRAME - 2, b'x');
-        frame.extend_from_slice(b"\"}");
+        let frame = padded_chat_frame();
         for separator in ["\n\n", "\r\n\r\n"] {
             let mut usage = StreamUsage::default();
             let mut chunk = frame.clone();

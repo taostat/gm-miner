@@ -51,6 +51,15 @@ const KNOWN_LOGGING_FIELDS: &[&str] = &[
     "videoDataDeliveryEnabled",
 ];
 
+#[must_use]
+pub fn media_type_is(header: Option<&str>, expected: &str) -> bool {
+    header
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
+}
+
 /// AWS IAM user credentials used for both serving and account verification.
 /// The secret is intentionally omitted from Debug output and audit results.
 pub struct BedrockCredentials {
@@ -1413,12 +1422,8 @@ impl BedrockVerifier {
             error_type,
             content_type,
         } = pending;
-        let timeout_fallback = Response {
-            status,
-            body: Vec::new(),
-            error_type: error_type.clone(),
-            content_type: content_type.clone(),
-        };
+        let timeout_fallback =
+            Response::new(status, Vec::new(), error_type.clone(), content_type.clone());
         if denial && !self.read_denial_body {
             return Ok(timeout_fallback);
         }
@@ -1429,34 +1434,19 @@ impl BedrockVerifier {
                 let chunk = match chunk {
                     Ok(chunk) => chunk,
                     Err(_error) if denial => {
-                        return Ok(Response {
-                            status,
-                            body: Vec::new(),
-                            error_type,
-                            content_type,
-                        });
+                        return Ok(Response::new(status, Vec::new(), error_type, content_type));
                     }
                     Err(error) => return Err(VerificationError::Body(error)),
                 };
                 if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                     if denial {
-                        return Ok(Response {
-                            status,
-                            body: Vec::new(),
-                            error_type,
-                            content_type,
-                        });
+                        return Ok(Response::new(status, Vec::new(), error_type, content_type));
                     }
                     return Err(VerificationError::BodyTooLarge);
                 }
                 body.extend_from_slice(&chunk);
             }
-            Ok(Response {
-                status,
-                body,
-                error_type,
-                content_type,
-            })
+            Ok(Response::new(status, body, error_type, content_type))
         };
 
         if denial {
@@ -1553,6 +1543,20 @@ struct Response {
 }
 
 impl Response {
+    fn new(
+        status: StatusCode,
+        body: Vec<u8>,
+        error_type: Option<String>,
+        content_type: Option<String>,
+    ) -> Self {
+        Self {
+            status,
+            body,
+            error_type,
+            content_type,
+        }
+    }
+
     /// A non-success status, or a permission denial in the error-type header
     /// or the body under any status. AWS should never send a denial with a
     /// 2xx, but if one arrives it must not read as a passing check.
@@ -1576,13 +1580,7 @@ struct PendingResponse {
 }
 
 fn response_has_content_type(response: &Response, expected: &str) -> bool {
-    response
-        .content_type
-        .as_deref()
-        .unwrap_or_default()
-        .split(';')
-        .next()
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
+    media_type_is(response.content_type.as_deref(), expected)
 }
 
 impl PendingResponse {
