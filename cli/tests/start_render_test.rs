@@ -882,13 +882,12 @@ fn attestation_route_has_its_own_enforced_rate_limit() {
 fn every_upstream_tls_cluster_allows_tls_1_3() {
     let (status, _, stderr, rendered) = render_envoy([("GOOGLE_API_KEY", "google-key")]);
     assert!(status.success(), "render failed: {stderr}");
-    // Only direct Anthropic delegates upstream TLS to the Go forwarder.
-    assert_upstream_tls_versions(&rendered, 9);
-    assert_upstream_tls_versions(&cloud_config("openai"), 9);
-    assert_upstream_tls_versions(&cloud_config("anthropic"), 10);
+    assert_upstream_tls_versions(&rendered);
+    assert_upstream_tls_versions(&cloud_config("openai"));
+    assert_upstream_tls_versions(&cloud_config("anthropic"));
 }
 
-fn assert_upstream_tls_versions(rendered: &str, minimum_clusters: usize) {
+fn assert_upstream_tls_versions(rendered: &str) {
     let parsed = config(rendered);
     let tls_clusters = parsed["static_resources"]["clusters"]
         .as_array()
@@ -900,8 +899,8 @@ fn assert_upstream_tls_versions(rendered: &str, minimum_clusters: usize) {
         })
         .collect::<Vec<_>>();
     assert!(
-        tls_clusters.len() >= minimum_clusters,
-        "only {} TLS clusters rendered, expected at least {minimum_clusters}",
+        tls_clusters.len() >= 10,
+        "only {} TLS clusters rendered",
         tls_clusters.len()
     );
     for cluster in tls_clusters {
@@ -918,11 +917,12 @@ fn assert_upstream_tls_versions(rendered: &str, minimum_clusters: usize) {
 }
 
 #[test]
-fn direct_routes_preserve_native_paths_and_upstream_transport_contracts() {
+fn direct_routes_preserve_native_paths_and_tls_pins() {
     let (status, _, stderr, rendered) = render_envoy([("GOOGLE_API_KEY", "google-key")]);
     assert!(status.success(), "render failed: {stderr}");
     let parsed = config(&rendered);
     for (provider, host, path) in [
+        ("anthropic", "api.anthropic.com", "/v1/messages"),
         ("openai", "api.openai.com", "/v1/responses"),
         (
             "gemini",
@@ -938,29 +938,6 @@ fn direct_routes_preserve_native_paths_and_upstream_transport_contracts() {
         assert!(selected["route"].get("regex_rewrite").is_none());
         assert_tls(&parsed, provider, host);
     }
-    let anthropic_route = route(&parsed, "anthropic", "/v1/messages");
-    assert_eq!(anthropic_route["route"]["cluster"], "anthropic");
-    assert!(anthropic_route["route"].get("regex_rewrite").is_none());
-    assert_eq!(
-        anthropic_route["route"]["host_rewrite_literal"],
-        "api.anthropic.com"
-    );
-    assert_eq!(anthropic_route["route"]["timeout"], "1800s");
-    assert_eq!(anthropic_route["route"]["retry_policy"]["num_retries"], 1);
-    let anthropic = cluster(&parsed, "anthropic");
-    assert_eq!(anthropic["type"], "STATIC");
-    assert!(anthropic.get("transport_socket").is_none());
-    assert_eq!(
-        anthropic["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]
-            ["pipe"]["path"],
-        "/var/lib/gm-miner/anthropic-forwarder/forwarder.sock"
-    );
-    assert_eq!(
-        anthropic["typed_extension_protocol_options"]
-            ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
-            ["common_http_protocol_options"]["idle_timeout"],
-        "60s"
-    );
     for provider in ["openai", "gemini", "engy", "moonmath"] {
         assert_eq!(
             cluster(&parsed, provider)["typed_extension_protocol_options"]
