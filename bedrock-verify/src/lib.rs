@@ -51,6 +51,15 @@ const KNOWN_LOGGING_FIELDS: &[&str] = &[
     "videoDataDeliveryEnabled",
 ];
 
+#[must_use]
+pub fn media_type_is(header: Option<&str>, expected: &str) -> bool {
+    header
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
+}
+
 /// AWS IAM user credentials used for both serving and account verification.
 /// The secret is intentionally omitted from Debug output and audit results.
 pub struct BedrockCredentials {
@@ -507,7 +516,7 @@ impl BedrockVerifier {
                 },
             )
             .await?;
-        if response.failed(false) {
+        if response.status != StatusCode::OK || response.failed(false) {
             return Err(http_error(
                 response.status,
                 &response.body,
@@ -516,13 +525,18 @@ impl BedrockVerifier {
             )
             .into());
         }
+        if !response_has_content_type(&response, "application/json") {
+            return Err(VerificationError::Incomplete(
+                "the inference probe did not return an application/json response".to_owned(),
+            )
+            .into());
+        }
         let value: Value =
             strict_json::parse_unique_json(&response.body).map_err(VerificationError::Decode)?;
         if has_explicit_error(&value) {
-            return Err(match probe {
-                ModelEchoProbe::ChatCompletion => VerificationError::MalformedChatCompletion,
-                ModelEchoProbe::AnthropicMessages => VerificationError::MalformedAnthropicMessages,
-            }
+            return Err(VerificationError::Incomplete(
+                "the inference probe response reported an error".to_owned(),
+            )
             .into());
         }
         if !value
@@ -1384,10 +1398,16 @@ impl BedrockVerifier {
             .get("x-amzn-errortype")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         Ok(PendingResponse {
             response,
             status,
             error_type,
+            content_type,
         })
     }
 
@@ -1400,12 +1420,10 @@ impl BedrockVerifier {
             response,
             status,
             error_type,
+            content_type,
         } = pending;
-        let timeout_fallback = Response {
-            status,
-            body: Vec::new(),
-            error_type: error_type.clone(),
-        };
+        let timeout_fallback =
+            Response::new(status, Vec::new(), error_type.clone(), content_type.clone());
         if denial && !self.read_denial_body {
             return Ok(timeout_fallback);
         }
@@ -1416,31 +1434,19 @@ impl BedrockVerifier {
                 let chunk = match chunk {
                     Ok(chunk) => chunk,
                     Err(_error) if denial => {
-                        return Ok(Response {
-                            status,
-                            body: Vec::new(),
-                            error_type,
-                        });
+                        return Ok(Response::new(status, Vec::new(), error_type, content_type));
                     }
                     Err(error) => return Err(VerificationError::Body(error)),
                 };
                 if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                     if denial {
-                        return Ok(Response {
-                            status,
-                            body: Vec::new(),
-                            error_type,
-                        });
+                        return Ok(Response::new(status, Vec::new(), error_type, content_type));
                     }
                     return Err(VerificationError::BodyTooLarge);
                 }
                 body.extend_from_slice(&chunk);
             }
-            Ok(Response {
-                status,
-                body,
-                error_type,
-            })
+            Ok(Response::new(status, body, error_type, content_type))
         };
 
         if denial {
@@ -1533,9 +1539,24 @@ struct Response {
     status: StatusCode,
     body: Vec<u8>,
     error_type: Option<String>,
+    content_type: Option<String>,
 }
 
 impl Response {
+    fn new(
+        status: StatusCode,
+        body: Vec<u8>,
+        error_type: Option<String>,
+        content_type: Option<String>,
+    ) -> Self {
+        Self {
+            status,
+            body,
+            error_type,
+            content_type,
+        }
+    }
+
     /// A non-success status, or a permission denial in the error-type header
     /// or the body under any status. AWS should never send a denial with a
     /// 2xx, but if one arrives it must not read as a passing check.
@@ -1555,6 +1576,11 @@ struct PendingResponse {
     response: reqwest::Response,
     status: StatusCode,
     error_type: Option<String>,
+    content_type: Option<String>,
+}
+
+fn response_has_content_type(response: &Response, expected: &str) -> bool {
+    media_type_is(response.content_type.as_deref(), expected)
 }
 
 impl PendingResponse {
@@ -2012,9 +2038,8 @@ fn retention_modes_fix(region: &str, modes: &[&str]) -> String {
         );
     }
     format!(
-        "aws bedrock put-account-data-retention --mode {} --region {region} (allowed mode(s): {})",
-        modes[0],
-        retention_modes_label(modes)
+        "aws bedrock put-account-data-retention --mode {} --region {region}",
+        modes[0]
     )
 }
 

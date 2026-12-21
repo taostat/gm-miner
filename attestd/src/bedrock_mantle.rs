@@ -7,9 +7,8 @@
 //! The raw AWS response identity is checked before its model field is rewritten
 //! to the canonical registry model and before any response bytes are released.
 
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::{
+    collections::BTreeMap,
     io,
     ops::{Deref, DerefMut},
     sync::Arc,
@@ -29,7 +28,7 @@ use axum::{
 use futures_util::{stream, StreamExt};
 use reqwest::{redirect::Policy, Client};
 use rustls::{ClientConfig, RootCertStore};
-use serde_json::{Map, Value};
+use serde_json::{value::to_raw_value, value::RawValue, Map, Value};
 
 use tokio::{net::TcpListener, sync::RwLock};
 use tracing::info;
@@ -41,6 +40,7 @@ use crate::bedrock_bindings::{
 use crate::mantle_rejection::{self, MantleRejection, PublicRejection};
 use crate::strict_json::parse_unique_json;
 use crate::upstream_proxy;
+use crate::usage::Counts;
 use gm_bedrock_verify::{
     parse_bindings_v1, valid_model_id, BedrockBindingEndpoint, BEDROCK_MANTLE_BINDINGS_PATH,
 };
@@ -65,10 +65,12 @@ pub(crate) const MAX_STREAM_PREAMBLE: usize = 64 * 1024;
 pub(crate) const MAX_STREAM_FRAME: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
 pub(crate) const ERROR_BODY_WAIT: Duration = Duration::from_secs(5);
+const MESSAGES_LOG_TARGET: &str = "gm_miner_attestd::bedrock_messages";
 const PROMPT_TOO_LONG: &[u8] = b"prompt is too long";
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResponseIdentity<'a> {
+    pub endpoint: BedrockBindingEndpoint,
     pub response_model: &'a str,
     pub canonical_model: &'a str,
     pub revision: u64,
@@ -280,7 +282,7 @@ pub async fn serve(listener: TcpListener, state: BedrockMantleState) -> Result<(
 async fn handle_request(State(state): State<AppState>, request: Request<Body>) -> Response<Body> {
     match forward_request(state.0, request).await {
         Ok(response) => response,
-        Err(error) => error.into_response(),
+        Err(error) => error.into_response(BedrockBindingEndpoint::Mantle),
     }
 }
 
@@ -425,9 +427,9 @@ impl Reject {
         }
     }
 
-    pub(crate) fn into_response(self) -> Response<Body> {
+    pub(crate) fn into_response(self, adapter: BedrockBindingEndpoint) -> Response<Body> {
         if let Some((reason, upstream_status)) = self.upstream_diagnostic() {
-            tracing::warn!(reason, upstream_status, "Bedrock Mantle request rejected");
+            tracing::warn!(target: MESSAGES_LOG_TARGET, ?adapter, reason, upstream_status, "Bedrock Messages request rejected");
         }
         let (status, error_type, message) = self.public_error();
         let body = match &self {
@@ -468,9 +470,9 @@ async fn forward_request(
         .await
         .map_err(|_| Reject::BodyTooLarge)?;
     let PreparedRequestBody {
-        mut fields,
         model,
         stream_response,
+        ..
     } = prepare_request_body(&bytes)?;
     let accept = if stream_response {
         "text/event-stream"
@@ -498,11 +500,8 @@ async fn forward_request(
     if binding.endpoint != BedrockBindingEndpoint::Mantle {
         return Err(Reject::UnsupportedModel);
     }
-    fields.insert(
-        "model".to_owned(),
-        Value::String(binding.upstream_model.clone()),
-    );
-    let upstream_body = serde_json::to_vec(&fields).map_err(|_| Reject::InvalidBody)?;
+    let upstream_body =
+        rewrite_model(&bytes, &binding.upstream_model).map_err(|_| Reject::InvalidBody)?;
     let mut upstream_request = state
         .client
         .post(url)
@@ -527,6 +526,7 @@ async fn forward_request(
     finish_anthropic_response(
         upstream,
         ResponseIdentity {
+            endpoint: binding.endpoint,
             response_model: &binding.response_model,
             canonical_model: &binding.model,
             revision: binding.revision,
@@ -565,7 +565,10 @@ pub(crate) async fn finish_anthropic_response(
             validate_stream_identity(source, identity.response_model, identity.canonical_model)
                 .await?;
         let first = stream::once(async move { Ok::<Bytes, io::Error>(preamble) });
-        let body = Body::from_stream(guard_stream(first.chain(source).boxed()));
+        let body = Body::from_stream(guard_stream_for(
+            first.chain(source).boxed(),
+            identity.endpoint,
+        ));
         Ok(response_with_binding_revision(
             StatusCode::OK,
             "text/event-stream",
@@ -783,6 +786,25 @@ pub(crate) fn prepare_request_body(bytes: &[u8]) -> Result<PreparedRequestBody, 
     })
 }
 
+/// Use only after duplicate-aware validation. Serializing the parsed Value
+/// would round large integers in tool schemas and tool arguments through f64.
+pub(crate) fn rewrite_model(bytes: &[u8], model: &str) -> serde_json::Result<Vec<u8>> {
+    rewrite_raw_fields(bytes, |fields| {
+        let model = to_raw_value(model)?;
+        fields.insert("model".to_owned(), model);
+        Ok(())
+    })
+}
+
+pub(crate) fn rewrite_raw_fields<F>(bytes: &[u8], rewrite: F) -> serde_json::Result<Vec<u8>>
+where
+    F: FnOnce(&mut BTreeMap<String, Box<RawValue>>) -> serde_json::Result<()>,
+{
+    let mut fields: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(bytes)?;
+    rewrite(&mut fields)?;
+    serde_json::to_vec(&fields)
+}
+
 pub(crate) fn is_upstream_error(object: &Map<String, Value>) -> bool {
     object.get("error").is_some_and(|error| !error.is_null())
         || object.get("type").and_then(Value::as_str) == Some("error")
@@ -792,11 +814,15 @@ fn valid_anthropic_usage(usage: Option<&Value>, require_input: bool, require_out
     let Some(usage) = usage.and_then(Value::as_object) else {
         return false;
     };
-    let valid_count = |name: &str, required: bool| match usage.get(name) {
-        Some(value) => value.as_u64().is_some(),
-        None => !required,
+    // MessageDeltaUsage permits null when the input count is not updated.
+    let input_valid = match usage.get("input_tokens") {
+        None | Some(Value::Null) => !require_input,
+        Some(value) => value.is_u64(),
     };
-    valid_count("input_tokens", require_input) && valid_count("output_tokens", require_output)
+    input_valid
+        && usage
+            .get("output_tokens")
+            .map_or(!require_output, Value::is_u64)
 }
 
 pub(crate) fn canonicalize_response_identity(
@@ -804,8 +830,8 @@ pub(crate) fn canonicalize_response_identity(
     expected_raw_model: &str,
     canonical_model: &str,
 ) -> Result<Vec<u8>, Reject> {
-    let mut value = parse_unique_json(bytes).map_err(|_| Reject::Upstream)?;
-    let object = value.as_object_mut().ok_or(Reject::Upstream)?;
+    let value = parse_unique_json(bytes).map_err(|_| Reject::Upstream)?;
+    let object = value.as_object().ok_or(Reject::Upstream)?;
     if is_upstream_error(object) || !valid_anthropic_usage(object.get("usage"), true, true) {
         return Err(Reject::Upstream);
     }
@@ -816,90 +842,313 @@ pub(crate) fn canonicalize_response_identity(
     if raw_model != expected_raw_model {
         return Err(Reject::ModelIdentityMismatch);
     }
-    object.insert(
-        "model".to_owned(),
-        Value::String(canonical_model.to_owned()),
-    );
-    serde_json::to_vec(&value).map_err(|_| Reject::Upstream)
+    rewrite_model(bytes, canonical_model).map_err(|_| Reject::Upstream)
 }
 
 pub(crate) type BoxBodyStream = futures_util::stream::BoxStream<'static, Result<Bytes, io::Error>>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct SseFrame {
+    pub start: usize,
+    pub end: usize,
+    pub consumed: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SseFrameError {
+    TooLarge,
+}
+
+/// Incrementally finds SSE events while excluding their blank-line separator
+/// and any preceding blank lines from the event size.
+pub(crate) struct SseFramer {
+    buf: bytes::BytesMut,
+    frame_start: usize,
+    line_start: usize,
+    scanned: usize,
+    limit: usize,
+}
+
+impl SseFramer {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            buf: bytes::BytesMut::new(),
+            frame_start: 0,
+            line_start: 0,
+            scanned: 0,
+            limit,
+        }
+    }
+
+    pub(crate) fn with_buffer(buf: bytes::BytesMut, limit: usize) -> Self {
+        Self {
+            buf,
+            frame_start: 0,
+            line_start: 0,
+            scanned: 0,
+            limit,
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    pub(crate) fn buffer(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub(crate) fn into_buffer(self) -> bytes::BytesMut {
+        self.buf
+    }
+
+    pub(crate) fn take(&mut self, len: usize) -> Bytes {
+        if len == 0 {
+            return Bytes::new();
+        }
+        let taken = self.buf.split_to(len).freeze();
+        self.frame_start -= len;
+        self.line_start -= len;
+        self.scanned -= len;
+        taken
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
+        self.frame_start = 0;
+        self.line_start = 0;
+        self.scanned = 0;
+    }
+
+    pub(crate) fn pending_event_bytes(&self) -> usize {
+        let line = &self.buf[self.line_start..];
+        if line.is_empty() || line == b"\r" {
+            if self.line_start == self.frame_start {
+                return 0;
+            }
+            let previous_lf = self.line_start - 1;
+            let end =
+                previous_lf - usize::from(previous_lf > 0 && self.buf[previous_lf - 1] == b'\r');
+            return end.saturating_sub(self.frame_start);
+        }
+        self.buf
+            .len()
+            .saturating_sub(self.frame_start)
+            .saturating_sub(usize::from(self.buf.last() == Some(&b'\r')))
+    }
+
+    pub(crate) fn next_frame(&mut self) -> Result<Option<SseFrame>, SseFrameError> {
+        let initial_start = self.frame_start;
+        while self.scanned < self.buf.len() {
+            let Some(offset) = memchr::memchr(b'\n', &self.buf[self.scanned..]) else {
+                self.scanned = self.buf.len();
+                break;
+            };
+            let index = self.scanned + offset;
+            let blank_line = index == self.line_start
+                || (index == self.line_start + 1 && self.buf[self.line_start] == b'\r');
+            self.scanned = index + 1;
+
+            if blank_line {
+                if self.frame_start == self.line_start {
+                    self.frame_start = index + 1;
+                    self.line_start = index + 1;
+                    continue;
+                }
+
+                let previous_lf = self.line_start - 1;
+                let end = previous_lf
+                    - usize::from(previous_lf > 0 && self.buf[previous_lf - 1] == b'\r');
+                let frame = SseFrame {
+                    start: self.frame_start,
+                    end,
+                    consumed: index + 1,
+                };
+                if frame.end - frame.start > self.limit {
+                    return Err(SseFrameError::TooLarge);
+                }
+                self.frame_start = frame.consumed;
+                self.line_start = frame.consumed;
+                self.scanned = frame.consumed;
+                return Ok(Some(frame));
+            }
+
+            let line_end =
+                index - usize::from(index > self.line_start && self.buf[index - 1] == b'\r');
+            self.line_start = index + 1;
+            if line_end.saturating_sub(self.frame_start) > self.limit {
+                return Err(SseFrameError::TooLarge);
+            }
+        }
+
+        if self.pending_event_bytes() > self.limit {
+            return Err(SseFrameError::TooLarge);
+        }
+        if self.frame_start > initial_start {
+            return Ok(Some(SseFrame {
+                start: self.frame_start,
+                end: self.frame_start,
+                consumed: self.frame_start,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+impl Default for SseFramer {
+    fn default() -> Self {
+        Self::new(MAX_STREAM_FRAME)
+    }
+}
+
+pub(crate) fn is_blank_sse(bytes: &[u8]) -> bool {
+    bytes.iter().all(|byte| matches!(byte, b'\r' | b'\n'))
+}
 
 pub(crate) async fn validate_stream_identity(
     mut source: BoxBodyStream,
     expected_raw_model: &str,
     canonical_model: &str,
 ) -> Result<(Bytes, BoxBodyStream), Reject> {
-    let mut buffer = Vec::new();
-    let mut scanned = 0usize;
+    let mut framer = SseFramer::new(MAX_STREAM_FRAME);
+    let mut preamble = Vec::new();
     let mut preamble_bytes = 0usize;
     loop {
         let Some(next) = source.next().await else {
             return Err(Reject::Upstream);
         };
         let chunk = next.map_err(|_| Reject::UpstreamTransport)?;
-        buffer.extend_from_slice(&chunk);
+        framer.push(&chunk);
         loop {
-            let Some((frame_end, separator_end)) = find_sse_frame(&buffer[scanned..]) else {
-                if buffer.len().saturating_sub(scanned) > MAX_STREAM_PREAMBLE
-                    || preamble_bytes.saturating_add(buffer.len().saturating_sub(scanned))
-                        > MAX_STREAM_PREAMBLE
-                {
+            let Some(frame) = framer.next_frame().map_err(|_| Reject::Upstream)? else {
+                if preamble_bytes.saturating_add(framer.buffer().len()) > MAX_STREAM_PREAMBLE {
                     return Err(Reject::Upstream);
                 }
                 break;
             };
-            let frame_start = scanned;
-            let frame_end = scanned + frame_end;
-            let after_frame = scanned + separator_end;
-            let frame = &buffer[frame_start..frame_end];
-            preamble_bytes = preamble_bytes.saturating_add(after_frame - frame_start);
+            if frame.start == frame.end {
+                preamble_bytes = preamble_bytes.saturating_add(frame.consumed);
+                if preamble_bytes > MAX_STREAM_PREAMBLE {
+                    return Err(Reject::Upstream);
+                }
+                preamble.extend_from_slice(&framer.take(frame.consumed));
+                continue;
+            }
+            preamble_bytes = preamble_bytes.saturating_add(frame.consumed);
             if preamble_bytes > MAX_STREAM_PREAMBLE {
                 return Err(Reject::Upstream);
             }
-            match parse_sse_preamble_frame(frame, expected_raw_model, canonical_model)? {
-                StreamPreambleEvent::Other => scanned = after_frame,
+            match parse_sse_preamble_frame(
+                &framer.buffer()[frame.start..frame.end],
+                expected_raw_model,
+                canonical_model,
+            )? {
+                StreamPreambleEvent::Other => {
+                    preamble.extend_from_slice(&framer.take(frame.consumed));
+                }
                 StreamPreambleEvent::MessageStart(canonical_frame) => {
-                    let capacity = buffer
+                    let original = framer.buffer();
+                    let capacity = preamble
                         .len()
-                        .saturating_sub(after_frame - frame_start)
+                        .saturating_add(frame.start)
                         .saturating_add(canonical_frame.len());
-                    let mut preamble = Vec::with_capacity(capacity);
-                    preamble.extend_from_slice(&buffer[..frame_start]);
-                    preamble.extend_from_slice(&canonical_frame);
-                    preamble.extend_from_slice(&buffer[after_frame..]);
-                    return Ok((Bytes::from(preamble), source));
+                    let capacity = capacity.saturating_add(original.len() - frame.consumed);
+                    let mut output = Vec::with_capacity(capacity);
+                    output.extend_from_slice(&preamble);
+                    output.extend_from_slice(&original[..frame.start]);
+                    output.extend_from_slice(&canonical_frame);
+                    output.extend_from_slice(&original[frame.consumed..]);
+                    return Ok((Bytes::from(output), source));
                 }
             }
-        }
-        if buffer.len().saturating_sub(scanned) > MAX_STREAM_PREAMBLE {
-            return Err(Reject::Upstream);
         }
     }
 }
 
 #[derive(Default)]
+enum OutputUsage {
+    #[default]
+    Missing,
+    Stale(Counts),
+    Current(Counts),
+}
+
+impl OutputUsage {
+    fn counts(&self) -> Counts {
+        match self {
+            Self::Missing => Counts::default(),
+            Self::Stale(counts) | Self::Current(counts) => *counts,
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        matches!(self, Self::Current(_))
+    }
+
+    fn mark_stale(&mut self) {
+        if let Self::Current(counts) = self {
+            *self = Self::Stale(*counts);
+        }
+    }
+
+    fn advance(&mut self, next: Counts) -> Result<(), StreamEnd> {
+        let mut counts = self.counts();
+        counts.advance(next).map_err(|_| StreamEnd::InvalidEvent)?;
+        *self = Self::Current(counts);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+enum MessageTerminal {
+    #[default]
+    Open,
+    HeldStop(Bytes),
+    Done,
+}
+
+#[derive(Default)]
 struct MessageStream {
-    pending: bytes::BytesMut,
+    framer: SseFramer,
     total: usize,
     started: bool,
-    output_usage: bool,
-    terminal: bool,
+    output_usage: OutputUsage,
+    terminal: MessageTerminal,
 }
 
 impl MessageStream {
     fn check_event(&mut self, event: &StreamEvent) -> Result<(), StreamEnd> {
         match event {
             StreamEvent::Empty | StreamEvent::Ping | StreamEvent::Unknown => {}
-            StreamEvent::MessageStart(_) if !self.started => self.started = true,
-            StreamEvent::Other if self.started => {}
-            StreamEvent::MessageDelta(value)
-                if self.started && valid_anthropic_usage(value.get("usage"), false, true) =>
-            {
-                self.output_usage = true;
+            StreamEvent::MessageStart(value) if !self.started => {
+                self.started = true;
+                value
+                    .pointer("/message/usage/input_tokens")
+                    .and_then(Value::as_u64)
+                    .ok_or(StreamEnd::InvalidEvent)?;
             }
-            StreamEvent::MessageStop if self.output_usage => self.terminal = true,
-            StreamEvent::Error if self.started => self.terminal = true,
+            StreamEvent::Other if self.started => {
+                self.output_usage.mark_stale();
+            }
+            StreamEvent::MessageDelta(value) if self.started => {
+                if !valid_anthropic_usage(value.get("usage"), false, true) {
+                    return Err(StreamEnd::InvalidEvent);
+                }
+                let output_tokens = value
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                    .ok_or(StreamEnd::InvalidEvent)?;
+                let counts = self.output_usage.counts();
+                self.output_usage.advance(Counts {
+                    prompt: value
+                        .pointer("/usage/input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(counts.prompt),
+                    completion: output_tokens,
+                })?;
+            }
+            StreamEvent::MessageStop if self.output_usage.is_current() => {}
+            StreamEvent::Error if self.started => {}
             _ => return Err(StreamEnd::InvalidEvent),
         }
         Ok(())
@@ -910,52 +1159,69 @@ impl MessageStream {
         if self.total > MAX_RESPONSE_BODY {
             return Err(StreamEnd::ResponseBodyLimit);
         }
-        if self.terminal && !chunk.is_empty() {
-            return Err(StreamEnd::DataAfterTerminal);
+        if !matches!(self.terminal, MessageTerminal::Open) {
+            return if is_blank_sse(chunk) {
+                Ok(Bytes::new())
+            } else {
+                Err(StreamEnd::DataAfterTerminal)
+            };
         }
-        let scanned = self.pending.len().saturating_sub(3);
-        self.pending.extend_from_slice(chunk);
+        self.framer.push(chunk);
         let mut consumed = 0usize;
-        while let Some((frame_end, separator_end)) =
-            find_sse_frame(&self.pending[consumed.max(scanned)..])
+        while let Some(frame) = self
+            .framer
+            .next_frame()
+            .map_err(|_| StreamEnd::FrameLimit)?
         {
-            let base = consumed.max(scanned);
-            let end = base + frame_end;
-            if end - consumed > MAX_STREAM_FRAME {
-                return Err(StreamEnd::FrameLimit);
+            if frame.start == frame.end {
+                consumed = frame.consumed;
+                continue;
             }
-            let frame = &self.pending[consumed..end];
-            let event = parse_stream_event(frame).map_err(|_| StreamEnd::InvalidEvent)?;
+            let event_frame = &self.framer.buffer()[frame.start..frame.end];
+            let event = parse_stream_event(event_frame).map_err(|_| StreamEnd::InvalidEvent)?;
             self.check_event(&event)?;
-            consumed = base + separator_end;
-            if self.terminal && consumed < self.pending.len() {
-                return Err(StreamEnd::DataAfterTerminal);
+            let terminal = matches!(event, StreamEvent::MessageStop | StreamEvent::Error);
+            if terminal {
+                if !is_blank_sse(&self.framer.buffer()[frame.consumed..]) {
+                    return Err(StreamEnd::DataAfterTerminal);
+                }
+                if matches!(event, StreamEvent::Error) {
+                    self.terminal = MessageTerminal::Done;
+                    return Ok(self.framer.take(frame.consumed));
+                }
+                let terminal_frame =
+                    Bytes::copy_from_slice(&self.framer.buffer()[frame.start..frame.consumed]);
+                let preceding = Bytes::copy_from_slice(&self.framer.buffer()[..frame.start]);
+                self.framer.clear();
+                self.terminal = MessageTerminal::HeldStop(terminal_frame);
+                return Ok(preceding);
             }
+            consumed = frame.consumed;
         }
-        if self.pending.len() - consumed > MAX_STREAM_FRAME {
-            return Err(StreamEnd::FrameLimit);
-        }
-        let validated = self.pending.split_to(consumed);
-        Ok(validated.freeze())
+        Ok(self.framer.take(consumed))
     }
 }
 
 /// Release complete validated events and require output usage before success.
-fn guard_stream(source: BoxBodyStream) -> BoxBodyStream {
+fn guard_stream_for(source: BoxBodyStream, adapter: BedrockBindingEndpoint) -> BoxBodyStream {
+    // Hold message_stop until EOF confirms no later event follows it.
     stream::try_unfold(
-        (source, MessageStream::default()),
-        |(mut source, mut state)| async move {
+        (source.fuse(), MessageStream::default()),
+        move |(mut source, mut state)| async move {
             while let Some(chunk) = source.next().await {
-                let chunk = chunk.map_err(|_| StreamEnd::UpstreamInterrupted.into_error())?;
-                let validated = state.accept(&chunk).map_err(StreamEnd::into_error)?;
+                let chunk =
+                    chunk.map_err(|_| StreamEnd::UpstreamInterrupted.into_error(adapter))?;
+                let validated = state
+                    .accept(&chunk)
+                    .map_err(|end| end.into_error(adapter))?;
                 if !validated.is_empty() {
                     return Ok(Some((validated, (source, state))));
                 }
             }
-            if state.terminal {
-                Ok(None)
-            } else {
-                Err(StreamEnd::MissingTerminal.into_error())
+            match std::mem::replace(&mut state.terminal, MessageTerminal::Done) {
+                MessageTerminal::HeldStop(frame) => Ok(Some((frame, (source, state)))),
+                MessageTerminal::Done => Ok(None),
+                MessageTerminal::Open => Err(StreamEnd::MissingTerminal.into_error(adapter)),
             }
         },
     )
@@ -986,8 +1252,13 @@ impl StreamEnd {
         }
     }
 
-    fn into_error(self) -> io::Error {
-        tracing::warn!(reason = self.reason(), "Bedrock Mantle stream ended early");
+    fn into_error(self, adapter: BedrockBindingEndpoint) -> io::Error {
+        tracing::warn!(
+            target: MESSAGES_LOG_TARGET,
+            ?adapter,
+            reason = self.reason(),
+            "Bedrock Messages stream ended early"
+        );
         let (kind, message) = match self {
             Self::ResponseBodyLimit | Self::InvalidEvent => {
                 (io::ErrorKind::InvalidData, "invalid upstream event stream")
@@ -1023,38 +1294,99 @@ enum StreamEvent {
 
 fn parse_stream_event(frame: &[u8]) -> Result<StreamEvent, Reject> {
     let text = std::str::from_utf8(frame).map_err(|_| Reject::Upstream)?;
+    let mut lines = text
+        .trim_end_matches('\r')
+        .lines()
+        .flat_map(|line| {
+            let comment = line.starts_with(':');
+            // A bare CR ends a comment. Keep JSON together for the start rewrite.
+            line.splitn(if comment { usize::MAX } else { 1 }, '\r')
+                .map(move |part| (part, comment))
+        })
+        .peekable();
+    let mut primary = StreamEvent::Empty;
+    while lines.peek().is_some() {
+        let (event, visible) = parse_message_fields(&mut lines)?;
+        // LF-based readers see a whole comment line. Only independent,
+        // optional events may be invisible to them.
+        match event {
+            StreamEvent::Empty => {}
+            _ if matches!(primary, StreamEvent::MessageStop | StreamEvent::Error) => {
+                return Err(Reject::Upstream);
+            }
+            StreamEvent::Ping | StreamEvent::Unknown if !visible => {}
+            _ if visible && matches!(primary, StreamEvent::Empty) => primary = event,
+            _ => return Err(Reject::Upstream),
+        }
+    }
+    Ok(primary)
+}
+
+fn parse_message_fields<'a>(
+    lines: &mut impl Iterator<Item = (&'a str, bool)>,
+) -> Result<(StreamEvent, bool), Reject> {
     let mut event = None;
-    let mut data: Option<Vec<u8>> = None;
-    for line in text.lines() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.is_empty() || line.starts_with(':') {
+    let mut data = None;
+    let mut field_after_comment = false;
+    let mut visible = false;
+    for (line, after_comment) in lines {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(':') {
             continue;
         }
-        if let Some(value) = line.strip_prefix("event:") {
-            if event.replace(value.trim_start()).is_some() {
+        // LF-based readers see only the comment. SSE metadata and unknown
+        // fields cannot change the dispatched event name or data.
+        if after_comment && !matches!(line.split(':').next(), Some("event" | "data")) {
+            continue;
+        }
+        field_after_comment |= after_comment;
+        visible |= !after_comment;
+        let field = line.trim_end_matches('\r');
+        if let Some(value) = field.strip_prefix("event:") {
+            // SSE removes at most one ASCII space after the colon.
+            if value.contains('\r')
+                || event
+                    .replace(value.strip_prefix(' ').unwrap_or(value))
+                    .is_some()
+            {
                 return Err(Reject::Upstream);
             }
-        } else if let Some(value) = line.strip_prefix("data:") {
-            if data.is_some() {
+        } else if let Some(value) = field.strip_prefix("data:") {
+            if data.is_some() || value.contains("\r\r") {
                 return Err(Reject::Upstream);
             }
-            data = Some(value.trim_start().as_bytes().to_vec());
+            data = Some(value.trim_start_matches([' ', '\t']).as_bytes());
         } else {
             return Err(Reject::Upstream);
         }
+        // lines() consumed CRLF, so another CR ends this event.
+        if field.len() != line.len() {
+            break;
+        }
+    }
+    // Only a ping can omit one of its fields from the LF-based view.
+    if field_after_comment && visible && event != Some("ping") {
+        return Err(Reject::Upstream);
+    }
+    // A bare CR ends an SSE line even where JSON accepts it as whitespace.
+    // Only message_start is rewritten onto a fresh data line before release.
+    if data.is_some_and(|bytes| bytes.contains(&b'\r')) && event != Some("message_start") {
+        return Err(Reject::Upstream);
     }
     let Some(event) = event else {
         return if data.is_none() {
-            Ok(StreamEvent::Empty)
+            Ok((StreamEvent::Empty, false))
         } else {
             Err(Reject::Upstream)
         };
     };
-    if event == "ping" && data.as_ref().is_none_or(Vec::is_empty) {
-        return Ok(StreamEvent::Ping);
+    if event == "ping" && data.is_none_or(<[u8]>::is_empty) {
+        return Ok((StreamEvent::Ping, visible));
     }
     let data = data.ok_or(Reject::Upstream)?;
-    let value = parse_unique_json(&data).map_err(|_| Reject::Upstream)?;
+    let value = parse_unique_json(data).map_err(|_| Reject::Upstream)?;
     let object = value.as_object().ok_or(Reject::Upstream)?;
     if event.is_empty()
         || object.get("type").and_then(Value::as_str) != Some(event)
@@ -1062,17 +1394,16 @@ fn parse_stream_event(frame: &[u8]) -> Result<StreamEvent, Reject> {
     {
         return Err(Reject::Upstream);
     }
-    match event {
-        "ping" => Ok(StreamEvent::Ping),
-        "message_start" => Ok(StreamEvent::MessageStart(value)),
-        "message_stop" => Ok(StreamEvent::MessageStop),
-        "error" => Ok(StreamEvent::Error),
-        "message_delta" => Ok(StreamEvent::MessageDelta(value)),
-        "content_block_start" | "content_block_delta" | "content_block_stop" => {
-            Ok(StreamEvent::Other)
-        }
-        _ => Ok(StreamEvent::Unknown),
-    }
+    let parsed = match event {
+        "ping" => StreamEvent::Ping,
+        "message_start" => StreamEvent::MessageStart(value),
+        "message_stop" => StreamEvent::MessageStop,
+        "error" => StreamEvent::Error,
+        "message_delta" => StreamEvent::MessageDelta(value),
+        "content_block_start" | "content_block_delta" | "content_block_stop" => StreamEvent::Other,
+        _ => StreamEvent::Unknown,
+    };
+    Ok((parsed, visible))
 }
 
 enum StreamPreambleEvent {
@@ -1085,7 +1416,7 @@ fn parse_sse_preamble_frame(
     expected_raw_model: &str,
     canonical_model: &str,
 ) -> Result<StreamPreambleEvent, Reject> {
-    let mut value = match parse_stream_event(frame)? {
+    let value = match parse_stream_event(frame)? {
         StreamEvent::MessageStart(value) => value,
         StreamEvent::Empty | StreamEvent::Ping | StreamEvent::Unknown => {
             return Ok(StreamPreambleEvent::Other);
@@ -1093,8 +1424,8 @@ fn parse_sse_preamble_frame(
         _ => return Err(Reject::Upstream),
     };
     let message = value
-        .get_mut("message")
-        .and_then(Value::as_object_mut)
+        .get("message")
+        .and_then(Value::as_object)
         .ok_or(Reject::Upstream)?;
     if is_upstream_error(message) || !valid_anthropic_usage(message.get("usage"), true, false) {
         return Err(Reject::Upstream);
@@ -1106,27 +1437,45 @@ fn parse_sse_preamble_frame(
     if raw_model != expected_raw_model {
         return Err(Reject::ModelIdentityMismatch);
     }
-    message.insert(
-        "model".to_owned(),
-        Value::String(canonical_model.to_owned()),
-    );
-    let data = serde_json::to_string(&value).map_err(|_| Reject::Upstream)?;
+    // Preserve the original JSON values at both levels of the start event.
+    let data = stream_data_payload(frame)?;
+    let event: BTreeMap<String, Box<RawValue>> =
+        serde_json::from_slice(data).map_err(|_| Reject::Upstream)?;
+    let raw = event.get("message").ok_or(Reject::Upstream)?;
+    let message = rewrite_raw_fields(raw.get().as_bytes(), |fields| {
+        let model = to_raw_value(canonical_model)?;
+        fields.insert("model".to_owned(), model);
+        Ok(())
+    })
+    .map_err(|_| Reject::Upstream)?;
+    let message: Box<RawValue> = serde_json::from_slice(&message).map_err(|_| Reject::Upstream)?;
+    let data = rewrite_raw_fields(data, |fields| {
+        fields.insert("message".to_owned(), message);
+        Ok(())
+    })
+    .map_err(|_| Reject::Upstream)?;
+    let mut data = String::from_utf8(data).map_err(|_| Reject::Upstream)?;
+    // RawValue preserves JSON whitespace. A literal CR ends the SSE data
+    // line, while a CR inside a JSON string is escaped and stays intact.
+    data.retain(|ch| ch != '\r');
     Ok(StreamPreambleEvent::MessageStart(
         format!("event: message_start\ndata: {data}\n\n").into_bytes(),
     ))
 }
 
-/// Return the end of the first SSE frame and the offset after its blank line.
-#[must_use]
-pub(crate) fn find_sse_frame(bytes: &[u8]) -> Option<(usize, usize)> {
-    let lf = bytes.windows(2).position(|window| window == b"\n\n");
-    let crlf = bytes.windows(4).position(|window| window == b"\r\n\r\n");
-    match (lf, crlf) {
-        (Some(lf), Some(crlf)) if crlf < lf => Some((crlf, crlf + 4)),
-        (Some(lf), _) => Some((lf, lf + 2)),
-        (None, Some(crlf)) => Some((crlf, crlf + 4)),
-        (None, None) => None,
+fn stream_data_payload(frame: &[u8]) -> Result<&[u8], Reject> {
+    let text = std::str::from_utf8(frame).map_err(|_| Reject::Upstream)?;
+    let mut data = None;
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(value) = line.strip_prefix("data:") {
+            if data.is_some() {
+                return Err(Reject::Upstream);
+            }
+            data = Some(value.trim_start_matches([' ', '\t']).as_bytes());
+        }
     }
+    data.ok_or(Reject::Upstream)
 }
 
 pub(crate) fn response(
@@ -1173,6 +1522,7 @@ mod tests {
     };
     use crate::gateway_contract::signals_drain;
     use crate::mantle_rejection::{FieldProblem, SUPPLIER_NAMES};
+    use crate::test_support::capture_log;
     use axum::{
         body::to_bytes,
         routing::{get, post},
@@ -1188,6 +1538,10 @@ mod tests {
     const TEST_SELECTOR_A: &str = "anthropic.test-model-a-v1";
     const TEST_RESPONSE_MODEL_A: &str = "test-model-a-provider-echo";
     const TEST_MODEL_REVISION_A: u64 = 7;
+
+    fn guard_stream(source: BoxBodyStream) -> BoxBodyStream {
+        guard_stream_for(source, BedrockBindingEndpoint::Mantle)
+    }
 
     fn mantle_row(model: &str, selector: &str, echo: &str, revision: u64) -> ModelBinding {
         ModelBinding {
@@ -1240,6 +1594,14 @@ mod tests {
         }
         let selector_looking_canonical = VALID_BODY.replace(TEST_MODEL_A, "anthropic.test-model-a");
         assert!(prepare_request_body(selector_looking_canonical.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn messages_request_body_accepts_large_tool_schema_integers() {
+        let body = br#"{"model":"test-model-a","max_tokens":32,"messages":[{"role":"user","content":"hello"}],"tools":[{"name":"check_value","input_schema":{"type":"object","properties":{"value":{"type":"number","exclusiveMaximum":18446744073709551616}}}}]}"#;
+        let prepared = prepare_request_body(body).expect("Messages body");
+        let default_value: Value = serde_json::from_slice(body).expect("serde_json body");
+        assert_eq!(Value::Object(prepared.fields), default_value);
     }
 
     #[test]
@@ -1577,7 +1939,7 @@ mod tests {
             ),
         ] {
             assert_eq!(failure.upstream_diagnostic(), Some((reason, status)));
-            let response = failure.into_response();
+            let response = failure.into_response(BedrockBindingEndpoint::Mantle);
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
             let body = to_bytes(response.into_body(), 4096)
                 .await
@@ -1588,7 +1950,7 @@ mod tests {
             );
         }
         assert_eq!(Reject::InvalidBody.upstream_diagnostic(), None);
-        let invalid_body = Reject::InvalidBody.into_response();
+        let invalid_body = Reject::InvalidBody.into_response(BedrockBindingEndpoint::Mantle);
         assert_eq!(invalid_body.status(), StatusCode::BAD_REQUEST);
         let invalid_body = to_bytes(invalid_body.into_body(), 4096)
             .await
@@ -1643,6 +2005,7 @@ mod tests {
         let failure = finish_anthropic_response(
             upstream,
             ResponseIdentity {
+                endpoint: binding.endpoint,
                 response_model: &binding.response_model,
                 canonical_model: &binding.model,
                 revision: binding.revision,
@@ -1882,9 +2245,14 @@ mod tests {
             Reject::ModelIdentityMismatch,
         ];
         let body = |failure: Reject| async move {
-            let raw = to_bytes(failure.into_response().into_body(), 4096)
-                .await
-                .expect("error body");
+            let raw = to_bytes(
+                failure
+                    .into_response(BedrockBindingEndpoint::Mantle)
+                    .into_body(),
+                4096,
+            )
+            .await
+            .expect("error body");
             String::from_utf8(raw.to_vec()).expect("UTF-8 body")
         };
         for failure in credential {
@@ -2102,7 +2470,7 @@ mod tests {
 
         for reject in rejects {
             assert_reject_variant_is_covered(&reject);
-            let response = reject.into_response();
+            let response = reject.into_response(BedrockBindingEndpoint::Mantle);
             let body = to_bytes(response.into_body(), 4096)
                 .await
                 .expect("error response body");
@@ -2139,10 +2507,19 @@ mod tests {
             ),
         ] {
             assert_stream_end_variant_is_covered(end);
-            let error = end.into_error();
+            let error = end.into_error(BedrockBindingEndpoint::Mantle);
             assert_eq!(error.to_string(), expected);
             assert_supplier_neutral(&error.to_string());
         }
+    }
+
+    #[test]
+    fn messages_preserve_large_tool_arguments_on_the_wire() {
+        let body = br#"{"model":"test-model-a-provider-echo","content":[{"type":"tool_use","name":"lookup","input":{"id":18446744073709551617}}],"usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let canonical = canonicalize_response_identity(body, TEST_RESPONSE_MODEL_A, TEST_MODEL_A)
+            .expect("Messages response");
+        let wire = std::str::from_utf8(&canonical).expect("JSON body");
+        assert!(wire.contains("18446744073709551617"), "{wire}");
     }
 
     #[test]
@@ -2163,6 +2540,43 @@ mod tests {
             canonicalize_response_identity(duplicate, TEST_RESPONSE_MODEL_A, TEST_MODEL_A),
             Err(Reject::Upstream)
         );
+    }
+
+    #[tokio::test]
+    async fn messages_stream_preserves_numeric_fields_when_rewriting_the_model() {
+        let start = concat!(
+            "event: message_start\n",
+            r#"data: {"type":"message_start","message":{"model":"raw","usage":{"input_tokens":1},"metadata":{"id":18446744073709551617}}}"#,
+            "\n\n"
+        );
+        let (preamble, _) =
+            validate_stream_identity(in_chunks(start.as_bytes(), 7), "raw", "canonical")
+                .await
+                .expect("valid message start");
+        let wire = std::str::from_utf8(&preamble).expect("UTF-8");
+        assert!(wire.contains(r#""model":"canonical""#));
+        assert!(wire.contains("18446744073709551617"), "{wire}");
+    }
+
+    #[tokio::test]
+    async fn rewritten_message_start_keeps_usage_on_one_sse_data_line() {
+        let start = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"raw\",",
+            "\"usage\":{\r\"input_tokens\":3},\"id\":\"a\\rb\"}}\n\n"
+        );
+        let (preamble, _) =
+            validate_stream_identity(in_chunks(start.as_bytes(), 7), "raw", "canonical")
+                .await
+                .expect("message start");
+        let wire = std::str::from_utf8(&preamble).expect("UTF-8");
+        let data = wire
+            .split(['\r', '\n'])
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("SSE data line");
+        let event: Value = serde_json::from_str(data).expect("complete event on the data line");
+        assert_eq!(event["message"]["usage"]["input_tokens"], 3);
+        assert_eq!(event["message"]["id"], "a\rb");
     }
 
     #[tokio::test]
@@ -2196,7 +2610,9 @@ mod tests {
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a-provider-echo\",\"usage\":{\"input_tokens\":1},\"future_field\":true}}\n\n",
             "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"future_content_block\",\"future_field\":true}}\n\n",
             "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"future_delta\",\"future_field\":true}}\n\n",
+            "event: future_event\ndata: {\"type\":\"future_event\",\"extra\":true}\n\n",
             "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
+            "event: future_event\ndata: {\"type\":\"future_event\",\"extra\":true}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
         );
         let (preamble, rest) = validate_stream_identity(
@@ -2281,11 +2697,13 @@ mod tests {
         );
         let chunks = stream::iter([Ok(Bytes::from_static(valid.as_bytes()))]).boxed();
         let collected = guard_stream(chunks).collect::<Vec<_>>().await;
-        assert_eq!(collected.len(), 1);
-        assert_eq!(
-            collected[0].as_ref().expect("valid stream").as_ref(),
-            valid.as_bytes()
-        );
+        assert_eq!(collected.len(), 2);
+        assert!(collected.iter().all(Result::is_ok));
+        let collected_body = collected
+            .into_iter()
+            .flat_map(|chunk| chunk.expect("valid stream chunk").to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(collected_body.as_slice(), valid.as_bytes());
 
         let unterminated = concat!(
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\",\"usage\":{\"input_tokens\":1}}}\n\n",
@@ -2407,28 +2825,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guarded_stream_holds_exactly_the_frame_bound_of_a_partial_frame() {
-        let body = stream_with_frame(&frame_of_length(MAX_STREAM_FRAME));
-        let frame_start = body
-            .windows(2)
-            .position(|window| window == b"\n\n")
-            .expect("message_start separator")
-            + 2;
-        let at_bound = frame_start + MAX_STREAM_FRAME;
-        for (split, passes) in [(at_bound, true), (at_bound + 1, false)] {
-            let chunks = stream::iter([
-                Ok(Bytes::copy_from_slice(&body[..split])),
-                Ok(Bytes::copy_from_slice(&body[split..])),
-            ])
-            .boxed();
-            let collected = guard_stream(chunks).collect::<Vec<_>>().await;
-            assert_eq!(
-                collected.iter().all(Result::is_ok),
-                passes,
-                "{} buffered bytes",
-                split - frame_start
-            );
+    async fn messages_frame_limit_excludes_preceding_blank_lines() {
+        let frame = frame_of_length(MAX_STREAM_FRAME);
+        for blank in [b"\n".as_slice(), b"\r\n"] {
+            let body = stream_with_frame(&[blank, &frame].concat());
+            for size in [body.len(), 8192] {
+                let forwarded = guard_result(&body, size).await.expect("frame at the limit");
+                assert!(forwarded == body);
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn guarded_stream_counts_only_event_bytes_at_a_split_separator() {
+        let mut frame = frame_of_length(MAX_STREAM_FRAME);
+        frame.truncate(MAX_STREAM_FRAME);
+        for separator in [b"\n\n".as_slice(), b"\n\r\n", b"\r\n\n", b"\r\n\r\n"] {
+            let body = stream_with_frame(&[frame.as_slice(), separator].concat());
+            let frame_start = body
+                .windows(2)
+                .position(|window| window == b"\n\n")
+                .expect("message_start separator")
+                + 2;
+            for prefix in 0..separator.len() {
+                let split = frame_start + MAX_STREAM_FRAME + prefix;
+                let forwarded = guard_result(&body, split)
+                    .await
+                    .expect("separator bytes are outside the frame");
+                assert!(forwarded == body, "separator {separator:?}, split {prefix}");
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_stream_rejects_an_oversized_partial_frame_before_its_separator() {
+        let frame = frame_of_length(MAX_STREAM_FRAME + 1);
+        let mut state = MessageStream::default();
+        assert_eq!(
+            state.accept(&frame[..=MAX_STREAM_FRAME]),
+            Err(StreamEnd::FrameLimit)
+        );
     }
 
     fn padded_ping(frame_bytes: usize) -> Vec<u8> {
@@ -2557,6 +2993,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn messages_require_output_usage_on_one_json_data_line() {
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n";
+        let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        for data in [
+            "\u{a0}{\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}",
+            "{\"type\":\"message_delta\",\"usage\":{\r\"output_tokens\":2}}",
+        ] {
+            let body = format!("{start}event: message_delta\ndata: {data}\n\n{stop}");
+            for size in [1, body.len()] {
+                let events = guard_stream(in_chunks(body.as_bytes(), size))
+                    .collect::<Vec<_>>()
+                    .await;
+                assert!(matches!(events.last(), Some(Err(_))), "{data:?}");
+                assert!(events.iter().flatten().all(|bytes| bytes == start));
+            }
+        }
+        // A CR after the complete data line only adds a blank line.
+        let body = format!(
+            "{start}event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":2}}}}\r\r\n\n{stop}"
+        );
+        for size in [1, body.len()] {
+            let forwarded = guard_result(body.as_bytes(), size)
+                .await
+                .expect("complete usage");
+            assert_eq!(forwarded, body.as_bytes());
+        }
+    }
+
+    #[tokio::test]
     async fn escaped_message_delta_usage_key_is_forwarded_unchanged() {
         let body = concat!(
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
@@ -2574,14 +3039,338 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn messages_accepts_mixed_line_endings_within_event_boundaries() {
+        let body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"raw\",\"usage\":{\"input_tokens\":1}}}\n\r\n",
+            "event: message_delta\r\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\r\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\r\n\n"
+        );
+        for size in [1, body.len()] {
+            let (first, rest) =
+                validate_stream_identity(in_chunks(body.as_bytes(), size), "raw", "canonical")
+                    .await
+                    .expect("message start");
+            let source = stream::once(async move { Ok(first) }).chain(rest).boxed();
+            let forwarded = guard_stream(source)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .flat_map(|chunk| chunk.expect("valid stream"))
+                .collect::<Vec<_>>();
+            let text = std::str::from_utf8(&forwarded).expect("SSE");
+            assert!(text.contains("\"model\":\"canonical\""));
+            assert!(text.ends_with(body.split_once("\n\r\n").expect("start boundary").1));
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_cr_boundary_preserves_complete_usage_before_a_comment() {
+        let delta = r#"data: {"type":"message_delta","usage":{"output_tokens":2}}"#;
+        let event = "event: message_delta";
+        for fields in [format!("{event}\n{delta}"), format!("{delta}\n{event}")] {
+            let body = format!(
+                "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":1}}}}}}\n\n\
+                 {fields}\r\r\n: keepalive\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            );
+            for size in [1, body.len()] {
+                let bytes = guard_result(body.as_bytes(), size)
+                    .await
+                    .expect("complete usage");
+                assert_eq!(bytes, body.as_bytes());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_cr_boundary_cannot_join_separate_events_into_a_start() {
+        let message = r#""message":{"model":"raw","usage":{"input_tokens":1}}"#;
+        for body in [
+            format!("data: {{\"type\":\"message_start\",{message}}}\r\r\nevent: message_start\n\n"),
+            format!("event: message_start\ndata: {{\"type\":\"message_start\",\r\r{message}}}\n\n"),
+        ] {
+            for size in [1, body.len()] {
+                assert!(
+                    matches!(
+                        validate_stream_identity(
+                            in_chunks(body.as_bytes(), size),
+                            "raw",
+                            "canonical"
+                        )
+                        .await,
+                        Err(Reject::Upstream)
+                    ),
+                    "{body:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_accept_cr_separated_sse_comments() {
+        for comments in [
+            ": first\r: second\n\n",
+            ": first\r\r: second\n\n",
+            "event: ping\r\r\n: keepalive\n\n",
+            "event: ping\n: first\r\r: second\n\n",
+        ] {
+            let body = stream_with_frame(comments.as_bytes());
+            for size in [1, body.len()] {
+                assert_eq!(guard_result(&body, size).await.expect("comments"), body);
+            }
+        }
+        let split = b"event: ping\n: first\r\r: second\ndata: {\"type\":\"ping\"}\n\n";
+        assert!(guard_result(&stream_with_frame(split), 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn messages_accept_ping_fields_after_cr_terminated_comments() {
+        for ping in [
+            "event: ping\n: keepalive\rdata: {\"type\":\"ping\"}\n\n",
+            ": keepalive\revent: ping\rdata: {\"type\":\"ping\"}\r\n\r\n",
+        ] {
+            let body = stream_with_frame(ping.as_bytes());
+            for size in [1, body.len()] {
+                assert_eq!(guard_result(&body, size).await.expect("valid ping"), body);
+            }
+        }
+        for invalid in [
+            "event: ping\n: keepalive\rdata: {\"type\":\"error\"}\n\n",
+            "event: ping\n: keepalive\r\rdata: {\"type\":\"ping\"}\n\n",
+            "event: ping\n: keepalive\rdata: {\"type\":\"ping\"}\ndata: {}\n\n",
+            "event: message_delta\n: keepalive\rdata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
+        ] {
+            assert!(guard_result(&stream_with_frame(invalid.as_bytes()), 1)
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_preserve_optional_sse_fields_after_a_cr_comment() {
+        for frame in [
+            ": keepalive\rid: 42\rretry: 1000\n\n",
+            ": keepalive\revent: future_event\rdata: {\"type\":\"future_event\"}\n\n",
+        ] {
+            let body = stream_with_frame(frame.as_bytes());
+            for size in [1, body.len()] {
+                assert_eq!(guard_result(&body, size).await.expect(frame), body);
+            }
+        }
+        for invalid in [
+            ": keepalive\revent: future_event\rdata: {\"type\":\"error\"}",
+            ": keepalive\rid: 42\revent: error\rdata: {\"type\":\"error\"}",
+            ": keepalive\revent: message_delta\rdata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}",
+            ": keepalive\revent: message_stop\rdata: {\"type\":\"message_stop\"}",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\r\r\n: keepalive\revent: ping",
+        ] {
+            assert!(parse_stream_event(invalid.as_bytes()).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_preserve_extension_fields_after_a_cr_comment() {
+        let metadata = ": keepalive\rx-sequence: 42\rheartbeat";
+        let body = format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":1}}}}}}\n\n\
+             {metadata}\n\nevent: message_delta\n{metadata}\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":2}}}}\n\n\
+             event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        );
+        for size in [1, body.len()] {
+            let bytes = guard_result(body.as_bytes(), size)
+                .await
+                .expect("valid usage");
+            assert_eq!(bytes, body.as_bytes());
+        }
+        for field in ["event", "data", "event: error\rdata: {\"type\":\"error\"}"] {
+            let frame = format!("{metadata}\r{field}");
+            assert!(parse_stream_event(frame.as_bytes()).is_err(), "{frame:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_keep_cr_delimited_pings_separate_from_usage() {
+        let ping = ": keepalive\revent: ping\rdata: {\"type\":\"ping\"}";
+        let delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}";
+        for frame in [
+            format!("{ping}\r\r\n{delta}"),
+            format!("{delta}\r\r\n{ping}"),
+            format!("{ping}\r\r{ping}\r\r\n{delta}"),
+        ] {
+            let body = format!(
+                "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":1}}}}}}\n\n\
+                 {frame}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            );
+            for size in [1, body.len()] {
+                let bytes = guard_result(body.as_bytes(), size)
+                    .await
+                    .expect("valid usage");
+                assert_eq!(bytes, body.as_bytes());
+                let invalid = body.replace(r#""type":"ping""#, r#""type":"error""#);
+                assert!(guard_result(invalid.as_bytes(), size).await.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn message_start_rewrite_cannot_discard_an_earlier_error() {
+        let body = concat!(
+            ": comment\revent: error\rdata: {\"type\":\"error\"}\r\r\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"raw\",\"usage\":{\"input_tokens\":1}}}\n\n"
+        );
+        for size in [1, body.len()] {
+            assert!(matches!(
+                validate_stream_identity(in_chunks(body.as_bytes(), size), "raw", "canonical")
+                    .await,
+                Err(Reject::Upstream)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_match_the_dispatched_event_name() {
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n";
+        let delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\n";
+        for space in ["", " ", "  ", "\t", "\u{a0}"] {
+            let body = format!(
+                "{start}{delta}event:{space}message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            );
+            for size in [1, body.len()] {
+                assert_eq!(
+                    guard_result(body.as_bytes(), size).await.is_ok(),
+                    matches!(space, "" | " "),
+                    "event prefix {space:?}, chunk size {size}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nullable_delta_input_keeps_the_previous_count() {
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n";
+        let first = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}\n\n";
+        let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        for (input, output, valid) in [
+            ("null", "2", true),
+            ("-1", "2", false),
+            ("\"3\"", "2", false),
+            ("3", "null", false),
+        ] {
+            let body = format!(
+                "{start}{first}event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"input_tokens\":{input},\"output_tokens\":{output}}}}}\n\n{stop}"
+            );
+            for size in [1, body.len()] {
+                let result = guard_result(body.as_bytes(), size).await;
+                assert_eq!(
+                    result.is_ok(),
+                    valid,
+                    "{input}, {output}, chunk size {size}"
+                );
+                if let Ok(bytes) = result {
+                    assert_eq!(bytes, body.as_bytes());
+                }
+            }
+        }
+        let lower = format!(
+            "{start}{first}event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"input_tokens\":null,\"output_tokens\":2}}}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"input_tokens\":2,\"output_tokens\":3}}}}\n\n{stop}"
+        );
+        assert!(guard_result(lower.as_bytes(), 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn messages_input_counts_are_cumulative_between_message_deltas() {
+        use std::fmt::Write as _;
+
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4}}}\n\n";
+        let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        for (inputs, valid) in [
+            (vec![Some(3)], true),
+            (vec![Some(3), Some(2)], false),
+            (vec![Some(3), Some(4)], true),
+            (vec![Some(6), None, Some(5)], false),
+            (vec![Some(4), None, Some(6)], true),
+            (vec![None], true),
+        ] {
+            let mut body = start.to_owned();
+            for (index, input) in inputs.iter().enumerate() {
+                let mut usage = serde_json::json!({"output_tokens": index + 1});
+                if let Some(count) = input {
+                    usage["input_tokens"] = serde_json::json!(count);
+                }
+                let data = serde_json::json!({"type":"message_delta", "usage":usage});
+                write!(body, "event: message_delta\ndata: {data}\n\n").expect("write delta");
+            }
+            body.push_str(stop);
+            for size in [1, body.len()] {
+                let result = guard_result(body.as_bytes(), size).await;
+                assert_eq!(result.is_ok(), valid, "{inputs:?}, chunk size {size}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_allow_empty_lines_after_message_stop() {
+        let valid = stream_with_frame(&[]);
+        for tail in [b"\n".as_slice(), b"\r\n\n", b"\n\r\n\r\n"] {
+            let body = [valid.as_slice(), tail].concat();
+            for size in [1, body.len()] {
+                let result = guard_result(&body, size).await.expect("empty SSE lines");
+                assert_eq!(result, valid);
+                let extra = [
+                    body.as_slice(),
+                    b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                ]
+                .concat();
+                assert!(guard_result(&extra, size).await.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_output_counts_are_cumulative_between_message_deltas() {
+        use std::fmt::Write as _;
+
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n";
+        let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        for (outputs, valid) in [
+            (vec![1], true),
+            (vec![1, 0], false),
+            (vec![1, 1], true),
+            (vec![2, 3], true),
+        ] {
+            let mut body = start.to_owned();
+            for output in &outputs {
+                write!(
+                    body,
+                    "event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":{output}}}}}\n\n"
+                )
+                .expect("write delta");
+            }
+            body.push_str(stop);
+            for size in [1, body.len()] {
+                assert_eq!(
+                    guard_result(body.as_bytes(), size).await.is_ok(),
+                    valid,
+                    "{outputs:?}"
+                );
+            }
+        }
+        let body = format!("{start}{stop}");
+        assert!(guard_result(body.as_bytes(), 1).await.is_err());
+    }
+
+    #[tokio::test]
     async fn guarded_stream_enforces_event_order() {
         let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model-a\",\"usage\":{\"input_tokens\":1}}}\n\n";
         let delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n";
+        let lower_delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":0}}\n\n";
         let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let content = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\n";
         for (body, valid) in [
             (format!("{start}{delta}{stop}"), true),
             (format!("{start}{stop}"), false),
-            (format!("{start}{delta}event: content_block_delta\ndata: {{\"type\":\"content_block_delta\"}}\n\n{stop}"), true),
+            (format!("{start}{delta}{content}{stop}"), false),
+            (format!("{start}{delta}{content}{delta}{stop}"), true),
+            (format!("{start}{delta}{lower_delta}{stop}"), false),
             (format!("{start}{start}{stop}"), false),
             (format!("{delta}{start}{stop}"), false),
             (stop.to_owned(), false),
@@ -2603,6 +3392,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guarded_stream_finishes_without_polling_past_eof() {
+        let body = stream_with_frame(&[]);
+        let source = stream::unfold(Some(Bytes::from(body.clone())), |chunk| async {
+            chunk.map(|bytes| (Ok(bytes), None))
+        });
+        let mut guarded = guard_stream(source.boxed());
+        let mut forwarded = Vec::new();
+        while let Some(chunk) = guarded.next().await {
+            forwarded.extend_from_slice(&chunk.expect("valid stream"));
+        }
+        assert_eq!(forwarded, body);
+    }
+
+    #[tokio::test]
+    async fn guarded_stream_holds_message_stop_until_clean_eof() {
+        let start = Bytes::from(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+        );
+        let delta = Bytes::from(
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
+        );
+        let stop = Bytes::from("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+        let content = Bytes::from("trailing data");
+
+        for tail in [
+            Ok(content),
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "upstream interrupted",
+            )),
+        ] {
+            let events = guard_stream(
+                stream::iter([Ok(start.clone()), Ok(delta.clone()), Ok(stop.clone()), tail])
+                    .boxed(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+            assert!(events.iter().any(Result::is_err));
+            assert!(events
+                .iter()
+                .flatten()
+                .all(|frame| { !String::from_utf8_lossy(frame).contains("event: message_stop") }));
+        }
+
+        let trailing_body = [
+            start.as_ref(),
+            delta.as_ref(),
+            stop.as_ref(),
+            b"trailing data",
+        ]
+        .concat();
+        let trailing = guard_stream(stream::iter([Ok(Bytes::from(trailing_body))]).boxed())
+            .collect::<Vec<_>>()
+            .await;
+        assert!(trailing.iter().any(Result::is_err));
+        assert!(trailing
+            .iter()
+            .flatten()
+            .all(|frame| { !String::from_utf8_lossy(frame).contains("event: message_stop") }));
+
+        let clean = guard_stream(stream::iter([Ok(start), Ok(delta), Ok(stop)]).boxed())
+            .collect::<Vec<_>>()
+            .await;
+        assert!(clean.iter().all(Result::is_ok));
+        let clean_body = clean
+            .into_iter()
+            .flat_map(|chunk| chunk.expect("clean stream chunk").to_vec())
+            .collect::<Vec<_>>();
+        assert!(String::from_utf8_lossy(&clean_body).contains("event: message_stop"));
+    }
+
+    #[tokio::test]
     async fn guarded_stream_rejects_a_frame_over_the_frame_bound() {
         // Exceed the bound by more than a chunk, so the partial frame crosses
         // it before the frame can complete.
@@ -2619,47 +3480,10 @@ mod tests {
         assert_eq!(collected.iter().filter(|chunk| chunk.is_err()).count(), 1);
     }
 
-    thread_local! {
-        static THREAD_LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    /// Writes into the calling thread's buffer. A `#[tokio::test]` runs on
-    /// its own thread, so each test reads only what it logged.
-    struct ThreadLog;
-
-    impl io::Write for ThreadLog {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            THREAD_LOG.with(|log| log.borrow_mut().extend_from_slice(bytes));
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A process-wide subscriber: a scoped default races callsite interest
-    /// caching against parallel tests that log under no subscriber.
-    fn install_thread_log() {
-        static INSTALL: std::sync::Once = std::sync::Once::new();
-        INSTALL.call_once(|| {
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(|| ThreadLog)
-                .with_ansi(false)
-                .finish();
-            tracing::subscriber::set_global_default(subscriber)
-                .expect("no other global subscriber in this test binary");
-        });
-    }
-
     async fn guard_log(body: &[u8]) -> String {
-        install_thread_log();
-        THREAD_LOG.with(|log| log.borrow_mut().clear());
-        let _ = guard_stream(in_chunks(body, 8 * 1024))
-            .collect::<Vec<_>>()
-            .await;
-        let bytes = THREAD_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()));
-        String::from_utf8(bytes).expect("UTF-8 log")
+        capture_log(guard_stream(in_chunks(body, 8 * 1024)).collect::<Vec<_>>())
+            .await
+            .1
     }
 
     #[tokio::test]
@@ -2667,6 +3491,7 @@ mod tests {
         let oversized = stream_with_frame(&signature_delta_frame(MAX_STREAM_FRAME + 16 * 1024));
         let log = guard_log(&oversized).await;
         assert!(log.contains("reason=\"frame_limit\""), "log: {log}");
+        assert!(log.contains("adapter=Mantle"), "log: {log}");
         assert!(!log.contains("AAAA"), "log carries stream bytes: {log}");
 
         let unknown = stream_with_frame(b"event: unknown\ndata: {\"type\":\"unknown\"}\n\n");

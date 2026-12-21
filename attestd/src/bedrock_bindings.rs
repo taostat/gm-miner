@@ -6,14 +6,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::http::{header::CONTENT_TYPE, StatusCode};
+use axum::http::StatusCode;
 use futures_util::StreamExt;
-use gm_bedrock_verify::{parse_bindings_v2, runtime_verification_inputs, RegionVerificationInputs};
+use gm_bedrock_verify::{
+    media_type_is, parse_bindings_v2, runtime_verification_inputs, RegionVerificationInputs,
+};
 pub(crate) use gm_bedrock_verify::{
     BedrockBindingV2 as ModelBinding, BedrockBindingsV2 as BindingsSnapshot,
 };
 use rand::RngExt as _;
-use reqwest::Client;
+use reqwest::{header::CONTENT_TYPE, Client};
 use tokio::{
     sync::{watch, RwLock, RwLockReadGuard},
     time::Instant as TokioInstant,
@@ -225,14 +227,13 @@ pub(crate) enum BoundedBodyError {
 }
 
 pub(crate) fn response_has_content_type(response: &reqwest::Response, expected: &str) -> bool {
-    response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .split(';')
-        .next()
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
+    media_type_is(
+        response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        expected,
+    )
 }
 
 pub(crate) async fn read_bounded_body(

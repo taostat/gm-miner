@@ -1,7 +1,6 @@
 //! JSON parsing that rejects duplicate decoded object names at any depth.
 //!
-//! Keep ordinary `serde_json` scalar behavior while refusing the ambiguous
-//! objects that would otherwise collapse before attestation checks.
+//! Keep ordinary `serde_json` scalar behavior while refusing ambiguous objects.
 
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -104,5 +103,26 @@ impl<'de> Visitor<'de> for UniqueValueVisitor {
             values.insert(key, value.0);
         }
         Ok(UniqueValue(Value::Object(values)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_unique_json;
+
+    #[test]
+    fn preserves_large_fractional_and_exponent_number_behavior() {
+        for input in [
+            br#"{"value":18446744073709551617.0}"#.as_slice(),
+            br#"{"value":18446744073709551617e0}"#.as_slice(),
+            br#"{"value":1.25,"quoted":"18446744073709551617"}"#.as_slice(),
+            br"[-9223372036854775808,18446744073709551615]".as_slice(),
+        ] {
+            assert!(
+                parse_unique_json(input).is_ok(),
+                "{}",
+                String::from_utf8_lossy(input)
+            );
+        }
     }
 }

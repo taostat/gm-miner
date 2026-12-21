@@ -28,6 +28,8 @@ pub mod phala_verify;
 pub mod provider;
 pub mod ratls;
 pub mod report_data;
+#[cfg(test)]
+mod test_support;
 use gm_bedrock_verify::strict_json;
 pub mod tee_evidence;
 pub mod upstream_proxy;

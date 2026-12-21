@@ -9,6 +9,17 @@ pub(crate) struct Counts {
     pub completion: u64,
 }
 
+impl Counts {
+    pub(crate) fn advance(&mut self, next: Self) -> Result<()> {
+        ensure!(
+            next.prompt >= self.prompt && next.completion >= self.completion,
+            "usage counts decreased"
+        );
+        *self = next;
+        Ok(())
+    }
+}
+
 /// The terminal usage frame is what the request is billed on: it must carry
 /// non-negative integer prompt and completion counts, and a total, if given,
 /// equal to their sum.

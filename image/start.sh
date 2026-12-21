@@ -644,36 +644,6 @@ log "starting attestation server on ${ATTESTD_BIND_ADDR}"
 gm-miner-attestd &
 ATTESTD_PID=$!
 
-# The one-shot check predates certificate provisioning. Wait for the serving
-# verifier to refresh that evidence and start its success-anchored pollers.
-if [[ "${AZURE_ENABLED}" -eq 1 ]]; then
-  until gm-miner-attestd --check-ready >/dev/null 2>&1; do
-    if ! kill -0 "${ATTESTD_PID}" 2>/dev/null; then
-      wait "${ATTESTD_PID}" || true
-      log "error: attestation server exited before Azure readiness"
-      for pid in "${NEAR_PROXY_PID}" "${CHUTES_PROXY_PID}" "${KUBETEE_PROXY_PID}" \
-        "${BEDROCK_PROXY_PID}" "${BEDROCK_RUNTIME_PID}"; do
-        if [[ -n "${pid}" ]]; then
-          kill -TERM "${pid}" 2>/dev/null || true
-        fi
-      done
-      exit 1
-    fi
-    sleep 0.1
-  done
-fi
-
-# ── Launch envoy ──────────────────────────────────────────────────────
-# Not `exec`d: the script stays PID 1 so it can supervise the attestation
-# server, optional provider adapters, and Envoy. SIGTERM
-# from the container runtime is forwarded to every child.
-log "starting envoy"
-envoy \
-  -c "${RENDERED_CONFIG}" \
-  --log-level warn \
-  --drain-time-s 10 &
-ENVOY_PID=$!
-
 # ── Supervise all serving processes ───────────────────────────────────
 # `jobs -pr` lists only children still running. Poll it from this main shell
 # so the first stopped child can be reaped here with `wait`, preserving its
@@ -690,7 +660,7 @@ ENVOY_PID=$!
 # exit cause is never logged.
 FIRST_EXIT_STATUS=0
 FIRST_EXIT_PID=""
-SUPERVISED_PIDS=("${ATTESTD_PID}" "${ENVOY_PID}")
+SUPERVISED_PIDS=("${ATTESTD_PID}")
 if [[ -n "${NEAR_PROXY_PID}" ]]; then
   SUPERVISED_PIDS+=("${NEAR_PROXY_PID}")
 fi
@@ -706,18 +676,33 @@ fi
 if [[ -n "${BEDROCK_RUNTIME_PID}" ]]; then
   SUPERVISED_PIDS+=("${BEDROCK_RUNTIME_PID}")
 fi
-while [[ -z "${FIRST_EXIT_PID}" ]]; do
+# Keep watching the adapters while Azure refreshes its boot evidence.
+# Check every child again after readiness succeeds, before launching Envoy.
+WAIT_FOR_AZURE="${AZURE_ENABLED}"
+while true; do
   RUNNING_PIDS=" $(jobs -pr | tr '\n' ' ') "
   for pid in "${SUPERVISED_PIDS[@]}"; do
     if [[ "${RUNNING_PIDS}" != *" ${pid} "* ]]; then
       FIRST_EXIT_PID="${pid}"
       wait "${pid}" || FIRST_EXIT_STATUS=$?
-      break
+      break 2
     fi
   done
-  if [[ -z "${FIRST_EXIT_PID}" ]]; then
-    sleep 0.1
+  if [[ "${WAIT_FOR_AZURE}" -eq 1 ]]; then
+    if gm-miner-attestd --check-ready >/dev/null 2>&1; then
+      WAIT_FOR_AZURE=0
+      continue
+    fi
+  elif [[ -z "${ENVOY_PID}" ]]; then
+    log "starting envoy"
+    envoy \
+      -c "${RENDERED_CONFIG}" \
+      --log-level warn \
+      --drain-time-s 10 &
+    ENVOY_PID=$!
+    SUPERVISED_PIDS+=("${ENVOY_PID}")
   fi
+  sleep 0.1
 done
 
 # Name the process that exited so the log states the real cause.
