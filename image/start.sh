@@ -589,9 +589,8 @@ fi
 
 # ── Launch the Chutes verification proxy ──────────────────────────────
 # Envoy sends Chutes requests with a `-TEE` selector to this proxy on
-# 127.0.0.1:8083. It admits instances
-# per request credential on demand, so it has no startup dependency on
-# Chutes; supervision below brings the container down if it exits.
+# 127.0.0.1:8083. The proxy binds first, pins each configured key and compiled
+# target before serving, then renews admissions in the background.
 if [[ -n "${CHUTES_API_KEY:-}" ]]; then
   log "starting Chutes verification proxy on 127.0.0.1:8083"
   gm-chutes-verify-proxy &
