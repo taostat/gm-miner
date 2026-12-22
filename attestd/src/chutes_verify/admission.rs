@@ -17,7 +17,7 @@
     reason = "retain pre-existing second-based durations outside this change"
 )]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -53,6 +53,8 @@ pub const REJECTION_TTL: Duration = Duration::from_secs(60);
 pub const MAX_SCOPES: usize = 256;
 /// Most nonces remembered as issued; beyond it no nonce is issued.
 pub const MAX_ISSUED_NONCES: usize = 65_536;
+/// Maximum configured Chutes credentials; mirrors `cli/src/slots.rs::MAX_PROVIDER_SLOTS`.
+pub const MAX_PINNED_KEYS: usize = 8;
 // Chutes' advertised nonce lifetime is shortened so a nonce is never sent as it expires.
 const NONCE_MARGIN: Duration = Duration::from_secs(5);
 const MAX_ADMISSIONS_PER_REQUEST: usize = 2;
@@ -337,7 +339,7 @@ impl ChuteState {
 
     /// Record verdicts from evidence fetched at generation `since` (`None`
     /// when no other verdict can have landed meanwhile). A rejection always
-    /// applies; a success yields to any later verdict on the same instance.
+    /// applies; a success yields to a scope reset or a later verdict on the same instance.
     fn record(&mut self, verdicts: Vec<Verdict>, now: Instant, since: Option<u64>) {
         self.generation += 1;
         self.last_recorded = Some(now);
@@ -345,8 +347,10 @@ impl ChuteState {
             let key = (verdict.instance_id, verdict.e2e_pubkey);
             match verdict.outcome {
                 Outcome::Admitted(until) => {
-                    let superseded = since
-                        .is_some_and(|since| self.decided.get(&key).is_some_and(|at| *at > since));
+                    let superseded = since.is_some_and(|since| {
+                        self.renewal_since != Some(since)
+                            || self.decided.get(&key).is_some_and(|at| *at > since)
+                    });
                     if superseded {
                         continue;
                     }
@@ -611,62 +615,51 @@ impl Discoveries {
         })
     }
 
-    fn failed(&self, credential: [u8; 32], chute_id: &'static str, error: &ChutesError) -> bool {
-        let mut budgets = self.budgets.lock().unwrap_or_else(PoisonError::into_inner);
-        let budget = budgets.entry(credential).or_default();
-        let previous = budget.backoff.get(chute_id).map(|backoff| backoff.step);
-        let backoff = self.back_off(&budget.backoff, chute_id, error);
-        let mut changed = previous != Some(backoff.step);
-        // A rate limit or a refusal holds evidence calls even once a cached admission serves.
-        let evidence_refused = match error {
-            ChutesError::RateLimited { .. } | ChutesError::BelowEvidenceMinimum => true,
-            ChutesError::BadRequest(_)
-            | ChutesError::MissingCredential
-            | ChutesError::Upstream { .. }
-            | ChutesError::Unavailable(_)
-            | ChutesError::Rejected(_)
-            | ChutesError::BadResponse(_) => false,
-        };
-        if evidence_refused {
-            let evidence = self.back_off(&budget.evidence_backoff, chute_id, error);
-            changed |= budget
-                .evidence_backoff
-                .get(chute_id)
-                .is_none_or(|current| current.step != evidence.step);
-            budget.evidence_backoff.insert(chute_id, evidence);
-        }
-        budget.backoff.insert(chute_id, backoff);
-        changed
-    }
-
-    /// Back off evidence calls for `chute_id` after a renewal failed.
-    fn evidence_failed(
+    /// Back off a failed discovery/admission or an evidence renewal.
+    fn back_off(
         &self,
         credential: [u8; 32],
         chute_id: &'static str,
         error: &ChutesError,
+        evidence_only: bool,
     ) -> bool {
         let mut budgets = self.budgets.lock().unwrap_or_else(PoisonError::into_inner);
         let budget = budgets.entry(credential).or_default();
-        let previous = budget
-            .evidence_backoff
-            .get(chute_id)
-            .map(|backoff| backoff.step);
-        let backoff = self.back_off(&budget.evidence_backoff, chute_id, error);
-        let changed = previous != Some(backoff.step);
-        budget.evidence_backoff.insert(chute_id, backoff);
+        let mut changed = false;
+        if !evidence_only {
+            let backoff = Self::next_backoff(&self.clock, &budget.backoff, chute_id, error);
+            changed |= budget
+                .backoff
+                .get(chute_id)
+                .is_none_or(|current| current.step != backoff.step);
+            budget.backoff.insert(chute_id, backoff);
+        }
+        // A rate limit or a refusal holds evidence calls even once a cached admission serves.
+        let evidence_refused = matches!(
+            error,
+            ChutesError::RateLimited { .. } | ChutesError::BelowEvidenceMinimum
+        );
+        if evidence_only || evidence_refused {
+            let backoff =
+                Self::next_backoff(&self.clock, &budget.evidence_backoff, chute_id, error);
+            changed |= budget
+                .evidence_backoff
+                .get(chute_id)
+                .is_none_or(|current| current.step != backoff.step);
+            budget.evidence_backoff.insert(chute_id, backoff);
+        }
         changed
     }
 
-    fn back_off(
-        &self,
+    fn next_backoff(
+        clock: &Clock,
         current: &HashMap<&'static str, Backoff>,
         chute_id: &'static str,
         error: &ChutesError,
     ) -> Backoff {
         let existing = current.get(chute_id);
         let step = existing.map_or(BACKOFF_START, |backoff| (backoff.step * 2).min(BACKOFF_MAX));
-        let until = Instant::now() + self.clock.backoff_wait(error, step);
+        let until = Instant::now() + clock.backoff_wait(error, step);
         // An overlapping failure never shortens a longer backoff already recorded.
         match existing {
             Some(backoff) if backoff.until > until => Backoff {
@@ -718,12 +711,21 @@ impl Scope {
 pub struct Admissions<A> {
     api: Arc<A>,
     /// Configured scopes stay outside the request LRU.
-    pinned: OnceLock<HashMap<ChuteScope, Arc<tokio::sync::Mutex<ChuteState>>>>,
-    sweeps: Mutex<Vec<tokio::task::AbortHandle>>,
+    pinned: OnceLock<Pinned>,
     scopes: Mutex<HashMap<ChuteScope, Scope>>,
     max_scopes: usize,
     ledger: Arc<Mutex<NonceLedger>>,
     discoveries: Arc<Discoveries>,
+}
+
+struct Pinned {
+    scopes: HashMap<ChuteScope, Arc<tokio::sync::Mutex<ChuteState>>>,
+    sweeps: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+struct ScopeLookup {
+    state: Arc<tokio::sync::Mutex<ChuteState>>,
+    pinned: bool,
 }
 
 /// What a request's admission work needs, owned so it can run in its own task.
@@ -760,10 +762,13 @@ impl<A: ChutesApi> Issuer<A> {
                 admissions += 1;
                 self.discoveries
                     .charge_evidence(credential, chute_id, EVIDENCE_PER_MINUTE)?;
-                let verdicts = fetch_evidence(self.api.as_ref(), api_key, chute_id, &unjudged)
+                let verdicts = self
+                    .api
+                    .admit(api_key, chute_id, &unjudged)
                     .await
                     .inspect_err(|error| {
-                        self.discoveries.failed(credential, chute_id, error);
+                        self.discoveries
+                            .back_off(credential, chute_id, error, false);
                     })?;
                 for verdict in &verdicts {
                     if let Outcome::NoEvidence = verdict.outcome {
@@ -782,29 +787,18 @@ impl<A: ChutesApi> Issuer<A> {
                     DISCOVERIES_PER_MINUTE,
                 )
                 .await;
-                let (discovery, asked, received) = match result {
-                    Ok(discovery) => discovery,
-                    Err(DiscoveryFailure::Budget(error)) => return Err(error),
-                    Err(DiscoveryFailure::Upstream(error)) => {
-                        self.discoveries.failed(credential, chute_id, &error);
-                        return Err(error);
-                    }
-                };
+                let (discovery, asked, received) = result?;
                 state.refill(discovery, asked, received);
             } else {
                 let error = state.exhausted(chute_id, &unevidenced);
                 if discoveries + admissions > 0 {
-                    self.discoveries.failed(credential, chute_id, &error);
+                    self.discoveries
+                        .back_off(credential, chute_id, &error, false);
                 }
                 return Err(error);
             }
         }
     }
-}
-
-enum DiscoveryFailure {
-    Budget(ChutesError),
-    Upstream(ChutesError),
 }
 
 async fn discover<A: ChutesApi>(
@@ -814,29 +808,19 @@ async fn discover<A: ChutesApi>(
     api_key: &str,
     chute_id: &'static str,
     limit: usize,
-) -> Result<(Discovery, Instant, Instant), DiscoveryFailure> {
-    let in_flight = discoveries
-        .claim(credential, chute_id, limit)
-        .map_err(DiscoveryFailure::Budget)?;
+) -> Result<(Discovery, Instant, Instant), ChutesError> {
+    let in_flight = discoveries.claim(credential, chute_id, limit)?;
     let _single_flight = in_flight.lock().await;
-    discoveries
-        .charge(credential, chute_id, limit)
-        .map_err(DiscoveryFailure::Budget)?;
+    discoveries.charge(credential, chute_id, limit)?;
     let asked = Instant::now();
-    let discovery = api
-        .discover(api_key, chute_id)
-        .await
-        .map_err(DiscoveryFailure::Upstream)?;
+    let discovery = match api.discover(api_key, chute_id).await {
+        Ok(discovery) => discovery,
+        Err(error) => {
+            discoveries.back_off(credential, chute_id, &error, false);
+            return Err(error);
+        }
+    };
     Ok((discovery, asked, Instant::now()))
-}
-
-async fn fetch_evidence<A: ChutesApi>(
-    api: &A,
-    api_key: &str,
-    chute_id: &'static str,
-    instances: &[DiscoveredInstance],
-) -> Result<Vec<Verdict>, ChutesError> {
-    api.admit(api_key, chute_id, instances).await
 }
 
 impl<A: ChutesApi> Admissions<A> {
@@ -848,7 +832,6 @@ impl<A: ChutesApi> Admissions<A> {
         Self {
             api,
             pinned: OnceLock::new(),
-            sweeps: Mutex::new(Vec::new()),
             scopes: Mutex::new(HashMap::new()),
             max_scopes,
             ledger: Arc::new(Mutex::new(NonceLedger {
@@ -863,41 +846,53 @@ impl<A: ChutesApi> Admissions<A> {
     ///
     /// # Errors
     ///
-    /// Returns an error when the key list exceeds eight entries, this cache
+    /// Returns an error when the key list exceeds [`MAX_PINNED_KEYS`], this cache
     /// was already pinned, or no Tokio runtime is active.
     pub fn pin(&self, api_keys: &[String]) -> Result<(), ChutesError> {
-        if api_keys.len() > 8 {
+        if api_keys.len() > MAX_PINNED_KEYS {
             return Err(ChutesError::Unavailable(anyhow::anyhow!(
-                "at most 8 Chutes credentials can be pinned"
+                "at most {MAX_PINNED_KEYS} Chutes credentials can be pinned"
             )));
         }
         let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
             ChutesError::Unavailable(anyhow::anyhow!("start Chutes admission sweep: {error}"))
         })?;
-        let mut pinned =
+        let _scopes = self.scopes.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.pinned.get().is_some() {
+            return Err(ChutesError::Unavailable(anyhow::anyhow!(
+                "configured Chutes admission scopes are already pinned"
+            )));
+        }
+        let mut pinned_scopes =
             HashMap::with_capacity(api_keys.len() * crate::chutes_verify::TARGETS.len());
-        let mut credentials = HashSet::new();
         let mut sweeps = Vec::with_capacity(api_keys.len());
         for api_key in api_keys {
-            let credential = Sha256::digest(api_key.as_bytes()).into();
-            if !credentials.insert(credential) {
-                continue;
-            }
+            let credential = scope_of(api_key, crate::chutes_verify::TARGETS[0].chute_id).0;
             let mut targets = Vec::with_capacity(crate::chutes_verify::TARGETS.len());
             for target in crate::chutes_verify::TARGETS {
                 let state = Arc::new(tokio::sync::Mutex::new(ChuteState::default()));
-                pinned.insert((credential, target.chute_id), Arc::clone(&state));
+                pinned_scopes.insert(scope_of(api_key, target.chute_id), Arc::clone(&state));
                 targets.push((target.chute_id, state));
             }
             sweeps.push((credential, api_key.clone(), targets));
         }
-        let count = pinned.len();
-        self.pinned.set(pinned).map_err(|_| {
+        let count = pinned_scopes.len();
+        self.pinned
+            .set(Pinned {
+                scopes: pinned_scopes,
+                sweeps: Mutex::new(Vec::with_capacity(api_keys.len())),
+            })
+            .map_err(|_| {
+                ChutesError::Unavailable(anyhow::anyhow!(
+                    "configured Chutes admission scopes are already pinned"
+                ))
+            })?;
+        let pinned = self.pinned.get().ok_or_else(|| {
             ChutesError::Unavailable(anyhow::anyhow!(
-                "configured Chutes admission scopes are already pinned"
+                "configured Chutes admission scopes were not stored"
             ))
         })?;
-        let mut handles = self.sweeps.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut handles = pinned.sweeps.lock().unwrap_or_else(PoisonError::into_inner);
         for (credential, api_key, targets) in sweeps {
             handles.push(
                 runtime
@@ -934,9 +929,16 @@ impl<A: ChutesApi> Admissions<A> {
         chute_id: &'static str,
     ) -> Result<Ticket, ChutesError> {
         let scope = scope_of(api_key, chute_id);
-        let (cell, pinned) = self.scope(scope)?;
+        let lookup = self.lookup(scope, true)?.ok_or_else(|| {
+            ChutesError::Unavailable(anyhow::anyhow!(
+                "could not create admission scope for chute {chute_id}"
+            ))
+        })?;
+        let cell = lookup.state;
+        let pinned = lookup.pinned;
         if self.pinned.get().is_some()
             && !pinned
+            && !UNKNOWN_KEY_WARNED.load(std::sync::atomic::Ordering::Relaxed)
             && !UNKNOWN_KEY_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             warn!("Chutes request used a credential not configured for background renewal");
@@ -999,15 +1001,7 @@ impl<A: ChutesApi> Admissions<A> {
         avoid: &[String],
     ) -> Option<Ticket> {
         let scope = scope_of(api_key, chute_id);
-        let cell = self
-            .pinned
-            .get()
-            .and_then(|pinned| pinned.get(&scope))
-            .cloned()
-            .or_else(|| {
-                let scopes = self.scopes.lock().unwrap_or_else(PoisonError::into_inner);
-                scopes.get(&scope).map(|held| Arc::clone(&held.state))
-            })?;
+        let cell = self.lookup(scope, false).ok()??.state;
         let mut state = tokio::time::timeout(RETRY_SCOPE_WAIT, cell.lock())
             .await
             .ok()?;
@@ -1043,15 +1037,25 @@ impl<A: ChutesApi> Admissions<A> {
         state.renewal = Some(renewal.abort_handle());
     }
 
-    fn scope(
-        &self,
-        scope: ChuteScope,
-    ) -> Result<(Arc<tokio::sync::Mutex<ChuteState>>, bool), ChutesError> {
-        if let Some(state) = self.pinned.get().and_then(|pinned| pinned.get(&scope)) {
-            return Ok((Arc::clone(state), true));
-        }
+    fn lookup(&self, scope: ChuteScope, create: bool) -> Result<Option<ScopeLookup>, ChutesError> {
         let now = Instant::now();
         let mut scopes = self.scopes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(state) = self
+            .pinned
+            .get()
+            .and_then(|pinned| pinned.scopes.get(&scope))
+        {
+            return Ok(Some(ScopeLookup {
+                state: Arc::clone(state),
+                pinned: true,
+            }));
+        }
+        if !create {
+            return Ok(scopes.get(&scope).map(|held| ScopeLookup {
+                state: Arc::clone(&held.state),
+                pinned: false,
+            }));
+        }
         scopes.retain(|_, held| held.in_use() || held.last_used + ADMISSION_TTL > now);
         if !scopes.contains_key(&scope) && scopes.len() >= self.max_scopes {
             let idle = scopes
@@ -1072,7 +1076,10 @@ impl<A: ChutesApi> Admissions<A> {
             last_used: now,
         });
         held.last_used = now;
-        Ok((Arc::clone(&held.state), false))
+        Ok(Some(ScopeLookup {
+            state: Arc::clone(&held.state),
+            pinned: false,
+        }))
     }
 
     async fn invalidate(&self, scope: ChuteScope, cell: &Arc<tokio::sync::Mutex<ChuteState>>) {
@@ -1080,7 +1087,9 @@ impl<A: ChutesApi> Admissions<A> {
         if let Some(renewal) = state.renewal.take() {
             renewal.abort();
         }
+        let generation = state.generation;
         *state = ChuteState::default();
+        state.generation = generation + 1;
         drop(state);
         self.forget(scope, cell);
     }
@@ -1089,7 +1098,7 @@ impl<A: ChutesApi> Admissions<A> {
         if self
             .pinned
             .get()
-            .is_some_and(|pinned| pinned.contains_key(&scope))
+            .is_some_and(|pinned| pinned.scopes.contains_key(&scope))
         {
             return;
         }
@@ -1126,26 +1135,22 @@ impl<A: ChutesApi> Admissions<A> {
     #[cfg(test)]
     fn holds(&self, api_key: &str, chute_id: &'static str) -> bool {
         let scope = scope_of(api_key, chute_id);
-        self.pinned
-            .get()
-            .is_some_and(|pinned| pinned.contains_key(&scope))
-            || self
-                .scopes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains_key(&scope)
+        self.lookup(scope, false)
+            .is_ok_and(|lookup| lookup.is_some())
     }
 }
 
 impl<A> Drop for Admissions<A> {
     fn drop(&mut self) {
-        for sweep in self
-            .sweeps
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
-        {
-            sweep.abort();
+        if let Some(pinned) = self.pinned.get_mut() {
+            for sweep in pinned
+                .sweeps
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain(..)
+            {
+                sweep.abort();
+            }
         }
     }
 }
@@ -1157,27 +1162,20 @@ async fn sweep_credential<A: ChutesApi>(
     api_key: String,
     targets: Vec<(&'static str, Arc<tokio::sync::Mutex<ChuteState>>)>,
 ) {
-    if targets.is_empty() {
-        return;
-    }
+    let context = SweepContext {
+        api: api.as_ref(),
+        discoveries: discoveries.as_ref(),
+        credential,
+        api_key: &api_key,
+    };
     let phase = (discoveries.clock.jitter)(SWEEP_TICK);
     let mut timer = tokio::time::interval_at(Instant::now() + phase, SWEEP_TICK);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut cursor = 0;
     loop {
         timer.tick().await;
-        let Some((chute_id, state)) = targets.get(cursor) else {
-            return;
-        };
-        sweep_visit(
-            api.as_ref(),
-            &discoveries,
-            credential,
-            &api_key,
-            chute_id,
-            state,
-        )
-        .await;
+        let (chute_id, state) = &targets[cursor];
+        context.visit(chute_id, state).await;
         cursor = (cursor + 1) % targets.len();
     }
 }
@@ -1187,140 +1185,133 @@ struct SweepContext<'a, A> {
     discoveries: &'a Discoveries,
     credential: [u8; 32],
     api_key: &'a str,
-    chute_id: &'static str,
 }
 
 impl<A: ChutesApi> SweepContext<'_, A> {
-    async fn discover(&self) -> Option<(Discovery, Instant, Instant)> {
-        match discover(
+    async fn discover(&self, chute_id: &'static str) -> Option<(Discovery, Instant, Instant)> {
+        discover(
             self.api,
             self.discoveries,
             self.credential,
             self.api_key,
-            self.chute_id,
+            chute_id,
             BACKGROUND_DISCOVERIES,
         )
         .await
-        {
-            Ok(discovery) => Some(discovery),
-            Err(DiscoveryFailure::Budget(_)) => None,
-            Err(DiscoveryFailure::Upstream(error)) => {
-                self.fail(&error, false);
-                None
-            }
-        }
+        .ok()
     }
 
-    fn fail(&self, error: &ChutesError, evidence_only: bool) {
-        let changed = if evidence_only {
-            self.discoveries
-                .evidence_failed(self.credential, self.chute_id, error)
-        } else {
-            self.discoveries
-                .failed(self.credential, self.chute_id, error)
-        };
+    fn fail(&self, chute_id: &'static str, error: &ChutesError, evidence_only: bool) {
+        let changed = self
+            .discoveries
+            .back_off(self.credential, chute_id, error, evidence_only);
         if changed {
-            warn!(chute = self.chute_id, cause = %error, "Chutes background admission paused");
+            warn!(chute = chute_id, cause = %error, "Chutes background admission paused");
         }
     }
 
-    async fn admit_cold(&self, state: &mut ChuteState, instances: &[DiscoveredInstance]) {
-        if instances.is_empty()
-            || self
-                .discoveries
-                .charge_evidence(self.credential, self.chute_id, BACKGROUND_EVIDENCE)
-                .is_err()
+    async fn admit_cold(
+        &self,
+        chute_id: &'static str,
+        state: &mut ChuteState,
+        instances: &[DiscoveredInstance],
+    ) {
+        if self
+            .discoveries
+            .charge_evidence(self.credential, chute_id, BACKGROUND_EVIDENCE)
+            .is_err()
         {
             return;
         }
-        match fetch_evidence(self.api, self.api_key, self.chute_id, instances).await {
+        match self.api.admit(self.api_key, chute_id, instances).await {
             Ok(verdicts) => state.record(verdicts, Instant::now(), None),
-            Err(error) => self.fail(&error, false),
+            Err(error) => self.fail(chute_id, &error, false),
         }
     }
 
     async fn renew(
         &self,
-        cell: &Arc<tokio::sync::Mutex<ChuteState>>,
-        instances: &[DiscoveredInstance],
-        since: u64,
+        cell: std::sync::Weak<tokio::sync::Mutex<ChuteState>>,
+        mut state: tokio::sync::OwnedMutexGuard<ChuteState>,
+        chute_id: &'static str,
+        renew_by: Instant,
+        evidence_limit: usize,
+        back_off_charge_error: bool,
     ) {
-        let result = fetch_evidence(self.api, self.api_key, self.chute_id, instances).await;
-        if let Err(error) = &result {
-            self.fail(error, true);
-        }
-        let mut state = cell.lock().await;
-        let current = state.renewal_since.take() == Some(since);
-        if let Ok(mut verdicts) = result {
-            // Invalidation clears the pending renewal and restarts generation
-            // numbers. Only rejections still apply across that reset.
-            if !current {
-                verdicts.retain(|verdict| matches!(verdict.outcome, Outcome::Rejected(_)));
-            }
-            state.record(verdicts, Instant::now(), Some(since));
-        }
-    }
-}
-
-async fn cold_sweep<A: ChutesApi>(context: &SweepContext<'_, A>, state: &mut ChuteState) {
-    let mut instances = state.unjudged();
-    if instances.is_empty() {
-        let Some((discovery, asked, received)) = context.discover().await else {
-            return;
-        };
-        state.refill(discovery, asked, received);
-        instances = state.unjudged();
-    }
-    if instances.is_empty() {
-        let error = state.exhausted(context.chute_id, &[]);
-        context.fail(&error, false);
-    } else {
-        context.admit_cold(state, &instances).await;
-    }
-}
-
-async fn sweep_visit<A: ChutesApi>(
-    api: &A,
-    discoveries: &Discoveries,
-    credential: [u8; 32],
-    api_key: &str,
-    chute_id: &'static str,
-    cell: &Arc<tokio::sync::Mutex<ChuteState>>,
-) {
-    let context = SweepContext {
-        api,
-        discoveries,
-        credential,
-        api_key,
-        chute_id,
-    };
-    if discoveries
-        .evidence_blocked_until(credential, chute_id)
-        .is_some()
-    {
-        return;
-    }
-    let mut state = cell.lock().await;
-    let now = Instant::now();
-    state.prune_admissions(now);
-    if !state.admitted.is_empty() {
-        let renew_by = now + REFRESH_AHEAD + (discoveries.clock.jitter)(RENEW_JITTER);
-        let due = state.expiring(renew_by);
-        if due.is_empty()
-            || discoveries
-                .charge_evidence(credential, chute_id, BACKGROUND_EVIDENCE)
-                .is_err()
+        if let Err(error) =
+            self.discoveries
+                .charge_evidence(self.credential, chute_id, evidence_limit)
         {
+            if back_off_charge_error {
+                self.fail(chute_id, &error, true);
+            }
             return;
         }
+        let instances = state.expiring(renew_by);
         let since = state.generation;
         state.renewal_since = Some(since);
         drop(state);
-        context.renew(cell, &due, since).await;
-        return;
+        let result = self.api.admit(self.api_key, chute_id, &instances).await;
+        if let Err(error) = &result {
+            self.fail(chute_id, error, true);
+        }
+        let Some(cell) = cell.upgrade() else { return };
+        let mut state = cell.lock_owned().await;
+        if let Ok(verdicts) = result {
+            state.record(verdicts, Instant::now(), Some(since));
+        }
+        if state.renewal_since == Some(since) {
+            state.renewal_since = None;
+        }
     }
-    state.prune_pool(now);
-    cold_sweep(&context, &mut state).await;
+
+    async fn cold(&self, chute_id: &'static str, state: &mut ChuteState) {
+        let mut instances = state.unjudged();
+        if instances.is_empty() {
+            let Some((discovery, asked, received)) = self.discover(chute_id).await else {
+                return;
+            };
+            state.refill(discovery, asked, received);
+            instances = state.unjudged();
+        }
+        if instances.is_empty() {
+            let error = state.exhausted(chute_id, &[]);
+            self.fail(chute_id, &error, false);
+        } else {
+            self.admit_cold(chute_id, state, &instances).await;
+        }
+    }
+
+    async fn visit(&self, chute_id: &'static str, cell: &Arc<tokio::sync::Mutex<ChuteState>>) {
+        if self
+            .discoveries
+            .evidence_blocked_until(self.credential, chute_id)
+            .is_some()
+        {
+            return;
+        }
+        let mut state = Arc::clone(cell).lock_owned().await;
+        let now = Instant::now();
+        state.prune_admissions(now);
+        if !state.admitted.is_empty() {
+            let renew_by = now + REFRESH_AHEAD + (self.discoveries.clock.jitter)(RENEW_JITTER);
+            if !state.admitted.values().any(|until| *until <= renew_by) {
+                return;
+            }
+            self.renew(
+                Arc::downgrade(cell),
+                state,
+                chute_id,
+                renew_by,
+                BACKGROUND_EVIDENCE,
+                false,
+            )
+            .await;
+            return;
+        }
+        state.prune_pool(now);
+        self.cold(chute_id, &mut state).await;
+    }
 }
 
 /// Renew a chute's admissions [`REFRESH_AHEAD`] (less jitter) before the
@@ -1340,10 +1331,16 @@ async fn renew_while_warm<A: ChutesApi>(
     chute_id: &'static str,
 ) {
     let credential = scope_of(&api_key, chute_id).0;
+    let context = SweepContext {
+        api: api.as_ref(),
+        discoveries: discoveries.as_ref(),
+        credential,
+        api_key: &api_key,
+    };
     let mut planned = None;
     loop {
         let Some(held) = cell.upgrade() else { return };
-        let mut state = held.lock().await;
+        let mut state = Arc::clone(&held).lock_owned().await;
         let now = Instant::now();
         state.prune(now);
         let Some(earliest) = state.admitted.values().min().copied() else {
@@ -1375,30 +1372,18 @@ async fn renew_while_warm<A: ChutesApi>(
             continue;
         }
         planned = None;
-        if let Err(error) = discoveries.charge_evidence(credential, chute_id, EVIDENCE_PER_MINUTE) {
-            discoveries.evidence_failed(credential, chute_id, &error);
-            continue;
-        }
-        let due = state.expiring(now + REFRESH_AHEAD + RENEW_JITTER);
-        let since = state.generation;
-        state.renewal_since = Some(since);
-        drop(state);
+        let weak = Arc::downgrade(&held);
         drop(held);
-        let verdicts = api.admit(&api_key, chute_id, &due).await;
-        if let Err(error) = &verdicts {
-            warn!(
-                chute = chute_id,
-                cause = %error,
-                "Chutes admission renewal failed; the current admission keeps serving"
-            );
-            discoveries.evidence_failed(credential, chute_id, error);
-        }
-        let Some(held) = cell.upgrade() else { return };
-        let mut state = held.lock().await;
-        state.renewal_since = None;
-        if let Ok(verdicts) = verdicts {
-            state.record(verdicts, Instant::now(), Some(since));
-        }
+        context
+            .renew(
+                weak,
+                state,
+                chute_id,
+                now + REFRESH_AHEAD + RENEW_JITTER,
+                EVIDENCE_PER_MINUTE,
+                true,
+            )
+            .await;
     }
 }
 
@@ -1436,10 +1421,8 @@ pub(crate) mod tests {
         pub(crate) slow_key: Option<&'static str>,
         pub(crate) discover_delay: Duration,
         pub(crate) chute_discover_delay: HashMap<&'static str, Duration>,
-        pub(crate) discovery_starts: Mutex<Vec<Instant>>,
-        pub(crate) admission_starts: Mutex<Vec<Instant>>,
-        pub(crate) discovery_keys: Mutex<Vec<(String, Instant)>>,
-        pub(crate) admission_keys: Mutex<Vec<(String, Instant)>>,
+        pub(crate) discovery_starts: Mutex<Vec<(String, Instant)>>,
+        pub(crate) admission_starts: Mutex<Vec<(String, Instant)>>,
         /// Per-call admission delays, used in order before `admit_delay`.
         pub(crate) admit_delays: Mutex<VecDeque<Duration>>,
         pub(crate) answer: Mutex<Option<Answer>>,
@@ -1468,8 +1451,6 @@ pub(crate) mod tests {
                 chute_discover_delay: HashMap::new(),
                 discovery_starts: Mutex::new(Vec::new()),
                 admission_starts: Mutex::new(Vec::new()),
-                discovery_keys: Mutex::new(Vec::new()),
-                admission_keys: Mutex::new(Vec::new()),
                 admit_delays: Mutex::new(VecDeque::new()),
                 answer: Mutex::new(None),
                 invoked: Mutex::new(Vec::new()),
@@ -1487,8 +1468,7 @@ pub(crate) mod tests {
                 });
             }
             let round = self.discoveries.fetch_add(1, Ordering::SeqCst);
-            self.discovery_starts.lock().unwrap().push(Instant::now());
-            self.discovery_keys
+            self.discovery_starts
                 .lock()
                 .unwrap()
                 .push((api_key.to_owned(), Instant::now()));
@@ -1526,8 +1506,7 @@ pub(crate) mod tests {
         ) -> Result<Vec<Verdict>, ChutesError> {
             self.admissions.fetch_add(1, Ordering::SeqCst);
             let anchor = Instant::now();
-            self.admission_starts.lock().unwrap().push(anchor);
-            self.admission_keys
+            self.admission_starts
                 .lock()
                 .unwrap()
                 .push((api_key.to_owned(), anchor));
@@ -1820,8 +1799,8 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .iter()
-            .filter(|start| **start > served)
-            .map(|start| (*start - served).as_secs())
+            .filter(|(_, start)| *start > served)
+            .map(|(_, start)| (*start - served).as_secs())
             .collect::<Vec<_>>();
         renewals.sort_unstable();
         assert_eq!(renewals, [540, 552, 564, 576, 588, 600]);
@@ -1891,10 +1870,11 @@ pub(crate) mod tests {
             cache_with_clock(FakeApi::new(1), fixed_clock(Duration::ZERO, Vec::new()));
         admissions.ticket("key", CHUTE).await.unwrap();
         tokio::time::advance(Duration::from_secs(9 * 60)).await;
-        admissions.discoveries.failed(
+        admissions.discoveries.back_off(
             scope_of("key", CHUTE).0,
             CHUTE,
             &ChutesError::BelowEvidenceMinimum,
+            false,
         );
         tokio::time::advance(Duration::from_secs(5 * 60)).await;
         settle().await;
@@ -1908,14 +1888,18 @@ pub(crate) mod tests {
         let (api, admissions) = cache_with_clock(api, fixed_clock(Duration::ZERO, Vec::new()));
         admissions.ticket("key", CHUTE).await.unwrap();
         let credential = scope_of("key", CHUTE).0;
-        admissions
-            .discoveries
-            .failed(credential, CHUTE, &ChutesError::BelowEvidenceMinimum);
+        admissions.discoveries.back_off(
+            credential,
+            CHUTE,
+            &ChutesError::BelowEvidenceMinimum,
+            false,
+        );
         admissions.ticket("key", CHUTE).await.unwrap();
-        admissions.discoveries.evidence_failed(
+        admissions.discoveries.back_off(
             credential,
             CHUTE,
             &ChutesError::Unavailable(anyhow::anyhow!("overlapping renewal failed")),
+            true,
         );
         tokio::time::advance(Duration::from_secs(20 * 60)).await;
         settle().await;
@@ -1932,12 +1916,13 @@ pub(crate) mod tests {
         let credential = scope_of("key", CHUTE).0;
         let discoveries = &admissions.discoveries;
         let refused_at = Instant::now();
-        discoveries.failed(credential, CHUTE, &ChutesError::BelowEvidenceMinimum);
+        discoveries.back_off(credential, CHUTE, &ChutesError::BelowEvidenceMinimum, false);
         for _ in 0..6 {
-            discoveries.evidence_failed(
+            discoveries.back_off(
                 credential,
                 CHUTE,
                 &ChutesError::Unavailable(anyhow::anyhow!("overlapping renewal failed")),
+                true,
             );
         }
         let (step, cause) = {
@@ -1970,7 +1955,7 @@ pub(crate) mod tests {
         let (api, admissions) = cache_with_clock(api, fixed_clock(Duration::ZERO, Vec::new()));
         let admissions = Arc::new(admissions);
         admissions.ticket("key", CHUTE).await.unwrap();
-        let expires = api.admission_starts.lock().unwrap()[0] + ADMISSION_TTL;
+        let expires = api.admission_starts.lock().unwrap()[0].1 + ADMISSION_TTL;
         let renewal_due = expires - REFRESH_AHEAD;
         tokio::time::sleep_until(renewal_due - Duration::from_secs(1)).await;
         // tokio's Mutex is fair: waiters take the lock in the order they called lock().
@@ -1980,7 +1965,11 @@ pub(crate) mod tests {
                 tokio::spawn(async move { admissions.ticket("key", CHUTE).await })
             })
             .collect::<Vec<_>>();
-        let cell = admissions.scope(scope_of("key", CHUTE)).unwrap().0;
+        let cell = admissions
+            .lookup(scope_of("key", CHUTE), true)
+            .unwrap()
+            .unwrap()
+            .state;
         let mut renewed = false;
         while !renewed && Instant::now() < expires {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2009,7 +1998,7 @@ pub(crate) mod tests {
         let (api, admissions) = cache_with_clock(api, fixed_clock(Duration::ZERO, Vec::new()));
         let admissions = Arc::new(admissions);
         admissions.ticket("key", CHUTE).await.unwrap();
-        let expires = api.admission_starts.lock().unwrap()[0] + ADMISSION_TTL;
+        let expires = api.admission_starts.lock().unwrap()[0].1 + ADMISSION_TTL;
         tokio::time::sleep_until(expires - REFRESH_AHEAD - Duration::from_secs(1)).await;
         let spawn_requests = || {
             (0..11)
@@ -2025,7 +2014,11 @@ pub(crate) mod tests {
         }
         // tokio's Mutex is fair, so these queue ahead of the renewal recording its verdicts.
         requests.extend(spawn_requests());
-        let cell = admissions.scope(scope_of("key", CHUTE)).unwrap().0;
+        let cell = admissions
+            .lookup(scope_of("key", CHUTE), true)
+            .unwrap()
+            .unwrap()
+            .state;
         let mut renewed = false;
         while !renewed && Instant::now() < expires {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2054,7 +2047,7 @@ pub(crate) mod tests {
         let (api, admissions) = cache_with_clock(api, fixed_clock(Duration::ZERO, Vec::new()));
         let admissions = Arc::new(admissions);
         admissions.ticket("key", CHUTE).await.unwrap();
-        let renewal_due = api.admission_starts.lock().unwrap()[0] + ADMISSION_TTL - REFRESH_AHEAD;
+        let renewal_due = api.admission_starts.lock().unwrap()[0].1 + ADMISSION_TTL - REFRESH_AHEAD;
         tokio::time::sleep_until(renewal_due + Duration::from_secs(1)).await;
         assert_eq!(
             api.admissions.load(Ordering::SeqCst),
@@ -2149,10 +2142,11 @@ pub(crate) mod tests {
             cache_with_clock(FakeApi::new(1), fixed_clock(Duration::ZERO, Vec::new()));
         let credential = scope_of("key", CHUTE).0;
         let discoveries = &admissions.discoveries;
-        discoveries.evidence_failed(
+        discoveries.back_off(
             credential,
             CHUTE,
             &ChutesError::RateLimited { stage: "evidence" },
+            true,
         );
         let error = discoveries
             .charge_evidence(credential, CHUTE, EVIDENCE_PER_MINUTE)
@@ -2167,7 +2161,11 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_request_that_never_got_the_scope_takes_no_backoff() {
         let (api, admissions) = cache(FakeApi::new(1));
-        let cell = admissions.scope(scope_of("key", CHUTE)).unwrap().0;
+        let cell = admissions
+            .lookup(scope_of("key", CHUTE), true)
+            .unwrap()
+            .unwrap()
+            .state;
         let held = cell.lock().await;
         let error = admissions.ticket("key", CHUTE).await.unwrap_err();
         assert!(error.to_string().contains("waited"), "{error}");
@@ -2650,7 +2648,13 @@ pub(crate) mod tests {
         for task in tasks {
             let _ = task.await.unwrap();
         }
-        let starts = api.discovery_starts.lock().unwrap().clone();
+        let starts = api
+            .discovery_starts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, at)| *at)
+            .collect::<Vec<_>>();
         assert!(starts.len() >= DISCOVERIES_PER_MINUTE);
         for first in &starts {
             let in_window = starts
@@ -2669,10 +2673,11 @@ pub(crate) mod tests {
         let (api, admissions) = cache(FakeApi::new(1));
         admissions.ticket("key", CHUTE).await.unwrap();
         let credential = scope_of("key", CHUTE).0;
-        admissions.discoveries.failed(
+        admissions.discoveries.back_off(
             credential,
             CHUTE,
             &ChutesError::Unavailable(anyhow::anyhow!("earlier failure")),
+            false,
         );
         assert_eq!(admissions.backoff_step("key", CHUTE), Some(BACKOFF_START));
         tokio::time::advance(BACKOFF_START).await;
@@ -2735,7 +2740,13 @@ pub(crate) mod tests {
         for task in tasks {
             let _ = task.await.unwrap();
         }
-        let starts = api.discovery_starts.lock().unwrap().clone();
+        let starts = api
+            .discovery_starts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, at)| *at)
+            .collect::<Vec<_>>();
         assert!(
             starts.len() > DISCOVERIES_PER_MINUTE,
             "the second round never ran"
@@ -2824,7 +2835,15 @@ pub(crate) mod tests {
 
     fn pin_without_sweeps(admissions: &Admissions<FakeApi>, key: &str) {
         admissions.pin(&[key.to_owned()]).unwrap();
-        for sweep in admissions.sweeps.lock().unwrap().iter() {
+        for sweep in admissions
+            .pinned
+            .get()
+            .unwrap()
+            .sweeps
+            .lock()
+            .unwrap()
+            .iter()
+        {
             sweep.abort();
         }
     }
@@ -2839,6 +2858,7 @@ pub(crate) mod tests {
                 .pinned
                 .get()
                 .unwrap()
+                .scopes
                 .get(&scope_of(key, chute_id))
                 .unwrap(),
         )
@@ -2846,15 +2866,75 @@ pub(crate) mod tests {
 
     async fn visit_pinned(api: &FakeApi, admissions: &Admissions<FakeApi>, key: &str) {
         let cell = pinned_state(admissions, key, CHUTE);
-        sweep_visit(
+        let context = SweepContext {
             api,
-            &admissions.discoveries,
-            scope_of(key, CHUTE).0,
-            key,
-            CHUTE,
-            &cell,
-        )
-        .await;
+            discoveries: &admissions.discoveries,
+            credential: scope_of(key, CHUTE).0,
+            api_key: key,
+        };
+        context.visit(CHUTE, &cell).await;
+    }
+
+    fn spawn_visit(
+        api: Arc<FakeApi>,
+        discoveries: Arc<Discoveries>,
+        key: &'static str,
+        chute_id: &'static str,
+        cell: Arc<tokio::sync::Mutex<ChuteState>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let credential = scope_of(key, chute_id).0;
+        tokio::spawn(async move {
+            let context = SweepContext {
+                api: api.as_ref(),
+                discoveries: discoveries.as_ref(),
+                credential,
+                api_key: key,
+            };
+            context.visit(chute_id, &cell).await;
+        })
+    }
+
+    fn fill_background_budget(admissions: &Admissions<FakeApi>, key: &str, chute_id: &'static str) {
+        let credential = scope_of(key, chute_id).0;
+        let mut budgets = admissions
+            .discoveries
+            .budgets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let budget = budgets.entry(credential).or_default();
+        budget
+            .recent
+            .extend([Instant::now(); BACKGROUND_DISCOVERIES]);
+        budget
+            .evidence
+            .extend([Instant::now(); BACKGROUND_EVIDENCE]);
+    }
+
+    async fn pool_snapshot(
+        cell: &Arc<tokio::sync::Mutex<ChuteState>>,
+    ) -> Vec<(String, String, Vec<String>)> {
+        cell.lock()
+            .await
+            .pool
+            .iter()
+            .map(|instance| {
+                (
+                    instance.instance_id.clone(),
+                    instance.e2e_pubkey.clone(),
+                    instance.nonces.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn admissions_for(api: &FakeApi, key: &str) -> Vec<Instant> {
+        api.admission_starts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(candidate, _)| candidate == key)
+            .map(|(_, at)| *at)
+            .collect()
     }
 
     #[tokio::test(start_paused = true)]
@@ -2865,23 +2945,11 @@ pub(crate) mod tests {
             tokio::time::advance(SWEEP_TICK).await;
             settle().await;
         }
-        let before = api
-            .admission_keys
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(key, _)| key == "key")
-            .count();
+        let before = admissions_for(&api, "key").len();
         assert!(before > crate::chutes_verify::TARGETS.len());
         let ticket = admissions.ticket("key", CHUTE).await.unwrap();
         assert_eq!(ticket.instance_id, "instance-0");
-        let after = api
-            .admission_keys
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(key, _)| key == "key")
-            .count();
+        let after = admissions_for(&api, "key").len();
         assert_eq!(
             after, before,
             "the first request after idle needed evidence"
@@ -2894,19 +2962,7 @@ pub(crate) mod tests {
         pin_without_sweeps(&admissions, "key");
         visit_pinned(&api, &admissions, "key").await;
         let cell = pinned_state(&admissions, "key", CHUTE);
-        let original_pool = cell
-            .lock()
-            .await
-            .pool
-            .iter()
-            .map(|instance| {
-                (
-                    instance.instance_id.clone(),
-                    instance.e2e_pubkey.clone(),
-                    instance.nonces.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let original_pool = pool_snapshot(&cell).await;
         let discoveries = api.discoveries.load(Ordering::SeqCst);
         *api.instances.lock().unwrap() =
             vec![("instance-new".to_owned(), Instance::new().public_b64)];
@@ -2916,21 +2972,8 @@ pub(crate) mod tests {
 
         assert_eq!(api.discoveries.load(Ordering::SeqCst), discoveries);
         assert_eq!(api.admissions.load(Ordering::SeqCst), 2);
+        assert_eq!(pool_snapshot(&cell).await, original_pool);
         let state = cell.lock().await;
-        assert_eq!(
-            state
-                .pool
-                .iter()
-                .map(|instance| {
-                    (
-                        instance.instance_id.clone(),
-                        instance.e2e_pubkey.clone(),
-                        instance.nonces.clone(),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            original_pool
-        );
         assert!(state.admitted.keys().any(|(id, _)| id == "instance-0"));
         assert!(!state.admitted.keys().any(|(id, _)| id == "instance-new"));
     }
@@ -2942,33 +2985,37 @@ pub(crate) mod tests {
             .map(|index| format!("key-{index}"))
             .collect::<Vec<_>>();
         admissions.pin(&keys).unwrap();
-        assert_eq!(admissions.sweeps.lock().unwrap().len(), keys.len());
+        assert_eq!(
+            admissions
+                .pinned
+                .get()
+                .unwrap()
+                .sweeps
+                .lock()
+                .unwrap()
+                .len(),
+            keys.len()
+        );
         for _ in 0..20 {
             tokio::time::advance(SWEEP_TICK).await;
             settle().await;
         }
-        let admission_starts = api.admission_keys.lock().unwrap().clone();
-        let discovery_starts = api.discovery_keys.lock().unwrap().clone();
         for key in &keys {
-            let admissions_for_key = admission_starts
+            let admission_starts = admissions_for(&api, key);
+            let discoveries_for_key = api
+                .discovery_starts
+                .lock()
+                .unwrap()
                 .iter()
                 .filter(|(candidate, _)| candidate == key)
                 .map(|(_, at)| *at)
                 .collect::<Vec<_>>();
-            let discoveries_for_key = discovery_starts
-                .iter()
-                .filter(|(candidate, _)| candidate == key)
-                .map(|(_, at)| *at)
-                .collect::<Vec<_>>();
-            assert_eq!(
-                admissions_for_key.len(),
-                crate::chutes_verify::TARGETS.len()
-            );
+            assert_eq!(admission_starts.len(), crate::chutes_verify::TARGETS.len());
             assert_eq!(
                 discoveries_for_key.len(),
                 crate::chutes_verify::TARGETS.len()
             );
-            assert!(most_starts_in_a_window(&admissions_for_key) <= BACKGROUND_EVIDENCE);
+            assert!(most_starts_in_a_window(&admission_starts) <= BACKGROUND_EVIDENCE);
             assert!(most_starts_in_a_window(&discoveries_for_key) <= BACKGROUND_DISCOVERIES);
             for target in crate::chutes_verify::TARGETS {
                 assert!(admissions.holds(key, target.chute_id));
@@ -2989,20 +3036,13 @@ pub(crate) mod tests {
             .unwrap()
             .push_back(Duration::from_secs(30));
         let cell = pinned_state(&admissions, "key", CHUTE);
-        let api_for_sweep = Arc::clone(&api);
-        let discoveries = Arc::clone(&admissions.discoveries);
-        let cell_for_sweep = Arc::clone(&cell);
-        let sweep = tokio::spawn(async move {
-            sweep_visit(
-                api_for_sweep.as_ref(),
-                &discoveries,
-                scope_of("key", CHUTE).0,
-                "key",
-                CHUTE,
-                &cell_for_sweep,
-            )
-            .await;
-        });
+        let sweep = spawn_visit(
+            Arc::clone(&api),
+            Arc::clone(&admissions.discoveries),
+            "key",
+            CHUTE,
+            Arc::clone(&cell),
+        );
         settle().await;
         assert_eq!(api.admissions.load(Ordering::SeqCst), 2);
         let ticket = tokio::time::timeout(SCOPE_WAIT, admissions.ticket("key", CHUTE))
@@ -3018,7 +3058,17 @@ pub(crate) mod tests {
     async fn dropping_the_admissions_owner_aborts_credential_sweeps() {
         let (api, admissions) = cache(FakeApi::new(1));
         admissions.pin(&["key".to_owned()]).unwrap();
-        assert_eq!(admissions.sweeps.lock().unwrap().len(), 1);
+        assert_eq!(
+            admissions
+                .pinned
+                .get()
+                .unwrap()
+                .sweeps
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
         settle().await;
         let discoveries = api.discoveries.load(Ordering::SeqCst);
         drop(admissions);
@@ -3035,16 +3085,7 @@ pub(crate) mod tests {
         let (api, admissions) = cache(FakeApi::new(1));
         pin_without_sweeps(&admissions, "key");
         let credential = scope_of("key", CHUTE).0;
-        {
-            let mut budgets = admissions.discoveries.budgets.lock().unwrap();
-            let budget = budgets.entry(credential).or_default();
-            budget
-                .recent
-                .extend([Instant::now(); BACKGROUND_DISCOVERIES]);
-            budget
-                .evidence
-                .extend([Instant::now(); BACKGROUND_EVIDENCE]);
-        }
+        fill_background_budget(&admissions, "key", CHUTE);
         visit_pinned(&api, &admissions, "key").await;
         assert_eq!(api.discoveries.load(Ordering::SeqCst), 0);
         assert_eq!(api.admissions.load(Ordering::SeqCst), 0);
@@ -3061,10 +3102,11 @@ pub(crate) mod tests {
             assert!(budget.backoff.is_empty());
             assert!(budget.evidence_backoff.is_empty());
         }
-        admissions.discoveries.failed(
+        admissions.discoveries.back_off(
             credential,
             CHUTE,
             &ChutesError::Unavailable(anyhow::anyhow!("test backoff")),
+            false,
         );
         visit_pinned(&api, &admissions, "key").await;
         assert_eq!(api.admissions.load(Ordering::SeqCst), 0);
@@ -3077,17 +3119,7 @@ pub(crate) mod tests {
     async fn a_cold_buyer_keeps_two_discovery_and_evidence_slots_during_boot() {
         let (api, admissions) = cache(FakeApi::new(1));
         pin_without_sweeps(&admissions, "key");
-        let credential = scope_of("key", CHUTE).0;
-        {
-            let mut budgets = admissions.discoveries.budgets.lock().unwrap();
-            let budget = budgets.entry(credential).or_default();
-            budget
-                .recent
-                .extend([Instant::now(); BACKGROUND_DISCOVERIES]);
-            budget
-                .evidence
-                .extend([Instant::now(); BACKGROUND_EVIDENCE]);
-        }
+        fill_background_budget(&admissions, "key", CHUTE);
         let ticket = admissions.ticket("key", CHUTE).await.unwrap();
         assert_eq!(ticket.instance_id, "instance-0");
         assert_eq!(api.discoveries.load(Ordering::SeqCst), 1);
@@ -3226,8 +3258,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn stale_sweep_success_does_not_restore_a_buyer_rejection() {
+    async fn check_sweep_after_buyer_rejection(invalidate: bool) {
         let mut fake = FakeApi::new(1);
         fake.valid_for = Duration::from_secs(10 * 60 + 10);
         let (api, admissions) = cache(fake);
@@ -3239,60 +3270,84 @@ pub(crate) mod tests {
             .unwrap()
             .push_back(Duration::from_secs(30));
         let cell = pinned_state(&admissions, "key", CHUTE);
-        let api_for_sweep = Arc::clone(&api);
-        let discoveries = Arc::clone(&admissions.discoveries);
-        let cell_for_sweep = Arc::clone(&cell);
-        let sweep = tokio::spawn(async move {
-            sweep_visit(
-                api_for_sweep.as_ref(),
-                &discoveries,
-                scope_of("key", CHUTE).0,
-                "key",
-                CHUTE,
-                &cell_for_sweep,
-            )
-            .await;
-        });
+        let sweep = spawn_visit(
+            Arc::clone(&api),
+            Arc::clone(&admissions.discoveries),
+            "key",
+            CHUTE,
+            Arc::clone(&cell),
+        );
         settle().await;
         assert_eq!(api.admissions.load(Ordering::SeqCst), 2);
         tokio::time::advance(Duration::from_secs(20)).await;
         api.rejected.lock().unwrap().push("instance-0".to_owned());
         let error = admissions.ticket("key", CHUTE).await.unwrap_err();
         assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(cell.lock().await.rejected.len(), 1);
+        if invalidate {
+            // A failed issuer resets the scope while the earlier sweep is still running.
+            admissions.invalidate(scope_of("key", CHUTE), &cell).await;
+        }
         tokio::time::advance(Duration::from_secs(10)).await;
         sweep.await.unwrap();
+        if invalidate {
+            let error = admissions.ticket("key", CHUTE).await.unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(api.admissions.load(Ordering::SeqCst), 4);
+        }
         let state = cell.lock().await;
         assert!(state.admitted.is_empty());
         assert_eq!(state.rejected.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_sweep_started_before_invalidation_cannot_restore_a_rejected_instance() {
-        let (api, admissions) = cache(FakeApi::new(1));
+    async fn stale_sweep_success_does_not_restore_a_buyer_rejection() {
+        check_sweep_after_buyer_rejection(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalidating_a_scope_does_not_let_an_older_sweep_restore_a_rejected_instance() {
+        check_sweep_after_buyer_rejection(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_sweep_success_after_invalidation_cannot_replace_a_new_admission() {
+        let fake = FakeApi::new(1);
+        fake.admit_delays
+            .lock()
+            .unwrap()
+            .extend([Duration::ZERO, Duration::from_secs(30)]);
+        let (api, admissions) = cache(fake);
         pin_without_sweeps(&admissions, "key");
         visit_pinned(&api, &admissions, "key").await;
         tokio::time::advance(FIRST_RENEWAL).await;
-        api.admit_delays
-            .lock()
-            .unwrap()
-            .push_back(Duration::from_secs(30));
         let cell = pinned_state(&admissions, "key", CHUTE);
-        tokio::join!(
-            biased;
-            visit_pinned(&api, &admissions, "key"),
-            async {
-                assert_eq!(cell.lock().await.renewal_since, Some(1));
-                // A failed admission task resets the scope while the sweep is away.
-                admissions.invalidate(scope_of("key", CHUTE), &cell).await;
-                api.rejected.lock().unwrap().push("instance-0".to_owned());
-                let error = admissions.ticket("key", CHUTE).await.unwrap_err();
-                assert!(matches!(error, ChutesError::Rejected(_)));
-            }
+        let sweep = spawn_visit(
+            Arc::clone(&api),
+            Arc::clone(&admissions.discoveries),
+            "key",
+            CHUTE,
+            Arc::clone(&cell),
         );
-        assert!(admissions.retry_ticket("key", CHUTE, &[]).await.is_none());
+        settle().await;
+        assert_eq!(api.admissions.load(Ordering::SeqCst), 2);
+        assert_eq!(cell.lock().await.renewal_since, Some(1));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        admissions.invalidate(scope_of("key", CHUTE), &cell).await;
+        assert_eq!(
+            admissions.ticket("key", CHUTE).await.unwrap().instance_id,
+            "instance-0"
+        );
+        let (key, fresh_until) = {
+            let state = cell.lock().await;
+            let (key, until) = state.admitted.iter().next().unwrap();
+            (key.clone(), *until)
+        };
+        tokio::time::advance(Duration::from_secs(29)).await;
+        sweep.await.unwrap();
         let state = cell.lock().await;
-        assert!(state.admitted.is_empty());
-        assert_eq!(state.rejected.len(), 1);
+        assert_eq!(state.admitted[&key], fresh_until);
+        assert!(state.rejected.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

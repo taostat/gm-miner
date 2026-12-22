@@ -48,10 +48,9 @@ impl<A: ChutesApi> ChutesVerifier<A> {
     ///
     /// Returns an error when admission scopes cannot be pinned.
     pub fn with_pinned_keys(api: A, api_keys: &[String]) -> Result<Self, ChutesError> {
-        let api = Arc::new(api);
-        let admissions = Admissions::new(Arc::clone(&api));
-        admissions.pin(api_keys)?;
-        Ok(Self { api, admissions })
+        let verifier = Self::new(api);
+        verifier.admissions.pin(api_keys)?;
+        Ok(verifier)
     }
 
     /// Serve one request; every failure becomes a response naming its cause.

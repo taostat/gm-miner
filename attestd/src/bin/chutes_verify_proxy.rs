@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::{Request, Response, StatusCode};
 use axum::routing::{any, get};
 use axum::{Json, Router};
-use gm_miner_attestd::chutes_verify::admission::{Admissions, ChutesApi};
+use gm_miner_attestd::chutes_verify::admission::{Admissions, ChutesApi, MAX_PINNED_KEYS};
 use gm_miner_attestd::chutes_verify::{client, references, ChutesVerifier, LiveChutes, TARGETS};
 use gm_miner_attestd::upstream_proxy::option_value;
 use tracing::{error, info};
@@ -49,14 +49,14 @@ async fn run() -> Result<()> {
         return verify_once(model).await;
     }
     let api_keys = api_keys_from_env()?;
-    let verifier = Arc::new(
-        ChutesVerifier::with_pinned_keys(LiveChutes::new()?, &api_keys)
-            .context("pin configured Chutes admission scopes")?,
-    );
     let address: SocketAddr = BIND_ADDR.parse().context("parse bind address")?;
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .context("bind Chutes verification proxy")?;
+    let verifier = Arc::new(
+        ChutesVerifier::with_pinned_keys(LiveChutes::new()?, &api_keys)
+            .context("pin configured Chutes admission scopes")?,
+    );
     let app = Router::new()
         .route("/healthz", get(health))
         .route("/v1/models", get(models))
@@ -109,11 +109,10 @@ fn api_keys_from_env() -> Result<Vec<String>> {
 }
 
 fn parse_api_keys(raw: &str) -> Result<Vec<String>> {
-    const MAX_KEYS: usize = 8;
     let segments = raw.split(';').collect::<Vec<_>>();
     ensure!(
-        segments.len() <= MAX_KEYS,
-        "CHUTES_API_KEY contains {} entries; at most {MAX_KEYS} are supported",
+        segments.len() <= MAX_PINNED_KEYS,
+        "CHUTES_API_KEY contains {} entries; at most {MAX_PINNED_KEYS} are supported",
         segments.len()
     );
     let mut keys = Vec::new();
@@ -164,6 +163,10 @@ mod tests {
             parse_api_keys(" first ;second;first; second ").unwrap(),
             ["first", "second"]
         );
+        assert_eq!(
+            parse_api_keys("\u{a0}key\u{a0}").unwrap(),
+            ["\u{a0}key\u{a0}"]
+        );
     }
 
     #[test]
@@ -177,13 +180,5 @@ mod tests {
     fn raw_key_segments_are_limited_to_eight_before_deduplication() {
         assert_eq!(parse_api_keys("a;b;c;d;e;f;g;h").unwrap().len(), 8);
         assert!(parse_api_keys("a;a;a;a;a;a;a;a;a").is_err());
-    }
-
-    #[test]
-    fn key_parsing_trims_ascii_whitespace_only() {
-        assert_eq!(
-            parse_api_keys("\u{a0}key\u{a0}").unwrap(),
-            ["\u{a0}key\u{a0}"]
-        );
     }
 }
