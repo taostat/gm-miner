@@ -693,18 +693,18 @@ async fn cmd_deploy_with_kms(
     )
     .await?;
     let (versions, target) = resolve_supported_target(cfg, args).await?;
-    // Reject incompatible templates/images before creating a billable CVM.
-    let expected = gm_miner_cli::deploy::DstackDeployResult {
-        compose_sha256: gm_miner_cli::compose_hash::compute_compose_hash(
-            &target.image_ref,
-            cfg.resolved_network(),
-            kms_root.key_provider_id()?,
-        )?,
-        os_image_hash: gm_miner_cli::compose_hash::PINNED_OS_IMAGE_HASH.to_owned(),
-    };
-    // Feature stamps are bound to measured hashes, so use the row for this
-    // image and KMS root before making capability decisions.
-    let root_approved = approved_version_for_root(&versions, &expected, &target.image_ref)?;
+    // Reject an unsupported compose before creating the CVM.
+    let expected_compose_hash = gm_miner_cli::compose_hash::compute_compose_hash(
+        &target.image_ref,
+        cfg.resolved_network(),
+        kms_root.key_provider_id()?,
+    )?;
+    let root_approved = approved_version_for_root(
+        &versions,
+        &expected_compose_hash,
+        gm_miner_cli::compose_hash::PINNED_OS_IMAGE_HASH,
+        &target.image_ref,
+    )?;
     if !worker_backends.is_empty() && !image_is_cloud_binding_capable(args, root_approved) {
         anyhow::bail!(
             "cloud upstreams require a registry-approved image with the `upstream-model-hop` \
@@ -712,8 +712,6 @@ async fn cmd_deploy_with_kms(
         );
     }
     require_bedrock_policy_image(keys, args, root_approved)?;
-    verify_hashes(&expected, root_approved)
-        .context("bundled deployment template does not match the selected KMS root approval; no CVM was created. Use the matching gmcli release")?;
     let mut record = prepare_worker_record(
         cfg,
         args,
@@ -820,26 +818,26 @@ fn require_bedrock_policy_image(
     Ok(())
 }
 
-/// Find the supported release row whose measured pair was computed for the
-/// selected KMS root and image reference.
+/// Find the supported release row for the selected image and KMS root.
 fn approved_version_for_root<'a>(
     versions: &'a [ImageVersion],
-    expected: &gm_miner_cli::deploy::DstackDeployResult,
+    expected_compose_hash: &str,
+    expected_os_image_hash: &str,
     image_ref: &str,
 ) -> Result<&'a ImageVersion> {
-    let compose_hash = normalize_hash(&expected.compose_sha256);
-    let os_image_hash = normalize_hash(&expected.os_image_hash);
+    let expected_hash = normalize_hash(expected_compose_hash);
+    let os_image_hash = normalize_hash(expected_os_image_hash);
     versions
         .iter()
         .find(|version| {
             version.status == "supported"
-                && normalize_hash(&version.compose_hash) == compose_hash
+                && normalize_hash(&version.compose_hash) == expected_hash
                 && normalize_hash(&version.os_image_hash) == os_image_hash
                 && version.image_ref.as_deref() == Some(image_ref)
         })
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "the local gmcli compose template does not match any approved release for the chosen KMS root. Update gmcli or choose a supported --version. No CVM was created"
+                "the local compose hash does not match an approved release for the chosen KMS root (expected compose hash: {expected_hash}). Update gmcli or choose a supported --version. No CVM was created"
             )
         })
 }
@@ -1188,13 +1186,13 @@ async fn register_image_context(
     })
 }
 
-/// `gmcli publish-image-version` — compute one release row for each
+/// `gmcli publish-image-version` — compute one compose hash for each
 /// non-expiring KMS root on the selected network.
 ///
 /// Each compose hash uses the root's CA public key as `key_provider_id`; all
-/// rows use the pinned `dstack-0.6.5` OS image hash. The command posts each
-/// request to `/admin/image-versions` unless `--output` writes the request
-/// bodies as JSON.
+/// rows use the pinned OS image hash and carry the same release provenance.
+/// The command posts each request to `/admin/image-versions` unless `--output`
+/// writes the request bodies as JSON.
 pub(crate) async fn cmd_publish_image_version(
     cfg: &Config,
     flags: PublishImageVersionFlags,
@@ -2051,14 +2049,21 @@ mod tests {
             features: vec!["upstream-model-hop".to_owned()],
             ..first_root.clone()
         };
-        let expected = gm_miner_cli::deploy::DstackDeployResult {
+        let expected_hash = "selected-root-compose";
+        let measured = gm_miner_cli::deploy::DstackDeployResult {
             compose_sha256: "selected-root-compose".to_owned(),
             os_image_hash: gm_miner_cli::compose_hash::PINNED_OS_IMAGE_HASH.to_owned(),
         };
 
         let versions = [first_root, selected_root];
-        let approved = approved_version_for_root(&versions, &expected, image_ref)
-            .expect("the matching KMS root approval is selected");
+        let approved = approved_version_for_root(
+            &versions,
+            expected_hash,
+            gm_miner_cli::compose_hash::PINNED_OS_IMAGE_HASH,
+            image_ref,
+        )
+        .expect("the matching KMS root approval is selected");
+        verify_hashes(&measured, approved).expect("measurements match the selected root");
 
         assert_eq!(approved.compose_hash, "selected-root-compose");
         assert_eq!(approved.git_tag.as_deref(), Some("v0.1.2"));
@@ -2067,8 +2072,38 @@ mod tests {
         assert!(!image_is_bedrock_mantle_capable(&deploy_args(), approved));
     }
 
+    #[test]
+    fn measured_hash_mismatch_explains_the_managed_script_update() {
+        let expected_compose = "f5b22a6b0dda3c25ab7085174aadf45f299f16f938b1552213a6474212897a01";
+        let approved = ImageVersion {
+            git_tag: Some("v0.6.20".to_owned()),
+            compose_hash: expected_compose.to_owned(),
+            os_image_hash: gm_miner_cli::compose_hash::PINNED_OS_IMAGE_HASH.to_owned(),
+            status: "supported".to_owned(),
+            deprecation_end_epoch: None,
+            notes: None,
+            created_at: "2026-12-22T00:00:00Z".to_owned(),
+            image_ref: Some("ghcr.io/taostat/gm-miner@sha256:release".to_owned()),
+            features: Vec::new(),
+        };
+        let actual = gm_miner_cli::deploy::DstackDeployResult {
+            compose_sha256: "unexpected-compose-hash".to_owned(),
+            os_image_hash: gm_miner_cli::compose_hash::PINNED_OS_IMAGE_HASH.to_owned(),
+        };
+
+        let error = verify_hashes(&actual, &approved)
+            .expect_err("an unapproved compose hash must be rejected");
+        let message = error.to_string();
+        assert!(message.contains(expected_compose), "{message}");
+        assert!(
+            message.contains("Phala may have changed its managed init scripts"),
+            "{message}"
+        );
+        assert!(message.contains("Update gmcli"), "{message}");
+    }
+
     #[tokio::test]
-    async fn image_publication_uses_the_configured_registry_for_both_requests() {
+    async fn image_publication_uses_the_configured_registry_for_each_root() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/kms-roots"))
@@ -2130,38 +2165,44 @@ mod tests {
         assert!(requests
             .iter()
             .any(|request| request.url.path() == "/kms-roots"));
-        assert!(requests
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/capabilities")
+                .count(),
+            1
+        );
+        let publications: Vec<_> = requests
             .iter()
-            .any(|request| request.url.path() == "/capabilities"));
-        let publication = requests
-            .iter()
-            .find(|request| request.url.path() == "/admin/image-versions")
-            .expect("the version is published");
-        let body: serde_json::Value =
-            serde_json::from_slice(&publication.body).expect("publication body is JSON");
-        let app_compose = body["app_compose"].as_str().expect("app_compose is sent");
-        assert_eq!(
-            body["compose_hash"].as_str(),
-            Some(gm_miner_cli::compose_hash::app_compose_hash(app_compose).as_str())
-        );
-        assert_eq!(
-            body["compose_hash"].as_str(),
-            Some(
-                gm_miner_cli::compose_hash::compute_compose_hash(
-                    &format!("ghcr.io/taostat/gm-miner@sha256:{}", "a".repeat(64)),
-                    gm_miner_cli::network::Network::Testnet,
-                    "root-ca",
-                )
-                .expect("compose hash computes")
-                .as_str()
-            )
-        );
-        let parsed: serde_json::Value =
-            serde_json::from_str(app_compose).expect("app_compose is JSON");
-        assert_eq!(
-            parsed.pointer("/requirements/ephemeral_data_disk"),
-            Some(&serde_json::Value::Bool(true))
-        );
+            .filter(|request| request.url.path() == "/admin/image-versions")
+            .collect();
+        assert_eq!(publications.len(), 1);
+        let expected_hash = gm_miner_cli::compose_hash::compute_compose_hash(
+            &format!("ghcr.io/taostat/gm-miner@sha256:{}", "a".repeat(64)),
+            gm_miner_cli::network::Network::Testnet,
+            "root-ca",
+        )
+        .expect("compose hash computes");
+        for publication in publications {
+            let body: serde_json::Value =
+                serde_json::from_slice(&publication.body).expect("publication body is JSON");
+            let app_compose = body["app_compose"].as_str().expect("app_compose is sent");
+            assert_eq!(
+                body["compose_hash"].as_str(),
+                Some(gm_miner_cli::compose_hash::app_compose_hash(app_compose).as_str())
+            );
+            assert_eq!(body["compose_hash"], expected_hash);
+            let parsed: serde_json::Value =
+                serde_json::from_str(app_compose).expect("app_compose is JSON");
+            assert_eq!(
+                parsed.pointer("/requirements/ephemeral_data_disk"),
+                Some(&serde_json::Value::Bool(true))
+            );
+            assert_eq!(
+                parsed["init_script"],
+                serde_json::json!([gm_miner_cli::compose_hash::PINNED_MANAGED_INIT_SCRIPT])
+            );
+        }
     }
 
     #[tokio::test]
@@ -2221,6 +2262,16 @@ mod tests {
         assert_eq!(requests.as_array().map(Vec::len), Some(1));
         assert_eq!(requests[0]["git_tag"], "v0.1.2-dev");
         assert!(requests[0]["image_ref"].as_str().is_some());
+        let app_compose: serde_json::Value = serde_json::from_str(
+            requests[0]["app_compose"]
+                .as_str()
+                .expect("app_compose is present"),
+        )
+        .expect("app_compose is JSON");
+        assert_eq!(
+            app_compose["init_script"],
+            serde_json::json!([gm_miner_cli::compose_hash::PINNED_MANAGED_INIT_SCRIPT])
+        );
 
         let received = server.received_requests().await.expect("requests");
         assert_eq!(received.len(), 1);

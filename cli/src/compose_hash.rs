@@ -89,19 +89,46 @@ const EMPTY_FIELDS: [&str; 4] = [
 pub const PINNED_OS_IMAGE_HASH: &str =
     "4771a29e03e93f0e2d5e37174cd8bb1112942c9689deb36b16c5df9e183d8623";
 
+/// SHA-256 of the managed init script Phala Cloud may inject into new CVMs.
+pub const PINNED_MANAGED_INIT_SCRIPT_SHA256: &str =
+    "31bdb7e71f97cdfdbb9360976dfc7bc30edfb4cce58cbfe43e9481db6a5dd605";
+
+/// Exact Phala Cloud managed init script text, including its final newline.
+pub const PINNED_MANAGED_INIT_SCRIPT: &str = include_str!("user_config_verify_v1.sh");
+
 fn build_app_compose(
     image_ref: &str,
     network: Network,
     key_provider_id: &str,
 ) -> anyhow::Result<BTreeMap<String, Value>> {
     let docker_compose_file = render_compose(COMPOSE_TEMPLATE, image_ref, network.as_str())?;
-    build_app_compose_from_parts(&docker_compose_file, PRELAUNCH_SCRIPT, key_provider_id)
+    build_app_compose_from_parts_with_init_scripts(
+        &docker_compose_file,
+        PRELAUNCH_SCRIPT,
+        key_provider_id,
+        &[PINNED_MANAGED_INIT_SCRIPT],
+    )
 }
 
+#[cfg(test)]
 fn build_app_compose_from_parts(
     docker_compose_file: &str,
     pre_launch_script: &str,
     key_provider_id: &str,
+) -> anyhow::Result<BTreeMap<String, Value>> {
+    build_app_compose_from_parts_with_init_scripts(
+        docker_compose_file,
+        pre_launch_script,
+        key_provider_id,
+        &[],
+    )
+}
+
+fn build_app_compose_from_parts_with_init_scripts(
+    docker_compose_file: &str,
+    pre_launch_script: &str,
+    key_provider_id: &str,
+    init_scripts: &[&str],
 ) -> anyhow::Result<BTreeMap<String, Value>> {
     let mut compose = BTreeMap::new();
     compose.insert(
@@ -117,7 +144,15 @@ fn build_app_compose_from_parts(
     compose.insert("event_log_version".to_owned(), Value::Null);
     compose.insert("features".to_owned(), Value::from(FEATURES.to_vec()));
     compose.insert("gateway_enabled".to_owned(), Value::Bool(true));
-    compose.insert("init_script".to_owned(), Value::Array(Vec::new()));
+    compose.insert(
+        "init_script".to_owned(),
+        Value::Array(
+            init_scripts
+                .iter()
+                .map(|script| Value::String((*script).to_owned()))
+                .collect(),
+        ),
+    );
     compose.insert(
         "key_provider".to_owned(),
         Value::String(KEY_PROVIDER.to_owned()),
@@ -359,16 +394,20 @@ mod tests {
     const LIVE_DSTACK_065_HASH: &str =
         "0d75dcd1311506ec717f9bac9628e4edfed8023115ea7e78aa0a1086a8b67a79";
     const CANDIDATE_TESTNET_HASH: &str =
-        "deabe64e45a285b7601ccde8619ed4c8308b214be175a722c2c52ef0c6b5c242";
+        "013c033dd0d2c3ace19f1d861da7244073fae3d83638439737c951aaf2034bd4";
     const OBSERVED_FROM_PHALA_MAINNET_HASH: &str =
         "700517daccc1d02698a7ab4000b9e3ea882aecad2692ff1e817d74c99d8643dc";
     const OBSERVED_FROM_PHALA_TESTNET_HASH: &str =
         "81960ced2146db48406d9c5870b130d3089a8b7b69215e985e771bb322ef27f6";
     // Local measurements for the same image with the candidate template.
     const CANDIDATE_V060_MAINNET_HASH: &str =
-        "db79e3ceef24ab4d53b15cb3f11850e9c576ea47c39940853c4bd445cebc9175";
+        "efceef31cc74ec39cbdfecdce49bc2ee0f0b98cdd0e8c815b88d133b8f2ebdd5";
     const CANDIDATE_V060_TESTNET_HASH: &str =
-        "4641a41cfc62d798d2aa72b8ab235d8f0b2f6370fc163e5dc236404e9119750f";
+        "ccea22fee814341d5089aeea6ca82b1f51372413243fee22a607de2b5140cc1e";
+    const V060_RELEASE_IMAGE_REF: &str =
+        "ghcr.io/taostat/gm-miner@sha256:24980ff10fdc1e2b807dae891b586bf8060a2df97f1bc0af06cecb419def7827";
+    const V060_RELEASE_MAINNET_HASH: &str =
+        "f5b22a6b0dda3c25ab7085174aadf45f299f16f938b1552213a6474212897a01";
 
     fn decode_fixture(encoded: &str) -> Vec<u8> {
         hex::decode(encoded.trim()).expect("fixture bytes must decode")
@@ -515,6 +554,37 @@ mod tests {
 
         assert_eq!(mainnet, CANDIDATE_V060_MAINNET_HASH);
         assert_eq!(testnet, CANDIDATE_V060_TESTNET_HASH);
+    }
+
+    #[test]
+    fn pinned_managed_init_script_matches_its_sha256() {
+        assert_eq!(
+            hex::encode(Sha256::digest(PINNED_MANAGED_INIT_SCRIPT.as_bytes())),
+            PINNED_MANAGED_INIT_SCRIPT_SHA256
+        );
+    }
+
+    #[test]
+    fn v060_mainnet_hash_matches_the_pinned_managed_init_script() {
+        let hash = compute_compose_hash(
+            V060_RELEASE_IMAGE_REF,
+            Network::Mainnet,
+            LIVE_KEY_PROVIDER_ID,
+        )
+        .expect("mainnet compose must render");
+        assert_eq!(hash, V060_RELEASE_MAINNET_HASH);
+
+        let app_compose = render_app_compose(
+            V060_RELEASE_IMAGE_REF,
+            Network::Mainnet,
+            LIVE_KEY_PROVIDER_ID,
+        )
+        .expect("mainnet app compose must render");
+        let parsed: Value = serde_json::from_str(&app_compose).expect("app compose must be JSON");
+        assert_eq!(
+            parsed["init_script"],
+            serde_json::json!([PINNED_MANAGED_INIT_SCRIPT])
+        );
     }
 
     #[test]

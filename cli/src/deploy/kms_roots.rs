@@ -53,7 +53,7 @@ impl KmsRoot {
 ///
 /// # Errors
 /// Returns an error if the endpoint is unavailable, its response is invalid,
-/// or no complete non-expiring roots are listed.
+/// no complete non-expiring roots are listed, or a CA public key is repeated.
 pub async fn fetch_approved_kms_roots(client: &RegistryClient) -> Result<Vec<KmsRoot>> {
     let roots = fetch_kms_roots(client).await?;
     approved_kms_roots(roots)
@@ -61,12 +61,16 @@ pub async fn fetch_approved_kms_roots(client: &RegistryClient) -> Result<Vec<Kms
 
 fn approved_kms_roots(roots: Vec<KmsRoot>) -> Result<Vec<KmsRoot>> {
     let mut approved = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for root in roots
         .into_iter()
         .filter(|root| root.allowed_until.is_none())
     {
         root.contract_id()?;
-        root.key_provider_id()?;
+        // Only the CA public key distinguishes roots in the measured compose.
+        if !seen.insert(root.key_provider_id()?.to_owned()) {
+            bail!("GET {KMS_ROOTS_PATH} repeated a non-expiring KMS root CA public key");
+        }
         approved.push(root);
     }
     if approved.is_empty() {
@@ -300,10 +304,12 @@ mod tests {
 
     #[test]
     fn lists_each_complete_non_expiring_root() {
+        let mut second = parsed_root(Some("second"), false, None);
+        second.ca_pubkey = Some("ef01".to_owned());
         let roots = approved_kms_roots(vec![
             parsed_root(Some("first"), true, None),
             parsed_root(Some("expiring"), false, Some("2027-01-01T00:00:00Z")),
-            parsed_root(Some("second"), false, None),
+            second,
         ])
         .expect("non-expiring roots are returned");
 
