@@ -42,6 +42,18 @@ impl<A: ChutesApi> ChutesVerifier<A> {
         }
     }
 
+    /// Create a verifier with configured keys pinned before it starts serving.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when admission scopes cannot be pinned.
+    pub fn with_pinned_keys(api: A, api_keys: &[String]) -> Result<Self, ChutesError> {
+        let api = Arc::new(api);
+        let admissions = Admissions::new(Arc::clone(&api));
+        admissions.pin(api_keys)?;
+        Ok(Self { api, admissions })
+    }
+
     /// Serve one request; every failure becomes a response naming its cause.
     pub async fn forward(&self, request: Request<Body>) -> Response<Body> {
         self.try_forward(request)
