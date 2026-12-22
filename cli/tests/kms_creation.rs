@@ -441,6 +441,43 @@ async fn selected_root_hashes_allow_creation_and_registration() {
 }
 
 #[tokio::test]
+async fn deploy_reports_both_mismatches_before_registration() {
+    assert_both_mismatches(Route::Deploy).await;
+}
+
+#[tokio::test]
+async fn worker_add_reports_both_mismatches_before_registration() {
+    assert_both_mismatches(Route::Add).await;
+}
+
+async fn assert_both_mismatches(route: Route) {
+    let fixture = Fixture::new(
+        route,
+        ResponseTemplate::new(200).set_body_json(allowed_roots()),
+    )
+    .await;
+    let compose = "b".repeat(64);
+    let os = "c".repeat(64);
+    let output = fixture
+        .command(None, false)
+        .env("TEST_DEPLOY_EXIT", "0")
+        .env("TEST_COMPOSE_HASH", &compose)
+        .env("TEST_OS_IMAGE_HASH", &os)
+        .env("TEST_ENDPOINT", "http://app-8080.invalid")
+        .output()
+        .expect("run with mismatched compose and OS measurements");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&compose), "{stderr}");
+    assert!(stderr.contains(&os), "{stderr}");
+    assert!(stderr.contains(PINNED_OS_IMAGE_HASH), "{stderr}");
+    assert!(!stderr.contains("managed init scripts"), "{stderr}");
+    let requests = fixture.server.received_requests().await.expect("requests");
+    assert!(!requests.iter().any(|request| request.method == "POST"));
+}
+
+#[tokio::test]
 async fn another_roots_approved_hashes_are_rejected_after_creation() {
     let fixture = Fixture::new(
         Route::Deploy,
@@ -469,7 +506,8 @@ async fn another_roots_approved_hashes_are_rejected_after_creation() {
 
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("HASH MISMATCH"),
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Phala may have changed its managed init scripts"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

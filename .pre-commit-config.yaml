@@ -4,11 +4,11 @@ repos:
     hooks:
       - id: trailing-whitespace
         # Captured responses are committed byte-for-byte; tests hash them.
-        exclude: ^attestd/tests/fixtures/phala/
+        exclude: ^(attestd/tests/fixtures/phala/|cli/src/user_config_verify_v1\.sh$)
       - id: end-of-file-fixer
         # Published payloads are committed byte-for-byte; their SHA-256 is pinned.
         # Captured responses likewise: tests hash them.
-        exclude: ^attestd/(references|tests/fixtures/phala)/
+        exclude: ^(attestd/(references|tests/fixtures/phala)/|cli/src/user_config_verify_v1\.sh$)
       - id: check-yaml
         # envoy.yaml is a pre-processor template: sentinel blocks produce
         # duplicate mapping keys that are mutually exclusive at render time.
@@ -20,7 +20,7 @@ repos:
       - id: mixed-line-ending
         args: ["--fix=lf"]
         # Captured HTTP headers keep their CRLF line endings.
-        exclude: ^attestd/tests/fixtures/phala/
+        exclude: ^(attestd/tests/fixtures/phala/|cli/src/user_config_verify_v1\.sh$)
 
   - repo: local
     hooks:
@@ -42,12 +42,16 @@ repos:
     hooks:
       - id: shellcheck
         args: ["--severity=warning"]
+        # This is a byte-pinned vendor payload embedded in app_compose.
+        exclude: ^cli/src/user_config_verify_v1\.sh$
 
   - repo: https://github.com/scop/pre-commit-shfmt
     rev: v3.13.1-1
     hooks:
       - id: shfmt
         args: ["-d", "-i", "2", "-ci"]
+        # Keep the vendor payload's exact bytes for its pinned SHA-256.
+        exclude: ^cli/src/user_config_verify_v1\.sh$
 
   - repo: https://github.com/rhysd/actionlint
     rev: v1.7.12

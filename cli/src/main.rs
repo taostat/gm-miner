@@ -1604,7 +1604,7 @@ mod tests {
         if template_mismatch {
             assert!(
                 message.contains(
-                    "the local gmcli compose template does not match any approved release for the chosen KMS root"
+                    "the local compose hash does not match an approved release for the chosen KMS root"
                 ),
                 "{message}"
             );

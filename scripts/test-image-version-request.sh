@@ -14,6 +14,7 @@ fi
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 validator="${script_dir}/validate-image-version-publication.sh"
+managed_init_script_file="${script_dir}/../cli/src/user_config_verify_v1.sh"
 tmp_dir="$(mktemp -d)"
 port_file="${tmp_dir}/fixture-port"
 fixture_log="${tmp_dir}/fixture.log"
@@ -27,6 +28,36 @@ cleanup() {
   rm -rf "${tmp_dir}"
 }
 trap cleanup EXIT
+
+# Exercise the release guard offline. The fixture only replaces curl for
+# these calls, so the guard reads the same pinned bytes as it does on a tag.
+check_managed_scripts() {
+  PATH="${tmp_dir}:${PATH}" "${script_dir}/check-managed-init-scripts.sh"
+}
+cat >"${tmp_dir}/curl" <<'SH'
+#!/usr/bin/env bash
+set -eu
+while [[ "$1" != --output ]]; do shift; done
+cat >"$2"
+printf 200
+SH
+chmod +x "${tmp_dir}/curl"
+jq -n --rawfile script "${managed_init_script_file}" \
+  --arg hash "$(sha256sum "${managed_init_script_file}" | awk '{print $1}')" \
+  '{items: [{automatic: true, name: "user_config_verify", version: "1",
+             hash: $hash, script: $script, min_os_version: "0.6.0", request_field: ""},
+            {automatic: false}]}' >"${tmp_dir}/managed.json"
+check_managed_scripts <"${tmp_dir}/managed.json"
+for change in 'del(.items[0].script)' '.items[0].script |= rtrimstr("\n")' \
+  '.items[0].min_os_version = "0.7.0"' '.items[0].version = "2"' \
+  '.items[0].hash = "changed"' '.items[1].automatic = true' \
+  'del(.items[1].automatic)' '.items = []' '., .'; do
+  jq "${change}" "${tmp_dir}/managed.json" >"${tmp_dir}/drift.json"
+  if check_managed_scripts <"${tmp_dir}/drift.json" >/dev/null 2>&1; then
+    echo "::error::managed init-script guard accepted ${change}" >&2
+    exit 1
+  fi
+done
 
 python3 -u - "${port_file}" >"${fixture_log}" 2>&1 <<'PY' &
 import json
@@ -60,8 +91,13 @@ class Handler(BaseHTTPRequestHandler):
                     },
                 ]
             }
+            if self.path == "/duplicate-root/kms-roots":
+                payload["roots"].append(
+                    dict(payload["roots"][0], kms_contract_id="another-contract", is_default=False)
+                )
         elif self.path in (
             "/capabilities",
+            "/duplicate-root/capabilities",
             "/malformed-multiple/capabilities",
             "/malformed-entry/capabilities",
         ):
@@ -146,8 +182,11 @@ for git_tag in v1.2.3-rc.1 v1.2.3; do
 
     [[ "$(jq 'length' "${request_file}")" == 2 ]]
     jq --exit-status --argjson key_provider_ids "${key_provider_ids}" --arg git_tag "${git_tag}" \
+      --rawfile managed_init_script "${managed_init_script_file}" \
       '([.[].app_compose | fromjson | .key_provider_id] | sort) == ($key_provider_ids | sort) and
-       all(.[]; .git_tag == $git_tag)' "${request_file}" >/dev/null
+       all(.[]; .git_tag == $git_tag and
+         (.app_compose | fromjson | .init_script) == [$managed_init_script])' \
+      "${request_file}" >/dev/null
 
     request_sha256="$(sha256sum "${request_file}" | awk '{print $1}')"
     "${validator}" "${network}" "${registry_url}" "${image_digest}" \
@@ -218,6 +257,8 @@ jq '.[0].app_compose |= (fromjson | .allowed_envs += ["UNEXPECTED_ENV"] | tojson
   "${testnet_prerelease_file}" >"${tmp_dir}/unexpected-app-compose-field.json"
 jq '.[0].app_compose |= (fromjson | .key_provider_id = "unapproved-kms-root" | tojson)' \
   "${testnet_prerelease_file}" >"${tmp_dir}/unapproved-key-provider.json"
+jq '.[0] as $first | . + [$first]' \
+  "${testnet_prerelease_file}" >"${tmp_dir}/duplicate-kms-root.json"
 jq '.[0].app_compose |= (fromjson | .docker_compose_file += "\n  injected: {image: \"alpine:latest\", environment: {GM_NETWORK: \"mainnet\"}}\n" | tojson)' \
   "${testnet_prerelease_file}" >"${tmp_dir}/injected-inline-service.json"
 jq '.[0].app_compose |= (fromjson | .docker_compose_file += "\n  injected-quoted:\n    \"image\": \"alpine:latest\"\n    environment:\n      GM_NETWORK: mainnet\n" | tojson)' \
@@ -226,7 +267,8 @@ jq --arg image_ref "${image_ref}" '.[0].app_compose |= (fromjson | .docker_compo
   "${testnet_prerelease_file}" >"${tmp_dir}/decoy-compose-content.json"
 cat "${testnet_prerelease_file}" "${testnet_prerelease_file}" >"${tmp_dir}/two-documents.json"
 
-python3 - "${testnet_prerelease_file}" "${tmp_dir}/duplicate-app-compose-key.json" <<'PY'
+python3 - "${testnet_prerelease_file}" "${tmp_dir}" <<'PY'
+import hashlib
 import json
 import pathlib
 import sys
@@ -235,12 +277,36 @@ source = pathlib.Path(sys.argv[1])
 target = pathlib.Path(sys.argv[2])
 requests = json.loads(source.read_text(encoding="utf-8"))
 app_compose = requests[0]["app_compose"]
+
+# Keep the hashes consistent so only the expected release bytes can reject these.
+def write_variant(name, compose):
+    text = compose if isinstance(compose, str) else json.dumps(
+        compose, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
+    requests[0]["app_compose"] = text
+    requests[0]["compose_hash"] = hashlib.sha256(text.encode()).hexdigest()
+    (target / name).write_text(json.dumps(requests), encoding="utf-8")
+
+scripts = json.loads(app_compose)["init_script"]
+for name, variant in [
+    ("empty-init-script.json", []),
+    ("changed-init-script.json", [scripts[0].rstrip("\n")]),
+    ("extra-init-script.json", scripts * 2),
+]:
+    compose = json.loads(app_compose)
+    compose["init_script"] = variant
+    write_variant(name, compose)
+
+compose = json.loads(app_compose)
+first_port = compose["port_policy"]["ports"][0]
+first_port["port"] = float(first_port["port"])
+write_variant("float-port.json", compose)
+
 key = '"key_provider_id":"fixture-kms-root-1"'
 replacement = '"key_provider_id":"unapproved-root",' + key
 if key not in app_compose:
     raise SystemExit("fixture app_compose key not found")
-requests[0]["app_compose"] = app_compose.replace(key, replacement, 1)
-target.write_text(json.dumps(requests), encoding="utf-8")
+write_variant("duplicate-app-compose-key.json", app_compose.replace(key, replacement, 1))
 PY
 
 expect_rejection "an extra request field" testnet "${tmp_dir}/extra-field.json"
@@ -261,6 +327,20 @@ expect_rejection "an app_compose image with a different digest" testnet "${tmp_d
 expect_rejection "a missing image feature" testnet "${tmp_dir}/missing-feature.json"
 expect_rejection "an unexpected app_compose field value" testnet "${tmp_dir}/unexpected-app-compose-field.json"
 expect_rejection "an unapproved KMS key provider" testnet "${tmp_dir}/unapproved-key-provider.json"
+expect_rejection "an empty managed init script" testnet "${tmp_dir}/empty-init-script.json"
+expect_rejection "a changed managed init script" testnet "${tmp_dir}/changed-init-script.json"
+expect_rejection "an extra managed init script" testnet "${tmp_dir}/extra-init-script.json"
+expect_rejection "a numerically equal port with different compose bytes" testnet "${tmp_dir}/float-port.json"
+expect_rejection "multiple rows for one KMS root" testnet "${tmp_dir}/duplicate-kms-root.json"
+expect_rejection "two non-expiring roots with the same CA public key" testnet "${testnet_prerelease_file}" \
+  "$(sha256sum "${testnet_prerelease_file}" | awk '{print $1}')" "${registry_url}/duplicate-root"
+if "${gmcli_bin}" --network testnet --api-url "${registry_url}/duplicate-root" publish-image-version \
+  --image-ref "${image_ref}" --git-tag "${testnet_prerelease_tag}" --git-commit "${git_commit}" \
+  --output "${tmp_dir}/duplicate-root-output.json" >"${tmp_dir}/duplicate-root.log" 2>&1; then
+  echo "::error::gmcli emitted duplicate requests for one CA public key" >&2
+  exit 1
+fi
+grep -Fq 'repeated a non-expiring KMS root CA public key' "${tmp_dir}/duplicate-root.log"
 expect_rejection "an injected inline service" testnet "${tmp_dir}/injected-inline-service.json"
 expect_rejection "an injected service with a quoted image key" testnet "${tmp_dir}/injected-quoted-image-key.json"
 expect_rejection "expected values confined to an unused YAML decoy" testnet "${tmp_dir}/decoy-compose-content.json"

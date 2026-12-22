@@ -55,6 +55,7 @@ validator="${script_dir}/validate-image-version-request.jq"
 hash_checker="${script_dir}/verify-image-version-hashes.py"
 compose_template="${repo_root}/dstack/docker-compose.yaml"
 pre_launch_script="${repo_root}/dstack/prelaunch.sh"
+managed_init_script="${repo_root}/cli/src/user_config_verify_v1.sh"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "${tmp_dir}"' EXIT
 
@@ -136,6 +137,7 @@ if ! check_jq_result "${network} ImageVersion request schema" jq --slurp --exit-
   --argjson key_provider_ids "${key_provider_ids}" \
   --rawfile compose_template "${compose_template}" \
   --rawfile pre_launch_script "${pre_launch_script}" \
+  --rawfile managed_init_script "${managed_init_script}" \
   --from-file "${validator}" \
   "${request_file}"; then
   echo "${network} ImageVersion request schema validation failed" >&2
@@ -174,6 +176,7 @@ if [[ "${requires_echo}" == true ]]; then
     --argjson key_provider_ids "${key_provider_ids}" \
     --rawfile compose_template "${compose_template}" \
     --rawfile pre_launch_script "${pre_launch_script}" \
+    --rawfile managed_init_script "${managed_init_script}" \
     --from-file "${validator}" \
     "${capabilities_file}"; then
     echo "${network} registry does not advertise upstream-model-echo in one valid JSON document" >&2

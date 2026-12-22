@@ -96,10 +96,17 @@ pub fn verify_hashes(
         msg.push_str(&actual.os_image_hash);
         msg.push_str("\n\n");
     }
-    msg.push_str(
-        "If you believe this is a legitimate new build, wait for the registry to \
-         publish a new approved version and retry.",
-    );
+    // Managed scripts affect the compose measurement only.
+    if os_match {
+        msg.push_str(
+            "Phala may have changed its managed init scripts. Update gmcli before deploying again.",
+        );
+    } else {
+        msg.push_str(
+            "If you believe this is a legitimate new build, wait for the registry to \
+             publish a new approved version and retry.",
+        );
+    }
 
     bail!("{msg}");
 }
