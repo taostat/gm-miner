@@ -89,10 +89,6 @@ const EMPTY_FIELDS: [&str; 4] = [
 pub const PINNED_OS_IMAGE_HASH: &str =
     "4771a29e03e93f0e2d5e37174cd8bb1112942c9689deb36b16c5df9e183d8623";
 
-/// SHA-256 of the managed init script Phala Cloud may inject into new CVMs.
-pub const PINNED_MANAGED_INIT_SCRIPT_SHA256: &str =
-    "31bdb7e71f97cdfdbb9360976dfc7bc30edfb4cce58cbfe43e9481db6a5dd605";
-
 /// Exact Phala Cloud managed init script text, including its final newline.
 pub const PINNED_MANAGED_INIT_SCRIPT: &str = include_str!("user_config_verify_v1.sh");
 
@@ -102,7 +98,7 @@ fn build_app_compose(
     key_provider_id: &str,
 ) -> anyhow::Result<BTreeMap<String, Value>> {
     let docker_compose_file = render_compose(COMPOSE_TEMPLATE, image_ref, network.as_str())?;
-    build_app_compose_from_parts_with_init_scripts(
+    build_app_compose_from_parts(
         &docker_compose_file,
         PRELAUNCH_SCRIPT,
         key_provider_id,
@@ -110,21 +106,7 @@ fn build_app_compose(
     )
 }
 
-#[cfg(test)]
 fn build_app_compose_from_parts(
-    docker_compose_file: &str,
-    pre_launch_script: &str,
-    key_provider_id: &str,
-) -> anyhow::Result<BTreeMap<String, Value>> {
-    build_app_compose_from_parts_with_init_scripts(
-        docker_compose_file,
-        pre_launch_script,
-        key_provider_id,
-        &[],
-    )
-}
-
-fn build_app_compose_from_parts_with_init_scripts(
     docker_compose_file: &str,
     pre_launch_script: &str,
     key_provider_id: &str,
@@ -144,15 +126,7 @@ fn build_app_compose_from_parts_with_init_scripts(
     compose.insert("event_log_version".to_owned(), Value::Null);
     compose.insert("features".to_owned(), Value::from(FEATURES.to_vec()));
     compose.insert("gateway_enabled".to_owned(), Value::Bool(true));
-    compose.insert(
-        "init_script".to_owned(),
-        Value::Array(
-            init_scripts
-                .iter()
-                .map(|script| Value::String((*script).to_owned()))
-                .collect(),
-        ),
-    );
+    compose.insert("init_script".to_owned(), Value::from(init_scripts.to_vec()));
     compose.insert(
         "key_provider".to_owned(),
         Value::String(KEY_PROVIDER.to_owned()),
@@ -408,6 +382,8 @@ mod tests {
         "ghcr.io/taostat/gm-miner@sha256:24980ff10fdc1e2b807dae891b586bf8060a2df97f1bc0af06cecb419def7827";
     const V060_RELEASE_MAINNET_HASH: &str =
         "f5b22a6b0dda3c25ab7085174aadf45f299f16f938b1552213a6474212897a01";
+    const PINNED_MANAGED_INIT_SCRIPT_SHA256: &str =
+        "31bdb7e71f97cdfdbb9360976dfc7bc30edfb4cce58cbfe43e9481db6a5dd605";
 
     fn decode_fixture(encoded: &str) -> Vec<u8> {
         hex::decode(encoded.trim()).expect("fixture bytes must decode")
@@ -443,9 +419,13 @@ mod tests {
             .get("key_provider_id")
             .and_then(Value::as_str)
             .expect("live compose contains its KMS root identity");
-        let mut built =
-            build_app_compose_from_parts(docker_compose_file, pre_launch_script, key_provider_id)
-                .expect("live compose fields must build");
+        let mut built = build_app_compose_from_parts(
+            docker_compose_file,
+            pre_launch_script,
+            key_provider_id,
+            &[],
+        )
+        .expect("live compose fields must build");
         // This captured CVM predates Phala's default; it records null, which
         // Phala's normalization drops for historical compose hashes.
         assert_eq!(live.get("port_policy"), Some(&Value::Null));
@@ -623,7 +603,7 @@ mod tests {
         assert!(template.contains("\"8080:8080\""));
         let rendered = template.replace("\"8080:8080\"", "\"9000:9000\"");
         let compose =
-            build_app_compose_from_parts(&rendered, PRELAUNCH_SCRIPT, LIVE_KEY_PROVIDER_ID)
+            build_app_compose_from_parts(&rendered, PRELAUNCH_SCRIPT, LIVE_KEY_PROVIDER_ID, &[])
                 .expect("compose builder must derive the changed policy");
 
         assert_eq!(
@@ -657,7 +637,7 @@ mod tests {
         );
 
         let compose =
-            build_app_compose_from_parts(&rendered, PRELAUNCH_SCRIPT, LIVE_KEY_PROVIDER_ID)
+            build_app_compose_from_parts(&rendered, PRELAUNCH_SCRIPT, LIVE_KEY_PROVIDER_ID, &[])
                 .expect("compose builder must derive policy from all services");
 
         assert_eq!(
@@ -716,8 +696,9 @@ mod tests {
     #[test]
     fn app_compose_builder_rejects_merge_keys_under_services() {
         let compose = "services:\n  common: &common\n    ports:\n      - \"8080:8080\"\n  gm-miner:\n    <<: *common\n";
-        let error = build_app_compose_from_parts(compose, PRELAUNCH_SCRIPT, LIVE_KEY_PROVIDER_ID)
-            .expect_err("compose builder must reject YAML merge keys");
+        let error =
+            build_app_compose_from_parts(compose, PRELAUNCH_SCRIPT, LIVE_KEY_PROVIDER_ID, &[])
+                .expect_err("compose builder must reject YAML merge keys");
 
         assert!(format!("{error:#}").contains("YAML merge keys are not supported"));
     }

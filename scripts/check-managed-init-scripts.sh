@@ -2,14 +2,10 @@
 set -euo pipefail
 
 endpoint="https://cloud-api.phala.com/api/v1/managed-init-scripts"
-expected_hash="31bdb7e71f97cdfdbb9360976dfc7bc30edfb4cce58cbfe43e9481db6a5dd605"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# gmcli's unit tests pin this file's SHA-256; compare Phala's list with these bytes.
 script_file="${script_dir}/../cli/src/user_config_verify_v1.sh"
-actual_hash="$(sha256sum "${script_file}" | awk '{print $1}')"
-if [[ "${actual_hash}" != "${expected_hash}" ]]; then
-  echo "Checked-in Phala managed init script does not match its pinned hash" >&2
-  exit 1
-fi
+expected_hash="$(sha256sum "${script_file}" | awk '{print $1}')"
 
 response_file="$(mktemp)"
 trap 'rm -f "${response_file}"' EXIT

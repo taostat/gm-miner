@@ -2051,7 +2051,7 @@ mod tests {
         };
         let expected_hash = "selected-root-compose";
         let measured = gm_miner_cli::deploy::DstackDeployResult {
-            compose_sha256: "selected-root-compose".to_owned(),
+            compose_sha256: expected_hash.to_owned(),
             os_image_hash: gm_miner_cli::compose_hash::PINNED_OS_IMAGE_HASH.to_owned(),
         };
 
