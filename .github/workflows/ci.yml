@@ -125,12 +125,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # The embedded Phala payload is hashed byte-for-byte and has no shebang.
       - name: shellcheck
         run: |
           set -euo pipefail
-          if find . -path ./target -prune -o -type f -name '*.sh' -print | head -1 | read -r _; then
-            find . -path ./target -prune -o -type f -name '*.sh' -print0 | xargs -0 shellcheck
-          fi
+          find . -path ./target -prune -o -type f -name '*.sh' \
+            ! -path ./cli/src/user_config_verify_v1.sh -exec shellcheck {} +
 
       - name: Install shfmt
         run: |
@@ -141,9 +141,8 @@ jobs:
       - name: shfmt
         run: |
           set -euo pipefail
-          if find . -path ./target -prune -o -type f -name '*.sh' -print | head -1 | read -r _; then
-            find . -path ./target -prune -o -type f -name '*.sh' -print0 | xargs -0 shfmt -d -i 2 -ci
-          fi
+          find . -path ./target -prune -o -type f -name '*.sh' \
+            ! -path ./cli/src/user_config_verify_v1.sh -exec shfmt -d -i 2 -ci {} +
 
   actions-lint:
     name: GitHub Actions (actionlint + zizmor)

@@ -48,6 +48,9 @@ jobs:
             exit 1
           fi
 
+      - name: Check Phala managed init scripts
+        run: scripts/check-managed-init-scripts.sh
+
   plan:
     name: Classify release tag
     needs: [verify-tag]
@@ -226,6 +229,7 @@ jobs:
           ref: ${{ github.sha }}
           sparse-checkout: |
             cli/src/compose_hash.rs
+            cli/src/user_config_verify_v1.sh
             scripts/validate-image-version-publication.sh
             scripts/validate-image-version-request.jq
             scripts/verify-image-version-hashes.py
@@ -302,6 +306,8 @@ jobs:
           ref: ${{ github.sha }}
           sparse-checkout: |
             cli/src/compose_hash.rs
+            cli/src/user_config_verify_v1.sh
+            scripts/check-managed-init-scripts.sh
             scripts/validate-image-version-publication.sh
             scripts/validate-image-version-request.jq
             scripts/verify-image-version-hashes.py
@@ -343,6 +349,10 @@ jobs:
               | "| `" + .[0] + "` | `" + .[1] + "` | `" + .[2] + "` | " + .[3] + " |"
           JQ
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      # Approval delays and job retries can outlive the tag check.
+      - name: Recheck Phala managed init scripts
+        run: scripts/check-managed-init-scripts.sh
 
       - name: Publish testnet requests
         env:
@@ -393,6 +403,8 @@ jobs:
           ref: ${{ github.sha }}
           sparse-checkout: |
             cli/src/compose_hash.rs
+            cli/src/user_config_verify_v1.sh
+            scripts/check-managed-init-scripts.sh
             scripts/validate-image-version-publication.sh
             scripts/validate-image-version-request.jq
             scripts/verify-image-version-hashes.py
@@ -434,6 +446,9 @@ jobs:
               | "| `" + .[0] + "` | `" + .[1] + "` | `" + .[2] + "` | " + .[3] + " |"
           JQ
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Recheck Phala managed init scripts
+        run: scripts/check-managed-init-scripts.sh
 
       - name: Publish mainnet requests
         env:

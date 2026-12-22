@@ -4,7 +4,7 @@ def valid_hex_hash($size):
 def valid_nonempty_string:
   type == "string" and length > 0;
 
-def valid_app_compose($image_ref; $network; $compose_template; $pre_launch_script; $key_provider_ids):
+def valid_app_compose($image_ref; $network; $compose_template; $pre_launch_script; $key_provider_ids; $managed_init_script):
   if type != "string" then
     false
   else
@@ -13,7 +13,9 @@ def valid_app_compose($image_ref; $network; $compose_template; $pre_launch_scrip
       ($compose.key_provider_id | valid_nonempty_string) and
       ($key_provider_ids | index($compose.key_provider_id) != null) and
       ($compose_template | contains("${GM_IMAGE_REF") and contains("__GM_NETWORK__")) and
-      ($compose == {
+      # Compare the exact gmcli render. Object equality treats 8080 and 8080.0
+      # as equal even though they produce different measured hashes.
+      (. == ({
         "allowed_envs": [
           "ANTHROPIC_API_KEY",
           "ANTHROPIC_UPSTREAM",
@@ -55,11 +57,14 @@ def valid_app_compose($image_ref; $network; $compose_template; $pre_launch_scrip
         ),
         "features": ["kms", "tproxy-net"],
         "gateway_enabled": true,
-        "init_script": [],
+        "init_script": [$managed_init_script],
         "key_provider": "kms",
         "key_provider_id": $compose.key_provider_id,
+        "kms_enabled": true,
+        "local_key_provider_enabled": false,
         "manifest_version": "3",
         "name": "",
+        "no_instance_id": false,
         "port_policy": {
           "ports": [
             {"port": 8080, "pp": false},
@@ -69,18 +74,15 @@ def valid_app_compose($image_ref; $network; $compose_template; $pre_launch_scrip
           "restrict_mode": true
         },
         "pre_launch_script": $pre_launch_script,
-        "requirements": {"ephemeral_data_disk": true},
-        "runner": "docker-compose",
-        "storage_fs": "zfs",
-        "kms_enabled": true,
-        "tproxy_enabled": true,
-        "local_key_provider_enabled": false,
         "public_logs": true,
         "public_sysinfo": true,
         "public_tcbinfo": true,
+        "requirements": {"ephemeral_data_disk": true},
+        "runner": "docker-compose",
         "secure_time": false,
-        "no_instance_id": false
-      })
+        "storage_fs": "zfs",
+        "tproxy_enabled": true
+      } | tojson))
   end;
 
 def expected_features:
@@ -97,7 +99,7 @@ def expected_features:
     "video-jobs-v1"
   ] | sort;
 
-def valid_request($image_ref; $image_digest; $network; $compose_template; $pre_launch_script; $key_provider_ids; $expected_git_commit; $expected_git_tag; $expected_git_repo):
+def valid_request($image_ref; $image_digest; $network; $compose_template; $pre_launch_script; $key_provider_ids; $managed_init_script; $expected_git_commit; $expected_git_tag; $expected_git_repo):
   type == "object" and
   (keys | sort) == [
     "app_compose",
@@ -114,7 +116,7 @@ def valid_request($image_ref; $image_digest; $network; $compose_template; $pre_l
   (.os_image_hash | valid_hex_hash(64)) and
   (.git_commit == $expected_git_commit) and
   (.git_commit | valid_hex_hash(40)) and
-  (.app_compose | valid_app_compose($image_ref; $network; $compose_template; $pre_launch_script; $key_provider_ids)) and
+  (.app_compose | valid_app_compose($image_ref; $network; $compose_template; $pre_launch_script; $key_provider_ids; $managed_init_script)) and
   (.features | type == "array" and all(.[]; valid_nonempty_string) and sort == expected_features) and
   (.git_repo == $expected_git_repo) and
   (.git_repo | type == "string" and test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\\z")) and
@@ -134,8 +136,9 @@ elif $document_kind == "requests" then
   ($image_digest | type == "string" and length == 71 and startswith("sha256:") and (.[7:] | valid_hex_hash(64))) and
   ($network == "testnet" or $network == "mainnet") and
   ($key_provider_ids | type == "array" and length > 0 and all(.[]; valid_nonempty_string)) and
+  ($key_provider_ids | length == (unique | length)) and
   (.[0] | type == "array" and length > 0 and
-    all(.[]; valid_request($image_ref; $image_digest; $network; $compose_template; $pre_launch_script; $key_provider_ids; $expected_git_commit; $expected_git_tag; $expected_git_repo)) and
+    all(.[]; valid_request($image_ref; $image_digest; $network; $compose_template; $pre_launch_script; $key_provider_ids; $managed_init_script; $expected_git_commit; $expected_git_tag; $expected_git_repo)) and
     ([.[] | .app_compose | fromjson | .key_provider_id] | sort) == ($key_provider_ids | sort))
 else
   false

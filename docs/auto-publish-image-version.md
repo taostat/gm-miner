@@ -10,7 +10,8 @@ root's CA public key and the pinned OS image hash. The registry upsert key is
 New deployments use OS image `dstack-0.6.5` and the Phala manifest v3 shape.
 The measured `app_compose` includes:
 
-- `manifest_version: "3"` and `init_script: []`;
+- `manifest_version: "3"` and the pinned automatic `user_config_verify`
+  init script (version 1);
 - `key_provider: "kms"` and `key_provider_id` set to the selected root's
   `ca_pubkey` from `GET /kms-roots`;
 - `requirements: {"ephemeral_data_disk": true}`;
@@ -57,6 +58,9 @@ rows only when `--output` is not supplied, and it must not create a Phala CVM.
 
 - The tag must match the workspace version in `Cargo.toml` and its commit must
   be an ancestor of `origin/main`.
+- Tag verification and each publishing job after environment approval must
+  compare Phala's automatic init scripts with the pinned script and stop on
+  drift or lookup failure. Only the checked-in bytes enter the compose.
 - The `compute-testnet` and `compute-mainnet` jobs must build `gmcli` with
   `cargo build --locked`, write their network's request JSON, and upload it as
   an artifact.
