@@ -25,10 +25,11 @@ const GATEWAY_APP_ID: &str = "f550fdfb4eb8ad787c1bcd423f091cbb4a4431ae";
 /// dstack app id shared by NEAR's compose-manager model launchers.
 const MODEL_APP_ID: &str = "2c0a0c96cb6dbd659bf1446e2f3fce58172ff91b";
 /// Reviewed model launcher `app_compose` hashes (MRCONFIGID).
-const MODEL_LAUNCHER_COMPOSES: [&str; 3] = [
+const MODEL_LAUNCHER_COMPOSES: [&str; 4] = [
     "d7871cce53c04f1ceae14ec277e2c33b83d275ce0ee8158bac3362113d67f19b",
     "e4b83d924284eece9b972d8e18bd88dac4dd529031b00311ef5044eaa60ba8d9",
     "32e60a8437f1b78d3e1624020dabe28282308e6bdcdc2b4f60da681357db10fc",
+    "13c4fa81a54fa5744f004aa82ee8ce299deb45f0fdc25dac138db2f741930905",
 ];
 
 /// A dstack OS image as it measures into a TD: its RTMR3 `os-image-hash`
