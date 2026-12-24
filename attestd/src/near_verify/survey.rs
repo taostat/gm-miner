@@ -105,30 +105,23 @@ impl Survey {
         actions: Vec<Value>,
         now: u64,
     ) -> Result<Observation> {
+        super::deployment::lifetime_start(&actions)
+            .context("new deployment has no manager start")?;
         if let Some(previous) = self
             .previous
             .iter()
             .find(|view| view.is_for(model, instance, boot, key))
         {
-            let previous_start =
-                super::deployment::lifetime_start(&previous.history).map(|(_, action)| action);
-            if previous_start.is_some()
-                && previous_start
-                    == super::deployment::lifetime_start(&actions).map(|(_, action)| action)
-            {
-                let view = previous.advance(&actions, now)?;
-                let (deployed, witnesses) = self
-                    .deployments
-                    .check_lifetime_and_witnesses(&view.history, model)?;
-                return Ok(Observation {
-                    view,
-                    deployed,
-                    witnesses,
-                });
-            }
+            let view = previous.advance(&actions, now)?;
+            let (deployed, witnesses) = self
+                .deployments
+                .check_lifetime_and_witnesses(&view.history, model)?;
+            return Ok(Observation {
+                view,
+                deployed,
+                witnesses,
+            });
         }
-        super::deployment::lifetime_start(&actions)
-            .context("new deployment has no manager start")?;
         let (deployed, witnesses) = self
             .deployments
             .check_lifetime_and_witnesses(&actions, model)
@@ -335,6 +328,136 @@ mod tests {
             format!("{error:#}").contains("duplicate replica"),
             "{error:#}"
         );
+    }
+
+    fn glm_survey() -> (Survey, Vec<Value>) {
+        let mut survey = survey(vec![]);
+        survey.deployments = super::super::deployment::Allowlist::reviewed(
+            include_str!("../../tests/fixtures/near/glm-holders-policy.json"),
+            PolicyUse::Current,
+        )
+        .unwrap();
+        let raw: Vec<Value> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/near/glm-actions-78ca8618.json"
+        ))
+        .unwrap();
+        (survey, raw)
+    }
+
+    #[test]
+    fn renewal_recovers_a_rotated_deployment_from_a_legacy_projection() {
+        let (mut survey, raw) = glm_survey();
+        let actions = checkpoint::project(&raw).unwrap();
+        // The manager start remains anchored after the last up ages out.
+        let now = 1_798_608_000;
+        // A previous manager start has aged out too. The legacy projection
+        // omitted both images, and only the current one can be refreshed.
+        let mut history = actions.clone();
+        let mut old = raw[0].clone();
+        old["timestamp"] = json!("2026-12-01T00:00:00Z");
+        history.insert(0, checkpoint::project(&[old]).unwrap().remove(0));
+        for start in &mut history[..2] {
+            start.as_object_mut().unwrap().remove("image");
+        }
+        survey.previous.push(View {
+            observed: now - 3600,
+            visible: (0..history.len()).collect(),
+            history,
+            ..replica()
+        });
+        let mut next = survey
+            .observe(
+                "z-ai/glm-5.3-flash",
+                "instance",
+                "boot",
+                "key",
+                actions[..1].to_vec(),
+                now,
+            )
+            .unwrap();
+        next.view.retain_witnesses(&next.witnesses);
+        assert_eq!(next.view.visible, [0]);
+        assert_eq!(next.view.history[0], actions[0]);
+        assert_eq!(next.view.history[1]["action"], "compose_up");
+    }
+
+    #[test]
+    fn renewal_checks_rotated_versions_before_pruning_across_a_restart() {
+        let (mut survey, raw) = glm_survey();
+        let now = 1_798_608_000; // 2026-12-30 05:20 UTC
+        let history = checkpoint::project(&raw).unwrap();
+        survey.previous.push(View {
+            observed: now - 3600,
+            visible: (0..history.len()).collect(),
+            history,
+            ..replica()
+        });
+        let mut start = raw[0].clone();
+        start["timestamp"] = json!("2026-12-30T05:19:40Z");
+        let mut up = raw[13].clone();
+        up["timestamp"] = json!("2026-12-30T05:19:50Z");
+        let live = checkpoint::project(&[start, up]).unwrap();
+        let observe = |survey: &Survey, actions| {
+            survey.observe(
+                "z-ai/glm-5.3-flash",
+                "instance",
+                "boot",
+                "key",
+                actions,
+                now,
+            )
+        };
+        // The old up cannot supply the new lifetime's deployment.
+        assert!(observe(&survey, live[..1].to_vec())
+            .is_err_and(|error| error.is::<super::super::deployment::MissingDeployment>()));
+        let mut next = observe(&survey, live.clone()).unwrap();
+        next.view.retain_witnesses(&next.witnesses);
+        assert_eq!(next.view.history, live);
+        assert_eq!(next.view.visible, [0, 1]);
+
+        // A revision that drops a rotated utility must fail the same check
+        // whether or not the manager restarted.
+        let mut policy: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/near/glm-holders-policy.json"
+        ))
+        .unwrap();
+        policy["revision"] = json!(survey.deployments.revision() + 1);
+        policy["versions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("prod/util-pull-sage.yaml")
+            .unwrap();
+        survey.deployments =
+            super::super::deployment::Allowlist::reviewed(&policy.to_string(), PolicyUse::Current)
+                .unwrap();
+        for actions in [survey.previous[0].history[..1].to_vec(), live] {
+            assert!(observe(&survey, actions).is_err_and(|error| error
+                .to_string()
+                .contains("unreviewed prod/util-pull-sage.yaml")));
+        }
+    }
+
+    #[test]
+    fn renewal_cannot_return_to_a_previous_manager_lifetime() {
+        let (mut survey, raw) = glm_survey();
+        let live = checkpoint::project(&raw).unwrap();
+        let mut history = live.clone();
+        let mut restart = raw[0].clone();
+        restart["timestamp"] = json!("2026-12-24T00:00:00Z");
+        let mut deploy = raw[13].clone();
+        deploy["timestamp"] = json!("2026-12-24T00:00:01Z");
+        history.extend(checkpoint::project(&[restart, deploy]).unwrap());
+        // Even when the missing tail is old enough to rotate, its manager
+        // cannot be replaced by an earlier start still in the overlap.
+        let now = 1_798_608_000 + 86400;
+        survey.previous.push(View {
+            observed: now - 3600,
+            visible: (0..history.len()).collect(),
+            history,
+            ..replica()
+        });
+        let result = survey.observe("z-ai/glm-5.3-flash", "instance", "boot", "key", live, now);
+        assert!(result.is_err_and(|error| error.to_string().contains("start regressed")));
     }
 
     #[test]

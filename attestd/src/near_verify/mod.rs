@@ -14,7 +14,6 @@ mod deployment;
 mod e2ee;
 mod error;
 mod evidence;
-mod lease;
 mod receipt;
 mod request;
 mod response;
@@ -180,7 +179,6 @@ pub struct NearVerifier {
     revoked: RevokedKeys,
     model_keys: &'static [(&'static str, &'static str)],
     checkpoints: Arc<checkpoint::Reader>,
-    leases: Arc<lease::Client>,
     survey: Option<Arc<survey::Survey>>,
     audits: Arc<Semaphore>,
     /// MiB of buffered request bodies, sealing buffers and complete responses
@@ -282,7 +280,6 @@ impl NearVerifier {
         let checkpoints = checkpoint::Reader::new(
             std::env::var_os("GM_NEAR_SIGNED_CHECKPOINT_DIR").map(Into::into),
         )?;
-        let leases = lease::Client::new(checkpoints.registry())?;
         Ok(Self {
             tls: TlsConnector::from(Arc::new(tls_config)),
             collateral: tee_evidence::collateral_client()?,
@@ -291,7 +288,6 @@ impl NearVerifier {
             revoked: Arc::default(),
             model_keys: &[],
             checkpoints: Arc::new(checkpoints),
-            leases: Arc::new(leases),
             survey: None,
             audits: Arc::new(Semaphore::new(MAX_RECEIPT_AUDITS)),
             budget: Arc::new(Semaphore::new(BUDGET_MIB)),
@@ -833,13 +829,13 @@ impl NearVerifier {
             .as_ref()
             .err()
             .map(|error| (Instant::now(), format!("{error:#}")));
-        let (key, checkpoint_issued_at, expires_at, lease_until) = verified?;
+        let (key, checkpoint_issued_at, expires_at) = verified?;
         let evidence_left =
             Duration::from_secs(expires_at.saturating_sub(tee_evidence::unix_now()?));
         let usable_until = Instant::now() + evidence_left.min(MAX_AGE);
         let cached = CachedKey {
             key,
-            usable_until: lease_until.map_or(usable_until, |until| usable_until.min(until)),
+            usable_until,
             checkpoint_issued_at,
             evidence_expires_at: expires_at,
             generation: self
@@ -857,11 +853,11 @@ impl NearVerifier {
         target: NearTarget,
         report: Report,
         nonce: &[u8; 32],
-    ) -> Result<(ModelKey, u64, u64, Option<Instant>)> {
+    ) -> Result<(ModelKey, u64, u64)> {
         let raw = report.model_attestations;
         let replicas = blocking(move || evidence::replicas(raw.as_deref())).await?;
         // A rollout must apply one policy revision to the entire report.
-        let mut review = match &self.survey {
+        let review = match &self.survey {
             Some(survey) => Review::Survey(survey.clone()),
             None => Review::Serving(self.checkpoints.current(target).await?),
         };
@@ -872,15 +868,6 @@ impl NearVerifier {
                 async move { (key, auth.await) }
             }))
             .await;
-        let pinned = self.pinned_key(target);
-        let (replicas, lease_until) = match &mut review {
-            Review::Serving(approval) => {
-                self.leases
-                    .extend(target.model, pinned, approval, replicas)
-                    .await?
-            }
-            Review::Survey(_) => (replicas, None),
-        };
         let outcomes =
             futures_util::future::join_all(replicas.into_iter().map(|(presented, replica)| {
                 let jwks = jwks.as_ref();
@@ -909,6 +896,7 @@ impl NearVerifier {
                 .filter(|(_, outcome)| outcome.is_ok())
                 .count(),
         };
+        let pinned = self.pinned_key(target);
         let (key, expires_at) = evidence::select_key(&outcomes, pinned)?;
         ensure!(
             !self.is_revoked(&key),
@@ -918,7 +906,7 @@ impl NearVerifier {
             Review::Serving(approval) => approval.doc.issued,
             Review::Survey(_) => 0,
         };
-        Ok((key, checkpoint_issued_at, expires_at, lease_until))
+        Ok((key, checkpoint_issued_at, expires_at))
     }
 
     /// A replica verification that failed within the backoff fails again
@@ -1104,15 +1092,11 @@ impl NearVerifier {
         let doc = &approval.doc;
         let key = verified.key.hex();
         let live = checkpoint::project(actions)?;
-        let (_, start) =
-            deployment::lifetime_start(&live).context("no deployment manager start")?;
+        deployment::lifetime_start(&live).context("no deployment manager start")?;
         let prior = doc
             .views
             .iter()
-            .find(|view| view.is_for(target.model, &verified.instance_id, boot, &key))
-            .filter(|view| {
-                deployment::lifetime_start(&view.history).is_some_and(|(_, old)| old == start)
-            });
+            .find(|view| view.is_for(target.model, &verified.instance_id, boot, &key));
         if let Some(prior) = prior {
             Ok(prior.advance(&live, now)?.history)
         } else {

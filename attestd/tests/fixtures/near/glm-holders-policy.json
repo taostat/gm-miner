@@ -1,7 +1,11 @@
 {
+    "compose_manager_images": [
+        "nearaidev/compose-manager@sha256:a0c073085684e12e19f31bb279fc8da663a374199bfecc47b04167ae79eaa766",
+        "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814"
+    ],
     "compose_repo": "nearai/cvm-compose-files",
     "network": "mainnet",
-    "revision": 15,
+    "revision": 16,
     "schema_version": 1,
     "targets": {
         "Qwen/Qwen3.8-27B": {
@@ -1995,6 +1999,55 @@
                 }
             },
             "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145": {
+                "containers": {
+                    "dcgm-glm53": "dcgm-glm53",
+                    "engine-egress-probe": "engine-egress-probe",
+                    "model-downloader": "model-downloader",
+                    "model-proxy-registrar-a": "model-proxy-registrar-a",
+                    "model-proxy-registrar-b": "model-proxy-registrar-b",
+                    "model-vllm-glm53-a-decode0": "model-vllm-glm53-a-decode0",
+                    "model-vllm-glm53-a-prefill0": "model-vllm-glm53-a-prefill0",
+                    "model-vllm-glm53-b-decode0": "model-vllm-glm53-b-decode0",
+                    "model-vllm-glm53-b-prefill0": "model-vllm-glm53-b-prefill0",
+                    "nginx": "nginx",
+                    "node-exporter-glm53": "node-exporter-glm53",
+                    "otelcol-contrib": "otelcol-contrib",
+                    "pd-router-glm53-a": "pd-router-glm53-a",
+                    "pd-router-glm53-b": "pd-router-glm53-b",
+                    "proxy-glm53-a": "proxy-glm53-a",
+                    "proxy-glm53-b": "proxy-glm53-b",
+                    "sidecar-glm53-netns-a": "sidecar-glm53-netns-a",
+                    "sidecar-glm53-netns-b": "sidecar-glm53-netns-b"
+                },
+                "kind": "serving",
+                "services": [
+                    "dcgm-glm53",
+                    "engine-egress-probe",
+                    "model-downloader",
+                    "model-proxy-registrar-a",
+                    "model-proxy-registrar-b",
+                    "model-vllm-glm53-a-decode0",
+                    "model-vllm-glm53-a-prefill0",
+                    "model-vllm-glm53-b-decode0",
+                    "model-vllm-glm53-b-prefill0",
+                    "nginx",
+                    "node-exporter-glm53",
+                    "otelcol-contrib",
+                    "pd-router-glm53-a",
+                    "pd-router-glm53-b",
+                    "proxy-glm53-a",
+                    "proxy-glm53-b",
+                    "sidecar-glm53-netns-a",
+                    "sidecar-glm53-netns-b"
+                ],
+                "serving": {
+                    "z-ai/glm-5.3-flash": [
+                        "proxy-glm53-a",
+                        "proxy-glm53-b"
+                    ]
+                }
+            },
+            "0baa338087f3b6b0c17fc015c756cdd6f38b66b721f67ca916121a52efb3a23c": {
                 "containers": {
                     "dcgm-glm53": "dcgm-glm53",
                     "engine-egress-probe": "engine-egress-probe",
