@@ -153,9 +153,10 @@ fn timestamp(action: &Value) -> Result<Duration> {
 impl View {
     /// The same boot preserves recent entries in order, including across
     /// manager restarts. Only a continuing lifetime inherits older witnesses.
-    pub fn advance(&self, current: &[Value], now: u64) -> Result<Self> {
+    pub fn advance(&self, current: &[Value], now: Duration) -> Result<Self> {
+        let observed = now.as_secs();
         ensure!(
-            now >= self.observed && now - self.observed < WINDOW / 2,
+            observed >= self.observed && observed - self.observed < WINDOW / 2,
             "checkpoint observation gap"
         );
         let (start_index, start) =
@@ -170,8 +171,8 @@ impl View {
         );
         let visible = overlap.iter().map(|(index, _)| *index).collect();
         let mut next = Self {
+            observed,
             visible,
-            observed: now,
             ..self.clone()
         };
         for &(previous, live) in &overlap {
@@ -186,7 +187,7 @@ impl View {
             let t = timestamp(action)?;
             ensure!(
                 t.as_secs() >= self.observed.saturating_sub(60)
-                    && t.as_secs() <= now.saturating_add(60),
+                    && t.as_secs() <= observed.saturating_add(60),
                 "new action outside observation interval"
             );
             ensure!(seen.insert(action_id(action)), "replayed action");
@@ -212,7 +213,8 @@ impl View {
         Ok(next)
     }
 
-    fn overlap(&self, current: &[Value], now: u64) -> Result<Vec<(usize, usize)>> {
+    fn overlap(&self, current: &[Value], now: Duration) -> Result<Vec<(usize, usize)>> {
+        let cutoff = now.saturating_sub(Duration::from_secs(WINDOW));
         let mut visible = Vec::new();
         let mut position = 0;
         for &index in &self.visible {
@@ -228,7 +230,7 @@ impl View {
                 position += 1;
             } else {
                 ensure!(
-                    timestamp(previous)?.as_secs().saturating_add(WINDOW) < now,
+                    timestamp(previous)? < cutoff,
                     "recent compose-manager action disappeared or moved"
                 );
             }
@@ -556,6 +558,8 @@ mod tests {
         }
     }
 
+    const IMAGE: &str = "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814";
+
     fn signed_doc(key: &SigningKey, doc: &Document) -> Vec<u8> {
         let payload = serde_json::to_string(doc).unwrap();
         let signature = hex::encode(key.sign(payload.as_bytes()).to_bytes());
@@ -565,7 +569,6 @@ mod tests {
 
     #[test]
     fn projection_preserves_the_compose_manager_image_digest() {
-        const IMAGE: &str = "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814";
         let actions = project(&[json!({
             "action": "compose_manager_started",
             "image": IMAGE,
@@ -578,7 +581,6 @@ mod tests {
 
     #[test]
     fn reconciliation_upgrades_a_legacy_manager_start_projection() {
-        const IMAGE: &str = "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814";
         let start = project(&[json!({
             "action": "compose_manager_started",
             "image": IMAGE,
@@ -593,7 +595,10 @@ mod tests {
         let added = action("docker_clean", 110);
 
         let advanced = previous
-            .advance(&[start.clone(), deploy, added.clone()], 120)
+            .advance(
+                &[start.clone(), deploy, added.clone()],
+                Duration::from_secs(120),
+            )
             .unwrap();
 
         assert_eq!(advanced.history[0]["image"], IMAGE);
@@ -606,9 +611,9 @@ mod tests {
         let prior = view(vec![start.clone()], 100);
         let clean = action("docker_clean", 101);
         let mut live = vec![start, clean.clone(), action("docker_evict", 101)];
-        prior.advance(&live, 102).unwrap();
+        prior.advance(&live, Duration::from_secs(102)).unwrap();
         live.push(clean);
-        let error = prior.advance(&live, 102).unwrap_err();
+        let error = prior.advance(&live, Duration::from_secs(102)).unwrap_err();
         assert!(error.to_string().contains("replayed action"));
     }
 
@@ -621,9 +626,14 @@ mod tests {
         let mut down = action("compose_down", 101);
         down["timestamp"] = json!("1970-01-01T00:01:41.900Z");
         prior
-            .advance(&[start.clone(), up.clone(), down.clone()], 102)
+            .advance(
+                &[start.clone(), up.clone(), down.clone()],
+                Duration::from_secs(102),
+            )
             .unwrap();
-        assert!(prior.advance(&[start, down, up], 102).is_err());
+        assert!(prior
+            .advance(&[start, down, up], Duration::from_secs(102))
+            .is_err());
     }
 
     #[test]
@@ -641,7 +651,7 @@ mod tests {
             action("compose_manager_started", now - 10),
             action("compose_up", now),
         ];
-        let mut next = prior.advance(&live, now).unwrap();
+        let mut next = prior.advance(&live, Duration::from_secs(now)).unwrap();
         // The prior up is checked before pruning, but cannot be a witness.
         assert_eq!(next.history[0], prior.history[1]);
         assert_eq!(next.visible, [1, 2]);
@@ -662,7 +672,10 @@ mod tests {
             now - 10,
         );
         let next = old
-            .advance(&[start.clone(), recent.clone(), stop.clone()], now)
+            .advance(
+                &[start.clone(), recent.clone(), stop.clone()],
+                Duration::from_secs(now),
+            )
             .unwrap();
         assert_eq!(next.visible, [0, 2, 3]);
         assert_eq!(
@@ -670,7 +683,10 @@ mod tests {
             [start.clone(), deploy, recent.clone(), stop.clone()]
         );
         assert!(next
-            .advance(&[start.clone(), recent.clone()], now + 120)
+            .advance(
+                &[start.clone(), recent.clone()],
+                Duration::from_secs(now + 120)
+            )
             .is_err());
         for (actions, at) in [
             (vec![start.clone(), stop], now),
@@ -682,7 +698,10 @@ mod tests {
             (vec![start.clone(), recent.clone()], now + WINDOW),
             (vec![start, recent, action("compose_down", 7)], now),
         ] {
-            assert!(old.advance(&actions, at).is_err(), "{actions:?} at {at}");
+            assert!(
+                old.advance(&actions, Duration::from_secs(at)).is_err(),
+                "{actions:?} at {at}"
+            );
         }
     }
 
@@ -725,9 +744,7 @@ mod tests {
         let mut allowlist: Value = serde_json::from_str(ALLOWLIST).unwrap();
         allowlist["revision"] =
             (super::super::deployment::compiled().unwrap().revision() + 1).into();
-        allowlist["compose_manager_images"] = json!([
-            "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814"
-        ]);
+        allowlist["compose_manager_images"] = json!([IMAGE]);
         let allowlist = allowlist.to_string();
         let doc = Document {
             format: SCOPED_FORMAT.into(),
@@ -741,9 +758,7 @@ mod tests {
                 ..view(vec![action("compose_up", issued)], issued)
             }],
         };
-        let payload = serde_json::to_string(&doc).unwrap();
-        let signature = hex::encode(key.sign(payload.as_bytes()).to_bytes());
-        serde_json::to_vec(&json!({"payload":payload,"signature":signature})).unwrap()
+        signed_doc(key, &doc)
     }
 
     #[test]
@@ -757,9 +772,7 @@ mod tests {
         let raw = policy.to_string();
         doc.policy = hex::encode(Sha256::digest(&raw));
         doc.allowlist = Some(raw);
-        let payload = serde_json::to_string(&doc).unwrap();
-        let signature = hex::encode(key.sign(payload.as_bytes()).to_bytes());
-        let bytes = serde_json::to_vec(&json!({"payload":payload,"signature":signature})).unwrap();
+        let bytes = signed_doc(&key, &doc);
         let public = key.verifying_key();
         assert!(verify(&bytes, &public, 101, PolicyUse::Current).is_err());
         let (previous, list) = verify(&bytes, &public, 101, PolicyUse::Predecessor).unwrap();
@@ -975,8 +988,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn production_retention_fixture_keeps_a_later_retirement() {
+    fn qwen_actions() -> Vec<Value> {
         let report: Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/near/qwen3.8-27b-report.json"
         ))
@@ -984,7 +996,31 @@ mod tests {
         let raw = report["model_attestations"][0]["compose_manager_attestation"]["actions"]
             .as_array()
             .unwrap();
-        let actions = project(raw).unwrap();
+        project(raw).unwrap()
+    }
+
+    #[test]
+    fn rotation_requires_the_full_seven_days_including_fractional_seconds() {
+        let actions = qwen_actions();
+        let mut live = actions.clone();
+        let stage = live.remove(3);
+        assert_eq!(stage["action"], "compose_stage");
+        let boundary = timestamp(&stage).unwrap() + Duration::from_secs(WINDOW);
+        let previous = view(actions, boundary.as_secs() - 6 * 3600);
+
+        // The manager retains an action exactly at the cutoff, then drops it.
+        let before = boundary.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert!(previous.advance(&live, before).is_err());
+        assert!(previous.advance(&live, boundary).is_err());
+        let next = previous
+            .advance(&live, boundary + Duration::from_nanos(1))
+            .unwrap();
+        assert!(!next.visible.contains(&3));
+    }
+
+    #[test]
+    fn production_retention_fixture_keeps_a_later_retirement() {
+        let actions = qwen_actions();
         assert!(actions
             .iter()
             .all(|action| { action.get("tag").is_none() && action.get("digest").is_some() }));
@@ -1013,12 +1049,12 @@ mod tests {
             .check(&live, model)
             .unwrap_err()
             .is::<super::super::deployment::MissingDeployment>());
-        let updated = previous.advance(&live, after).unwrap();
+        let updated = previous.advance(&live, Duration::from_secs(after)).unwrap();
         assert!(list.check(&updated.history, model).is_ok());
         let mut stop = action("compose_down", after);
         stop["file"] = json!("prod/pack-small-models.yaml");
         live.push(stop);
-        let updated = previous.advance(&live, after).unwrap();
+        let updated = previous.advance(&live, Duration::from_secs(after)).unwrap();
         let error = list.check(&updated.history, model).unwrap_err();
         assert!(
             error.is::<super::super::deployment::MissingDeployment>(),
@@ -1033,7 +1069,6 @@ mod tests {
     )]
     fn legacy_and_scoped_checkpoints_renew_every_six_or_twelve_hours_through_rotation() {
         const MODEL: &str = "z-ai/glm-5.3-flash";
-        const IMAGE: &str = "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814";
         const OLD_IMAGE: &str = "nearaidev/compose-manager@sha256:a0c073085684e12e19f31bb279fc8da663a374199bfecc47b04167ae79eaa766";
         const PATH: &str = "prod/glm-5.3-flash-vllm-pd2x2.yaml";
         const OLD_SHA: &str = "1c92e074af96b33f7dd7d12482c79700fd022d515f80860c1d6612c93e6b6e3d";
@@ -1141,7 +1176,7 @@ mod tests {
                         .filter(|action| timestamp(action).unwrap().as_secs() + WINDOW >= now)
                         .cloned()
                         .collect::<Vec<_>>();
-                    let mut next = view.advance(&live, now).unwrap();
+                    let mut next = view.advance(&live, Duration::from_secs(now)).unwrap();
                     let (_, witnesses) = signed_policy
                         .check_lifetime_and_witnesses(&next.history, MODEL)
                         .unwrap();

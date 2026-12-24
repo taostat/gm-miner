@@ -3,6 +3,8 @@
     reason = "test fixtures intentionally fail hard on malformed local values"
 )]
 
+use std::time::Duration;
+
 use super::*;
 
 const REPORT: &[u8] = include_bytes!("../../../tests/fixtures/near/qwen3.8-27b-report.json");
@@ -390,7 +392,7 @@ fn serving_recovers_a_rotated_deployment_from_a_legacy_projection() {
         &verified,
         "boot",
         &actions[..1],
-        now,
+        Duration::from_secs(now),
     )
     .unwrap();
     approval.deployments.check_live(&history, MODEL).unwrap();
@@ -411,8 +413,15 @@ fn serving_preserves_the_checkpoint_order_within_one_manager_lifetime() {
     actions.push(redeploy);
     let approval = serving_approval(&verified, &actions, observed);
     let check = |live: &[Value]| {
-        NearVerifier::checkpoint_actions(&approval, target, &verified, "boot", live, observed + 60)
-            .and_then(|actions| approval.deployments.check_live(&actions, MODEL))
+        NearVerifier::checkpoint_actions(
+            &approval,
+            target,
+            &verified,
+            "boot",
+            live,
+            Duration::from_secs(observed + 60),
+        )
+        .and_then(|actions| approval.deployments.check_live(&actions, MODEL))
     };
     check(&actions).unwrap();
     let earlier = &actions[..actions.len() - 1];

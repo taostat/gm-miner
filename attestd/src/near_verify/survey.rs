@@ -3,6 +3,7 @@ use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
@@ -103,7 +104,7 @@ impl Survey {
         boot: &str,
         key: &str,
         actions: Vec<Value>,
-        now: u64,
+        now: Duration,
     ) -> Result<Observation> {
         super::deployment::lifetime_start(&actions)
             .context("new deployment has no manager start")?;
@@ -131,7 +132,7 @@ impl Survey {
             instance: instance.to_owned(),
             key: key.to_owned(),
             boot: boot.to_owned(),
-            observed: now,
+            observed: now.as_secs(),
             visible: (0..actions.len()).collect(),
             history: actions,
         };
@@ -372,7 +373,7 @@ mod tests {
                 "boot",
                 "key",
                 actions[..1].to_vec(),
-                now,
+                Duration::from_secs(now),
             )
             .unwrap();
         next.view.retain_witnesses(&next.witnesses);
@@ -404,7 +405,7 @@ mod tests {
                 "boot",
                 "key",
                 actions,
-                now,
+                Duration::from_secs(now),
             )
         };
         // The old up cannot supply the new lifetime's deployment.
@@ -456,7 +457,14 @@ mod tests {
             history,
             ..replica()
         });
-        let result = survey.observe("z-ai/glm-5.3-flash", "instance", "boot", "key", live, now);
+        let result = survey.observe(
+            "z-ai/glm-5.3-flash",
+            "instance",
+            "boot",
+            "key",
+            live,
+            Duration::from_secs(now),
+        );
         assert!(result.is_err_and(|error| error.to_string().contains("start regressed")));
     }
 
@@ -563,7 +571,9 @@ mod tests {
             .unwrap()
             .0;
         let deploy = json!({"action":"compose_up","timestamp":"1970-01-01T00:01:50Z"});
-        let next = prior.advance(&[start, deploy], 200).unwrap();
+        let next = prior
+            .advance(&[start, deploy], Duration::from_secs(200))
+            .unwrap();
         assert_eq!(next.visible, [0, 1]);
         assert_eq!(prior.observed, 100);
     }

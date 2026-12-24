@@ -25,7 +25,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
 use axum::body::{Body, Bytes};
@@ -979,7 +979,7 @@ impl NearVerifier {
                     &verified,
                     &boot,
                     actions,
-                    tee_evidence::unix_now()?,
+                    UNIX_EPOCH.elapsed()?,
                 )?;
             }
             Ok(Authenticated {
@@ -1037,7 +1037,7 @@ impl NearVerifier {
                 boot,
             } = authenticated;
             let actions = &replica.compose_manager_attestation.actions;
-            let now = tee_evidence::unix_now()?;
+            let now = UNIX_EPOCH.elapsed()?;
             let policy = match review {
                 Review::Survey(survey) => {
                     Self::verify_survey(&survey, target, &verified, &boot, actions, now)?
@@ -1061,7 +1061,7 @@ impl NearVerifier {
         verified: &VerifiedReplica,
         boot: &str,
         actions: &[Value],
-        now: u64,
+        now: Duration,
     ) -> Result<DeploymentPolicy> {
         let observation = survey.observe(
             target.model,
@@ -1087,7 +1087,7 @@ impl NearVerifier {
         verified: &VerifiedReplica,
         boot: &str,
         actions: &[Value],
-        now: u64,
+        now: Duration,
     ) -> Result<Vec<Value>> {
         let doc = &approval.doc;
         let key = verified.key.hex();

@@ -230,10 +230,6 @@ impl Allowlist {
             let Some(compiled) = base.targets.get(model) else {
                 return false;
             };
-            // Reviewed targets include every compiled holder, so equal counts add none.
-            if signed.key_holders.len() == compiled.key_holders.len() {
-                continue;
-            }
             for holder in signed.key_holders.difference(&compiled.key_holders) {
                 let mut predecessor = None;
                 for versions in self.versions.values() {
@@ -243,17 +239,16 @@ impl Allowlist {
                             .any(|version| version.serves(model, holder))
                     };
                     if serves_through(holder) {
-                        let predecessors = compiled
+                        let mut predecessors = compiled
                             .key_holders
                             .iter()
-                            .filter(|predecessor| serves_through(predecessor))
-                            .collect::<Vec<_>>();
-                        if predecessors.len() != 1
-                            || predecessor.is_some_and(|old| old != predecessors[0])
-                        {
+                            .filter(|predecessor| serves_through(predecessor));
+                        let (Some(only), None) = (predecessors.next(), predecessors.next()) else {
+                            return false;
+                        };
+                        if predecessor.replace(only).is_some_and(|old| old != only) {
                             return false;
                         }
-                        predecessor = Some(predecessors[0]);
                     }
                 }
             }
@@ -270,15 +265,21 @@ impl Allowlist {
     pub fn check(&self, actions: &[Value], model: &str) -> Result<String> {
         let actions = parse_actions(actions)?;
         self.check_actions(&actions)?;
-        self.check_parsed(&actions, model)
+        Ok(self.check_parsed(&actions, model)?.0)
     }
 
-    fn check_parsed(&self, actions: &[Action<'_>], model: &str) -> Result<String> {
+    /// The deployed `path@sha` list, plus the indices of the actions that witness it.
+    fn check_parsed(
+        &self,
+        actions: &[Action<'_>],
+        model: &str,
+    ) -> Result<(String, BTreeSet<usize>)> {
         let target = self
             .targets
             .get(model)
             .with_context(|| format!("no reviewed NEAR deployment serves {model}"))?;
         let mut deployed = BTreeSet::new();
+        let mut witnesses = BTreeSet::new();
         for holder in &target.key_holders {
             let Some(latest) = actions
                 .iter()
@@ -293,6 +294,8 @@ impl Allowlist {
             } else {
                 (latest, format!("key holder {holder}"))
             };
+            witnesses.insert(latest);
+            witnesses.insert(up);
             let (path, sha, version) = self.deployed(&actions[up], &role)?;
             ensure!(
                 version.serves(model, holder),
@@ -305,14 +308,17 @@ impl Allowlist {
         if deployed.is_empty() {
             return Err(MissingDeployment(model.to_owned()).into());
         }
-        Ok(deployed.into_iter().collect::<Vec<_>>().join(", "))
+        Ok((
+            deployed.into_iter().collect::<Vec<_>>().join(", "),
+            witnesses,
+        ))
     }
 
     pub(super) fn check_live(&self, actions: &[Value], model: &str) -> Result<String> {
         let parsed = parse_actions(actions)?;
         self.check_actions(&parsed)?;
         let (start, _) = lifetime_start(actions).context("no deployment manager start")?;
-        self.check_parsed(&parsed[start..], model)
+        Ok(self.check_parsed(&parsed[start..], model)?.0)
     }
 
     pub(super) fn check_lifetime_and_witnesses(
@@ -323,9 +329,7 @@ impl Allowlist {
         let parsed = parse_actions(actions)?;
         self.check_actions(&parsed)?;
         let (start, _) = lifetime_start(actions).context("no deployment manager start")?;
-        let current = &parsed[start..];
-        let deployed = self.check_parsed(current, model)?;
-        let witnesses = self.holder_witnesses_parsed(current, model)?;
+        let (deployed, witnesses) = self.check_parsed(&parsed[start..], model)?;
         Ok((
             deployed,
             witnesses.into_iter().map(|index| index + start).collect(),
@@ -337,28 +341,6 @@ impl Allowlist {
             self.check_action(action)?;
         }
         Ok(())
-    }
-
-    fn holder_witnesses_parsed(
-        &self,
-        actions: &[Action<'_>],
-        model: &str,
-    ) -> Result<BTreeSet<usize>> {
-        let target = self.targets.get(model).context("unknown NEAR model")?;
-        let mut witnesses = BTreeSet::new();
-        for holder in &target.key_holders {
-            let Some(index) = actions
-                .iter()
-                .rposition(|action| self.touches(action, holder))
-            else {
-                continue;
-            };
-            witnesses.insert(index);
-            if actions[index].kind == "compose_down" {
-                witnesses.insert(self.up_before(actions, index, holder)?);
-            }
-        }
-        Ok(witnesses)
     }
 
     /// The latest `compose_up` touching `holder` before the stop at `down`.
@@ -550,6 +532,8 @@ mod tests {
     const GLM_MODEL: &str = "z-ai/glm-5.3-flash";
     const PACK: &str = "prod/pack.yaml";
     const GLM_POLICY: &str = include_str!("../../tests/fixtures/near/glm-holders-policy.json");
+    const GLM_PATH: &str = "prod/glm-5.3-flash-vllm-pd2x2.yaml";
+    const MANAGER_IMAGE: &str = "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814";
 
     fn serving(services: &[&str], chain: &[&str]) -> Value {
         json!({"kind": "serving", "services": services, "serving": {MODEL: chain}})
@@ -637,17 +621,16 @@ mod tests {
 
     #[test]
     fn a_signed_policy_keeps_compiled_models_and_adds_holders_only() {
-        const PATH: &str = "prod/glm-5.3-flash-vllm-pd2x2.yaml";
         const SHA: &str = "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145";
         let accepted = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
         // The next survey must be able to renew from the expanded policy.
         Allowlist::reviewed(GLM_POLICY, PolicyUse::Predecessor).unwrap();
         // The replica log starts both together, so either one could mask a missing holder.
         for holder in ["proxy-glm53-a", "proxy-glm53-b"] {
-            let actions = [up(PATH, SHA, Some(&[holder]))];
+            let actions = [up(GLM_PATH, SHA, Some(&[holder]))];
             assert_eq!(
                 accepted.check(&actions, GLM_MODEL).unwrap(),
-                format!("{PATH}@{SHA}")
+                format!("{GLM_PATH}@{SHA}")
             );
         }
 
@@ -659,7 +642,8 @@ mod tests {
 
         let mut added_model = original.clone();
         let added_model_name = "example/extra-model";
-        added_model["versions"][PATH][SHA]["serving"][added_model_name] = json!(["proxy-glm53-a"]);
+        added_model["versions"][GLM_PATH][SHA]["serving"][added_model_name] =
+            json!(["proxy-glm53-a"]);
         added_model["targets"][added_model_name] = json!({"key_holders": ["proxy-glm53-a"]});
         reviewed_targets_fail(&added_model);
 
@@ -674,14 +658,12 @@ mod tests {
 
     #[test]
     fn compose_manager_start_images_must_be_listed_by_the_signed_policy() {
-        const PATH: &str = "prod/glm-5.3-flash-vllm-pd2x2.yaml";
         const SHA: &str = "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145";
-        const IMAGE: &str = "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814";
         let policy = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
 
         let actions = [
-            json!({"action": "compose_manager_started", "image": IMAGE}),
-            up(PATH, SHA, Some(&["proxy-glm53-a"])),
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            up(GLM_PATH, SHA, Some(&["proxy-glm53-a"])),
         ];
         let result = policy.check_live(&actions, GLM_MODEL);
         assert!(result.is_ok(), "{result:?}");
@@ -691,46 +673,44 @@ mod tests {
             json!({"action": "compose_manager_started"}),
             json!({"action": "compose_manager_started", "image": 7}),
         ] {
-            let actions = [start, up(PATH, SHA, Some(&["proxy-glm53-a"]))];
+            let actions = [start, up(GLM_PATH, SHA, Some(&["proxy-glm53-a"]))];
             assert!(policy.check_live(&actions, GLM_MODEL).is_err());
         }
 
         let unexpected = [
-            json!({"action": "compose_manager_started", "image": IMAGE}),
-            json!({"action": "compose_up", "file": PATH, "file_sha256": SHA, "services": ["proxy-glm53-a"], "image": "nearaidev/compose-manager@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            json!({"action": "compose_up", "file": GLM_PATH, "file_sha256": SHA, "services": ["proxy-glm53-a"], "image": "nearaidev/compose-manager@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
         ];
         assert!(policy.check_live(&unexpected, GLM_MODEL).is_err());
     }
 
     #[test]
     fn every_presented_manager_image_must_be_listed_even_after_restart() {
-        const PATH: &str = "prod/glm-5.3-flash-vllm-pd2x2.yaml";
         const OLD_SHA: &str = "1c92e074af96b33f7dd7d12482c79700fd022d515f80860c1d6612c93e6b6e3d";
         const SHA: &str = "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145";
         const OLD_IMAGE: &str = "nearaidev/compose-manager@sha256:a0c073085684e12e19f31bb279fc8da663a374199bfecc47b04167ae79eaa766";
-        const CURRENT_IMAGE: &str = "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814";
 
         let mut raw: Value = serde_json::from_str(GLM_POLICY).unwrap();
-        raw["compose_manager_images"] = json!([OLD_IMAGE, CURRENT_IMAGE]);
+        raw["compose_manager_images"] = json!([OLD_IMAGE, MANAGER_IMAGE]);
         let policy = Allowlist::reviewed(&raw.to_string(), PolicyUse::Current).unwrap();
         let actions = [
             json!({"action": "compose_manager_started", "image": OLD_IMAGE}),
-            up(PATH, OLD_SHA, Some(&["proxy-glm53"])),
-            json!({"action": "compose_manager_started", "image": CURRENT_IMAGE}),
-            up(PATH, SHA, Some(&["proxy-glm53-a"])),
+            up(GLM_PATH, OLD_SHA, Some(&["proxy-glm53"])),
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            up(GLM_PATH, SHA, Some(&["proxy-glm53-a"])),
         ];
 
         let result = policy.check_live(&actions, GLM_MODEL);
         assert!(result.is_ok(), "{result:?}");
 
-        raw["compose_manager_images"] = json!([CURRENT_IMAGE]);
+        raw["compose_manager_images"] = json!([MANAGER_IMAGE]);
         let policy = Allowlist::reviewed(&raw.to_string(), PolicyUse::Current).unwrap();
         assert!(policy.check_live(&actions, GLM_MODEL).is_err());
 
         let missing_historical_image = [
             json!({"action": "compose_manager_started"}),
-            json!({"action": "compose_manager_started", "image": CURRENT_IMAGE}),
-            up(PATH, SHA, Some(&["proxy-glm53-a"])),
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            up(GLM_PATH, SHA, Some(&["proxy-glm53-a"])),
         ];
         assert!(policy
             .check_live(&missing_historical_image, GLM_MODEL)
@@ -752,8 +732,8 @@ mod tests {
 
     #[test]
     fn added_holders_must_share_a_path_with_a_compiled_holder() {
-        // Rev 15 adds proxy-glm53-a and -b in a path that also serves through
-        // the compiled proxy-glm53 holder.
+        // The fixture serves proxy-glm53-a and -b on a path that also serves
+        // through the compiled proxy-glm53 holder.
         let policy = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
 
         let mut unrelated: Value = serde_json::from_str(GLM_POLICY).unwrap();
@@ -771,12 +751,8 @@ mod tests {
         // path where the holder rename itself is authorised.
         let sha = "ab".repeat(32);
         let actions = [
-            json!({"action": "compose_manager_started", "image": "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814"}),
-            up(
-                "prod/glm-5.3-flash-vllm-pd2x2.yaml",
-                &sha,
-                Some(&["proxy-glm53-a"]),
-            ),
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            up(GLM_PATH, &sha, Some(&["proxy-glm53-a"])),
         ];
         assert!(policy
             .check_live(&actions, GLM_MODEL)
@@ -866,22 +842,20 @@ mod tests {
 
     #[test]
     fn a_signed_policy_accepts_the_0baa_pd2x2_version_for_both_holders() {
-        const PATH: &str = "prod/glm-5.3-flash-vllm-pd2x2.yaml";
         const SHA: &str = "0baa338087f3b6b0c17fc015c756cdd6f38b66b721f67ca916121a52efb3a23c";
-        const IMAGE: &str = "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814";
 
         let policy = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
         let actions = [
-            json!({"action": "compose_manager_started", "image": IMAGE}),
-            up(PATH, SHA, Some(&["proxy-glm53-a", "proxy-glm53-b"])),
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            up(GLM_PATH, SHA, Some(&["proxy-glm53-a", "proxy-glm53-b"])),
         ];
         assert_eq!(
             policy.check_live(&actions, GLM_MODEL).unwrap(),
-            format!("{PATH}@{SHA}")
+            format!("{GLM_PATH}@{SHA}")
         );
 
         let mut without_version: Value = serde_json::from_str(GLM_POLICY).unwrap();
-        without_version["versions"][PATH]
+        without_version["versions"][GLM_PATH]
             .as_object_mut()
             .unwrap()
             .remove(SHA);
@@ -889,7 +863,7 @@ mod tests {
             Allowlist::reviewed(&without_version.to_string(), PolicyUse::Current).unwrap();
         let error = without_version.check_live(&actions, GLM_MODEL).unwrap_err();
         assert!(
-            format!("{error:#}").contains(&format!("unreviewed {PATH}@{SHA}")),
+            format!("{error:#}").contains(&format!("unreviewed {GLM_PATH}@{SHA}")),
             "{error:#}"
         );
     }

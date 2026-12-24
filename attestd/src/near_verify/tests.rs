@@ -44,7 +44,6 @@ enum EvidenceFault {
     ReportData,
     ModelName,
     ComposeManager,
-    MissingManagerStart,
     Quote,
     GpuNonce,
     GpuVerdict,
@@ -482,12 +481,6 @@ fn evidence_body(state: &LocalServerState, query: &str) -> Vec<u8> {
         };
         let broken = fault == EvidenceFault::ReportData
             || (second && fault == EvidenceFault::SecondReplicaFailsSameKey);
-        if !second && fault == EvidenceFault::MissingManagerStart {
-            let actions = replica["compose_manager_attestation"]["actions"]
-                .as_array_mut()
-                .unwrap();
-            actions.retain(|action| action["action"] != "compose_manager_started");
-        }
         rebind_replica(replica, model, (presented, bound, broken), &nonce, fault);
     }
     serde_json::to_vec(&report).unwrap()
