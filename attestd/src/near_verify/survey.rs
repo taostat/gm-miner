@@ -1,5 +1,5 @@
 //! The GM observer uses the same attested gateway connection and GPU appraisal as a buyer.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,24 +26,26 @@ pub(super) struct Observation {
     pub witnesses: BTreeSet<usize>,
 }
 
-fn same_mirror(
-    first: &BTreeMap<(String, String), View>,
-    other: &BTreeMap<(String, String), View>,
-) -> bool {
+/// Two entries for one replica agree on everything but when they were observed.
+fn same_view(first: &View, other: &View) -> bool {
+    first.key == other.key
+        && first.boot == other.boot
+        && first.visible == other.visible
+        && first.history == other.history
+}
+
+fn same_mirror(first: &Mirror, other: &Mirror) -> bool {
     first.len() == other.len()
-        && first.iter().all(|(key, view)| {
-            other.get(key).is_some_and(|previous| {
-                view.key == previous.key
-                    && view.boot == previous.boot
-                    && view.visible == previous.visible
-                    && view.history == previous.history
-            })
+        && first.iter().all(|(key, (view, count))| {
+            other
+                .get(key)
+                .is_some_and(|(previous, listed)| count == listed && same_view(view, previous))
         })
 }
 
 impl Survey {
     fn take_mirror(&self, listed: usize) -> Result<Mirror> {
-        let mut mirror = BTreeMap::new();
+        let mut mirror: Mirror = BTreeMap::new();
         let requested = lock(&self.requested)
             .take()
             .context("missing survey request time")?;
@@ -53,12 +55,16 @@ impl Survey {
             // The next log can include deployments made while this report was in flight.
             ensure!(requested <= row.observed, "survey clock regressed");
             row.observed = requested;
-            ensure!(
-                mirror
-                    .insert((row.model.clone(), row.instance.clone()), row)
-                    .is_none(),
-                "duplicate replica"
-            );
+            match mirror.entry((row.model.clone(), row.instance.clone())) {
+                Entry::Occupied(mut entry) => {
+                    let (previous, count) = entry.get_mut();
+                    ensure!(same_view(previous, &row), "duplicate replica");
+                    *count += 1;
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert((row, 1));
+                }
+            }
         }
         Ok(mirror)
     }
@@ -249,7 +255,8 @@ impl NearVerifier {
     }
 }
 
-type Mirror = BTreeMap<(String, String), View>;
+/// Per (model, instance): the view and how many report entries carried it.
+type Mirror = BTreeMap<(String, String), (View, usize)>;
 
 fn write_candidate(
     mirrors: Vec<Mirror>,
@@ -265,9 +272,9 @@ fn write_candidate(
     );
     let issued = tee_evidence::unix_now()?;
     ensure!(
-        consensus
-            .values()
-            .all(|v| issued.checked_sub(v.observed).is_some_and(|age| age < 1800)),
+        consensus.values().all(|(view, _)| issued
+            .checked_sub(view.observed)
+            .is_some_and(|age| age < 1800)),
         "survey took too long"
     );
     let doc = Document {
@@ -277,7 +284,7 @@ fn write_candidate(
         model: Some(target.model.to_owned()),
         issued,
         expires: issued + checkpoint::TTL,
-        views: consensus.into_values().collect(),
+        views: consensus.into_values().map(|(view, _)| view).collect(),
     };
     let payload = serde_json::to_string(&doc)?;
     checkpoint::check_envelope_size(&payload)?;
@@ -290,6 +297,114 @@ fn write_candidate(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn replica() -> View {
+        View {
+            model: "z-ai/glm-5.3-flash".into(),
+            instance: "instance".into(),
+            key: "key".into(),
+            boot: "boot".into(),
+            observed: 110,
+            visible: vec![0, 2],
+            history: vec![
+                json!({"action": "compose_manager_started"}),
+                json!({"action": "compose_down"}),
+                json!({"action": "compose_up"}),
+            ],
+        }
+    }
+
+    fn survey(rows: Vec<View>) -> Survey {
+        Survey {
+            deployments: super::super::deployment::compiled().unwrap().clone(),
+            previous: vec![],
+            directory: None,
+            address: Mutex::default(),
+            requested: Mutex::new(Some(100)),
+            results: Mutex::new(rows),
+        }
+    }
+
+    fn assert_duplicate_replica(first: View, second: View) {
+        let left = survey(vec![first.clone()]).take_mirror(1).unwrap();
+        let right = survey(vec![second.clone()]).take_mirror(1).unwrap();
+        assert!(!same_mirror(&left, &right));
+
+        let error = survey(vec![first, second]).take_mirror(2).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("duplicate replica"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn identical_rows_merge_only_for_the_same_replica() {
+        let first = replica();
+        let mut second = first.clone();
+        second.observed = 120;
+        let mut other = first.clone();
+        other.instance = "another-instance".into();
+        let mirror = survey(vec![first.clone(), other.clone(), second])
+            .take_mirror(3)
+            .unwrap();
+        assert_eq!(mirror.len(), 2);
+        for row in [first, other] {
+            assert_eq!(mirror[&(row.model, row.instance)].0.observed, 100);
+        }
+    }
+
+    #[test]
+    fn mirrors_with_different_per_instance_counts_do_not_merge() {
+        let mut other = replica();
+        other.instance = "another-instance".into();
+        let first = survey(vec![replica(), replica(), other.clone()])
+            .take_mirror(3)
+            .unwrap();
+        let reordered = survey(vec![other.clone(), replica(), replica()])
+            .take_mirror(3)
+            .unwrap();
+        assert!(same_mirror(&first, &reordered));
+
+        // Same total and same two views, but a different instance appears twice.
+        let swapped = survey(vec![replica(), other.clone(), other])
+            .take_mirror(3)
+            .unwrap();
+        assert!(!same_mirror(&first, &swapped));
+    }
+
+    #[test]
+    fn different_replica_rows_fail() {
+        let first = replica();
+
+        let mut history = first.clone();
+        history.history[1] = json!({"action": "compose_up"});
+        assert_duplicate_replica(first.clone(), history);
+
+        let mut key = first.clone();
+        key.key = "another-key".into();
+        assert_duplicate_replica(first.clone(), key);
+
+        let mut boot = first.clone();
+        boot.boot = "another-boot".into();
+        assert_duplicate_replica(first.clone(), boot);
+
+        let mut visible = first.clone();
+        visible.visible = vec![0, 1];
+        assert_duplicate_replica(first, visible);
+    }
+
+    #[test]
+    fn replica_count_is_checked_before_merging() {
+        for listed in [1, 3] {
+            let error = survey(vec![replica(), replica()])
+                .take_mirror(listed)
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("incomplete replica results"),
+                "{error:#}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn a_survey_can_advance_past_a_deployment_during_appraisal() {
@@ -317,7 +432,13 @@ mod tests {
             .archive(target, &[0; 32], requested, axum::body::Bytes::new())
             .await
             .unwrap();
-        let prior = survey.take_mirror(1).unwrap().into_values().next().unwrap();
+        let prior = survey
+            .take_mirror(1)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap()
+            .0;
         let deploy = json!({"action":"compose_up","timestamp":"1970-01-01T00:01:50Z"});
         let next = prior.advance(&[start, deploy], 200).unwrap();
         assert_eq!(next.visible, [0, 1]);

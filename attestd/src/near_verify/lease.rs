@@ -176,7 +176,7 @@ impl Client {
             doc.expires = expires_at;
             Ok(Approval {
                 doc,
-                deployments: signed.deployments.with_leases(grants),
+                deployments: signed.deployments.with_leases(grants)?,
             })
         })
         .await;

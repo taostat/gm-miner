@@ -768,7 +768,80 @@ mod tests {
     }
 
     #[test]
-    fn production_retention_fixture_cannot_hide_a_later_stop() {
+    fn pruning_keeps_both_a_retiring_down_and_its_earlier_up() {
+        let model = "example/model";
+        let policy = json!({
+            "schema_version": 1,
+            "network": "mainnet",
+            "revision": 1,
+            "compose_repo": "nearai/cvm-compose-files",
+            "versions": {
+                "prod/pack.yaml": {
+                    "a1": {
+                        "kind": "serving",
+                        "services": ["proxy", "proxy-glm"],
+                        "serving": {(model): ["proxy-glm"]}
+                    },
+                    "b2": {
+                        "kind": "serving",
+                        "services": ["proxy", "proxy-glm"],
+                        "serving": {(model): ["proxy"]}
+                    }
+                }
+            },
+            "targets": {(model): {"key_holders": ["proxy", "proxy-glm"]}}
+        });
+        let list = super::super::deployment::Allowlist::parse(&policy.to_string()).unwrap();
+        let history = vec![
+            action("compose_manager_started", 1),
+            // Only the second up serves the model through proxy-glm.
+            json!({
+                "action": "compose_up",
+                "file": "prod/pack.yaml",
+                "file_sha256": "b2",
+                "services": ["proxy-glm"]
+            }),
+            json!({
+                "action": "compose_up",
+                "file": "prod/pack.yaml",
+                "file_sha256": "a1",
+                "services": ["proxy-glm"]
+            }),
+            json!({
+                "action": "compose_down",
+                "file": "prod/pack.yaml",
+                "services": ["proxy-glm"]
+            }),
+            json!({
+                "action": "compose_up",
+                "file": "prod/pack.yaml",
+                "file_sha256": "b2",
+                "services": ["proxy"]
+            }),
+        ];
+        let mut checkpoint = View {
+            model: model.into(),
+            instance: "instance".into(),
+            key: "key".into(),
+            boot: "boot".into(),
+            observed: 10,
+            // Both earlier ups and the down have rotated out of the report.
+            visible: vec![0, 4],
+            history,
+        };
+        let (_, witnesses) = list
+            .check_lifetime_and_witnesses(&checkpoint.history, model)
+            .unwrap();
+        checkpoint.retain_witnesses(&witnesses);
+        assert_eq!(checkpoint.history[1]["file_sha256"], "a1");
+        assert_eq!(
+            list.check_live(&checkpoint.history, model).unwrap(),
+            "prod/pack.yaml@b2"
+        );
+    }
+
+    #[test]
+    fn production_retention_fixture_keeps_a_later_retirement() {
         let report: Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/near/qwen3.8-27b-report.json"
         ))
@@ -802,10 +875,10 @@ mod tests {
         stop["file"] = json!("prod/pack-small-models.yaml");
         live.push(stop);
         let updated = previous.advance(&live, after).unwrap();
-        assert!(list
-            .check(&updated.history, model)
-            .unwrap_err()
-            .to_string()
-            .contains("stopped"));
+        let error = list.check(&updated.history, model).unwrap_err();
+        assert!(
+            error.is::<super::super::deployment::MissingDeployment>(),
+            "{error:#}"
+        );
     }
 }
