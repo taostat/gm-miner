@@ -44,6 +44,7 @@ explains the table and how to set each upstream up.
 | `zai/glm-5.2` | `deepinfra/zai-org/GLM-5.2` | `api.deepinfra.com` | `--deepinfra` |
 | `zai/glm-5.3` | `deepinfra/zai-org/GLM-5.3` | `api.deepinfra.com` | `--deepinfra` |
 | `zai/glm-5.3-flash` | `deepinfra/zai-org/GLM-5.3-Flash` | `api.deepinfra.com` | `--deepinfra` |
+| `zai/glm-5.4` | `deepinfra/zai-org/GLM-5.4` | `api.deepinfra.com` | `--deepinfra` |
 | `moonshot/kimi-k3` | `deepinfra/moonshotai/Kimi-K3` | `api.deepinfra.com` | `--deepinfra` |
 | `deepseek/deepseek-v4-flash-0731` | `deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731` | `api.deepinfra.com` | `--deepinfra` |
 | `deepseek/deepseek-v4.1-flash` | `deepinfra/deepseek-ai/DeepSeek-V4.1-Flash` | `api.deepinfra.com` | `--deepinfra` |
@@ -63,6 +64,7 @@ explains the table and how to set each upstream up.
 | `ornith/ornith-1.5-397b` | `engy/ornith-1.5-397b` | retired by Engy | `--engy` |
 | `zai/glm-5.3` | `engy/glm-5.3` | `api.engy.ai` | `--engy` |
 | `zai/glm-5.3-flash` | `engy/glm-5.3-flash` | `api.engy.ai` | `--engy` |
+| `zai/glm-5.4` | `engy/glm-5.4` | `api.engy.ai` | `--engy` |
 | `zai/glm-5.2-tee` | `kubetee/z-ai/glm-5.2` | retired by KubeTEE | `--kubetee` |
 | `zai/glm-5.3-flash-tee` | `kubetee/z-ai/glm-5.3-flash-tee` | retired by KubeTEE (2026-12-11) | `--kubetee` |
 | `zai/glm-5.3-flash-tee` | `kubetee/z-ai/glm-5.3-flash` | retired by KubeTEE | `--kubetee` |
@@ -271,10 +273,12 @@ gmcli declare-product --provider engy --model qwen3.6-35b-a3b --discount-pct 5
 gmcli declare-product --provider engy --model qwen3.8-27b --discount-pct 5
 gmcli declare-product --provider engy --model glm-5.3 --discount-pct 5
 gmcli declare-product --provider engy --model glm-5.3-flash --discount-pct 5
+gmcli declare-product --provider engy --model glm-5.4 --discount-pct 5
 gmcli declare-product --provider engy --model ornith-1.5-397b --discount-pct 5
 gmcli declare-product --provider deepinfra --model zai-org/GLM-5.2 --discount-pct 5
 gmcli declare-product --provider deepinfra --model zai-org/GLM-5.3 --discount-pct 5
 gmcli declare-product --provider deepinfra --model zai-org/GLM-5.3-Flash --discount-pct 5
+gmcli declare-product --provider deepinfra --model zai-org/GLM-5.4 --discount-pct 5
 gmcli declare-product --provider deepinfra --model moonshotai/Kimi-K3 --discount-pct 5
 gmcli declare-product --provider deepinfra --model deepseek-ai/DeepSeek-V4-Flash-0731 --discount-pct 5
 gmcli declare-product --provider deepinfra --model deepseek-ai/DeepSeek-V4.1-Flash --discount-pct 5
@@ -673,10 +677,11 @@ unchanged using the selected credential slot. Native image offers require a
 newly built and approved image carrying this feature. Historical approved images
 are not relabelled. Ordinary DeepInfra chat retains the OpenAI path rewrite.
 
-### DeepInfra GLM-5.3 and Flash
+### DeepInfra GLM-5.3, Flash and GLM-5.4
 
 `deepinfra/zai-org/GLM-5.3` serves `zai/glm-5.3` (text only).
 `deepinfra/zai-org/GLM-5.3-Flash` serves `zai/glm-5.3-flash` (text and images).
+`deepinfra/zai-org/GLM-5.4` serves `zai/glm-5.4` (text and images).
 These case-sensitive source IDs serve the ordinary buyer products.
 
 Configure a DeepInfra key with `gmcli set-api-keys --deepinfra <key>`, deploy

@@ -129,6 +129,7 @@ their presence here does not establish registry admission.
 | `GLM-5.2 TEE` | Chutes: `chutes/zai-org/GLM-5.2-TEE` (`--chutes`) |
 | `GLM-5.3` | Z.ai API: `zai/glm-5.3` (`--zai`); Engy: `engy/glm-5.3` (`--engy`); DeepInfra: `deepinfra/zai-org/GLM-5.3` (`--deepinfra`) |
 | `GLM-5.3-Flash` | Z.ai API: `zai/glm-5.3-flash` (`--zai`); Engy: `engy/glm-5.3-flash` (`--engy`); DeepInfra: `deepinfra/zai-org/GLM-5.3-Flash` (`--deepinfra`) |
+| `GLM-5.4` | Z.ai API: `zai/glm-5.4` (`--zai`); Engy: `engy/glm-5.4` (`--engy`); DeepInfra: `deepinfra/zai-org/GLM-5.4` (`--deepinfra`) |
 | `GLM-5.3-Flash TEE` | NEAR confidential inference: `near/z-ai/glm-5.3-flash` (`--near`) |
 | `GLM 5.3 Flash Uncensored TEE` (`zai/glm-5.3-flash-uncensored-tee`) | Chutes: `chutes/dealignai/GLM-5.3-Flash-UNCENSORED-TEE` (`--chutes`) |
 | `GPT-5.4` | OpenAI API: `openai/gpt-5.4` (`--openai`); Azure OpenAI: ARM-verified transport |
