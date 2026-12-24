@@ -3450,16 +3450,29 @@ fn discovery_parses_on_a_bounded_blocking_worker() {
                 tokio::task::yield_now().await;
             }
         };
-        tokio::select! {
-            result = &mut discovery => panic!("discovery finished with the worker busy: {result:?}"),
-            result = timeout(Duration::from_secs(5), waiting) => result.unwrap(),
-        }
+        let finished_early = tokio::select! {
+            result = &mut discovery => Some(result),
+            result = timeout(Duration::from_secs(5), waiting) => {
+                result.unwrap();
+                None
+            }
+        };
+        assert!(
+            finished_early.is_none(),
+            "discovery finished with the worker busy: {finished_early:?}"
+        );
         assert_eq!(upstream.model_lists.load(Ordering::SeqCst), 1);
-        assert_eq!(verifier.parser_slots.available_permits(), MAX_CONCURRENT_PARSERS - 1);
+        assert_eq!(
+            verifier.parser_slots.available_permits(),
+            MAX_CONCURRENT_PARSERS - 1
+        );
         release.send(()).unwrap();
         worker.await.unwrap().unwrap();
         assert_eq!(discovery.await.unwrap().status(), StatusCode::OK);
-        assert_eq!(verifier.parser_slots.available_permits(), MAX_CONCURRENT_PARSERS);
+        assert_eq!(
+            verifier.parser_slots.available_permits(),
+            MAX_CONCURRENT_PARSERS
+        );
     });
 }
 
