@@ -212,7 +212,7 @@ fn unfit_for_buyer(public: &PublicRejection) -> bool {
     misreads(&public.message)
         || public.param.as_deref().is_some_and(misreads)
         || contains_supplier_name(&public.message)
-        || public.code.is_some_and(&contains_supplier_name)
+        || public.code.is_some_and(contains_supplier_name)
         || public.param.as_deref().is_some_and(contains_supplier_name)
 }
 

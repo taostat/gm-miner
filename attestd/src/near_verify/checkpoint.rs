@@ -53,12 +53,16 @@ impl View {
     }
 
     pub fn retain_witnesses(&mut self, witnesses: &BTreeSet<usize>) {
+        self.retain_visible_and(|index, _| witnesses.contains(&index));
+    }
+
+    fn retain_visible_and(&mut self, keep: impl Fn(usize, &Value) -> bool) {
         let visible = std::mem::take(&mut self.visible);
         let history = std::mem::take(&mut self.history);
         for (index, action) in history.into_iter().enumerate() {
             if visible.binary_search(&index).is_ok() {
                 self.visible.push(self.history.len());
-            } else if !witnesses.contains(&index) {
+            } else if !keep(index, &action) {
                 continue;
             }
             self.history.push(action);
@@ -112,7 +116,14 @@ pub(super) fn project(actions: &[Value]) -> Result<Vec<Value>> {
                 .as_object()
                 .context("deployment action is not an object")?;
             let mut projected = serde_json::Map::new();
-            for name in ["timestamp", "action", "file", "file_sha256", "services"] {
+            for name in [
+                "timestamp",
+                "action",
+                "file",
+                "file_sha256",
+                "services",
+                "image",
+            ] {
                 if let Some(value) = original.get(name) {
                     projected.insert(name.to_owned(), value.clone());
                 }
@@ -128,47 +139,58 @@ pub(super) fn project(actions: &[Value]) -> Result<Vec<Value>> {
         .collect()
 }
 
-fn timestamp(action: &Value) -> Result<u64> {
+fn timestamp(action: &Value) -> Result<Duration> {
     let date = action["timestamp"]
         .as_str()
         .context("missing action timestamp")?;
-    Ok(DateTime::parse_from_rfc3339(date)?.timestamp().try_into()?)
+    let time = DateTime::parse_from_rfc3339(date)?;
+    Ok(Duration::new(
+        time.timestamp().try_into()?,
+        time.timestamp_subsec_nanos(),
+    ))
 }
 
 impl View {
-    /// The overlapping observations share a manager lifetime and preserve
-    /// every recent entry in order. New events extend the tail.
-    pub fn advance(&self, current: &[Value], now: u64) -> Result<Self> {
+    /// The same boot preserves recent entries in order, including across
+    /// manager restarts. Only a continuing lifetime inherits older witnesses.
+    pub fn advance(&self, current: &[Value], now: Duration) -> Result<Self> {
+        let observed = now.as_secs();
         ensure!(
-            now >= self.observed && now - self.observed < WINDOW / 2,
+            observed >= self.observed && observed - self.observed < WINDOW / 2,
             "checkpoint observation gap"
         );
-        let previous_start =
-            super::deployment::lifetime_start(&self.history).map(|(_, action)| action);
+        let (start_index, start) =
+            super::deployment::lifetime_start(current).context("no deployment manager start")?;
+        let overlap = self.overlap(current, now)?;
+        let restarted = start_index >= overlap.len();
         ensure!(
-            previous_start.is_some()
-                && previous_start
-                    == super::deployment::lifetime_start(current).map(|(_, action)| action),
-            "compose-manager start changed"
+            restarted
+                || super::deployment::lifetime_start(&self.history)
+                    .is_some_and(|(_, previous)| action_id(previous) == action_id(start)),
+            "compose-manager start regressed"
         );
-        let visible = self.overlap(current, now)?;
+        let visible = overlap.iter().map(|(index, _)| *index).collect();
         let mut next = Self {
+            observed,
             visible,
-            observed: now,
             ..self.clone()
         };
+        for &(previous, live) in &overlap {
+            // Refresh fields added to the projection in newer verifier builds.
+            // The action digest binds the complete quoted event, including fields
+            // the older projection did not publish.
+            next.history[previous] = current[live].clone();
+        }
         let position = next.visible.len();
+        let mut seen: HashSet<_> = self.history.iter().map(action_id).collect();
         for action in &current[position..] {
             let t = timestamp(action)?;
             ensure!(
-                t >= self.observed.saturating_sub(60) && t <= now.saturating_add(60),
+                t.as_secs() >= self.observed.saturating_sub(60)
+                    && t.as_secs() <= observed.saturating_add(60),
                 "new action outside observation interval"
             );
-            ensure!(
-                super::deployment::lifetime_start(std::slice::from_ref(action)).is_none()
-                    && !self.history.contains(action),
-                "replayed action or changed manager"
-            );
+            ensure!(seen.insert(action_id(action)), "replayed action");
             ensure!(
                 next.history
                     .last()
@@ -178,10 +200,21 @@ impl View {
             next.visible.push(next.history.len());
             next.history.push(action.clone());
         }
+        // Overlap already proved that missing starts aged out. An older
+        // checkpoint may not have projected their images. Keep rotated file
+        // actions for the current policy check even across a restart. Only
+        // actions after the latest start can become deployment witnesses.
+        if overlap.len() < self.visible.len() {
+            next.retain_visible_and(|index, action| {
+                action["action"] != "compose_manager_started"
+                    || self.visible.binary_search(&index).is_err()
+            });
+        }
         Ok(next)
     }
 
-    fn overlap(&self, current: &[Value], now: u64) -> Result<Vec<usize>> {
+    fn overlap(&self, current: &[Value], now: Duration) -> Result<Vec<(usize, usize)>> {
+        let cutoff = now.saturating_sub(Duration::from_secs(WINDOW));
         let mut visible = Vec::new();
         let mut position = 0;
         for &index in &self.visible {
@@ -189,22 +222,29 @@ impl View {
                 .history
                 .get(index)
                 .context("invalid checkpoint action index")?;
-            if current.get(position) == Some(previous) {
-                visible.push(index);
+            if current
+                .get(position)
+                .is_some_and(|live| action_id(previous) == action_id(live))
+            {
+                visible.push((index, position));
                 position += 1;
             } else {
                 ensure!(
-                    timestamp(previous)?.saturating_add(WINDOW) < now,
+                    timestamp(previous)? < cutoff,
                     "recent compose-manager action disappeared or moved"
                 );
             }
         }
-        ensure!(
-            !visible.is_empty(),
-            "no ordered overlap with prior compose-manager report"
-        );
         Ok(visible)
     }
+}
+
+/// A projection digest binds fields that an older projection did not expose.
+fn action_id(action: &Value) -> &Value {
+    action
+        .get("digest")
+        .filter(|id| id.is_string())
+        .unwrap_or(action)
 }
 
 #[derive(Deserialize)]
@@ -373,10 +413,6 @@ impl Reader {
         })
     }
 
-    pub(super) fn registry(&self) -> &reqwest::Url {
-        &self.url
-    }
-
     #[cfg(test)]
     pub(super) fn with_fixture_policy(deployments: &Allowlist) -> Result<Self> {
         let mut reader = Self::new(None)?;
@@ -522,6 +558,108 @@ mod tests {
         }
     }
 
+    const IMAGE: &str = "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814";
+
+    fn signed_doc(key: &SigningKey, doc: &Document) -> Vec<u8> {
+        let payload = serde_json::to_string(doc).unwrap();
+        let signature = hex::encode(key.sign(payload.as_bytes()).to_bytes());
+        serde_json::to_vec(&serde_json::json!({"payload": payload, "signature": signature}))
+            .unwrap()
+    }
+
+    #[test]
+    fn projection_preserves_the_compose_manager_image_digest() {
+        let actions = project(&[json!({
+            "action": "compose_manager_started",
+            "image": IMAGE,
+            "timestamp": "2026-12-24T12:00:00Z"
+        })])
+        .unwrap();
+        assert_eq!(actions[0]["image"], IMAGE);
+        assert!(actions[0]["digest"].is_string());
+    }
+
+    #[test]
+    fn reconciliation_upgrades_a_legacy_manager_start_projection() {
+        let start = project(&[json!({
+            "action": "compose_manager_started",
+            "image": IMAGE,
+            "timestamp": "1970-01-01T00:00:01Z"
+        })])
+        .unwrap()
+        .remove(0);
+        let mut legacy_start = start.clone();
+        legacy_start.as_object_mut().unwrap().remove("image");
+        let deploy = action("compose_up", 2);
+        let previous = view(vec![legacy_start, deploy.clone()], 100);
+        let added = action("docker_clean", 110);
+
+        let advanced = previous
+            .advance(
+                &[start.clone(), deploy, added.clone()],
+                Duration::from_secs(120),
+            )
+            .unwrap();
+
+        assert_eq!(advanced.history[0]["image"], IMAGE);
+        assert_eq!(advanced.history[2], added);
+    }
+
+    #[test]
+    fn reconciliation_checks_the_whole_appended_sequence_for_repeats() {
+        let start = action("compose_manager_started", 1);
+        let prior = view(vec![start.clone()], 100);
+        let clean = action("docker_clean", 101);
+        let mut live = vec![start, clean.clone(), action("docker_evict", 101)];
+        prior.advance(&live, Duration::from_secs(102)).unwrap();
+        live.push(clean);
+        let error = prior.advance(&live, Duration::from_secs(102)).unwrap_err();
+        assert!(error.to_string().contains("replayed action"));
+    }
+
+    #[test]
+    fn reconciliation_orders_appended_actions_within_a_second() {
+        let start = action("compose_manager_started", 1);
+        let prior = view(vec![start.clone()], 100);
+        let mut up = action("compose_up", 101);
+        up["timestamp"] = json!("1970-01-01T00:01:41.800Z");
+        let mut down = action("compose_down", 101);
+        down["timestamp"] = json!("1970-01-01T00:01:41.900Z");
+        prior
+            .advance(
+                &[start.clone(), up.clone(), down.clone()],
+                Duration::from_secs(102),
+            )
+            .unwrap();
+        assert!(prior
+            .advance(&[start, down, up], Duration::from_secs(102))
+            .is_err());
+    }
+
+    #[test]
+    fn a_fresh_manager_can_replace_a_fully_rotated_log_without_inheriting_witnesses() {
+        let now = 2 * WINDOW;
+        let mut prior = view(
+            vec![
+                action("compose_manager_started", 1),
+                action("compose_up", 2),
+            ],
+            now - 20,
+        );
+        prior.visible = vec![0];
+        let live = [
+            action("compose_manager_started", now - 10),
+            action("compose_up", now),
+        ];
+        let mut next = prior.advance(&live, Duration::from_secs(now)).unwrap();
+        // The prior up is checked before pruning, but cannot be a witness.
+        assert_eq!(next.history[0], prior.history[1]);
+        assert_eq!(next.visible, [1, 2]);
+        next.retain_witnesses(&BTreeSet::from([2]));
+        assert_eq!(next.history, live);
+        assert_eq!(next.visible, [0, 1]);
+    }
+
     #[test]
     fn reconciliation_preserves_pruned_actions_and_requires_recent_overlap() {
         let now = 2 * WINDOW;
@@ -534,7 +672,10 @@ mod tests {
             now - 10,
         );
         let next = old
-            .advance(&[start.clone(), recent.clone(), stop.clone()], now)
+            .advance(
+                &[start.clone(), recent.clone(), stop.clone()],
+                Duration::from_secs(now),
+            )
             .unwrap();
         assert_eq!(next.visible, [0, 2, 3]);
         assert_eq!(
@@ -542,7 +683,10 @@ mod tests {
             [start.clone(), deploy, recent.clone(), stop.clone()]
         );
         assert!(next
-            .advance(&[start.clone(), recent.clone()], now + 120)
+            .advance(
+                &[start.clone(), recent.clone()],
+                Duration::from_secs(now + 120)
+            )
             .is_err());
         for (actions, at) in [
             (vec![start.clone(), stop], now),
@@ -554,7 +698,10 @@ mod tests {
             (vec![start.clone(), recent.clone()], now + WINDOW),
             (vec![start, recent, action("compose_down", 7)], now),
         ] {
-            assert!(old.advance(&actions, at).is_err(), "{actions:?} at {at}");
+            assert!(
+                old.advance(&actions, Duration::from_secs(at)).is_err(),
+                "{actions:?} at {at}"
+            );
         }
     }
 
@@ -594,11 +741,16 @@ mod tests {
     }
 
     fn signed_model(key: &SigningKey, issued: u64) -> Vec<u8> {
+        let mut allowlist: Value = serde_json::from_str(ALLOWLIST).unwrap();
+        allowlist["revision"] =
+            (super::super::deployment::compiled().unwrap().revision() + 1).into();
+        allowlist["compose_manager_images"] = json!([IMAGE]);
+        let allowlist = allowlist.to_string();
         let doc = Document {
             format: SCOPED_FORMAT.into(),
             model: Some(TARGETS[0].model.into()),
-            allowlist: Some(ALLOWLIST.into()),
-            policy: policy(),
+            policy: hex::encode(Sha256::digest(&allowlist)),
+            allowlist: Some(allowlist),
             issued,
             expires: issued + TTL,
             views: vec![View {
@@ -606,9 +758,7 @@ mod tests {
                 ..view(vec![action("compose_up", issued)], issued)
             }],
         };
-        let payload = serde_json::to_string(&doc).unwrap();
-        let signature = hex::encode(key.sign(payload.as_bytes()).to_bytes());
-        serde_json::to_vec(&json!({"payload":payload,"signature":signature})).unwrap()
+        signed_doc(key, &doc)
     }
 
     #[test]
@@ -622,9 +772,7 @@ mod tests {
         let raw = policy.to_string();
         doc.policy = hex::encode(Sha256::digest(&raw));
         doc.allowlist = Some(raw);
-        let payload = serde_json::to_string(&doc).unwrap();
-        let signature = hex::encode(key.sign(payload.as_bytes()).to_bytes());
-        let bytes = serde_json::to_vec(&json!({"payload":payload,"signature":signature})).unwrap();
+        let bytes = signed_doc(&key, &doc);
         let public = key.verifying_key();
         assert!(verify(&bytes, &public, 101, PolicyUse::Current).is_err());
         let (previous, list) = verify(&bytes, &public, 101, PolicyUse::Predecessor).unwrap();
@@ -768,7 +916,79 @@ mod tests {
     }
 
     #[test]
-    fn production_retention_fixture_cannot_hide_a_later_stop() {
+    fn pruning_keeps_both_a_retiring_down_and_its_earlier_up() {
+        let model = "example/model";
+        let policy = json!({
+            "schema_version": 1,
+            "network": "mainnet",
+            "revision": 1,
+            "compose_repo": "nearai/cvm-compose-files",
+            "versions": {
+                "prod/pack.yaml": {
+                    "a1": {
+                        "kind": "serving",
+                        "services": ["proxy", "proxy-glm"],
+                        "serving": {(model): ["proxy-glm"]}
+                    },
+                    "b2": {
+                        "kind": "serving",
+                        "services": ["proxy", "proxy-glm"],
+                        "serving": {(model): ["proxy"]}
+                    }
+                }
+            },
+            "targets": {(model): {"key_holders": ["proxy", "proxy-glm"]}}
+        });
+        let list = super::super::deployment::Allowlist::parse(&policy.to_string()).unwrap();
+        let history = vec![
+            action("compose_manager_started", 1),
+            // Only the second up serves the model through proxy-glm.
+            json!({
+                "action": "compose_up",
+                "file": "prod/pack.yaml",
+                "file_sha256": "b2",
+                "services": ["proxy-glm"]
+            }),
+            json!({
+                "action": "compose_up",
+                "file": "prod/pack.yaml",
+                "file_sha256": "a1",
+                "services": ["proxy-glm"]
+            }),
+            json!({
+                "action": "compose_down",
+                "file": "prod/pack.yaml",
+                "services": ["proxy-glm"]
+            }),
+            json!({
+                "action": "compose_up",
+                "file": "prod/pack.yaml",
+                "file_sha256": "b2",
+                "services": ["proxy"]
+            }),
+        ];
+        let mut checkpoint = View {
+            model: model.into(),
+            instance: "instance".into(),
+            key: "key".into(),
+            boot: "boot".into(),
+            observed: 10,
+            // Both earlier ups and the down have rotated out of the report.
+            visible: vec![0, 4],
+            history,
+        };
+        let (_, witnesses) = list
+            .check_lifetime_and_witnesses(&checkpoint.history, model)
+            .unwrap();
+        checkpoint.retain_witnesses(&witnesses);
+        assert_eq!(checkpoint.history[1]["file_sha256"], "a1");
+        assert_eq!(
+            list.check_live(&checkpoint.history, model).unwrap(),
+            "prod/pack.yaml@b2"
+        );
+    }
+
+    fn qwen_actions() -> Vec<Value> {
         let report: Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/near/qwen3.8-27b-report.json"
         ))
@@ -776,17 +996,50 @@ mod tests {
         let raw = report["model_attestations"][0]["compose_manager_attestation"]["actions"]
             .as_array()
             .unwrap();
-        let actions = project(raw).unwrap();
-        assert!(actions.iter().all(|a| a.get("image").is_none()
-            && a.get("tag").is_none()
-            && a.get("digest").is_some()));
+        project(raw).unwrap()
+    }
+
+    #[test]
+    fn rotation_requires_the_full_seven_days_including_fractional_seconds() {
+        let actions = qwen_actions();
+        let mut live = actions.clone();
+        let stage = live.remove(3);
+        assert_eq!(stage["action"], "compose_stage");
+        let boundary = timestamp(&stage).unwrap() + Duration::from_secs(WINDOW);
+        let previous = view(actions, boundary.as_secs() - 6 * 3600);
+
+        // The manager retains an action exactly at the cutoff, then drops it.
+        let before = boundary.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert!(previous.advance(&live, before).is_err());
+        assert!(previous.advance(&live, boundary).is_err());
+        let next = previous
+            .advance(&live, boundary + Duration::from_nanos(1))
+            .unwrap();
+        assert!(!next.visible.contains(&3));
+    }
+
+    #[test]
+    fn production_retention_fixture_keeps_a_later_retirement() {
+        let actions = qwen_actions();
+        assert!(actions
+            .iter()
+            .all(|action| { action.get("tag").is_none() && action.get("digest").is_some() }));
+        let manager_starts = actions
+            .iter()
+            .filter(|action| action["action"] == "compose_manager_started")
+            .collect::<Vec<_>>();
+        assert_ne!(manager_starts.len(), 0);
+        assert!(manager_starts
+            .iter()
+            .all(|action| action["image"].is_string()));
         let before = 1_796_910_827;
         let after = before + 86400;
         let previous = view(actions.clone(), before);
         let mut live = actions
             .iter()
             .filter(|a| {
-                timestamp(a).unwrap() + WINDOW >= after || a["action"] == "compose_manager_started"
+                timestamp(a).unwrap().as_secs() + WINDOW >= after
+                    || a["action"] == "compose_manager_started"
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -796,16 +1049,159 @@ mod tests {
             .check(&live, model)
             .unwrap_err()
             .is::<super::super::deployment::MissingDeployment>());
-        let updated = previous.advance(&live, after).unwrap();
+        let updated = previous.advance(&live, Duration::from_secs(after)).unwrap();
         assert!(list.check(&updated.history, model).is_ok());
         let mut stop = action("compose_down", after);
         stop["file"] = json!("prod/pack-small-models.yaml");
         live.push(stop);
-        let updated = previous.advance(&live, after).unwrap();
-        assert!(list
-            .check(&updated.history, model)
-            .unwrap_err()
-            .to_string()
-            .contains("stopped"));
+        let updated = previous.advance(&live, Duration::from_secs(after)).unwrap();
+        let error = list.check(&updated.history, model).unwrap_err();
+        assert!(
+            error.is::<super::super::deployment::MissingDeployment>(),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one matrix test covers both checkpoint formats and renewal intervals"
+    )]
+    fn legacy_and_scoped_checkpoints_renew_every_six_or_twelve_hours_through_rotation() {
+        const MODEL: &str = "z-ai/glm-5.3-flash";
+        const OLD_IMAGE: &str = "nearaidev/compose-manager@sha256:a0c073085684e12e19f31bb279fc8da663a374199bfecc47b04167ae79eaa766";
+        const PATH: &str = "prod/glm-5.3-flash-vllm-pd2x2.yaml";
+        const OLD_SHA: &str = "1c92e074af96b33f7dd7d12482c79700fd022d515f80860c1d6612c93e6b6e3d";
+        const NEW_SHA: &str = "0baa338087f3b6b0c17fc015c756cdd6f38b66b721f67ca916121a52efb3a23c";
+        const CURRENT: &str = include_str!("../../tests/fixtures/near/glm-holders-policy.json");
+
+        let key = SigningKey::from_bytes(&[73; 32]);
+        let signed_policy =
+            super::super::deployment::Allowlist::reviewed(CURRENT, PolicyUse::Current).unwrap();
+        let current_policy = hex::encode(Sha256::digest(CURRENT));
+        let at_text = |at: u64| {
+            DateTime::from_timestamp(i64::try_from(at).unwrap(), 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let projected = |raw: Value| project(&[raw]).unwrap().remove(0);
+        let start = |at: u64, image: &str| {
+            projected(serde_json::json!({
+                "action": "compose_manager_started",
+                "image": image,
+                "timestamp": at_text(at)
+            }))
+        };
+        let up = |at: u64, sha: &str, services: &[&str]| {
+            projected(serde_json::json!({
+                "action": "compose_up",
+                "file": PATH,
+                "file_sha256": sha,
+                "services": services,
+                "timestamp": at_text(at)
+            }))
+        };
+        let clean = |at: u64| {
+            projected(serde_json::json!({
+                "action": "docker_clean",
+                "timestamp": at_text(at)
+            }))
+        };
+
+        for cadence in [6 * 3600, 12 * 3600] {
+            for legacy in [true, false] {
+                let observed = 1_798_000_000;
+                let mut all = vec![
+                    start(observed - 100, OLD_IMAGE),
+                    up(observed - 90, OLD_SHA, &["proxy-glm53"]),
+                ];
+                let mut history = all.clone();
+                if legacy {
+                    // v1 projections did not publish the image, but their digest
+                    // still binds the full action and lets the next report restore it.
+                    history[0].as_object_mut().unwrap().remove("image");
+                }
+                let initial = View {
+                    model: MODEL.into(),
+                    observed,
+                    visible: (0..history.len()).collect(),
+                    history: history.clone(),
+                    ..view(Vec::new(), observed)
+                };
+                let doc = if legacy {
+                    Document {
+                        format: FORMAT.into(),
+                        model: None,
+                        allowlist: None,
+                        policy: policy(),
+                        issued: observed,
+                        expires: observed + TTL,
+                        views: vec![initial],
+                    }
+                } else {
+                    Document {
+                        format: SCOPED_FORMAT.into(),
+                        model: Some(MODEL.into()),
+                        allowlist: Some(CURRENT.into()),
+                        policy: current_policy.clone(),
+                        issued: observed,
+                        expires: observed + TTL,
+                        views: vec![initial],
+                    }
+                };
+                let purpose = if legacy {
+                    PolicyUse::Predecessor
+                } else {
+                    PolicyUse::Current
+                };
+                let (decoded, _) = verify(
+                    &signed_doc(&key, &doc),
+                    &key.verifying_key(),
+                    observed,
+                    purpose,
+                )
+                .unwrap();
+                let mut view = decoded.views.into_iter().next().unwrap();
+
+                let end = observed + 15 * 86400;
+                let mut now = observed + cadence;
+                while now <= end {
+                    if now == observed + 6 * 86400 || now == observed + 12 * 86400 {
+                        all.push(start(now - 20, IMAGE));
+                        all.push(up(now - 10, NEW_SHA, &["proxy-glm53-a", "proxy-glm53-b"]));
+                    }
+                    all.push(clean(now));
+                    let live = all
+                        .iter()
+                        .filter(|action| timestamp(action).unwrap().as_secs() + WINDOW >= now)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let mut next = view.advance(&live, Duration::from_secs(now)).unwrap();
+                    let (_, witnesses) = signed_policy
+                        .check_lifetime_and_witnesses(&next.history, MODEL)
+                        .unwrap();
+                    next.retain_witnesses(&witnesses);
+
+                    let renewed = Document {
+                        format: SCOPED_FORMAT.into(),
+                        model: Some(MODEL.into()),
+                        allowlist: Some(CURRENT.into()),
+                        policy: current_policy.clone(),
+                        issued: now,
+                        expires: now + TTL,
+                        views: vec![next],
+                    };
+                    let (doc, _) = verify(
+                        &signed_doc(&key, &renewed),
+                        &key.verifying_key(),
+                        now,
+                        PolicyUse::Current,
+                    )
+                    .unwrap();
+                    view = doc.views.into_iter().next().unwrap();
+                    now += cadence;
+                }
+            }
+        }
     }
 }

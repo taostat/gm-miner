@@ -12,3 +12,8 @@ Quotes, event logs and compose-manager actions are byte-for-byte as served.
 `test_ca.der`, `test_leaf.der` and `test_leaf_key.pk8` are a throwaway P-256
 PKI for the tests' local TLS gateway: a root trusted only by those tests and
 a leaf for `cloud-api.near.ai` it signed. The key protects nothing.
+
+`glm-actions-19aea169.json` and `glm-actions-78ca8618.json` are the
+compose-manager action logs two instances served for `z-ai/glm-5.3-flash` on
+2026-12-23, as returned in the same report. `glm-holders-policy.json` is a
+deployment policy that reviews every version those logs name.

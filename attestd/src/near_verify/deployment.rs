@@ -21,8 +21,7 @@ pub(super) enum PolicyUse {
 }
 
 /// Action kinds that neither run a compose version nor touch a container.
-const INERT_ACTIONS: [&str; 7] = [
-    "compose_manager_started",
+const INERT_ACTIONS: [&str; 6] = [
     "dstack_agent_start",
     "dstack_agent_stop",
     "dstack_agent_restart",
@@ -41,6 +40,8 @@ pub struct Allowlist {
     network: String,
     revision: u64,
     compose_repo: String,
+    #[serde(default)]
+    compose_manager_images: BTreeSet<String>,
     versions: Versions,
     targets: BTreeMap<String, Target>,
 }
@@ -64,18 +65,6 @@ struct Version {
     /// model -> the services a request for it passes through in this version.
     #[serde(default)]
     serving: BTreeMap<String, BTreeSet<String>>,
-}
-
-/// A version described by a registry lease.
-pub(super) struct LeasedVersion(Version);
-
-impl LeasedVersion {
-    pub(super) fn parse(scope: Value) -> Result<Self> {
-        let version: Version =
-            serde_json::from_value(scope).context("decode leased compose scope")?;
-        version.validate()?;
-        Ok(Self(version))
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -104,6 +93,7 @@ struct Action<'a> {
     file: Option<&'a str>,
     sha: Option<&'a str>,
     services: Option<BTreeSet<&'a str>>,
+    image: Option<&'a str>,
 }
 
 impl<'a> Action<'a> {
@@ -112,19 +102,26 @@ impl<'a> Action<'a> {
         let kind = text("action").context("compose-manager action has no kind")?;
         let services = match value.get("services") {
             None | Some(Value::Null) => None,
-            Some(Value::Array(names)) => Some(
-                names
+            Some(Value::Array(names)) => {
+                let names = names
                     .iter()
                     .map(|name| name.as_str().context("service name is not a string"))
-                    .collect::<Result<_>>()?,
-            ),
+                    .collect::<Result<BTreeSet<_>>>()?;
+                (!names.is_empty()).then_some(names)
+            }
             Some(_) => bail!("compose-manager {kind} services is not a list"),
+        };
+        let optional_text = |name: &str| match value.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.as_str())),
+            Some(_) => bail!("compose-manager {kind} {name} is not a string"),
         };
         Ok(Self {
             kind,
-            file: text("file"),
-            sha: text("file_sha256"),
+            file: optional_text("file")?,
+            sha: optional_text("file_sha256")?,
             services,
+            image: optional_text("image")?,
         })
     }
 
@@ -146,7 +143,7 @@ fn parse_actions(actions: &[Value]) -> Result<Vec<Action<'_>>> {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("no retained action deployed a {0} key holder")]
+#[error("no retained action leaves a {0} key holder deployed")]
 pub(super) struct MissingDeployment(String);
 
 impl Allowlist {
@@ -166,6 +163,19 @@ impl Allowlist {
             list.network == "mainnet" || list.network == "testnet",
             "NEAR compose allow-list network {:?} is unknown",
             list.network
+        );
+        ensure!(
+            list.compose_manager_images.iter().all(|image| {
+                image
+                    .strip_prefix("nearaidev/compose-manager@sha256:")
+                    .is_some_and(|digest| {
+                        digest.len() == 64
+                            && digest
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    })
+            }),
+            "NEAR compose allow-list contains an invalid compose-manager image digest"
         );
         for (path, shas) in &list.versions {
             for (sha, version) in shas {
@@ -189,15 +199,61 @@ impl Allowlist {
     pub(super) fn reviewed(raw: &str, purpose: PolicyUse) -> Result<Self> {
         let candidate = Self::parse(raw)?;
         let base = compiled()?;
-        let earlier = purpose == PolicyUse::Predecessor && candidate.revision < base.revision;
         ensure!(
-            candidate.targets == base.targets
+            purpose == PolicyUse::Predecessor || !candidate.compose_manager_images.is_empty(),
+            "signed deployment policy has no reviewed compose-manager image digests"
+        );
+        let earlier = purpose == PolicyUse::Predecessor && candidate.revision < base.revision;
+        let same_models = candidate.targets.keys().eq(base.targets.keys());
+        let includes_compiled_holders = base.targets.iter().all(|(model, target)| {
+            candidate
+                .targets
+                .get(model)
+                .is_some_and(|signed| target.key_holders.is_subset(&signed.key_holders))
+        });
+        ensure!(
+            same_models
+                && includes_compiled_holders
+                && candidate.added_holders_use_compiled_paths(base)
                 && candidate.network == base.network
                 && candidate.compose_repo == base.compose_repo
                 && (candidate.revision > base.revision || raw == ALLOWLIST || earlier),
             "signed deployment policy changed the pinned targets, network, repository or revision"
         );
         Ok(candidate)
+    }
+
+    /// Whether every path serving a model through a new holder identifies one
+    /// exact compiled holder as its predecessor.
+    fn added_holders_use_compiled_paths(&self, base: &Self) -> bool {
+        for (model, signed) in &self.targets {
+            let Some(compiled) = base.targets.get(model) else {
+                return false;
+            };
+            for holder in signed.key_holders.difference(&compiled.key_holders) {
+                let mut predecessor = None;
+                for versions in self.versions.values() {
+                    let serves_through = |holder: &String| {
+                        versions
+                            .values()
+                            .any(|version| version.serves(model, holder))
+                    };
+                    if serves_through(holder) {
+                        let mut predecessors = compiled
+                            .key_holders
+                            .iter()
+                            .filter(|predecessor| serves_through(predecessor));
+                        let (Some(only), None) = (predecessors.next(), predecessors.next()) else {
+                            return false;
+                        };
+                        if predecessor.replace(only).is_some_and(|old| old != only) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     #[must_use]
@@ -209,41 +265,60 @@ impl Allowlist {
     pub fn check(&self, actions: &[Value], model: &str) -> Result<String> {
         let actions = parse_actions(actions)?;
         self.check_actions(&actions)?;
-        self.check_parsed(&actions, model)
+        Ok(self.check_parsed(&actions, model)?.0)
     }
 
-    fn check_parsed(&self, actions: &[Action<'_>], model: &str) -> Result<String> {
+    /// The deployed `path@sha` list, plus the indices of the actions that witness it.
+    fn check_parsed(
+        &self,
+        actions: &[Action<'_>],
+        model: &str,
+    ) -> Result<(String, BTreeSet<usize>)> {
         let target = self
             .targets
             .get(model)
             .with_context(|| format!("no reviewed NEAR deployment serves {model}"))?;
         let mut deployed = BTreeSet::new();
+        let mut witnesses = BTreeSet::new();
         for holder in &target.key_holders {
             let Some(latest) = actions
                 .iter()
-                .rev()
-                .find(|action| self.touches(action, holder))
+                .rposition(|action| self.touches(action, holder))
             else {
                 continue;
             };
-            let (path, sha, version) = self.deployed(latest, &format!("key holder {holder}"))?;
+            let retired = actions[latest].kind == "compose_down";
+            let (up, role) = if retired {
+                let up = self.up_before(actions, latest, holder)?;
+                (up, format!("key holder {holder} before compose_down"))
+            } else {
+                (latest, format!("key holder {holder}"))
+            };
+            witnesses.insert(latest);
+            witnesses.insert(up);
+            let (path, sha, version) = self.deployed(&actions[up], &role)?;
             ensure!(
                 version.serves(model, holder),
                 "{path}@{sha} does not serve {model} through key holder {holder}"
             );
-            deployed.insert(format!("{path}@{sha}"));
+            if !retired {
+                deployed.insert(format!("{path}@{sha}"));
+            }
         }
         if deployed.is_empty() {
             return Err(MissingDeployment(model.to_owned()).into());
         }
-        Ok(deployed.into_iter().collect::<Vec<_>>().join(", "))
+        Ok((
+            deployed.into_iter().collect::<Vec<_>>().join(", "),
+            witnesses,
+        ))
     }
 
     pub(super) fn check_live(&self, actions: &[Value], model: &str) -> Result<String> {
         let parsed = parse_actions(actions)?;
         self.check_actions(&parsed)?;
         let (start, _) = lifetime_start(actions).context("no deployment manager start")?;
-        self.check_parsed(&parsed[start..], model)
+        Ok(self.check_parsed(&parsed[start..], model)?.0)
     }
 
     pub(super) fn check_lifetime_and_witnesses(
@@ -254,9 +329,7 @@ impl Allowlist {
         let parsed = parse_actions(actions)?;
         self.check_actions(&parsed)?;
         let (start, _) = lifetime_start(actions).context("no deployment manager start")?;
-        let current = &parsed[start..];
-        let deployed = self.check_parsed(current, model)?;
-        let witnesses = self.holder_witnesses_parsed(current, model)?;
+        let (deployed, witnesses) = self.check_parsed(&parsed[start..], model)?;
         Ok((
             deployed,
             witnesses.into_iter().map(|index| index + start).collect(),
@@ -270,21 +343,14 @@ impl Allowlist {
         Ok(())
     }
 
-    fn holder_witnesses_parsed(
-        &self,
-        actions: &[Action<'_>],
-        model: &str,
-    ) -> Result<BTreeSet<usize>> {
-        let target = self.targets.get(model).context("unknown NEAR model")?;
-        Ok(target
-            .key_holders
+    /// The latest `compose_up` touching `holder` before the stop at `down`.
+    fn up_before(&self, actions: &[Action<'_>], down: usize, holder: &str) -> Result<usize> {
+        actions[..down]
             .iter()
-            .filter_map(|holder| {
-                actions
-                    .iter()
-                    .rposition(|action| self.touches(action, holder))
+            .rposition(|action| action.kind == "compose_up" && self.touches(action, holder))
+            .with_context(|| {
+                format!("compose_down for key holder {holder} has no earlier touching compose_up")
             })
-            .collect())
     }
 
     fn all_versions(&self) -> impl Iterator<Item = (&str, &str, &Version)> {
@@ -296,27 +362,6 @@ impl Allowlist {
 
     fn version(&self, path: &str, sha: &str) -> Option<&Version> {
         self.versions.get(path)?.get(sha)
-    }
-
-    pub(super) fn reviews(&self, path: &str, sha: &str) -> bool {
-        self.version(path, sha).is_some()
-    }
-
-    /// A private copy that also accepts the leased versions; reviewed ones are kept as signed.
-    pub(super) fn with_leases(
-        &self,
-        leases: impl IntoIterator<Item = (String, String, LeasedVersion)>,
-    ) -> Self {
-        let mut merged = self.clone();
-        for (path, sha, LeasedVersion(version)) in leases {
-            merged
-                .versions
-                .entry(path)
-                .or_default()
-                .entry(sha)
-                .or_insert(version);
-        }
-        merged
     }
 
     /// The reviewed version `action` brought up; a stop or unknown version fails.
@@ -344,29 +389,77 @@ impl Allowlist {
     }
 
     fn check_action(&self, action: &Action<'_>) -> Result<()> {
+        if action.kind != "compose_manager_started" {
+            ensure!(
+                action.image.is_none(),
+                "compose-manager {} unexpectedly names an image",
+                action.kind
+            );
+        }
+        // Up and stage must supply a version. A version on any other
+        // event is optional, but still belongs to the signed policy.
+        if action.sha.is_some() || matches!(action.kind, "compose_up" | "compose_stage") {
+            let (Some(path), Some(sha)) = (action.file, action.sha) else {
+                bail!("compose-manager {} names no file version", action.kind);
+            };
+            let version = self
+                .version(path, sha)
+                .with_context(|| format!("{} of unreviewed {path}@{sha}", action.kind))?;
+            if let Some(services) = &action.services {
+                // A stage starts nothing, so it may name a sibling version's service.
+                let staged = action.kind == "compose_stage";
+                ensure!(
+                    services.iter().all(|service| {
+                        version.services.contains(*service)
+                            || (staged && self.path_defines(path, service))
+                    }),
+                    "{} of {path}@{sha} names a service it does not define",
+                    action.kind
+                );
+            }
+        } else if action.kind == "compose_down"
+            || action.file.is_some()
+            || action.services.is_some()
+        {
+            let path = action
+                .file
+                .with_context(|| format!("{} names no file", action.kind))?;
+            ensure!(
+                self.versions
+                    .get(path)
+                    .is_some_and(|versions| !versions.is_empty()),
+                "{} of unreviewed {path}",
+                action.kind
+            );
+            if let Some(services) = &action.services {
+                ensure!(
+                    services
+                        .iter()
+                        .all(|service| self.path_defines(path, service)),
+                    "{} of {path} names a service it does not define",
+                    action.kind
+                );
+            }
+        }
         match action.kind {
-            "compose_up" | "compose_stage" => {
-                let (Some(path), Some(sha)) = (action.file, action.sha) else {
-                    bail!("compose-manager {} names no file version", action.kind);
-                };
-                let version = self
-                    .version(path, sha)
-                    .with_context(|| format!("{} of unreviewed {path}@{sha}", action.kind))?;
-                if let Some(services) = &action.services {
-                    ensure!(
-                        services
-                            .iter()
-                            .all(|service| version.services.contains(*service)),
-                        "{} of {path}@{sha} names a service it does not define",
-                        action.kind
-                    );
+            "compose_manager_started" => {
+                if self.compose_manager_images.is_empty() {
+                    return Ok(());
                 }
+                let image = action
+                    .image
+                    .context("compose-manager start has no image digest")?;
+                ensure!(
+                    self.compose_manager_images.contains(image),
+                    "compose-manager image {image} is not reviewed"
+                );
                 Ok(())
             }
             // A clean prunes only stopped containers and unused images and
             // volumes; an evict deletes one model's cache (its `container` is a
             // model id) and refuses while that model is served.
-            "compose_down" | "docker_restart" | "docker_clean" | "docker_evict" => Ok(()),
+            "compose_up" | "compose_stage" | "compose_down" | "docker_restart" | "docker_clean"
+            | "docker_evict" => Ok(()),
             kind if INERT_ACTIONS.contains(&kind) => Ok(()),
             kind => bail!("compose-manager action {kind} is not understood"),
         }
@@ -389,7 +482,11 @@ impl Allowlist {
         ) {
             return version.services.contains(service);
         }
-        self.versions.get(path).is_none_or(|versions| {
+        self.path_defines(path, service)
+    }
+
+    fn path_defines(&self, path: &str, service: &str) -> bool {
+        self.versions.get(path).is_some_and(|versions| {
             versions
                 .values()
                 .any(|version| version.services.contains(service))
@@ -432,7 +529,11 @@ mod tests {
     use serde_json::json;
 
     const MODEL: &str = "Qwen/Qwen3.8-27B";
+    const GLM_MODEL: &str = "z-ai/glm-5.3-flash";
     const PACK: &str = "prod/pack.yaml";
+    const GLM_POLICY: &str = include_str!("../../tests/fixtures/near/glm-holders-policy.json");
+    const GLM_PATH: &str = "prod/glm-5.3-flash-vllm-pd2x2.yaml";
+    const MANAGER_IMAGE: &str = "nearaidev/compose-manager@sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814";
 
     fn serving(services: &[&str], chain: &[&str]) -> Value {
         json!({"kind": "serving", "services": services, "serving": {MODEL: chain}})
@@ -468,21 +569,303 @@ mod tests {
         Allowlist::parse(&file().to_string()).unwrap()
     }
 
+    fn two_holder_list() -> Allowlist {
+        let mut two = file();
+        two["targets"][MODEL]["key_holders"] = json!(["proxy", "proxy-glm"]);
+        two["versions"][PACK]["c3"]["serving"][MODEL] = json!(["engine-old", "proxy-glm"]);
+        Allowlist::parse(&two.to_string()).unwrap()
+    }
+
     fn up(path: &str, sha: &str, services: Option<&[&str]>) -> Value {
         json!({"action": "compose_up", "file": path, "file_sha256": sha, "services": services})
+    }
+
+    fn stage(path: &str, sha: &str, services: Option<&[&str]>) -> Value {
+        json!({"action": "compose_stage", "file": path, "file_sha256": sha, "services": services})
     }
 
     fn down(path: &str, services: Option<&[&str]>) -> Value {
         json!({"action": "compose_down", "file": path, "services": services})
     }
 
+    fn glm_actions_19() -> Vec<Value> {
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/near/glm-actions-19aea169.json"
+        ))
+        .unwrap()
+    }
+
+    fn glm_actions_78() -> Vec<Value> {
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/near/glm-actions-78ca8618.json"
+        ))
+        .unwrap()
+    }
+
     fn check(actions: &[Value]) -> Result<String> {
         list().check(actions, MODEL)
+    }
+
+    fn reviewed_targets_fail(policy: &Value) {
+        let raw = policy.to_string();
+        for purpose in [PolicyUse::Current, PolicyUse::Predecessor] {
+            let error = Allowlist::reviewed(&raw, purpose).unwrap_err();
+            assert!(format!("{error:#}").contains("pinned targets"), "{error:#}");
+        }
     }
 
     fn fails_with(actions: &[Value], expected: &str) {
         let error = check(actions).unwrap_err();
         assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
+
+    #[test]
+    fn a_signed_policy_keeps_compiled_models_and_adds_holders_only() {
+        const SHA: &str = "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145";
+        let accepted = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
+        // The next survey must be able to renew from the expanded policy.
+        Allowlist::reviewed(GLM_POLICY, PolicyUse::Predecessor).unwrap();
+        // The replica log starts both together, so either one could mask a missing holder.
+        for holder in ["proxy-glm53-a", "proxy-glm53-b"] {
+            let actions = [up(GLM_PATH, SHA, Some(&[holder]))];
+            assert_eq!(
+                accepted.check(&actions, GLM_MODEL).unwrap(),
+                format!("{GLM_PATH}@{SHA}")
+            );
+        }
+
+        let original: Value = serde_json::from_str(GLM_POLICY).unwrap();
+        let mut missing_holder = original.clone();
+        missing_holder["targets"][GLM_MODEL]["key_holders"] =
+            json!(["proxy-glm53-a", "proxy-glm53-b"]);
+        reviewed_targets_fail(&missing_holder);
+
+        let mut added_model = original.clone();
+        let added_model_name = "example/extra-model";
+        added_model["versions"][GLM_PATH][SHA]["serving"][added_model_name] =
+            json!(["proxy-glm53-a"]);
+        added_model["targets"][added_model_name] = json!({"key_holders": ["proxy-glm53-a"]});
+        reviewed_targets_fail(&added_model);
+
+        let mut removed_model = original;
+        let removed = removed_model["targets"]
+            .as_object_mut()
+            .unwrap()
+            .remove(GLM_MODEL);
+        assert!(removed.is_some());
+        reviewed_targets_fail(&removed_model);
+    }
+
+    #[test]
+    fn compose_manager_start_images_must_be_listed_by_the_signed_policy() {
+        const SHA: &str = "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145";
+        let policy = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
+
+        let actions = [
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            up(GLM_PATH, SHA, Some(&["proxy-glm53-a"])),
+        ];
+        let result = policy.check_live(&actions, GLM_MODEL);
+        assert!(result.is_ok(), "{result:?}");
+
+        for start in [
+            json!({"action": "compose_manager_started", "image": "nearaidev/compose-manager@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
+            json!({"action": "compose_manager_started"}),
+            json!({"action": "compose_manager_started", "image": 7}),
+        ] {
+            let actions = [start, up(GLM_PATH, SHA, Some(&["proxy-glm53-a"]))];
+            assert!(policy.check_live(&actions, GLM_MODEL).is_err());
+        }
+
+        let unexpected = [
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            json!({"action": "compose_up", "file": GLM_PATH, "file_sha256": SHA, "services": ["proxy-glm53-a"], "image": "nearaidev/compose-manager@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
+        ];
+        assert!(policy.check_live(&unexpected, GLM_MODEL).is_err());
+    }
+
+    #[test]
+    fn every_presented_manager_image_must_be_listed_even_after_restart() {
+        const OLD_SHA: &str = "1c92e074af96b33f7dd7d12482c79700fd022d515f80860c1d6612c93e6b6e3d";
+        const SHA: &str = "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145";
+        const OLD_IMAGE: &str = "nearaidev/compose-manager@sha256:a0c073085684e12e19f31bb279fc8da663a374199bfecc47b04167ae79eaa766";
+
+        let mut raw: Value = serde_json::from_str(GLM_POLICY).unwrap();
+        raw["compose_manager_images"] = json!([OLD_IMAGE, MANAGER_IMAGE]);
+        let policy = Allowlist::reviewed(&raw.to_string(), PolicyUse::Current).unwrap();
+        let actions = [
+            json!({"action": "compose_manager_started", "image": OLD_IMAGE}),
+            up(GLM_PATH, OLD_SHA, Some(&["proxy-glm53"])),
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            up(GLM_PATH, SHA, Some(&["proxy-glm53-a"])),
+        ];
+
+        let result = policy.check_live(&actions, GLM_MODEL);
+        assert!(result.is_ok(), "{result:?}");
+
+        raw["compose_manager_images"] = json!([MANAGER_IMAGE]);
+        let policy = Allowlist::reviewed(&raw.to_string(), PolicyUse::Current).unwrap();
+        assert!(policy.check_live(&actions, GLM_MODEL).is_err());
+
+        let missing_historical_image = [
+            json!({"action": "compose_manager_started"}),
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            up(GLM_PATH, SHA, Some(&["proxy-glm53-a"])),
+        ];
+        assert!(policy
+            .check_live(&missing_historical_image, GLM_MODEL)
+            .unwrap_err()
+            .to_string()
+            .contains("no image digest"));
+    }
+
+    #[test]
+    fn a_current_signed_policy_must_name_compose_manager_images() {
+        let mut policy: Value = serde_json::from_str(GLM_POLICY).unwrap();
+        policy
+            .as_object_mut()
+            .unwrap()
+            .remove("compose_manager_images");
+        assert!(Allowlist::reviewed(&policy.to_string(), PolicyUse::Current).is_err());
+        assert!(Allowlist::reviewed(&policy.to_string(), PolicyUse::Predecessor).is_ok());
+    }
+
+    #[test]
+    fn added_holders_must_share_a_path_with_a_compiled_holder() {
+        // The fixture serves proxy-glm53-a and -b on a path that also serves
+        // through the compiled proxy-glm53 holder.
+        let policy = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
+
+        let mut unrelated: Value = serde_json::from_str(GLM_POLICY).unwrap();
+        // The valid path for -a cannot qualify a second path where the
+        // compiled holder serves only Qwen.
+        let scope = json!({
+            "kind": "serving",
+            "services": ["proxy-glm53", "proxy-glm53-a"],
+            "serving": {GLM_MODEL: ["proxy-glm53-a"], MODEL: ["proxy-glm53"]},
+        });
+        unrelated["versions"]["prod/unrelated.yaml"]["u1"] = scope.clone();
+        reviewed_targets_fail(&unrelated);
+
+        // A version absent from the signed revision is rejected even on a
+        // path where the holder rename itself is authorised.
+        let sha = "ab".repeat(32);
+        let actions = [
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            up(GLM_PATH, &sha, Some(&["proxy-glm53-a"])),
+        ];
+        assert!(policy
+            .check_live(&actions, GLM_MODEL)
+            .unwrap_err()
+            .to_string()
+            .contains("unreviewed"));
+    }
+
+    #[test]
+    fn an_added_holder_must_have_one_unambiguous_compiled_predecessor_per_path() {
+        let mut base_policy = file();
+        base_policy["targets"][MODEL]["key_holders"] = json!(["proxy", "proxy-glm"]);
+        base_policy["versions"][PACK]["c3"]["serving"][MODEL] = json!(["engine-old", "proxy-glm"]);
+        let old_glm_version = base_policy["versions"][PACK]
+            .as_object_mut()
+            .unwrap()
+            .remove("c3")
+            .unwrap();
+        base_policy["versions"]["prod/glm.yaml"]["c3"] = old_glm_version.clone();
+        let base = Allowlist::parse(&base_policy.to_string()).unwrap();
+
+        let mut candidate_policy = base_policy.clone();
+        candidate_policy["targets"][MODEL]["key_holders"] =
+            json!(["proxy", "proxy-glm", "proxy-new"]);
+        candidate_policy["versions"][PACK]["e5"] = serving(&["proxy-new"], &["proxy-new"]);
+        let candidate = Allowlist::parse(&candidate_policy.to_string()).unwrap();
+        assert!(candidate.added_holders_use_compiled_paths(&base));
+
+        let mut conflicting_paths = candidate_policy.clone();
+        conflicting_paths["versions"]["prod/glm.yaml"]["g7"] =
+            serving(&["proxy-new"], &["proxy-new"]);
+        let conflicting = Allowlist::parse(&conflicting_paths.to_string()).unwrap();
+        assert!(!conflicting.added_holders_use_compiled_paths(&base));
+
+        // Once both compiled holders appear on that path, the policy no
+        // longer says which old holder proxy-new replaces.
+        candidate_policy["versions"][PACK]["f6"] = old_glm_version;
+        let ambiguous = Allowlist::parse(&candidate_policy.to_string()).unwrap();
+        assert!(!ambiguous.added_holders_use_compiled_paths(&base));
+    }
+
+    #[test]
+    fn holder_changes_preserve_network_repository_and_revision_checks() {
+        let original: Value = serde_json::from_str(GLM_POLICY).unwrap();
+        for (field, value) in [
+            ("network", json!("testnet")),
+            ("compose_repo", json!("example/other-repo")),
+            ("revision", json!(compiled().unwrap().revision())),
+        ] {
+            let mut policy = original.clone();
+            policy[field] = value;
+            let raw = policy.to_string();
+            Allowlist::parse(&raw).unwrap();
+            for purpose in [PolicyUse::Current, PolicyUse::Predecessor] {
+                assert!(Allowlist::reviewed(&raw, purpose).is_err(), "{field}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_policy_with_added_holders_verifies_both_glm_replica_logs() {
+        let policy = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
+        let renamed = glm_actions_19();
+        let unchanged = glm_actions_78();
+        assert!(policy.check_live(&renamed, GLM_MODEL).is_ok());
+        assert!(policy.check_live(&unchanged, GLM_MODEL).is_ok());
+
+        let compiled_error = compiled()
+            .unwrap()
+            .check_live(&renamed, GLM_MODEL)
+            .unwrap_err();
+        assert!(
+            format!("{compiled_error:#}")
+                .contains("unreviewed prod/glm-5.3-flash-vllm-pd2x2.yaml@"),
+            "{compiled_error:#}"
+        );
+
+        let mut old_targets: Value = serde_json::from_str(GLM_POLICY).unwrap();
+        old_targets["targets"][GLM_MODEL]["key_holders"] = json!(["proxy-glm53"]);
+        // A newer policy can also keep the compiled holders unchanged.
+        let raw = old_targets.to_string();
+        Allowlist::reviewed(&raw, PolicyUse::Predecessor).unwrap();
+        let old_targets = Allowlist::reviewed(&raw, PolicyUse::Current).unwrap();
+        let retired_error = old_targets.check_live(&renamed, GLM_MODEL).unwrap_err();
+        assert!(retired_error.is::<MissingDeployment>(), "{retired_error:#}");
+    }
+
+    #[test]
+    fn a_signed_policy_accepts_the_0baa_pd2x2_version_for_both_holders() {
+        const SHA: &str = "0baa338087f3b6b0c17fc015c756cdd6f38b66b721f67ca916121a52efb3a23c";
+
+        let policy = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
+        let actions = [
+            json!({"action": "compose_manager_started", "image": MANAGER_IMAGE}),
+            up(GLM_PATH, SHA, Some(&["proxy-glm53-a", "proxy-glm53-b"])),
+        ];
+        assert_eq!(
+            policy.check_live(&actions, GLM_MODEL).unwrap(),
+            format!("{GLM_PATH}@{SHA}")
+        );
+
+        let mut without_version: Value = serde_json::from_str(GLM_POLICY).unwrap();
+        without_version["versions"][GLM_PATH]
+            .as_object_mut()
+            .unwrap()
+            .remove(SHA);
+        let without_version =
+            Allowlist::reviewed(&without_version.to_string(), PolicyUse::Current).unwrap();
+        let error = without_version.check_live(&actions, GLM_MODEL).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("unreviewed {GLM_PATH}@{SHA}")),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -522,6 +905,14 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_services_list_uses_the_compose_default_selection() {
+        fails_with(
+            &[up(PACK, "a1", Some(&["proxy"])), up(PACK, "d4", Some(&[]))],
+            "does not serve",
+        );
+    }
+
+    #[test]
     fn reviewed_utility_and_bookkeeping_actions_do_not_decide() {
         let actions = [
             up(PACK, "a1", None),
@@ -553,13 +944,58 @@ mod tests {
     }
 
     #[test]
+    fn a_stage_may_name_a_service_from_a_sibling_version() {
+        let mut scope = file();
+        scope["versions"][PACK]["a1"]["services"] = json!(["engine", "proxy"]);
+        scope["versions"][PACK]["b2"]["services"] = json!(["engine", "proxy", "sibling-only"]);
+        let list = Allowlist::parse(&scope.to_string()).unwrap();
+        let actions = [
+            up(PACK, "a1", Some(&["proxy"])),
+            stage(PACK, "a1", Some(&["sibling-only"])),
+        ];
+        assert!(list.check(&actions, MODEL).is_ok());
+    }
+
+    #[test]
+    fn every_staged_service_must_be_reviewed_for_that_path() {
+        // Only prod/util.yaml defines certbot.
+        for service in ["unknown", "certbot"] {
+            fails_with(
+                &[
+                    up(PACK, "a1", Some(&["proxy"])),
+                    stage(PACK, "a1", Some(&["engine", service])),
+                ],
+                "does not define",
+            );
+        }
+    }
+
+    #[test]
+    fn a_compose_up_cannot_name_a_sibling_only_service() {
+        let mut scope = file();
+        scope["versions"][PACK]["a1"]["services"] = json!(["engine", "proxy"]);
+        scope["versions"][PACK]["b2"]["services"] = json!(["engine", "proxy", "sibling-only"]);
+        let list = Allowlist::parse(&scope.to_string()).unwrap();
+        let actions = [
+            up(PACK, "a1", Some(&["proxy"])),
+            up(PACK, "a1", Some(&["engine", "sibling-only"])),
+        ];
+        let error = list.check(&actions, MODEL).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("does not define"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn every_key_holder_the_log_touches_must_serve_the_model() {
         let mut two = file();
         two["targets"][MODEL]["key_holders"] = json!(["proxy", "proxy-glm"]);
         two["versions"][PACK]["c3"]["serving"][MODEL] = json!(["engine-old", "proxy-glm"]);
         let two = Allowlist::parse(&two.to_string()).unwrap();
         let stale = [
-            up(PACK, "d4", Some(&["proxy-glm"])),
+            // b2 serves this model through proxy alone, even though it defines both.
+            up(PACK, "b2", Some(&["proxy-glm"])),
             up(PACK, "a1", Some(&["proxy"])),
         ];
         let error = two.check(&stale, MODEL).unwrap_err();
@@ -578,14 +1014,156 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_key_holder_fails() {
-        fails_with(
-            &[up(PACK, "a1", None), down(PACK, Some(&["proxy"]))],
-            "stopped",
+    fn a_down_after_a_reviewed_up_is_allowed_when_another_holder_is_up() {
+        let two = two_holder_list();
+        let actions = [
+            json!({"action": "compose_manager_started"}),
+            up(PACK, "c3", Some(&["proxy-glm"])),
+            down(PACK, Some(&["proxy-glm"])),
+            up(PACK, "a1", Some(&["proxy"])),
+            json!({"action": "docker_restart", "container": "proxy-glm"}),
+        ];
+        let (deployed, witnesses) = two.check_lifetime_and_witnesses(&actions, MODEL).unwrap();
+        assert_eq!(deployed, "prod/pack.yaml@a1");
+        assert_eq!(witnesses, BTreeSet::from([1, 2, 3]));
+        assert_eq!(two.check_live(&actions, MODEL).unwrap(), deployed);
+    }
+
+    #[test]
+    fn a_path_wide_down_uses_touching_ups_for_each_holder() {
+        let two = two_holder_list();
+        let actions = [
+            json!({"action": "compose_manager_started"}),
+            up(PACK, "c3", Some(&["proxy-glm"])),
+            up(PACK, "a1", Some(&["proxy"])),
+            down(PACK, None),
+            up(PACK, "a1", Some(&["proxy"])),
+        ];
+        let (deployed, witnesses) = two.check_lifetime_and_witnesses(&actions, MODEL).unwrap();
+        assert_eq!(deployed, "prod/pack.yaml@a1");
+        assert_eq!(witnesses, BTreeSet::from([1, 3, 4]));
+    }
+
+    #[test]
+    fn optional_file_versions_and_stop_services_follow_the_reviewed_path() {
+        let two = two_holder_list();
+        let old = up(PACK, "c3", Some(&["proxy-glm"]));
+        let current = up(PACK, "a1", Some(&["proxy"]));
+        let check_stop = |stop: Value| two.check(&[old.clone(), stop, current.clone()], MODEL);
+        let mut stop = down(PACK, Some(&["proxy-glm"]));
+        stop["file_sha256"] = json!("c3");
+        assert_eq!(check_stop(stop.clone()).unwrap(), "prod/pack.yaml@a1");
+        for invalid in [json!("unknown"), json!("u1"), json!(12)] {
+            stop["file_sha256"] = invalid;
+            assert!(check_stop(stop.clone()).is_err());
+        }
+        assert!(check_stop(down(PACK, Some(&["proxy-glm", "certbot"]))).is_err());
+        assert!(check_stop(down("prod/util.yaml", Some(&["proxy-glm"]))).is_err());
+        for kind in ["docker_clean", "docker_restart", "dstack_agent_start"] {
+            let mut event = json!({"action": kind, "file": PACK, "file_sha256": "a1"});
+            check(&[current.clone(), event.clone()]).unwrap();
+            event["file_sha256"] = json!("unknown");
+            fails_with(&[current.clone(), event], "unreviewed");
+        }
+    }
+
+    #[test]
+    fn digestless_actions_still_require_reviewed_paths_and_services() {
+        let good = up(PACK, "a1", None);
+        for event in [
+            json!({"action":"docker_restart", "file":PACK, "services":["unknown"]}),
+            json!({"action":"docker_clean", "services":["proxy"]}),
+            json!({"action":"compose_down", "services":[]}),
+            down("prod/other.yaml", None),
+        ] {
+            assert!(check(&[event.clone(), good.clone()]).is_err(), "{event}");
+        }
+        check(&[
+            json!({"action":"docker_restart", "file":PACK, "services":["proxy"]}),
+            good,
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn a_down_without_an_earlier_touching_up_fails() {
+        let two = two_holder_list();
+        let error = two
+            .check(
+                &[
+                    up(PACK, "a1", Some(&["proxy"])),
+                    down(PACK, Some(&["proxy-glm"])),
+                ],
+                MODEL,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(
+                "compose_down for key holder proxy-glm has no earlier touching compose_up"
+            ),
+            "{error:#}"
         );
+    }
+
+    #[test]
+    fn a_down_after_an_unreviewed_up_fails() {
+        let two = two_holder_list();
+        let error = two
+            .check(
+                &[
+                    up(PACK, "unknown", Some(&["proxy-glm"])),
+                    down(PACK, Some(&["proxy-glm"])),
+                    up(PACK, "a1", Some(&["proxy"])),
+                ],
+                MODEL,
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("unreviewed"), "{error:#}");
+    }
+
+    #[test]
+    fn a_down_after_an_up_that_does_not_serve_the_holder_fails() {
+        let two = two_holder_list();
+        let error = two
+            .check(
+                &[
+                    // Only the latest touching up counts, even if an earlier one served.
+                    up(PACK, "c3", Some(&["proxy-glm"])),
+                    up(PACK, "a1", Some(&["proxy-glm"])),
+                    down(PACK, Some(&["proxy-glm"])),
+                    up(PACK, "a1", Some(&["proxy"])),
+                ],
+                MODEL,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("does not serve Qwen/Qwen3.8-27B through key holder proxy-glm"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_replica_with_only_a_retired_holder_fails_as_missing_deployment() {
+        let error = check(&[up(PACK, "a1", None), down(PACK, Some(&["proxy"]))]).unwrap_err();
+        assert!(error.is::<MissingDeployment>(), "{error:#}");
+    }
+
+    #[test]
+    fn a_path_wide_down_retires_the_only_holder() {
+        let error = check(&[up(PACK, "a1", None), down(PACK, None)]).unwrap_err();
+        assert!(error.is::<MissingDeployment>(), "{error:#}");
         fails_with(
             &[up(PACK, "a1", None), down("prod/other.yaml", None)],
-            "stopped",
+            "unreviewed",
+        );
+    }
+
+    #[test]
+    fn an_unreviewed_latest_up_still_fails() {
+        fails_with(
+            &[up(PACK, "a1", None), up(PACK, "unknown", Some(&["proxy"]))],
+            "unreviewed",
         );
     }
 
@@ -599,6 +1177,7 @@ mod tests {
         let good = up(PACK, "a1", None);
         for (bad, expected) in [
             (up("prod/util.yaml", "u9", None), "unreviewed"),
+            (stage(PACK, "unknown", Some(&["engine"])), "unreviewed"),
             (
                 json!({"action": "compose_stage", "file": "prod/new.yaml", "file_sha256": "n1"}),
                 "unreviewed",
@@ -613,6 +1192,14 @@ mod tests {
             ),
             (
                 json!({"action": "compose_up", "file": PACK}),
+                "names no file version",
+            ),
+            (
+                json!({"action": "compose_stage", "file": PACK}),
+                "names no file version",
+            ),
+            (
+                json!({"action": "compose_stage", "file_sha256": "a1"}),
                 "names no file version",
             ),
         ] {
