@@ -425,7 +425,7 @@ fn a_replica_without_a_reviewed_deployment_of_the_model_fails() {
     )
     .unwrap_err();
     let error = format!("{error:#}");
-    assert!(error.contains("no retained action deployed"), "{error}");
+    assert!(error.contains("key holder deployed"), "{error}");
 }
 
 #[test]

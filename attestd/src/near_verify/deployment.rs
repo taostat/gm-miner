@@ -146,7 +146,7 @@ fn parse_actions(actions: &[Value]) -> Result<Vec<Action<'_>>> {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("no retained action deployed a {0} key holder")]
+#[error("no retained action leaves a {0} key holder deployed")]
 pub(super) struct MissingDeployment(String);
 
 impl Allowlist {

@@ -324,9 +324,9 @@ an added holder must be in a path where some reviewed version also serves
 that model through a compiled holder.
 
 The verifier checks the log's action kinds and deployed or staged file
-versions. Every `compose_up` must name services in its exact reviewed
-version; a `compose_stage` may name services in any reviewed version of the
-same path. For each key holder, the latest touching `compose_up` or
+versions. Services named by a `compose_up` must be defined in its exact
+reviewed version; a `compose_stage` may also name services of other reviewed
+versions of the same path. For each key holder, the latest touching `compose_up` or
 `compose_down` decides its state. A reviewed up must serve the selected
 model through that holder. A down is accepted only when the latest earlier
 touching up in the same manager lifetime is also reviewed and serves the
