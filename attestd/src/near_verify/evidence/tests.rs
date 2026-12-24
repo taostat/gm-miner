@@ -3,6 +3,8 @@
     reason = "test fixtures intentionally fail hard on malformed local values"
 )]
 
+use std::time::Duration;
+
 use super::*;
 
 const REPORT: &[u8] = include_bytes!("../../../tests/fixtures/near/qwen3.8-27b-report.json");
@@ -342,19 +344,14 @@ fn manager_and_replica_share_the_measured_runtime_identity() {
     }
 }
 
-#[test]
-fn serving_preserves_the_checkpoint_order_within_one_manager_lifetime() {
-    use crate::near_verify::{checkpoint, NearVerifier, TARGETS};
+fn serving_approval(
+    verified: &VerifiedReplica,
+    actions: &[Value],
+    observed: u64,
+) -> crate::near_verify::checkpoint::Approval {
+    use crate::near_verify::checkpoint;
 
-    let replica = &replicas()[1];
-    let verified = verify(replica).unwrap();
-    let target = TARGETS[0];
-    let observed = 1_796_910_827;
-    let mut actions = replica.compose_manager_attestation.actions.clone();
-    let mut redeploy = actions.last().unwrap().clone();
-    redeploy["timestamp"] = Value::from("2026-12-10T13:53:40Z");
-    actions.push(redeploy);
-    let approval = checkpoint::Approval {
+    checkpoint::Approval {
         deployments: deployments().clone(),
         doc: checkpoint::Document {
             format: checkpoint::SCOPED_FORMAT.into(),
@@ -370,13 +367,61 @@ fn serving_preserves_the_checkpoint_order_within_one_manager_lifetime() {
                 boot: "boot".into(),
                 observed,
                 visible: (0..actions.len()).collect(),
-                history: checkpoint::project(&actions).unwrap(),
+                history: checkpoint::project(actions).unwrap(),
             }],
         },
-    };
+    }
+}
+
+#[test]
+fn serving_recovers_a_rotated_deployment_from_a_legacy_projection() {
+    use crate::near_verify::{NearVerifier, TARGETS};
+
+    let replica = &replicas()[1];
+    let verified = verify(replica).unwrap();
+    let actions = &replica.compose_manager_attestation.actions;
+    let now = 1_797_377_000;
+    let mut approval = serving_approval(&verified, actions, now - 3600);
+    approval.doc.views[0].history[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("image");
+    let history = NearVerifier::checkpoint_actions(
+        &approval,
+        TARGETS[0],
+        &verified,
+        "boot",
+        &actions[..1],
+        Duration::from_secs(now),
+    )
+    .unwrap();
+    approval.deployments.check_live(&history, MODEL).unwrap();
+    assert_eq!(history[0]["image"], actions[0]["image"]);
+}
+
+#[test]
+fn serving_preserves_the_checkpoint_order_within_one_manager_lifetime() {
+    use crate::near_verify::{NearVerifier, TARGETS};
+
+    let replica = &replicas()[1];
+    let verified = verify(replica).unwrap();
+    let target = TARGETS[0];
+    let observed = 1_796_910_827;
+    let mut actions = replica.compose_manager_attestation.actions.clone();
+    let mut redeploy = actions.last().unwrap().clone();
+    redeploy["timestamp"] = Value::from("2026-12-10T13:53:40Z");
+    actions.push(redeploy);
+    let approval = serving_approval(&verified, &actions, observed);
     let check = |live: &[Value]| {
-        NearVerifier::checkpoint_actions(&approval, target, &verified, "boot", live, observed + 60)
-            .and_then(|actions| approval.deployments.check_live(&actions, MODEL))
+        NearVerifier::checkpoint_actions(
+            &approval,
+            target,
+            &verified,
+            "boot",
+            live,
+            Duration::from_secs(observed + 60),
+        )
+        .and_then(|actions| approval.deployments.check_live(&actions, MODEL))
     };
     check(&actions).unwrap();
     let earlier = &actions[..actions.len() - 1];
@@ -391,6 +436,10 @@ fn serving_preserves_the_checkpoint_order_within_one_manager_lifetime() {
     fresh["timestamp"] = Value::from("2026-12-10T13:54:10Z");
     actions.push(fresh);
     check(&actions).unwrap();
+
+    // A new manager must not erase a recent entry from the same boot.
+    actions.remove(2);
+    assert!(check(&actions).is_err());
 }
 
 #[test]
@@ -425,7 +474,7 @@ fn a_replica_without_a_reviewed_deployment_of_the_model_fails() {
     )
     .unwrap_err();
     let error = format!("{error:#}");
-    assert!(error.contains("no retained action deployed"), "{error}");
+    assert!(error.contains("key holder deployed"), "{error}");
 }
 
 #[test]

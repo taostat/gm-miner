@@ -44,7 +44,6 @@ enum EvidenceFault {
     ReportData,
     ModelName,
     ComposeManager,
-    MissingManagerStart,
     Quote,
     GpuNonce,
     GpuVerdict,
@@ -95,8 +94,6 @@ struct LocalServerState {
     completed_drivers: AtomicUsize,
     fail_attestation: AtomicBool,
     closes_after_attestation: AtomicBool,
-    /// Date the leased file's deployment now, inside the lease window.
-    redeployed: AtomicBool,
     receipt_reply: Mutex<ReceiptReply>,
     closes_before_inference: Mutex<usize>,
     advance_before_inference: Mutex<Duration>,
@@ -131,7 +128,6 @@ impl Default for LocalServerState {
             completed_drivers: AtomicUsize::default(),
             fail_attestation: AtomicBool::default(),
             closes_after_attestation: AtomicBool::default(),
-            redeployed: AtomicBool::default(),
             receipt_reply: Mutex::default(),
             closes_before_inference: Mutex::default(),
             advance_before_inference: Mutex::default(),
@@ -485,32 +481,9 @@ fn evidence_body(state: &LocalServerState, query: &str) -> Vec<u8> {
         };
         let broken = fault == EvidenceFault::ReportData
             || (second && fault == EvidenceFault::SecondReplicaFailsSameKey);
-        if state.redeployed.load(Ordering::SeqCst) {
-            redate_leased_file(replica);
-        }
-        if !second && fault == EvidenceFault::MissingManagerStart {
-            let actions = replica["compose_manager_attestation"]["actions"]
-                .as_array_mut()
-                .unwrap();
-            actions.retain(|action| action["action"] != "compose_manager_started");
-            actions.push(serde_json::json!({
-                "action": "compose_stage", "file": LEASED_FILE.0, "file_sha256": LEASED_FILE.1,
-            }));
-        }
         rebind_replica(replica, model, (presented, bound, broken), &nonce, fault);
     }
     serde_json::to_vec(&report).unwrap()
-}
-
-fn redate_leased_file(replica: &mut Value) {
-    let actions = replica["compose_manager_attestation"]["actions"]
-        .as_array_mut()
-        .unwrap();
-    for action in actions {
-        if action["file"] == LEASED_FILE.0 {
-            action["timestamp"] = Value::from(chrono::Utc::now().to_rfc3339());
-        }
-    }
 }
 
 fn rebind_gateway(gateway: &mut Value, nonce: [u8; 32], fault: EvidenceFault) {
@@ -733,8 +706,8 @@ static LOCAL_MODEL_KEYS: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock:
     TARGETS.iter().map(|target| (target.model, hex)).collect()
 });
 
-/// The compose version the second captured replica runs.
-const LEASED_FILE: (&str, &str) = (
+/// The compose version removed from the local checkpoint policy for rejection tests.
+const UNLISTED_FILE: (&str, &str) = (
     "prod/qwen3.8-27b-sglang-tp1.yaml",
     "d6fa6c19cee16495a8cd155adff9efbe29d81019d3e0213a13fac32e98014dbe",
 );
@@ -742,12 +715,12 @@ const LEASED_FILE: (&str, &str) = (
 static LOCAL_DEPLOYMENTS: LazyLock<deployment::Allowlist> =
     LazyLock::new(|| deployment::Allowlist::parse(&local_policy().to_string()).unwrap());
 
-static UNLEASED_DEPLOYMENTS: LazyLock<deployment::Allowlist> = LazyLock::new(|| {
+static POLICY_WITHOUT_FIXTURE_VERSION: LazyLock<deployment::Allowlist> = LazyLock::new(|| {
     let mut file = local_policy();
-    file["versions"][LEASED_FILE.0]
+    file["versions"][UNLISTED_FILE.0]
         .as_object_mut()
         .unwrap()
-        .remove(LEASED_FILE.1)
+        .remove(UNLISTED_FILE.1)
         .unwrap();
     deployment::Allowlist::parse(&file.to_string()).unwrap()
 });
@@ -2409,108 +2382,20 @@ async fn the_route_deadline_releases_a_stalled_request_reservation() {
     assert!(state.drivers.lock().unwrap().is_empty());
 }
 
-const LEASE_DURATION: Duration = Duration::from_secs(30);
-
-/// A registry that leases [`LEASED_FILE`] while `granted` is set, else answers 404.
-async fn lease_registry(granted: Arc<AtomicBool>) -> lease::Client {
-    lease::tests::lease_client(move || async move {
-        if !granted.load(Ordering::SeqCst) {
-            return (StatusCode::NOT_FOUND, String::new());
-        }
-        let expires_at = tee_evidence::unix_now().unwrap() + LEASE_DURATION.as_secs();
-        let value = format!("{}@{}", LEASED_FILE.0, LEASED_FILE.1);
-        let scope = &local_policy()["versions"][LEASED_FILE.0][LEASED_FILE.1];
-        let body = lease::tests::lease_answer(&value, scope, expires_at);
-        (StatusCode::OK, body.to_string())
-    })
-    .await
-}
-
 #[tokio::test]
-async fn a_leased_compose_version_serves_only_while_the_registry_leases_it() {
-    let (mut verifier, state) = local_verifier();
-    state.redeployed.store(true, Ordering::SeqCst);
-    verifier.checkpoints =
-        Arc::new(checkpoint::Reader::with_fixture_policy(&UNLEASED_DEPLOYMENTS).unwrap());
-    let granted = Arc::new(AtomicBool::new(false));
-    verifier.leases = Arc::new(lease_registry(Arc::clone(&granted)).await);
-
-    let (status, body) = failure(&verifier, inference_request(CHAT)).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert!(body.contains("unreviewed"), "{body}");
-
-    granted.store(true, Ordering::SeqCst);
-    tokio::time::pause();
-    tokio::time::advance(REFRESH_BACKOFF).await;
-    tokio::time::resume();
-    complete_inference(&verifier, CHAT).await;
-    let key = verifier.current_key(CHAT).await.unwrap();
-    assert!(key.usable_until <= Instant::now() + LEASE_DURATION);
-    assert!(
-        key.evidence_expires_at <= tee_evidence::unix_now().unwrap() + LEASE_DURATION.as_secs()
-    );
-
-    granted.store(false, Ordering::SeqCst);
-    tokio::time::pause();
-    tokio::time::advance(LEASE_DURATION).await;
-    tokio::time::resume();
-    let (status, body) = failure(&verifier, inference_request(CHAT)).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert!(body.contains("unreviewed"), "{body}");
-}
-
-#[tokio::test]
-async fn an_old_deployment_is_not_leased() {
+async fn a_compose_version_absent_from_the_signed_checkpoint_is_rejected() {
     let (mut verifier, _state) = local_verifier();
     verifier.checkpoints =
-        Arc::new(checkpoint::Reader::with_fixture_policy(&UNLEASED_DEPLOYMENTS).unwrap());
-    verifier.leases = Arc::new(lease_registry(Arc::new(AtomicBool::new(true))).await);
+        Arc::new(checkpoint::Reader::with_fixture_policy(&POLICY_WITHOUT_FIXTURE_VERSION).unwrap());
     let (status, body) = failure(&verifier, inference_request(CHAT)).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(body.contains("unreviewed"), "{body}");
 }
 
 #[tokio::test]
-async fn another_key_does_not_prevent_lookup_for_the_pinned_replica() {
-    let (mut verifier, state) = local_verifier();
-    state.redeployed.store(true, Ordering::SeqCst);
+async fn another_key_does_not_prevent_verifying_the_pinned_replica() {
+    let (verifier, state) = local_verifier();
     *state.fault.lock().unwrap() = EvidenceFault::FirstReplicaOwnKey;
-    verifier.checkpoints =
-        Arc::new(checkpoint::Reader::with_fixture_policy(&UNLEASED_DEPLOYMENTS).unwrap());
-    verifier.leases = Arc::new(lease_registry(Arc::new(AtomicBool::new(true))).await);
     complete_inference(&verifier, CHAT).await;
     assert_eq!(verifier.state(CHAT).tally.lock().unwrap().verified, 1);
-}
-
-#[tokio::test]
-async fn invalid_manager_logs_do_not_trigger_lookups() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let registry = Arc::new(
-        lease::tests::lease_client({
-            let calls = Arc::clone(&calls);
-            move || async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                StatusCode::NOT_FOUND
-            }
-        })
-        .await,
-    );
-    for (fault, reason) in [
-        (EvidenceFault::ComposeManager, "actions_hash"),
-        (
-            EvidenceFault::MissingManagerStart,
-            "no deployment manager start",
-        ),
-    ] {
-        let (mut verifier, state) = local_verifier();
-        state.redeployed.store(true, Ordering::SeqCst);
-        *state.fault.lock().unwrap() = fault;
-        verifier.checkpoints =
-            Arc::new(checkpoint::Reader::with_fixture_policy(&UNLEASED_DEPLOYMENTS).unwrap());
-        verifier.leases = Arc::clone(&registry);
-        let (status, body) = failure(&verifier, inference_request(CHAT)).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
-        assert!(body.contains(reason), "{body}");
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "{fault:?}");
-    }
 }
