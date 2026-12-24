@@ -44,6 +44,8 @@ enum EvidenceFault {
     ReportData,
     ModelName,
     ComposeManager,
+    MissingManagerStart,
+    UnlistedManagerImage,
     Quote,
     GpuNonce,
     GpuVerdict,
@@ -94,6 +96,8 @@ struct LocalServerState {
     completed_drivers: AtomicUsize,
     fail_attestation: AtomicBool,
     closes_after_attestation: AtomicBool,
+    /// Date the leased file's deployment within its lease window.
+    redeployed: AtomicBool,
     receipt_reply: Mutex<ReceiptReply>,
     closes_before_inference: Mutex<usize>,
     advance_before_inference: Mutex<Duration>,
@@ -128,6 +132,7 @@ impl Default for LocalServerState {
             completed_drivers: AtomicUsize::default(),
             fail_attestation: AtomicBool::default(),
             closes_after_attestation: AtomicBool::default(),
+            redeployed: AtomicBool::default(),
             receipt_reply: Mutex::default(),
             closes_before_inference: Mutex::default(),
             advance_before_inference: Mutex::default(),
@@ -481,9 +486,38 @@ fn evidence_body(state: &LocalServerState, query: &str) -> Vec<u8> {
         };
         let broken = fault == EvidenceFault::ReportData
             || (second && fault == EvidenceFault::SecondReplicaFailsSameKey);
+        if state.redeployed.load(Ordering::SeqCst) {
+            redate_leased_file(replica);
+        }
+        if second && fault == EvidenceFault::UnlistedManagerImage {
+            let start = &mut replica["compose_manager_attestation"]["actions"][0];
+            assert_eq!(start["action"], "compose_manager_started");
+            start["image"] = Value::from(UNLISTED_IMAGE);
+        }
+        if !second && fault == EvidenceFault::MissingManagerStart {
+            let actions = replica["compose_manager_attestation"]["actions"]
+                .as_array_mut()
+                .unwrap();
+            actions.retain(|action| action["action"] != "compose_manager_started");
+            actions.push(serde_json::json!({
+                "action": "compose_stage", "file": UNLISTED_FILE.0, "file_sha256": UNLISTED_FILE.1,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+            }));
+        }
         rebind_replica(replica, model, (presented, bound, broken), &nonce, fault);
     }
     serde_json::to_vec(&report).unwrap()
+}
+
+fn redate_leased_file(replica: &mut Value) {
+    let actions = replica["compose_manager_attestation"]["actions"]
+        .as_array_mut()
+        .unwrap();
+    for action in actions {
+        if action["file"] == UNLISTED_FILE.0 {
+            action["timestamp"] = Value::from(chrono::Utc::now().to_rfc3339());
+        }
+    }
 }
 
 fn rebind_gateway(gateway: &mut Value, nonce: [u8; 32], fault: EvidenceFault) {
@@ -698,22 +732,23 @@ const UNREVIEWED_FILES: [&str; 2] = [
     "prod/sage-pull.yaml",
 ];
 
-// The captured TDs serve Qwen and stand in for every target here: each
-// target gets Qwen's reviewed deployment from the compiled allow-list.
+// The captured TDs serve Qwen and stand in for every target here.
 // The local model's key, seed 7, is pinned for every target.
 static LOCAL_MODEL_KEYS: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
     let hex: &'static str = ModelSide::new(7).key().hex().leak();
     TARGETS.iter().map(|target| (target.model, hex)).collect()
 });
 
-/// The compose version removed from the local checkpoint policy for rejection tests.
+/// The compose version removed from the local checkpoint policy for lease tests.
 const UNLISTED_FILE: (&str, &str) = (
     "prod/qwen3.8-27b-sglang-tp1.yaml",
     "d6fa6c19cee16495a8cd155adff9efbe29d81019d3e0213a13fac32e98014dbe",
 );
 
-static LOCAL_DEPLOYMENTS: LazyLock<deployment::Allowlist> =
-    LazyLock::new(|| deployment::Allowlist::parse(&local_policy().to_string()).unwrap());
+static LOCAL_DEPLOYMENTS: LazyLock<deployment::Allowlist> = LazyLock::new(|| {
+    deployment::Allowlist::reviewed(&local_policy().to_string(), deployment::PolicyUse::Current)
+        .unwrap()
+});
 
 static POLICY_WITHOUT_FIXTURE_VERSION: LazyLock<deployment::Allowlist> = LazyLock::new(|| {
     let mut file = local_policy();
@@ -722,28 +757,37 @@ static POLICY_WITHOUT_FIXTURE_VERSION: LazyLock<deployment::Allowlist> = LazyLoc
         .unwrap()
         .remove(UNLISTED_FILE.1)
         .unwrap();
-    deployment::Allowlist::parse(&file.to_string()).unwrap()
+    deployment::Allowlist::reviewed(&file.to_string(), deployment::PolicyUse::Current).unwrap()
 });
 
 fn local_policy() -> Value {
     const QWEN: &str = "Qwen/Qwen3.8-27B";
-    let mut file: Value = serde_json::from_str(deployment::ALLOWLIST).unwrap();
+    // Use the current policy fixture with both captured manager images pinned.
+    let mut file: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/near/glm-holders-policy.json"
+    ))
+    .unwrap();
+    // Keep each target's reviewed holders when adapting the captured Qwen deployments.
+    let targets = file["targets"].clone();
     for version in file["versions"]
         .as_object_mut()
         .unwrap()
         .values_mut()
         .flat_map(|shas| shas.as_object_mut().unwrap().values_mut())
     {
-        if let Some(holders) = version.pointer(&format!("/serving/{}", QWEN.replace('/', "~1"))) {
-            let holders = holders.clone();
-            for target in TARGETS {
-                version["serving"][target.model] = holders.clone();
+        if version["serving"].get(QWEN).is_none() {
+            continue;
+        }
+        for target in TARGETS {
+            let holders = &targets[target.model]["key_holders"];
+            version["serving"][target.model] = holders.clone();
+            let services = version["services"].as_array_mut().unwrap();
+            for holder in holders.as_array().unwrap() {
+                if !services.contains(holder) {
+                    services.push(holder.clone());
+                }
             }
         }
-    }
-    let holders = file["targets"][QWEN].clone();
-    for target in TARGETS {
-        file["targets"][target.model] = holders.clone();
     }
     file
 }
@@ -810,9 +854,15 @@ fn billing_correlation_requires_one_provider_uuid() {
 
 async fn complete_inference(verifier: &NearVerifier, target: NearTarget) {
     let response = verifier.forward(inference_request(target)).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["request-id"], BILLING_ID);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let (parts, body) = response.into_parts();
+    let body = body.collect().await.unwrap().to_bytes();
+    assert_eq!(
+        parts.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(parts.headers["request-id"], BILLING_ID);
     let expected = if target.chat() { completion() } else { image() };
     assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
 }
@@ -2382,11 +2432,138 @@ async fn the_route_deadline_releases_a_stalled_request_reservation() {
     assert!(state.drivers.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn a_compose_version_absent_from_the_signed_checkpoint_is_rejected() {
-    let (mut verifier, _state) = local_verifier();
+const LEASE_DURATION: Duration = Duration::from_secs(30);
+const UNLISTED_IMAGE: &str = "nearaidev/compose-manager@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// A registry that leases [`UNLISTED_FILE`] while `granted` is set, else answers 404.
+async fn lease_registry(granted: Arc<AtomicBool>) -> lease::Client {
+    lease::tests::lease_client(move || async move {
+        if !granted.load(Ordering::SeqCst) {
+            return (StatusCode::NOT_FOUND, String::new());
+        }
+        let expires_at = tee_evidence::unix_now().unwrap() + LEASE_DURATION.as_secs();
+        let value = format!("{}@{}", UNLISTED_FILE.0, UNLISTED_FILE.1);
+        let scope = &mut local_policy()["versions"][UNLISTED_FILE.0][UNLISTED_FILE.1];
+        // Only the checkpoint supplies manager image pins.
+        scope["compose_manager_images"] = serde_json::json!([UNLISTED_IMAGE]);
+        let body = lease::tests::lease_answer(&value, scope, expires_at);
+        (StatusCode::OK, body.to_string())
+    })
+    .await
+}
+
+/// A local verifier whose signed checkpoint omits [`UNLISTED_FILE`], consulting `leases`.
+fn unlisted_verifier(leases: Arc<lease::Client>) -> (NearVerifier, Arc<LocalServerState>) {
+    let (mut verifier, state) = local_verifier();
     verifier.checkpoints =
         Arc::new(checkpoint::Reader::with_fixture_policy(&POLICY_WITHOUT_FIXTURE_VERSION).unwrap());
+    verifier.leases = leases;
+    (verifier, state)
+}
+
+#[tokio::test]
+async fn a_leased_compose_version_serves_only_while_the_registry_leases_it() {
+    let granted = Arc::new(AtomicBool::new(false));
+    let (verifier, state) = unlisted_verifier(Arc::new(lease_registry(Arc::clone(&granted)).await));
+    state.redeployed.store(true, Ordering::SeqCst);
+
+    let (status, body) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("unreviewed"), "{body}");
+
+    granted.store(true, Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(REFRESH_BACKOFF).await;
+    tokio::time::resume();
+    complete_inference(&verifier, CHAT).await;
+    let key = verifier.current_key(CHAT).await.unwrap();
+    assert!(key.usable_until <= Instant::now() + LEASE_DURATION);
+    assert!(
+        key.evidence_expires_at <= tee_evidence::unix_now().unwrap() + LEASE_DURATION.as_secs()
+    );
+
+    granted.store(false, Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(LEASE_DURATION).await;
+    tokio::time::resume();
+    let (status, body) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("unreviewed"), "{body}");
+}
+
+#[tokio::test]
+async fn a_lease_cannot_supply_the_manager_image_pin_for_its_replica() {
+    let leases = lease_registry(Arc::new(AtomicBool::new(true))).await;
+    let (verifier, state) = unlisted_verifier(Arc::new(leases));
+    state.redeployed.store(true, Ordering::SeqCst);
+    *state.fault.lock().unwrap() = EvidenceFault::UnlistedManagerImage;
+
+    let (status, body) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains(UNLISTED_IMAGE), "{body}");
+    assert_eq!(LocalServerState::count(&state.inferences), 0);
+}
+
+#[tokio::test]
+async fn an_old_deployment_is_not_leased() {
+    let leases = lease_registry(Arc::new(AtomicBool::new(true))).await;
+    let (verifier, _state) = unlisted_verifier(Arc::new(leases));
+    let (status, body) = failure(&verifier, inference_request(CHAT)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("unreviewed"), "{body}");
+}
+
+#[tokio::test]
+async fn another_key_does_not_prevent_lookup_for_the_pinned_replica() {
+    let leases = lease_registry(Arc::new(AtomicBool::new(true))).await;
+    let (verifier, state) = unlisted_verifier(Arc::new(leases));
+    state.redeployed.store(true, Ordering::SeqCst);
+    *state.fault.lock().unwrap() = EvidenceFault::FirstReplicaOwnKey;
+    complete_inference(&verifier, CHAT).await;
+    assert_eq!(verifier.state(CHAT).tally.lock().unwrap().verified, 1);
+}
+
+#[tokio::test]
+async fn invalid_manager_logs_do_not_trigger_lookups() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = Arc::new(
+        lease::tests::lease_client({
+            let calls = Arc::clone(&calls);
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                StatusCode::NOT_FOUND
+            }
+        })
+        .await,
+    );
+    for (fault, reason) in [
+        (EvidenceFault::ComposeManager, "actions_hash"),
+        (
+            EvidenceFault::MissingManagerStart,
+            "no deployment manager start",
+        ),
+    ] {
+        let (verifier, state) = unlisted_verifier(Arc::clone(&registry));
+        state.redeployed.store(true, Ordering::SeqCst);
+        *state.fault.lock().unwrap() = fault;
+        let (status, body) = failure(&verifier, inference_request(CHAT)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(body.contains(reason), "{body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{fault:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unlisted_compose_version_with_a_mismatched_lease_is_rejected() {
+    let leases = lease::tests::lease_client(|| async {
+        let scope = &local_policy()["versions"][UNLISTED_FILE.0][UNLISTED_FILE.1];
+        let expires = tee_evidence::unix_now().unwrap() + LEASE_DURATION.as_secs();
+        let other = format!("prod/other.yaml@{}", UNLISTED_FILE.1);
+        axum::Json(lease::tests::lease_answer(&other, scope, expires))
+    })
+    .await;
+    let (verifier, state) = unlisted_verifier(Arc::new(leases));
+    state.redeployed.store(true, Ordering::SeqCst);
     let (status, body) = failure(&verifier, inference_request(CHAT)).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(body.contains("unreviewed"), "{body}");

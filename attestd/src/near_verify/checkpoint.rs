@@ -413,6 +413,11 @@ impl Reader {
         })
     }
 
+    /// Registry origin used for related NEAR attestation endpoints.
+    pub(super) fn registry(&self) -> &reqwest::Url {
+        &self.url
+    }
+
     #[cfg(test)]
     pub(super) fn with_fixture_policy(deployments: &Allowlist) -> Result<Self> {
         let mut reader = Self::new(None)?;
