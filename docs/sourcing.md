@@ -308,7 +308,7 @@ the fresh nonce. The verifier checks the launcher identity, compose and
 OS measurements, verifies the same instance's quoted compose-manager log,
 and requires signed NVIDIA NRAS verdicts for the reported GPUs. Verified
 keys last up to ten minutes, bounded by the earliest expiry of the Intel
-collateral, NVIDIA verdicts and deployment checkpoint.
+collateral, NVIDIA verdicts, deployment checkpoint and any registry lease.
 
 #### Deployment checkpoints and rollout
 
@@ -328,7 +328,7 @@ through exactly one compiled holder, and the same compiled holder must be
 identified on every path. Multiple possible predecessors or different
 predecessors across paths do not identify an exact rename and are rejected.
 
-The verifier checks every file digest against the signed versions for its
+The verifier checks every file digest against the reviewed versions for its
 path, including optional digests on stops and bookkeeping actions. A stop
 must identify a reviewed path. Without a digest, any file or service names
 must still match a reviewed path and services defined on that path.
@@ -354,7 +354,8 @@ deployments after the latest start count toward the new lifetime.
 Equal entries for one model and instance merge only when key, boot, visible
 indices and history match, and every gateway address must list the same
 number of entries for each model and instance. A compose version absent from
-the signed policy is rejected until a newer signed checkpoint includes it.
+the signed policy needs an eligible registry lease to be reviewed for a
+report.
 
 1. Bootstrap each model with a survey while the quoted logs show the
    proxy deployment. The survey requires matching deployments at every
@@ -379,6 +380,30 @@ the signed policy is rejected until a newer signed checkpoint includes it.
    require review and approval of a new miner image. Model keys live in
    `TARGETS` in `attestd/src/near_verify/mod.rs`, and gateway and launcher
    measurements in `attestd/src/near_verify/evidence.rs`.
+
+#### Registry leases
+
+After authenticating a replica's log and reconciling its checkpoint
+history, the verifier checks for staged or started compose versions
+missing from the signed policy. It requests leases from
+`GET /attestations/tee/lease` on the checkpoint's origin. Each lease
+describes one compose version by path and SHA-256 digest, with its services
+and serving chains. The verifier adds eligible versions to a private copy
+of the signed policy for that report. Keys, measurements, model targets
+and key holders stay unchanged. The signed compose-manager image pins and
+all service, stop and key-holder checks continue to apply.
+
+The seven-day window begins at the earliest quoted staging or start of
+that path and digest across the report and the model's signed checkpoint,
+including replicas no longer in the report. The verifier skips versions
+whose window has yet to begin or has ended. It skips all lookups if the
+report has more than 16 unknown staged or started versions. Otherwise it
+queries eligible versions concurrently, retrying once on transport errors
+or unexpected statuses. A refusal, failed or unreadable lookup, or
+mismatched answer leaves the version unreviewed. A leased version cannot
+extend the key beyond the earliest lease deadline or ten minutes from the
+start of the lookup. The verifier requires wire version 1 and ignores
+unknown fields.
 
 #### Requests, responses and billing
 

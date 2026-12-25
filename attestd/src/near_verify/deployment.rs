@@ -67,6 +67,18 @@ struct Version {
     serving: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// A compose version described by a registry lease.
+pub(super) struct LeasedVersion(Version);
+
+impl LeasedVersion {
+    pub(super) fn parse(scope: Value) -> Result<Self> {
+        let version: Version =
+            serde_json::from_value(scope).context("decode leased compose scope")?;
+        version.validate()?;
+        Ok(Self(version))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Target {
@@ -364,6 +376,39 @@ impl Allowlist {
         self.versions.get(path)?.get(sha)
     }
 
+    /// Whether this exact path and digest already have a reviewed description.
+    pub(super) fn reviews(&self, path: &str, sha: &str) -> bool {
+        self.version(path, sha).is_some()
+    }
+
+    /// Return a private policy copy that includes eligible leased compose versions.
+    pub(super) fn with_leases(
+        &self,
+        leases: impl IntoIterator<Item = (String, String, LeasedVersion)>,
+    ) -> Result<Self> {
+        let mut merged = self.clone();
+        for (path, sha, LeasedVersion(version)) in leases {
+            ensure!(
+                version
+                    .serving
+                    .keys()
+                    .all(|model| self.targets.contains_key(model)),
+                "leased deployment names an unreviewed model target"
+            );
+            merged
+                .versions
+                .entry(path)
+                .or_default()
+                .entry(sha)
+                .or_insert(version);
+        }
+        ensure!(
+            merged.added_holders_use_compiled_paths(compiled()?),
+            "leased deployment uses an added key holder without one exact compiled predecessor"
+        );
+        Ok(merged)
+    }
+
     /// The reviewed version `action` brought up; a stop or unknown version fails.
     fn deployed<'s>(
         &'s self,
@@ -397,7 +442,7 @@ impl Allowlist {
             );
         }
         // Up and stage must supply a version. A version on any other
-        // event is optional, but still belongs to the signed policy.
+        // event is optional, but must still match a reviewed version.
         if action.sha.is_some() || matches!(action.kind, "compose_up" | "compose_stage") {
             let (Some(path), Some(sha)) = (action.file, action.sha) else {
                 bail!("compose-manager {} names no file version", action.kind);
@@ -682,6 +727,99 @@ mod tests {
             json!({"action": "compose_up", "file": GLM_PATH, "file_sha256": SHA, "services": ["proxy-glm53-a"], "image": "nearaidev/compose-manager@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
         ];
         assert!(policy.check_live(&unexpected, GLM_MODEL).is_err());
+    }
+
+    #[test]
+    fn a_leased_version_does_not_authorize_an_unpinned_compose_manager_image() {
+        const LEASED_PATH: &str = GLM_PATH;
+        const LEASED_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const UNKNOWN_IMAGE: &str = "nearaidev/compose-manager@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let policy = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
+        let leased = LeasedVersion::parse(json!({
+            "kind": "serving",
+            "services": ["proxy-glm53-a"],
+            "serving": {GLM_MODEL: ["proxy-glm53-a"]},
+        }))
+        .unwrap();
+        let merged = policy
+            .with_leases([(LEASED_PATH.into(), LEASED_SHA.into(), leased)])
+            .unwrap();
+        assert!(merged.version(LEASED_PATH, LEASED_SHA).is_some());
+
+        let actions = [
+            json!({"action": "compose_manager_started", "image": UNKNOWN_IMAGE}),
+            up(LEASED_PATH, LEASED_SHA, Some(&["proxy-glm53-a"])),
+        ];
+        let error = merged.check_live(&actions, GLM_MODEL).unwrap_err();
+        assert!(format!("{error:#}").contains("not reviewed"), "{error:#}");
+    }
+
+    #[test]
+    fn leasing_a_glm_version_restores_only_that_version_and_checks_the_whole_log() {
+        const SHA: &str = "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145";
+        let signed = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
+        let mut raw: Value = serde_json::from_str(GLM_POLICY).unwrap();
+        let scope = raw["versions"][GLM_PATH]
+            .as_object_mut()
+            .unwrap()
+            .remove(SHA)
+            .unwrap();
+        let lease = || {
+            (
+                GLM_PATH.into(),
+                SHA.into(),
+                LeasedVersion::parse(scope.clone()).unwrap(),
+            )
+        };
+        let policy = Allowlist::reviewed(&raw.to_string(), PolicyUse::Current).unwrap();
+        let actions = glm_actions_19();
+        let merged = policy.with_leases([lease()]).unwrap();
+        assert!(!policy.reviews(GLM_PATH, SHA));
+        assert_eq!(merged, signed);
+        assert_eq!(
+            merged.check_live(&actions, GLM_MODEL).unwrap(),
+            format!("{GLM_PATH}@{SHA}")
+        );
+
+        // A stage can name a sibling service. An up or a versioned stop cannot.
+        let sibling = "proxy-glm53";
+        let mut history = vec![stage(GLM_PATH, SHA, Some(&[sibling]))];
+        history.extend(actions);
+        assert!(merged.check_live(&history, GLM_MODEL).is_ok());
+        for kind in ["compose_up", "compose_down"] {
+            history[0]["action"] = json!(kind);
+            let error = merged.check_live(&history, GLM_MODEL).unwrap_err();
+            assert!(error.to_string().contains("does not define"), "{error:#}");
+        }
+
+        // Without the signed holder change the same log retires the sole holder.
+        raw["targets"][GLM_MODEL]["key_holders"] = json!([sibling]);
+        let original = Allowlist::reviewed(&raw.to_string(), PolicyUse::Current).unwrap();
+        let merged = original.with_leases([lease()]).unwrap();
+        let error = merged.check_live(&history[1..], GLM_MODEL).unwrap_err();
+        assert!(error.is::<MissingDeployment>(), "{error:#}");
+    }
+
+    #[test]
+    fn a_leased_version_cannot_bypass_added_holder_predecessor_rules() {
+        const LEASED_PATH: &str = "prod/unrelated.yaml";
+        const LEASED_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        let policy = Allowlist::reviewed(GLM_POLICY, PolicyUse::Current).unwrap();
+        let leased = LeasedVersion::parse(json!({
+            "kind": "serving",
+            "services": ["proxy-glm53-a"],
+            "serving": {GLM_MODEL: ["proxy-glm53-a"]},
+        }))
+        .unwrap();
+        let error = policy
+            .with_leases([(LEASED_PATH.into(), LEASED_SHA.into(), leased)])
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exact compiled predecessor"),
+            "{error:#}"
+        );
     }
 
     #[test]
