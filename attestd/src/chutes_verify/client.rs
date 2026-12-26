@@ -101,6 +101,7 @@ impl LiveChutes {
     /// proxy certificate and the Intel collateral.
     async fn admit_instance(
         &self,
+        chute_id: &str,
         instance: &DiscoveredInstance,
         row: &EvidenceRow,
         nonce_hex: &str,
@@ -110,10 +111,30 @@ impl LiveChutes {
         let claims = tee_evidence::verify_quote(&self.collateral, &signed.quote).await?;
         let td = tee_evidence::td_report(&claims.report)?;
         let binding = evidence::key_binding(nonce_hex, &instance.e2e_pubkey);
-        // [0..32] binds our nonce to the ML-KEM key requests are encrypted to;
+        let report_binding = match &signed.workload {
+            Some(workload) => workload.report_binding(&binding)?,
+            None => binding,
+        };
+        // [0..32] binds our nonce to the ML-KEM key requests are encrypted to,
+        // and to the workload on releases that attest one;
         // [32..64] binds the evidence certificate's key to the attested VM.
-        evidence::check_report_data(&td.report_data, &binding, &signed.spki_sha256)?;
+        evidence::check_report_data(&td.report_data, &report_binding, &signed.spki_sha256)?;
         let reference = references::match_td(references::published()?, td)?;
+        // The measured release decides which form is required, so neither can
+        // stand in for the other.
+        ensure!(
+            signed.workload.is_some() == reference.binds_workload,
+            "VM release {} {} a workload",
+            reference.version,
+            if reference.binds_workload {
+                "must attest"
+            } else {
+                "does not attest"
+            }
+        );
+        if let Some(workload) = &signed.workload {
+            workload.check_identity(chute_id, instance.config_id.as_deref())?;
+        }
         let arch = reference.gpu_arch.with_context(|| {
             format!(
                 "reference {} names no known GPU architecture",
@@ -293,11 +314,15 @@ impl ChutesApi for LiveChutes {
                 verdicts.push(Verdict {
                     instance_id: instance.instance_id.clone(),
                     e2e_pubkey: instance.e2e_pubkey.clone(),
+                    config_id: instance.config_id.clone(),
                     outcome: Outcome::NoEvidence,
                 });
                 continue;
             };
-            let outcome = match self.admit_instance(instance, row, &nonce_hex, &jwks).await {
+            let outcome = match self
+                .admit_instance(chute_id, instance, row, &nonce_hex, &jwks)
+                .await
+            {
                 Ok(expires) => Outcome::Admitted(deadline(anchor, anchor_wall, expires)),
                 Err(error) => {
                     let cause = format!("{error:#}");
@@ -308,6 +333,7 @@ impl ChutesApi for LiveChutes {
             verdicts.push(Verdict {
                 instance_id: instance.instance_id.clone(),
                 e2e_pubkey: instance.e2e_pubkey.clone(),
+                config_id: instance.config_id.clone(),
                 outcome,
             });
         }

@@ -438,6 +438,10 @@ offers under a fresh nonce and admits an instance when:
 - its Intel TDX quote verifies at `UpToDate` TCB with the debug bit clear;
 - the quote's `report_data` binds that nonce to the instance's end-to-end
   encryption key, and binds the key of the certificate that signed the evidence;
+- on VM release 1.6.0 and later, `report_data` also binds the container image
+  digest, the chute, the instance's launch config and the exact GPU and NVSwitch
+  evidence, and the chute and launch config are the ones requested and listed by
+  Chutes for that instance;
 - its MRTD and runtime RTMR0-3 match a VM release Chutes publishes, from the
   measurement list compiled into this image;
 - NVIDIA's attestation service verifies its GPUs under the same nonce.

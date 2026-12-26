@@ -85,6 +85,7 @@ static UNKNOWN_KEY_WARNED: std::sync::atomic::AtomicBool =
 pub struct Verdict {
     pub instance_id: String,
     pub e2e_pubkey: String,
+    pub config_id: Option<String>,
     pub outcome: Outcome,
 }
 
@@ -207,6 +208,13 @@ pub trait ChutesApi: Send + Sync + 'static {
 }
 
 type InstanceKey = (String, String);
+
+struct Admission {
+    until: Instant,
+    /// Discovery's launch config, which a renewal checks again.
+    config_id: Option<String>,
+}
+
 /// A chute under one credential, the credential held only as its SHA-256.
 type ChuteScope = ([u8; 32], &'static str);
 
@@ -217,7 +225,7 @@ struct ChuteState {
     issue_until: Option<Instant>,
     /// When the pooled nonces stop being valid at Chutes.
     valid_until: Option<Instant>,
-    admitted: HashMap<InstanceKey, Instant>,
+    admitted: HashMap<InstanceKey, Admission>,
     rejected: HashMap<InstanceKey, (Instant, String)>,
     last_served: Option<Instant>,
     /// Counts recorded verdict batches.
@@ -248,7 +256,7 @@ impl ChuteState {
     }
 
     fn prune_admissions(&mut self, now: Instant) {
-        self.admitted.retain(|_, until| *until > now);
+        self.admitted.retain(|_, admission| admission.until > now);
         self.rejected.retain(|_, (until, _)| *until > now);
         let (admitted, rejected, since) = (&self.admitted, &self.rejected, self.renewal_since);
         self.decided.retain(|key, at| {
@@ -328,12 +336,15 @@ impl ChuteState {
     fn expiring(&self, by: Instant) -> Vec<DiscoveredInstance> {
         self.admitted
             .iter()
-            .filter(|(_, until)| **until <= by)
-            .map(|((instance_id, e2e_pubkey), _)| DiscoveredInstance {
-                instance_id: instance_id.clone(),
-                e2e_pubkey: e2e_pubkey.clone(),
-                nonces: Vec::new(),
-            })
+            .filter(|(_, admission)| admission.until <= by)
+            .map(
+                |((instance_id, e2e_pubkey), admission)| DiscoveredInstance {
+                    instance_id: instance_id.clone(),
+                    e2e_pubkey: e2e_pubkey.clone(),
+                    config_id: admission.config_id.clone(),
+                    nonces: Vec::new(),
+                },
+            )
             .collect()
     }
 
@@ -354,7 +365,9 @@ impl ChuteState {
                     if superseded {
                         continue;
                     }
-                    self.admitted.insert(key.clone(), until);
+                    let config_id = verdict.config_id;
+                    self.admitted
+                        .insert(key.clone(), Admission { until, config_id });
                 }
                 Outcome::Rejected(cause) => {
                     self.admitted.remove(&key);
@@ -1295,7 +1308,11 @@ impl<A: ChutesApi> SweepContext<'_, A> {
         state.prune_admissions(now);
         if !state.admitted.is_empty() {
             let renew_by = now + REFRESH_AHEAD + (self.discoveries.clock.jitter)(RENEW_JITTER);
-            if !state.admitted.values().any(|until| *until <= renew_by) {
+            if !state
+                .admitted
+                .values()
+                .any(|admission| admission.until <= renew_by)
+            {
                 return;
             }
             self.renew(
@@ -1343,7 +1360,12 @@ async fn renew_while_warm<A: ChutesApi>(
         let mut state = Arc::clone(&held).lock_owned().await;
         let now = Instant::now();
         state.prune(now);
-        let Some(earliest) = state.admitted.values().min().copied() else {
+        let Some(earliest) = state
+            .admitted
+            .values()
+            .map(|admission| admission.until)
+            .min()
+        else {
             state.renewal = None;
             return;
         };
@@ -1403,6 +1425,10 @@ pub(crate) mod tests {
 
     pub(crate) type Answer =
         Box<dyn Fn(&[u8]) -> axum::http::Response<reqwest::Body> + Send + Sync>;
+
+    fn config_of(instance_id: &str) -> String {
+        format!("config-of-{instance_id}")
+    }
 
     /// A scripted Chutes API counting the calls admission makes.
     pub(crate) struct FakeApi {
@@ -1487,6 +1513,7 @@ pub(crate) mod tests {
                 .map(|(instance_id, e2e_pubkey)| DiscoveredInstance {
                     instance_id: instance_id.clone(),
                     e2e_pubkey: e2e_pubkey.clone(),
+                    config_id: Some(config_of(instance_id)),
                     nonces: (0..self.nonces_per_instance)
                         .map(|index| format!("{instance_id}-r{round}-n{index}"))
                         .collect(),
@@ -1535,12 +1562,15 @@ pub(crate) mod tests {
                 .map(|instance| Verdict {
                     instance_id: instance.instance_id.clone(),
                     e2e_pubkey: instance.e2e_pubkey.clone(),
+                    config_id: instance.config_id.clone(),
                     outcome: if rejected.contains(&instance.instance_id) {
                         Outcome::Rejected(
                             "MRTD is not in the published Chutes references".to_owned(),
                         )
                     } else if unevidenced.contains(&instance.instance_id) {
                         Outcome::NoEvidence
+                    } else if instance.config_id != Some(config_of(&instance.instance_id)) {
+                        Outcome::Rejected("attested workload runs another launch config".to_owned())
                     } else {
                         Outcome::Admitted(anchor + self.valid_for)
                     },
@@ -1973,9 +2003,12 @@ pub(crate) mod tests {
         let mut renewed = false;
         while !renewed && Instant::now() < expires {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            renewed = cell
-                .try_lock()
-                .is_ok_and(|state| state.admitted.values().any(|until| *until > expires));
+            renewed = cell.try_lock().is_ok_and(|state| {
+                state
+                    .admitted
+                    .values()
+                    .any(|admission| admission.until > expires)
+            });
         }
         assert!(
             renewed,
@@ -2022,9 +2055,12 @@ pub(crate) mod tests {
         let mut renewed = false;
         while !renewed && Instant::now() < expires {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            renewed = cell
-                .try_lock()
-                .is_ok_and(|state| state.admitted.values().any(|until| *until > expires));
+            renewed = cell.try_lock().is_ok_and(|state| {
+                state
+                    .admitted
+                    .values()
+                    .any(|admission| admission.until > expires)
+            });
         }
         assert!(
             renewed,
@@ -3234,6 +3270,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_renewal_checks_the_launch_config_discovery_listed() {
+        let (api, admissions) = cache(FakeApi::new(1));
+        pin_without_sweeps(&admissions, "key");
+        visit_pinned(&api, &admissions, "key").await;
+        let state = pinned_state(&admissions, "key", CHUTE);
+        for renewals in 1..=2 {
+            tokio::time::advance(ADMISSION_TTL.saturating_sub(REFRESH_AHEAD)).await;
+            visit_pinned(&api, &admissions, "key").await;
+            assert_eq!(api.admissions.load(Ordering::SeqCst), 1 + renewals);
+            let state = state.lock().await;
+            assert!(state.rejected.is_empty(), "{:?}", state.rejected);
+            assert_eq!(
+                state.admitted.values().next().unwrap().config_id,
+                Some(config_of("instance-0"))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn no_evidence_is_retried_on_later_visits_before_admission_expiry() {
         let (api, admissions) = cache(FakeApi::new(1));
         pin_without_sweeps(&admissions, "key");
@@ -3340,13 +3395,13 @@ pub(crate) mod tests {
         );
         let (key, fresh_until) = {
             let state = cell.lock().await;
-            let (key, until) = state.admitted.iter().next().unwrap();
-            (key.clone(), *until)
+            let (key, admission) = state.admitted.iter().next().unwrap();
+            (key.clone(), admission.until)
         };
         tokio::time::advance(Duration::from_secs(29)).await;
         sweep.await.unwrap();
         let state = cell.lock().await;
-        assert_eq!(state.admitted[&key], fresh_until);
+        assert_eq!(state.admitted[&key].until, fresh_until);
         assert!(state.rejected.is_empty());
     }
 

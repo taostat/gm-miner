@@ -2,7 +2,7 @@
 //!
 //! The file is the verbatim body of `GET api.chutes.ai/servers/tee/measurements`
 //! and must hash to [`PUBLISHED_SHA256`]; a Chutes VM release is admitted only
-//! after gm commits the newer file. The current file was fetched 2026-12-10T14:38:38Z.
+//! after gm commits the newer file. The current file was fetched 2026-12-26T14:27:24Z.
 
 use std::sync::OnceLock;
 
@@ -10,9 +10,9 @@ use anyhow::{bail, Context, Result};
 use dcap_qvl::quote::TDReport10;
 use serde::Deserialize;
 
-const PUBLISHED: &[u8] = include_bytes!("../../references/chutes/measurements-2026-12-10.json");
+const PUBLISHED: &[u8] = include_bytes!("../../references/chutes/measurements-2026-12-26.json");
 pub const PUBLISHED_SHA256: &str =
-    "1651cd63d1f1acfa015f0187abc8ae46bedabd718f7580ef0932d20e632c4005";
+    "e0c7bc61423efb3db6063fb89f794bf18b670ec49b2ba8d94c7407c295b459f7";
 
 /// One measured Chutes VM release on one hardware class.
 #[derive(Clone, Debug)]
@@ -24,6 +24,8 @@ pub struct Reference {
     /// NRAS architecture of the GPUs this hardware class carries.
     pub gpu_arch: Option<&'static str>,
     pub gpu_count: usize,
+    /// Whether this release attests the workload it runs.
+    pub binds_workload: bool,
 }
 
 #[derive(Deserialize)]
@@ -80,11 +82,23 @@ fn parse(body: &[u8]) -> Result<Vec<Reference>> {
                 ],
                 gpu_arch: gpu_arch(&entry.expected_gpus),
                 gpu_count: entry.gpu_count,
+                binds_workload: binds_workload(&entry.version)?,
                 version: entry.version,
                 name: entry.name,
             })
         })
         .collect::<Result<_>>()
+}
+
+// sek8s hashes the workload into report_data from release 1.6.0.
+fn binds_workload(version: &str) -> Result<bool> {
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_)), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        bail!("VM release {version:?} is not major.minor.patch");
+    };
+    Ok((major, minor) >= (1, 6))
 }
 
 fn register(hex_value: &str) -> Result<[u8; 48]> {
@@ -158,7 +172,7 @@ mod tests {
     fn compiled_file_is_the_published_payload() {
         assert_eq!(hex::encode(Sha256::digest(PUBLISHED)), PUBLISHED_SHA256);
         let references = published().unwrap();
-        assert_eq!(references.len(), 47);
+        assert_eq!(references.len(), 132);
         assert!(references
             .iter()
             .all(|reference| reference.gpu_arch.is_some()));
@@ -183,6 +197,7 @@ mod tests {
             rtmrs: rtmrs.map(|value| register(value).unwrap()),
             gpu_arch: None,
             gpu_count: 0,
+            binds_workload: false,
         };
         td_for(&reference)
     }
@@ -229,6 +244,62 @@ mod tests {
         assert_eq!(matched.version, "1.5.0");
         assert!(matched.name.contains("numa-124c-480g"), "{}", matched.name);
         assert_eq!(matched.gpu_arch, Some("BLACKWELL"));
+    }
+
+    #[test]
+    fn vm_1_6_quotes_are_admitted_and_must_bind_their_workload() {
+        // MRTD and RTMR1 are the same on both releases and hardware classes.
+        let mrtd = "261CE538B435E2D0E85FC97E254BC99154C507B7A8E13D59B69F8532384F1D0B\
+                    FAADFDDF3FCCC6E0A411203840BBEE8D";
+        let rtmr1 = "D715721ABACF639B21CDBEBC48EEC7872B0969938C40D542C005A964AA8ED4A1\
+                     EFA7ED88326413C2158A45758EC30C54";
+        for (version, name, arch, rtmr0, rtmr2, rtmr3) in [
+            (
+                "1.6.1",
+                "8xpro_6000",
+                "BLACKWELL",
+                "4D4A2E18CB73024F719F5FE88ABF329B739CD9A01BB66736DCCEC6A0BB8C5E57\
+                 B2D1D59B8A183385D500AD4C3FFAC6C6",
+                "2FFD2CB173CE25B71F940EAFC0EFF4BFD7DBC9EC9A97B4E5BFA804B2261977AF\
+                 AD8857D94EECF7F2D6589D6D7349B8E9",
+                "5D0DAEE83876C6E9028AE83E47C2941D23591C6F9D8C2EA7A4F5FE2B47E76CFD\
+                 7275EDCE9B7DE53CB3C21BEF0913B7D7",
+            ),
+            (
+                "1.6.0",
+                "8xh200",
+                "HOPPER",
+                "E1DF7202F45CA19AE8CA7F07567604651D7DFAEA25B907AC2880AE028CD98611\
+                 3413CE213F9ED56A7D28682B8DBE75B4",
+                "BF258939C66258BD1F3174DA42CA6FE306FA392864DA1F95AB3F0EFA444B2F3E\
+                 28B253E5F5EDCCE3026104E458929431",
+                "6656C2BAAD6AE4191F0CD49449DA57C9EB1DD1247A7B2C405B6A749CD05BC90F\
+                 D8ED2FD64E6D7C591CC8011582101431",
+            ),
+        ] {
+            let td = td_with(mrtd, [rtmr0, rtmr1, rtmr2, rtmr3]);
+            let matched = match_td(published().unwrap(), &td).unwrap();
+            assert_eq!(matched.version, version);
+            assert!(matched.name.starts_with(name), "{}", matched.name);
+            assert_eq!(matched.gpu_arch, Some(arch));
+            assert!(matched.binds_workload);
+        }
+    }
+
+    #[test]
+    fn releases_bind_their_workload_from_1_6_0() {
+        for (version, expected) in [
+            ("1.5.0", false),
+            ("1.5.9", false),
+            ("1.6.0", true),
+            ("1.10.0", true),
+            ("2.0.0", true),
+        ] {
+            assert_eq!(binds_workload(version).unwrap(), expected, "{version}");
+        }
+        for malformed in ["", "1.6", "1.6.0.1", "1.6.x", "v1.6.0"] {
+            assert!(binds_workload(malformed).is_err(), "{malformed}");
+        }
     }
 
     #[test]
