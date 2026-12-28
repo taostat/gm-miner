@@ -1,8 +1,10 @@
 # Hippius miner development preview
 
 Only an explicit development build includes these commands. Default builds,
-release binaries and miner images exclude them, even if a release build
-selects all Cargo features. Use a separate config directory for this preview.
+release binaries and the Phala miner image exclude them, even if a release
+build selects all Cargo features. Use a separate config directory for this
+preview. The [synthetic testnet image](#build-the-testnet-only-image) has a
+dedicated entry point and no operator commands.
 
 Use this development build of `gmcli` to prepare a worker locally and check
 Hippius App Engine access. Phala remains the default. Choose `--cloud hippius`
@@ -194,17 +196,19 @@ using integer credit base units. No confirmation flag overrides this check.
 
 ## Operator canary
 
-This opt-in experiment needs an approved, pullable Linux AMD64 preview
-image. Do not publish an image to run it. The regular entrypoint still
-refuses serving. The measured `--testnet-canary` entrypoint accepts only
+This opt-in experiment needs an approved, pullable Linux AMD64 testnet
+image. Keep the local lab image private. The measured
+`--testnet-canary` entrypoint accepts only
 a disposable node key and the synthetic OpenAI fixture. Envoy validates
 the node key, one explicit OpenAI provider and one matching slot, then
-returns a fixed SSE completion without contacting a provider. Use `scripts/hippius-local.sh` with the lab directory for an
-isolated check before any paid run.
+returns a fixed SSE completion without contacting a provider. Run
+`scripts/hippius-local.sh --testnet` before any paid run.
 
 **The command below creates a billable Small VM and public IP.** Use only
-after approval. Use a separate preview config logged into the SayGM testnet
-and an official `hippius 0.33.0` profile with the required compute access.
+after approval. Use a separate preview config logged into the default SayGM
+testnet registry and an official `hippius 0.33.0` profile with the required
+compute access. The login and roster origins must match. Only a loopback
+address on `127.0.0.1` is also allowed for the isolated rehearsal.
 Set `HIPPIUS_PROFILE`, `HIPPIUS_ACCOUNT` and `HIPPIUS_PROJECT` explicitly.
 Unset token, billing and API URL overrides. Canary commands pin the official
 API even if the named profile specifies another server. Set `GM_HIPPIUS_TESTNET_IMAGE`
@@ -374,6 +378,38 @@ this lets operators review local changes separately from cloud deletion.
 The preview runs by default because the local record can contain the only
 copy of a worker's node key.
 
+## Build the testnet-only image
+
+Run `./scripts/hippius-local.sh --testnet` from this checkout with Docker
+Buildx and Linux AMD64 support. The test uses an internal Docker network,
+checks that the listener rejects mainnet, development modes and unexpected
+keys, and verifies HTTP/2 authentication, slot selection and the fixed
+`data: [DONE]` response. It needs no cloud credentials or external test fixtures.
+
+The `testnet` [Docker target](../image/Dockerfile.hippius) compiles a
+[single-purpose binary](../image/hippius-testnet.rs). It keeps the Compose
+path `/usr/local/bin/gmcli` but only accepts `hippius-start --testnet-canary`
+with `GM_NETWORK=testnet`. Envoy has no upstream clusters. The default `lab`
+target includes development tools and must stay local.
+
+To prepare a candidate from a reviewed commit, build twice and test the
+result by digest. Choose a new directory outside the checkout.
+
+```sh
+out="$HOME/hippius-testnet-$(git rev-parse --short HEAD)"
+./scripts/hippius-image.sh --testnet "$out"
+docker load -i "$out/1.tar"
+digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest"])' "$out/verified.json")
+./scripts/hippius-local.sh --testnet "$digest"
+```
+
+Check that `verified.json` records `target` as `testnet` and the intended
+commit. These commands create local artifacts only. Publication requires a
+review of the exact digest. [App Engine](https://docs.hippius.com/use/compute/app-engine/deploy)
+must be able to pull it anonymously on every boot. Verify the served manifest
+digest before deployment. Keep the standard Phala release and image approval
+workflows separate.
+
 ## Test the guest listener locally
 
 From the miner checkout, run `./scripts/hippius-local.sh` with Docker
@@ -436,7 +472,7 @@ simulated verdicts, so this cannot verify an independent attestation. The
 token identifiers, owner delivery, VM reboot, deletion and IP release are
 also simulated. The default entrypoint still refuses to serve.
 
-### Rebuild the private test image
+### Rebuild the private lab image
 
 Run `scripts/hippius-image.sh /path/to/new-directory` with Docker Buildx and
 Python 3. It builds the committed HEAD twice for Linux AMD64. Only Cargo

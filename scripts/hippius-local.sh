@@ -4,14 +4,28 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+target=lab
 image=gm-miner-hippius:local
 lab_image=gm-miner-hippius-lab:local
-if [[ ${1:-} == --cached && ($# == 4 || $# == 5) && $2 =~ ^sha256:[0-9a-f]{64}$ && $3 =~ ^sha256:[0-9a-f]{64}$ ]]; then
+if [[ ${1:-} == --testnet ]]; then
+  target=testnet
+  image=gm-miner-hippius:testnet
+  shift
+  if (($#)); then
+    if [[ $# -gt 2 || ! $1 =~ ^sha256:[0-9a-f]{64}$ || ($# == 2 && ! $2 =~ ^sha256:[0-9a-f]{64}$) ]]; then
+      echo "usage: $0 --testnet [miner-id [lab-id]]" >&2
+      exit 2
+    fi
+    image="$1"
+    lab_image="${2:-$lab_image}"
+    shift "$#"
+  fi
+elif [[ ${1:-} == --cached && ($# == 4 || $# == 5) && $2 =~ ^sha256:[0-9a-f]{64}$ && $3 =~ ^sha256:[0-9a-f]{64}$ ]]; then
   image="$2"
   lab_image="$3"
   shift 3
 elif [[ ${1:-} == -* || $# -gt 1 ]]; then
-  echo "usage: $0 [lab-directory | --cached miner-id lab-id lab-directory [gateway-test-binary]]" >&2
+  echo "usage: $0 [--testnet [miner-id [lab-id]] | lab-directory | --cached miner-id lab-id lab-directory [gateway-test-binary]]" >&2
   exit 2
 fi
 work="$(mktemp -d)"
@@ -45,7 +59,7 @@ printf %s synthetic-other-key >"$work/secrets/OPENAI_API_KEY"
 chmod 444 "$work/secrets/"*
 
 if [[ $image != sha256:* ]]; then
-  docker buildx build --platform linux/amd64 --provenance=false --load -t "$image" \
+  docker buildx build --target "$target" --platform linux/amd64 --provenance=false --load -t "$image" \
     -f "$root/image/Dockerfile.hippius" "$root"
 fi
 
@@ -53,6 +67,11 @@ fi
   echo "Unexpected platform, user or entrypoint for $image" >&2
   exit 1
 }
+
+if [[ $target == testnet && "$(docker image inspect -f '{{index .Config.Labels "com.saygm.hippius.mode"}}' "$image")" != testnet-canary ]]; then
+  echo "Expected the dedicated testnet image" >&2
+  exit 1
+fi
 
 # Rosetta on Apple Silicon needs a writable temporary directory.
 common=(--platform linux/amd64 --pull never --read-only --cap-drop ALL
@@ -79,15 +98,33 @@ expect_refusal() {
   miner=
 }
 
-expect_refusal 'expected synthetic key fixture' --local-test
+if [[ $target == testnet ]]; then
+  expect_refusal 'expected hippius-start --testnet-canary'
+  expect_refusal 'expected hippius-start --testnet-canary' --local-test
+  expect_refusal 'expected hippius-start --testnet-canary' --pilot-test
+  expect_refusal 'expected hippius-start --testnet-canary' --testnet-canary --help
+  guest+=(--env GM_NETWORK=mainnet)
+  expect_refusal 'testnet is required' --testnet-canary
+  guest+=(--env GM_NETWORK=testnet)
+  expect_refusal 'expected synthetic node fixture' --testnet-canary
+  unlink "$work/secrets/GM_NODE_SECRET"
+  printf 'gm-pilot-%064d' 1 >"$work/secrets/GM_NODE_SECRET"
+  chmod 444 "$work/secrets/GM_NODE_SECRET"
+  mode=--testnet-canary
+else
+  mode=--local-test
+fi
+expect_refusal 'expected synthetic key fixture' "$mode"
 unlink "$work/secrets/OPENAI_API_KEY"
-expect_refusal 'missing OPENAI_API_KEY' --local-test
+expect_refusal 'missing OPENAI_API_KEY' "$mode"
 printf %s synthetic-hippius-openai >"$work/secrets/OPENAI_API_KEY"
 chmod 444 "$work/secrets/OPENAI_API_KEY"
-expect_refusal 'Hippius serving disabled'
-expect_refusal 'expected synthetic node fixture' --testnet-canary
-echo "Verified $image startup refusals for unexpected and missing keys and for default serving." >&2
-(($#)) || exit 0
+if [[ $target == lab ]]; then
+  expect_refusal 'Hippius serving disabled'
+  expect_refusal 'expected synthetic node fixture' --testnet-canary
+  (($#)) || exit 0
+fi
+echo "Verified $image startup refusals and synthetic credential checks." >&2
 
 if [[ $lab_image != sha256:* ]]; then
   docker buildx build --platform linux/amd64 --load -t "$lab_image" - <<'DOCKERFILE'
@@ -100,12 +137,14 @@ DOCKERFILE
 fi
 network="$(docker network create --internal "gm-hippius-${work##*/}")"
 common+=(--network "$network")
-lab=(--mount "type=bind,src=$work/lab,dst=/lab,readonly" "$lab_image")
-mock="$(docker run -d "${common[@]}" --network-alias mock "${lab[@]}" h2_mock.py --docker)"
-miner="$(docker run -d "${common[@]}" --network-alias miner "${guest[@]}" "$image" --local-test)"
+lab=("$lab_image")
+if [[ $target == lab ]]; then
+  lab=(--mount "type=bind,src=$work/lab,dst=/lab,readonly" "$lab_image")
+  mock="$(docker run -d "${common[@]}" --network-alias mock "${lab[@]}" h2_mock.py --docker)"
+  miner="$(docker run -d "${common[@]}" --network-alias miner "${guest[@]}" "$image" --local-test)"
 
-# Wait for the listeners without retrying a failed stream.
-if ! docker run --rm "${common[@]}" "${lab[@]}" -c '
+  # Wait for the listeners without retrying a failed stream.
+  if ! docker run --rm "${common[@]}" "${lab[@]}" -c '
 import socket, time
 for address in [("mock", 8081), ("miner", 8080)]:
     for attempt in range(50):
@@ -117,21 +156,22 @@ for address in [("mock", 8081), ("miner", 8080)]:
                 raise
             time.sleep(0.2)
 ' || ! docker run --rm "${common[@]}" "${lab[@]}" h2_lab.py --docker-miner; then
-  echo "Isolated miner lab failed" >&2
-  exit 1
-fi
+    echo "Isolated miner lab failed" >&2
+    exit 1
+  fi
 
-if (($# == 2)); then
-  "${PYTHON:-python3}" "$1/gateway_probe.py" --gateway-test "$2" --mock "$mock"
-fi
+  if (($# == 2)); then
+    "${PYTHON:-python3}" "$1/gateway_probe.py" --gateway-test "$2" --mock "$mock"
+  fi
 
-# Test the measured testnet entrypoint without the upstream mock.
-docker rm -f "$miner" "$mock" >/dev/null
-miner=
-mock=
-unlink "$work/secrets/GM_NODE_SECRET"
-printf 'gm-pilot-%064d' 1 >"$work/secrets/GM_NODE_SECRET"
-chmod 444 "$work/secrets/GM_NODE_SECRET"
+  # Test the measured testnet entrypoint without the upstream mock.
+  docker rm -f "$miner" "$mock" >/dev/null
+  miner=
+  mock=
+  unlink "$work/secrets/GM_NODE_SECRET"
+  printf 'gm-pilot-%064d' 1 >"$work/secrets/GM_NODE_SECRET"
+  chmod 444 "$work/secrets/GM_NODE_SECRET"
+fi
 miner="$(docker run -d "${common[@]}" --network-alias canary "${guest[@]}" "$image" --testnet-canary)"
 docker run --rm "${common[@]}" "${lab[@]}" -c '
 import base64, hmac, socket, sys, time

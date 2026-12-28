@@ -79,6 +79,18 @@ jobs:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
         run: cargo test --locked --release --all-features -p gmcli --test hippius_gate_test
 
+  hippius-testnet:
+    name: Hippius (synthetic testnet image)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build locally and check startup refusals and HTTP/2
+        run: scripts/hippius-local.sh --testnet
+
   envoy-validate:
     name: Envoy (validate rendered configs)
     runs-on: ubuntu-24.04
