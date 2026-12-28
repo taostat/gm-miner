@@ -6,9 +6,12 @@
 use std::time::Duration;
 
 use super::*;
+use crate::near_verify::checkpoint::{self, Approval, View, ViewIdentity};
 
 const REPORT: &[u8] = include_bytes!("../../../tests/fixtures/near/qwen3.8-27b-report.json");
+const GLM_REPLICA: &[u8] = include_bytes!("../../../tests/fixtures/near/glm-replica-19aea169.json");
 const MODEL: &str = "Qwen/Qwen3.8-27B";
+const GLM_MODEL: &str = "z-ai/glm-5.3-flash";
 const NONCE: &str = "50179eae9bc4da8aafba888dbd81330c4a8f5370bf994b95308624bd229f09b1";
 const KEY: &str = "89154a43a4";
 
@@ -344,14 +347,8 @@ fn manager_and_replica_share_the_measured_runtime_identity() {
     }
 }
 
-fn serving_approval(
-    verified: &VerifiedReplica,
-    actions: &[Value],
-    observed: u64,
-) -> crate::near_verify::checkpoint::Approval {
-    use crate::near_verify::checkpoint;
-
-    checkpoint::Approval {
+fn serving_approval(verified: &VerifiedReplica, actions: &[Value], observed: u64) -> Approval {
+    Approval {
         deployments: deployments().clone(),
         doc: checkpoint::Document {
             format: checkpoint::SCOPED_FORMAT.into(),
@@ -364,12 +361,190 @@ fn serving_approval(
                 model: MODEL.into(),
                 instance: verified.instance_id.clone(),
                 key: verified.key.hex(),
-                boot: "boot".into(),
+                boot: verified.boot_evidence.boot(),
                 observed,
                 visible: (0..actions.len()).collect(),
                 history: checkpoint::project(actions).unwrap(),
             }],
         },
+    }
+}
+
+/// The captured replica and its verified model and manager evidence.
+pub(crate) fn glm_replica() -> (ModelAttestation, VerifiedReplica) {
+    let replica: ModelAttestation = serde_json::from_slice(GLM_REPLICA).unwrap();
+    let nonce = decode_hex(&replica.request_nonce, "replica nonce").unwrap();
+    let quote = quote_fields(&replica.intel_quote);
+    let manager = quote_fields(&replica.compose_manager_attestation.quote);
+    let verified = verify_identity(
+        &replica,
+        GLM_MODEL,
+        pinned_key(GLM_MODEL),
+        &nonce,
+        &quote,
+        &manager,
+    )
+    .unwrap();
+    (replica, verified)
+}
+
+fn measured(entries: &[EventEntry]) -> Measured {
+    let mut quote = QuoteFields::default();
+    quote.rt_mr[3] = replayed(entries);
+    let replay = replay_rtmr3(&EventLog::Entries(entries.to_vec()), &quote.rt_mr[3]).unwrap();
+    Measured {
+        quote,
+        key_prefixes: replay.replica_key_prefixes,
+    }
+}
+
+fn measurements(model_entries: &[EventEntry], manager_entries: &[EventEntry]) -> BootEvidence {
+    BootEvidence {
+        model: measured(model_entries),
+        manager: measured(manager_entries),
+    }
+}
+
+fn synthetic_view(model: &[EventEntry], manager: &[EventEntry]) -> View {
+    let evidence = measurements(model, manager);
+    View {
+        model: GLM_MODEL.into(),
+        instance: "instance".into(),
+        key: "pinned-key".into(),
+        boot: evidence.boot(),
+        observed: 1,
+        visible: vec![0],
+        history: vec![serde_json::json!({"action":"compose_manager_started"})],
+    }
+}
+
+fn matches_view(evidence: &BootEvidence, view: &View) -> bool {
+    checkpoint::matching_view(
+        std::slice::from_ref(view),
+        &ViewIdentity {
+            model: GLM_MODEL,
+            instance: "instance",
+            key: "pinned-key",
+        },
+        evidence,
+    )
+    .is_some()
+}
+
+#[test]
+fn a_signed_view_matches_a_model_only_replica_key_transition() {
+    let model = identity_events();
+    let manager = identity_events();
+    let view = synthetic_view(&model, &manager);
+    assert!(matches_view(&measurements(&model, &manager), &view));
+    let mut live_model = model;
+    live_model.extend([
+        runtime_event(REPLICA_REPORT_KEY_EVENT, "01"),
+        runtime_event(REPLICA_REPORT_KEY_EVENT, "02"),
+    ]);
+    assert!(matches_view(&measurements(&live_model, &manager), &view));
+}
+
+#[test]
+fn a_signed_view_matches_a_manager_only_replica_key_transition() {
+    let model = identity_events();
+    let manager = identity_events();
+    let view = synthetic_view(&model, &manager);
+    let mut live_manager = manager.clone();
+    live_manager.extend([
+        runtime_event(REPLICA_REPORT_KEY_EVENT, "01"),
+        runtime_event(REPLICA_REPORT_KEY_EVENT, "02"),
+    ]);
+    assert!(matches_view(&measurements(&model, &live_manager), &view));
+}
+
+#[test]
+fn long_key_runs_keep_the_latest_view_window_for_each_quote() {
+    let mut log = identity_events();
+    for i in 0..MAX_KEY_PREFIXES + 2 {
+        log.push(runtime_event(
+            REPLICA_REPORT_KEY_EVENT,
+            &hex::encode(i.to_le_bytes()),
+        ));
+    }
+    let model = log.as_slice();
+    let manager = &log[..log.len() - 1];
+    let live = measurements(model, manager);
+    assert!(matches_view(&live, &synthetic_view(model, manager)));
+
+    let oldest_model = &model[..model.len() - MAX_KEY_PREFIXES];
+    let oldest_manager = &manager[..manager.len() - MAX_KEY_PREFIXES];
+    assert!(matches_view(
+        &live,
+        &synthetic_view(oldest_model, oldest_manager)
+    ));
+    assert!(!matches_view(
+        &live,
+        &synthetic_view(oldest_manager, oldest_manager)
+    ));
+    assert!(!matches_view(&live, &synthetic_view(oldest_model, model)));
+}
+
+#[test]
+fn checkpoint_view_key_prefixes_stop_at_other_events_in_either_log() {
+    let initial = identity_events();
+    let view = synthetic_view(&initial, &initial);
+    let mut interrupted = initial.clone();
+    interrupted.extend([
+        runtime_event(REPLICA_REPORT_KEY_EVENT, "01"),
+        runtime_event("system-ready", ""),
+        runtime_event(REPLICA_REPORT_KEY_EVENT, "02"),
+    ]);
+    for log in [
+        &interrupted[..interrupted.len() - 1],
+        interrupted.as_slice(),
+    ] {
+        assert!(!matches_view(&measurements(log, &initial), &view));
+        assert!(!matches_view(&measurements(&initial, log), &view));
+    }
+}
+
+#[test]
+fn key_transitions_preserve_the_view_identity_and_other_measurements() {
+    let mut live_model = identity_events();
+    let mut live_manager = identity_events();
+    let view = synthetic_view(&live_model, &live_manager);
+    live_model.push(runtime_event(REPLICA_REPORT_KEY_EVENT, "01"));
+    live_manager.push(runtime_event(REPLICA_REPORT_KEY_EVENT, "02"));
+    let live = || measurements(&live_model, &live_manager);
+    assert!(matches_view(&live(), &view));
+    let mut changed_model = live();
+    changed_model.model.quote.mr_td[0] ^= 1;
+    assert!(!matches_view(&changed_model, &view));
+    let mut changed_model = live();
+    changed_model.model.quote.rt_mr[0][0] ^= 1;
+    assert!(!matches_view(&changed_model, &view));
+    let mut changed_manager = live();
+    changed_manager.manager.quote.mr_td[0] ^= 1;
+    assert!(!matches_view(&changed_manager, &view));
+    let mut changed_manager = live();
+    changed_manager.manager.quote.mr_config_id[0] ^= 1;
+    assert!(!matches_view(&changed_manager, &view));
+    let mut changed_manager = live();
+    changed_manager.manager.quote.rt_mr[2][0] ^= 1;
+    assert!(!matches_view(&changed_manager, &view));
+
+    let evidence = live();
+    for other in [
+        View {
+            model: MODEL.into(),
+            ..view.clone()
+        },
+        View {
+            instance: "other".into(),
+            ..view.clone()
+        },
+        View {
+            key: "other".into(),
+            ..view.clone()
+        },
+    ] {
+        assert!(!matches_view(&evidence, &other));
     }
 }
 
@@ -390,7 +565,6 @@ fn serving_recovers_a_rotated_deployment_from_a_legacy_projection() {
         &approval,
         TARGETS[0],
         &verified,
-        "boot",
         &actions[..1],
         Duration::from_secs(now),
     )
@@ -417,7 +591,6 @@ fn serving_preserves_the_checkpoint_order_within_one_manager_lifetime() {
             &approval,
             target,
             &verified,
-            "boot",
             live,
             Duration::from_secs(observed + 60),
         )
@@ -539,6 +712,7 @@ fn outcome(key: &str, passed: bool) -> (String, Result<VerifiedReplica>) {
             compose_hash: "c".to_owned(),
             deployed: "d".to_owned(),
             expires_at: u64::MAX,
+            boot_evidence: BootEvidence::default(),
         })
     } else {
         Err(anyhow::anyhow!("replica failed"))

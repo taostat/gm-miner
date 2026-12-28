@@ -9,7 +9,9 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use super::{checkpoint, deployment::PolicyUse, lock, tee_evidence, NearVerifier};
+use super::{
+    checkpoint, deployment::PolicyUse, evidence::BootEvidence, lock, tee_evidence, NearVerifier,
+};
 use checkpoint::{Document, View};
 
 pub(super) struct Survey {
@@ -45,6 +47,21 @@ fn same_mirror(first: &Mirror, other: &Mirror) -> bool {
 }
 
 impl Survey {
+    pub(super) fn new(
+        deployments: super::deployment::Allowlist,
+        previous: Vec<View>,
+        directory: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            deployments,
+            previous,
+            directory,
+            address: Mutex::default(),
+            requested: Mutex::default(),
+            results: Mutex::default(),
+        }
+    }
+
     fn take_mirror(&self, listed: usize) -> Result<Mirror> {
         let mut mirror: Mirror = BTreeMap::new();
         let requested = lock(&self.requested)
@@ -99,24 +116,19 @@ impl Survey {
 
     pub fn observe(
         &self,
-        model: &str,
-        instance: &str,
-        boot: &str,
-        key: &str,
+        identity: checkpoint::ViewIdentity<'_>,
+        boot_evidence: &BootEvidence,
         actions: Vec<Value>,
         now: Duration,
     ) -> Result<Observation> {
         super::deployment::lifetime_start(&actions)
             .context("new deployment has no manager start")?;
-        if let Some(previous) = self
-            .previous
-            .iter()
-            .find(|view| view.is_for(model, instance, boot, key))
+        if let Some(previous) = checkpoint::matching_view(&self.previous, &identity, boot_evidence)
         {
             let view = previous.advance(&actions, now)?;
             let (deployed, witnesses) = self
                 .deployments
-                .check_lifetime_and_witnesses(&view.history, model)?;
+                .check_lifetime_and_witnesses(&view.history, identity.model)?;
             return Ok(Observation {
                 view,
                 deployed,
@@ -125,13 +137,13 @@ impl Survey {
         }
         let (deployed, witnesses) = self
             .deployments
-            .check_lifetime_and_witnesses(&actions, model)
+            .check_lifetime_and_witnesses(&actions, identity.model)
             .context("new manager lifetime requires a positive deployment")?;
         let view = View {
-            model: model.to_owned(),
-            instance: instance.to_owned(),
-            key: key.to_owned(),
-            boot: boot.to_owned(),
+            model: identity.model.to_owned(),
+            instance: identity.instance.to_owned(),
+            key: identity.key.to_owned(),
+            boot: boot_evidence.boot(),
             observed: now.as_secs(),
             visible: (0..actions.len()).collect(),
             history: actions,
@@ -234,14 +246,11 @@ impl NearVerifier {
         if let Some(path) = directory {
             tokio::fs::create_dir(path).await?;
         }
-        let survey = Arc::new(Survey {
-            directory: directory.map(Path::to_owned),
-            address: Mutex::default(),
-            requested: Mutex::default(),
+        let survey = Arc::new(Survey::new(
             deployments,
             previous,
-            results: Mutex::default(),
-        });
+            directory.map(Path::to_owned),
+        ));
         self.survey = Some(survey.clone());
         let mirrors = self.collect_mirrors(&survey, addresses, target).await?;
         let output = output.to_owned();
@@ -297,7 +306,7 @@ mod tests {
             model: "z-ai/glm-5.3-flash".into(),
             instance: "instance".into(),
             key: "key".into(),
-            boot: "boot".into(),
+            boot: BootEvidence::default().boot(),
             observed: 110,
             visible: vec![0, 2],
             history: vec![
@@ -309,13 +318,21 @@ mod tests {
     }
 
     fn survey(rows: Vec<View>) -> Survey {
-        Survey {
-            deployments: super::super::deployment::compiled().unwrap().clone(),
-            previous: vec![],
-            directory: None,
-            address: Mutex::default(),
-            requested: Mutex::new(Some(100)),
-            results: Mutex::new(rows),
+        let mut survey = Survey::new(
+            super::super::deployment::compiled().unwrap().clone(),
+            vec![],
+            None,
+        );
+        *survey.requested.get_mut().unwrap() = Some(100);
+        *survey.results.get_mut().unwrap() = rows;
+        survey
+    }
+
+    fn identity() -> checkpoint::ViewIdentity<'static> {
+        checkpoint::ViewIdentity {
+            model: "z-ai/glm-5.3-flash",
+            instance: "instance",
+            key: "key",
         }
     }
 
@@ -368,10 +385,8 @@ mod tests {
         });
         let mut next = survey
             .observe(
-                "z-ai/glm-5.3-flash",
-                "instance",
-                "boot",
-                "key",
+                identity(),
+                &BootEvidence::default(),
                 actions[..1].to_vec(),
                 Duration::from_secs(now),
             )
@@ -400,10 +415,8 @@ mod tests {
         let live = checkpoint::project(&[start, up]).unwrap();
         let observe = |survey: &Survey, actions| {
             survey.observe(
-                "z-ai/glm-5.3-flash",
-                "instance",
-                "boot",
-                "key",
+                identity(),
+                &BootEvidence::default(),
                 actions,
                 Duration::from_secs(now),
             )
@@ -458,10 +471,8 @@ mod tests {
             ..replica()
         });
         let result = survey.observe(
-            "z-ai/glm-5.3-flash",
-            "instance",
-            "boot",
-            "key",
+            identity(),
+            &BootEvidence::default(),
             live,
             Duration::from_secs(now),
         );
@@ -551,14 +562,12 @@ mod tests {
             visible: vec![0],
             history: vec![start.clone()],
         };
-        let survey = Survey {
-            deployments: super::super::deployment::compiled().unwrap().clone(),
-            previous: vec![],
-            directory: None,
-            address: Mutex::default(),
-            requested: Mutex::default(),
-            results: Mutex::new(vec![view]),
-        };
+        let mut survey = Survey::new(
+            super::super::deployment::compiled().unwrap().clone(),
+            vec![],
+            None,
+        );
+        *survey.results.get_mut().unwrap() = vec![view];
         survey
             .archive(target, &[0; 32], requested, axum::body::Bytes::new())
             .await

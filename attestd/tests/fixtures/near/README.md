@@ -17,3 +17,11 @@ a leaf for `cloud-api.near.ai` it signed. The key protects nothing.
 compose-manager action logs two instances served for `z-ai/glm-5.3-flash` on
 2026-12-23, as returned in the same report. `glm-holders-policy.json` is a
 deployment policy that reviews every version those logs name.
+
+`glm-replica-19aea169.json` keeps the quote, replayed RTMR3 log, compose-manager
+evidence and compose actions from the 2026-12-28 report.
+`glm-checkpoint-19aea169.json` keeps that instance's view and reviewed policy
+from the signed checkpoint payload. The captured report adds one replica-key
+event to both logs. Tests verify the unmodified captured view through the
+model and manager RTMR3 prefixes and renew it at the live boot. Additional
+synthetic tests cover a key event in either quote on its own.
