@@ -217,7 +217,6 @@ enum Review {
 struct Authenticated {
     replica: ModelAttestation,
     verified: VerifiedReplica,
-    boot: String,
 }
 
 struct DeploymentPolicy {
@@ -982,23 +981,17 @@ impl NearVerifier {
                 &manager,
             )?;
             verified.expires_at = quote_expiry.min(manager_expiry);
-            let boot = checkpoint::boot(&quote, &manager);
             if let Review::Serving(approval) = review {
                 let actions = &mut replica.compose_manager_attestation.actions;
                 *actions = Self::checkpoint_actions(
                     &approval,
                     target,
                     &verified,
-                    &boot,
                     actions,
                     UNIX_EPOCH.elapsed()?,
                 )?;
             }
-            Ok(Authenticated {
-                replica,
-                verified,
-                boot,
-            })
+            Ok(Authenticated { replica, verified })
         })
         .await
     }
@@ -1043,16 +1036,12 @@ impl NearVerifier {
     ) -> Result<(VerifiedReplica, DeploymentPolicy, Value, usize)> {
         let nonce = *nonce;
         blocking(move || {
-            let Authenticated {
-                replica,
-                verified,
-                boot,
-            } = authenticated;
+            let Authenticated { replica, verified } = authenticated;
             let actions = &replica.compose_manager_attestation.actions;
             let now = UNIX_EPOCH.elapsed()?;
             let policy = match review {
                 Review::Survey(survey) => {
-                    Self::verify_survey(&survey, target, &verified, &boot, actions, now)?
+                    Self::verify_survey(&survey, target, &verified, actions, now)?
                 }
                 Review::Serving(approval) => DeploymentPolicy {
                     deployed: approval.deployments.check_live(actions, target.model)?,
@@ -1071,15 +1060,17 @@ impl NearVerifier {
         survey: &survey::Survey,
         target: NearTarget,
         verified: &VerifiedReplica,
-        boot: &str,
         actions: &[Value],
         now: Duration,
     ) -> Result<DeploymentPolicy> {
+        let key = verified.key.hex();
         let observation = survey.observe(
-            target.model,
-            &verified.instance_id,
-            boot,
-            &verified.key.hex(),
+            checkpoint::ViewIdentity {
+                model: target.model,
+                instance: &verified.instance_id,
+                key: &key,
+            },
+            &verified.boot_evidence,
             checkpoint::project(actions)?,
             now,
         )?;
@@ -1097,7 +1088,6 @@ impl NearVerifier {
         approval: &checkpoint::Approval,
         target: NearTarget,
         verified: &VerifiedReplica,
-        boot: &str,
         actions: &[Value],
         now: Duration,
     ) -> Result<Vec<Value>> {
@@ -1105,10 +1095,12 @@ impl NearVerifier {
         let key = verified.key.hex();
         let live = checkpoint::project(actions)?;
         deployment::lifetime_start(&live).context("no deployment manager start")?;
-        let prior = doc
-            .views
-            .iter()
-            .find(|view| view.is_for(target.model, &verified.instance_id, boot, &key));
+        let identity = checkpoint::ViewIdentity {
+            model: target.model,
+            instance: &verified.instance_id,
+            key: &key,
+        };
+        let prior = checkpoint::matching_view(&doc.views, &identity, &verified.boot_evidence);
         if let Some(prior) = prior {
             Ok(prior.advance(&live, now)?.history)
         } else {
