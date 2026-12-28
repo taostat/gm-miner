@@ -1,0 +1,39 @@
+# Explicit testnet target for synthetic traffic. The default lab target stays local.
+FROM rust:1.96-slim-bookworm@sha256:b5f842fac1e3b4ff718a652a8e0173b62d9403ec826ef4998880b9347db30684 AS source
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY cli/Cargo.toml cli/build.rs ./cli/
+COPY cli/src/ ./cli/src/
+COPY attestd/Cargo.toml ./attestd/
+COPY azure-verify/Cargo.toml ./azure-verify/
+COPY azure-verify/src/ ./azure-verify/src/
+COPY bedrock-verify/Cargo.toml ./bedrock-verify/
+COPY bedrock-verify/src/ ./bedrock-verify/src/
+COPY dstack/docker-compose.yaml dstack/prelaunch.sh ./dstack/
+ENV CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+
+FROM source AS lab-builder
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    cargo build --locked -p gmcli --features hippius-preview --bin gmcli \
+    && strip -o /gmcli target/debug/gmcli
+
+# Only Docker sees this binary target. It cannot enter a CLI release or cargo-dist.
+FROM source AS testnet-builder
+COPY image/hippius-testnet.rs ./cli/src/bin/hippius-testnet.rs
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    cargo build --locked -p gmcli --features hippius-preview --bin hippius-testnet \
+    && strip -o /canary target/debug/hippius-testnet
+
+FROM envoyproxy/envoy:v1.38-latest@sha256:b1f389c3a6148e85e9de364cb867aa2e5802153abb37ad80f1f2241d693da32a AS runtime
+COPY image/envoy/ /etc/envoy/
+USER envoy
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/gmcli", "hippius-start"]
+
+FROM runtime AS testnet
+LABEL com.saygm.hippius.mode="testnet-canary"
+COPY --from=testnet-builder /canary /usr/local/bin/gmcli
+
+FROM runtime AS lab
+LABEL com.saygm.hippius.mode="local-lab"
+COPY --from=lab-builder /gmcli /usr/local/bin/gmcli

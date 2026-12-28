@@ -22,7 +22,7 @@ fn repo_root() -> PathBuf {
 /// A service mock: records its start and its SIGTERM. With
 /// `GM_TEST_<NAME>_EXIT` set it exits with that status once the other
 /// services are up; otherwise it runs until terminated.
-fn service(name: &str) -> String {
+fn service(name: &str, proxies: &str) -> String {
     format!(
         r#"#!/usr/bin/env bash
 sleeper=""
@@ -31,11 +31,12 @@ touch "${{GM_TEST_MARKERS}}/{name}"
 exit_var="GM_TEST_{upper}_EXIT"
 if [[ -n "${{!exit_var:-}}" ]]; then
   # Exit only once every service is up, so the container stops each of them.
-  for peer in gm-miner-attestd envoy; do
+  for peer in gm-miner-attestd envoy {proxies}; do
     for _ in $(seq 200); do
       [[ -e "${{GM_TEST_MARKERS}}/${{peer}}" ]] && break
       sleep 0.05
     done
+    [[ -e "${{GM_TEST_MARKERS}}/${{peer}}" ]] || exit 99
   done
   exit "${{!exit_var}}"
 fi
@@ -59,13 +60,19 @@ fn runtime(keys: &[(&str, &str)], exits: &[(&str, u8)]) -> Runtime {
     fs::create_dir_all(&bin).expect("create mock bin");
     fs::create_dir_all(&markers).expect("create marker dir");
     executable(&bin.join("gm-miner-ratls"), "#!/usr/bin/env bash\nexit 0\n");
+    let proxies = PROXIES
+        .iter()
+        .filter(|(key, _, _)| keys.iter().any(|(k, value)| k == key && !value.is_empty()))
+        .map(|(_, proxy, _)| *proxy)
+        .collect::<Vec<_>>()
+        .join(" ");
     for name in [
         "gm-miner-attestd",
         "gm-chutes-verify-proxy",
         "gm-kubetee-verify-proxy",
         "envoy",
     ] {
-        executable(&bin.join(name), &service(name));
+        executable(&bin.join(name), &service(name, &proxies));
     }
     let exit_vars: Vec<(String, String)> = exits
         .iter()

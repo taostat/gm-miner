@@ -45,7 +45,11 @@ fn config_dir() -> PathBuf {
         |_| {
             dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join(".gmcli")
+                .join(if cfg!(hippius_preview) {
+                    ".gmcli-hippius-preview"
+                } else {
+                    ".gmcli"
+                })
         },
         PathBuf::from,
     )
@@ -206,6 +210,15 @@ pub struct NetworkEntry {
     /// `gmcli worker add` (further capacity).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workers: Vec<WorkerRecord>,
+    #[cfg(hippius_preview)]
+    /// Keep unreleased App Engine identities out of Phala's secret reuse,
+    /// worker #1 replacement and CVM removal paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hippius_workers: Vec<crate::hosting::HippiusWorker>,
+    #[cfg(hippius_preview)]
+    /// Keep retired credentials out of active lookups while preserving recovery data.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub archived_phala_workers: std::collections::BTreeMap<String, Vec<WorkerRecord>>,
     /// The hotkey this miner registers and serves under, recorded by
     /// `gmcli register-hotkey`. Scoped per network so a testnet and a
     /// mainnet hotkey from the same config stay distinct.

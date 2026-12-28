@@ -2582,6 +2582,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
+ "pkcs8 0.11.0",
  "signature 3.0.0",
 ]
 
@@ -2594,6 +2595,7 @@ dependencies = [
  "curve25519-dalek 5.1.0",
  "ed25519 3.0.0",
  "rand_core 0.10.1",
+ "serde",
  "sha2 0.11.0",
  "signature 3.0.0",
  "subtle",
@@ -3166,6 +3168,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "dirs 7.0.0",
+ "ed25519-dalek",
  "fd-lock",
  "gm-azure-verify",
  "gm-bedrock-verify",
@@ -3179,6 +3182,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "rustix",
  "semver 1.0.28",
  "serde",

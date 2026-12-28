@@ -29,6 +29,8 @@ use gm_miner_cli::{
     },
     workers::{is_secondary_live, worker_detail_lines},
 };
+#[cfg(hippius_preview)]
+use gm_miner_cli::{notifications::escape_controls, table};
 
 use crate::commands::persist::{
     persist_accepted_terms, persist_worker_record, remove_provisional_worker,
@@ -138,11 +140,26 @@ pub(crate) async fn cmd_deploy_subcommand(
     args: DeployArgs,
     registration: WorkerRegistration,
 ) -> Result<()> {
+    #[cfg(hippius_preview)]
+    if let Some(entry) = cfg.active_network_entry() {
+        entry.check_phala_handle(&args.app_name)?;
+    }
     let mut client = RegistryClient::new(cfg.clone());
     // Resolve the contract before Phala's interactive key prompt and credit
     // check. A registry that cannot authorize a KMS root should fail without
     // asking the operator to paste credentials or querying their balance.
     let kms_root = resolve_kms_root(&client, args.kms_contract_id.as_deref()).await?;
+    // Keep KMS rejection first, then check live capacity before contacting Phala.
+    #[cfg(hippius_preview)]
+    if let WorkerRegistration::Add { hotkey } = &registration {
+        let live = workers_for_hotkey(&mut client, hotkey).await?;
+        if live.len() >= gm_miner_cli::hosting::WORKER_LIMIT {
+            bail!(
+                "Worker limit of {} reached. Remove a worker before adding capacity",
+                gm_miner_cli::hosting::WORKER_LIMIT
+            );
+        }
+    }
     // Phala gate: ensure the CLI is installed and resolve+validate the API key
     // before building the client. The key is scoped onto the `phala`
     // subprocesses via the client (never the global env), so it never reaches
@@ -380,7 +397,7 @@ pub(crate) async fn reject_secondary_worker_deploy(
 /// registry lists no workers for — has no live workers, which is an empty list,
 /// not an error. Any other failure is propagated: `deploy` cannot proceed
 /// without the registry anyway, and guessing here is what corrupts worker #1.
-async fn fetch_live_workers(client: &mut RegistryClient) -> Result<Vec<WorkerEntry>> {
+pub(super) async fn fetch_live_workers(client: &mut RegistryClient) -> Result<Vec<WorkerEntry>> {
     let resp = client
         .get(gm_miner_cli::client::ME_PATH)
         .await
@@ -398,7 +415,11 @@ async fn fetch_live_workers(client: &mut RegistryClient) -> Result<Vec<WorkerEnt
     }
     let miner: MinerStatus = resp.json().await.context("parse /miners/me response")?;
 
-    let path = format!("/miners/{}/workers", miner.hotkey);
+    workers_for_hotkey(client, &miner.hotkey).await
+}
+
+async fn workers_for_hotkey(client: &mut RegistryClient, hotkey: &str) -> Result<Vec<WorkerEntry>> {
+    let path = format!("/miners/{hotkey}/workers");
     let resp = client
         .get(&path)
         .await
@@ -991,6 +1012,10 @@ pub(crate) async fn fetch_hotkey(client: &mut RegistryClient) -> Result<String> 
 /// worker #1 (`POST /miners/register`), then refreshes the worker record
 /// with the returned `worker_id`.
 pub(crate) async fn cmd_register_image_subcommand(cfg: Config, app_id: &str) -> Result<()> {
+    #[cfg(hippius_preview)]
+    if let Some(entry) = cfg.active_network_entry() {
+        entry.check_phala_handle(app_id)?;
+    }
     // Only the oldest live worker can use /miners/register; otherwise recovery
     // would overwrite another worker's endpoint and secret. Resolve its role
     // from the registry and reuse the tracked CVM's secret and name.
@@ -1408,32 +1433,83 @@ async fn post_add_worker(
     Ok(created.worker_id)
 }
 
-/// `gmcli worker list` — pretty-print the hotkey's live workers.
-pub(crate) async fn cmd_worker_list(client: &mut RegistryClient) -> Result<()> {
-    let hotkey = fetch_hotkey(client).await?;
-    let fetched = fetch_worker_list(client, &hotkey).await?;
+#[cfg(hippius_preview)]
+fn worker_table_lines(workers: &[WorkerEntry]) -> Vec<String> {
+    let mut rows = Vec::with_capacity(workers.len());
+    for w in workers {
+        let host = reqwest::Url::parse(&w.endpoint).ok();
+        let cloud = if host
+            .as_ref()
+            .and_then(reqwest::Url::host_str)
+            .and_then(|host| host.split_once('.'))
+            .and_then(|(label, _)| label.strip_suffix("-8080s"))
+            .is_some_and(|id| gm_miner_cli::workers::endpoint_serves_cvm(&w.endpoint, id))
+        {
+            "Phala / Intel TDX"
+        } else {
+            "unknown"
+        };
+        rows.push(vec![
+            escape_controls(&w.worker_id),
+            cloud.to_owned(),
+            escape_controls(&w.status),
+            escape_controls(w.last_attestation_at.as_deref().unwrap_or("never")),
+            escape_controls(&w.endpoint),
+        ]);
+    }
+    table::render(
+        &[
+            "WORKER_ID",
+            "CLOUD / HARDWARE",
+            "STATUS",
+            "LAST ATTESTATION",
+            "ENDPOINT",
+        ],
+        &rows,
+    )
+}
+
+/// A missing roster cannot establish that a local worker is stale.
+pub(super) async fn confirmed_worker_list(
+    client: &mut RegistryClient,
+    hotkey: &str,
+) -> Result<WorkerListResponse> {
+    let fetched = fetch_worker_list(client, hotkey).await?;
     let Some(list) = fetched.workers else {
         bail!("worker list failed ({}): {}", fetched.status, fetched.body);
     };
+    Ok(list)
+}
 
+/// `gmcli worker list` — pretty-print the hotkey's live workers.
+pub(crate) async fn cmd_worker_list(client: &mut RegistryClient) -> Result<()> {
+    let hotkey = fetch_hotkey(client).await?;
+    let list = confirmed_worker_list(client, &hotkey).await?;
     if list.workers.is_empty() {
         println!("No workers attached to {hotkey}.");
         return Ok(());
     }
 
-    println!(
-        "{:<28} {:<14} {:<24} ENDPOINT",
-        "WORKER_ID", "STATUS", "LAST ATTESTATION"
-    );
-    println!("{}", "-".repeat(110));
-    for w in &list.workers {
+    #[cfg(not(hippius_preview))]
+    {
         println!(
-            "{:<28} {:<14} {:<24} {}",
-            w.worker_id,
-            w.status,
-            w.last_attestation_at.as_deref().unwrap_or("never"),
-            w.endpoint,
+            "{:<28} {:<14} {:<24} ENDPOINT",
+            "WORKER_ID", "STATUS", "LAST ATTESTATION"
         );
+        println!("{}", "-".repeat(110));
+        for w in &list.workers {
+            println!(
+                "{:<28} {:<14} {:<24} {}",
+                w.worker_id,
+                w.status,
+                w.last_attestation_at.as_deref().unwrap_or("never"),
+                w.endpoint,
+            );
+        }
+    }
+    #[cfg(hippius_preview)]
+    for line in worker_table_lines(&list.workers) {
+        println!("{line}");
     }
     println!("\n{} worker(s) total.", list.workers.len());
 
@@ -1520,6 +1596,10 @@ async fn fetch_worker_list(client: &mut RegistryClient, hotkey: &str) -> Result<
 /// A DELETE 404 for a worker absent from the list fetched before it drops only
 /// the local record and keeps the CVM.
 pub(crate) async fn cmd_worker_remove(cfg: Config, id: &str, cvm: CvmTeardown) -> Result<()> {
+    #[cfg(hippius_preview)]
+    if let Some(entry) = cfg.active_network_entry() {
+        entry.check_phala_handle(id)?;
+    }
     let tracked = cfg.active_network_entry().and_then(|n| {
         n.worker_by_id(id)
             .or_else(|| n.worker_by_app_id(id))
@@ -1813,6 +1893,62 @@ mod tests {
     use std::collections::HashMap;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[cfg(hippius_preview)]
+    #[test]
+    fn worker_table_aligns_long_status_timestamp_and_endpoint() {
+        let endpoint =
+            "https://0123456789abcdef0123456789abcdef01234567-8080s.dstack.phala.network";
+        let timestamp = "2026-12-11T11:00:00.123456+00:00";
+        let workers: Vec<WorkerEntry> = serde_json::from_value(json!([
+            {
+                "worker_id": "w1",
+                "endpoint": "https://other.example",
+                "status": "failed_attestation",
+            },
+            {
+                "worker_id": "w2",
+                "endpoint": endpoint,
+                "status": "active",
+                "last_attestation_at": timestamp,
+            },
+        ]))
+        .expect("worker rows");
+
+        let lines = worker_table_lines(&workers);
+        assert_eq!(lines.len(), workers.len() + 2);
+        let header = &lines[0];
+        let last = header.find("LAST ATTESTATION").expect("attestation column");
+        let end = header.find("ENDPOINT").expect("endpoint column");
+        assert_eq!(lines[2].find("never"), Some(last));
+        assert_eq!(lines[3].find(timestamp), Some(last));
+        assert_eq!(lines[2].find("https://other.example"), Some(end));
+        assert_eq!(lines[3].find(endpoint), Some(end));
+        for line in &lines {
+            assert_eq!(line.chars().count(), header.chars().count(), "{lines:?}");
+        }
+        assert_eq!(lines[1], "-".repeat(header.chars().count()));
+        assert!(lines[2].contains("unknown") && lines[2].contains("failed_attestation"));
+        assert!(lines[3].contains("Phala / Intel TDX") && lines[3].contains("active"));
+    }
+
+    #[cfg(hippius_preview)]
+    #[test]
+    fn worker_table_keeps_registry_controls_on_one_line() {
+        let worker: WorkerEntry = serde_json::from_value(json!({
+            "worker_id": "w1",
+            "endpoint": "https://other.example\nextra",
+            "status": "active\t",
+        }))
+        .expect("worker row");
+        let lines = worker_table_lines(&[worker]);
+        assert!(lines[2].contains(r"active\t"));
+        assert!(lines[2].contains(r"https://other.example\nextra"));
+        for line in &lines {
+            assert!(!line.chars().any(char::is_control));
+            assert_eq!(line.chars().count(), lines[0].chars().count());
+        }
+    }
 
     fn cfg_with_keys(keys: ProviderKeys) -> Config {
         Config {

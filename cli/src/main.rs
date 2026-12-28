@@ -57,14 +57,19 @@ use gm_miner_cli::{
     types::Provider,
 };
 
+#[cfg(not(hippius_preview))]
+use crate::commands::deploy::{cmd_deploy_subcommand, deploy_args_from_flags};
 use crate::commands::deploy::{
-    cmd_deploy_subcommand, cmd_publish_image_version, cmd_register_image_subcommand,
-    cmd_worker_add, cmd_worker_list, cmd_worker_remove, deploy_args_from_flags, CvmTeardown,
-    WorkerRegistration,
+    cmd_publish_image_version, cmd_register_image_subcommand, cmd_worker_list, cmd_worker_remove,
+    CvmTeardown,
 };
+#[cfg(any(test, not(hippius_preview)))]
+use crate::commands::deploy::{cmd_worker_add, WorkerRegistration};
 use crate::commands::doctor::cmd_doctor;
 use crate::commands::earnings::cmd_earnings;
 use crate::commands::fun::{cmd_gm, cmd_moon};
+#[cfg(hippius_preview)]
+use crate::commands::hosting;
 use crate::commands::hotkey::cmd_register_hotkey;
 use crate::commands::keys::SetApiKeysArgs;
 use crate::commands::notifications::{
@@ -85,6 +90,8 @@ use crate::commands::sources::cmd_sources;
 use crate::commands::streaming_check::cmd_check_streaming;
 use crate::commands::update::cmd_update;
 use crate::commands::wizard::cmd_init;
+#[cfg(hippius_preview)]
+use gm_miner_cli::hosting::{Cloud, Registration};
 
 // Re-exports so the in-file `mod tests` block can keep reaching items it moved
 // out via `super::` paths, unchanged. Each name here is referenced only by the
@@ -114,15 +121,14 @@ use gm_miner_cli::types::Product;
         gmcli --network testnet login     # authenticate against testnet\n  \
         gmcli doctor                      # preflight checklist before deploying\n  \
         gmcli status                      # registration + products\n\n\
-        The selected network is sticky: pass --network (or --testnet) once and\n\
-        every later command targets it until you pass a different one."
+        Pass --network (or --testnet) to select a network. Unless the command\n\
+        says otherwise, gmcli remembers your choice for later commands."
 )]
 struct Cli {
     /// Network to target: `testnet` or `mainnet` (default: mainnet).
     ///
-    /// Sticky — the choice is saved and reused by later commands until you
-    /// pass a different one. `--testnet` is a shorthand for
-    /// `--network testnet`.
+    /// Unless the command says otherwise, gmcli saves this choice for later
+    /// commands. `--testnet` is shorthand for `--network testnet`.
     #[arg(long, global = true, value_name = "NETWORK")]
     network: Option<Network>,
 
@@ -179,7 +185,14 @@ enum Command {
         flags: Box<SetApiKeysArgs>,
     },
 
-    /// Deploy the miner to Phala Cloud with trust-correct hash verification.
+    #[cfg_attr(
+        not(hippius_preview),
+        doc = " Deploy the miner to Phala Cloud with trust-correct hash verification."
+    )]
+    #[cfg_attr(
+        hippius_preview,
+        doc = " Deploy on Phala (default) or prepare an offline Hippius plan."
+    )]
     ///
     /// Reads provider API keys from ~/.gmcli/config.json (set them first
     /// with `gmcli set-api-keys`), selects the registry-approved image for
@@ -283,6 +296,20 @@ enum Command {
         select: Vec<(String, String)>,
     },
 
+    #[cfg(hippius_preview)]
+    #[command(hide = true)]
+    HippiusStart {
+        /// Serve only the fixed synthetic fixtures against an isolated mock.
+        #[arg(long)]
+        local_test: bool,
+        /// Private test package with a disposable node key and a loopback mock.
+        #[arg(long, conflicts_with = "local_test")]
+        pilot_test: bool,
+        /// Run the native synthetic testnet responder with no provider egress.
+        #[arg(long, conflicts_with_all = ["local_test", "pilot_test"])]
+        testnet_canary: bool,
+    },
+
     /// Alias for `status` — the product table is folded into `status`.
     ///
     /// Kept so existing muscle memory and scripts keep working; it runs the
@@ -299,7 +326,11 @@ enum Command {
     #[command(after_help = "Examples:\n  \
         gmcli doctor\n  \
         gmcli --network testnet doctor")]
-    Doctor,
+    Doctor {
+        #[cfg(hippius_preview)]
+        #[command(flatten)]
+        hosting: CloudOptions,
+    },
 
     /// Show each worker's status and image, last successful attestation, any
     /// attestation error, recovery details and unverified key slots; each
@@ -555,6 +586,9 @@ enum Command {
         gmcli init\n  \
         gmcli --network testnet init")]
     Init {
+        #[cfg(hippius_preview)]
+        #[command(flatten)]
+        hosting: CloudOptions,
         /// Run non-interactively: never prompt. Each step runs if its inputs
         /// are already configured (stored keys, env, flags) and is skipped
         /// when it would otherwise need a prompt. Useful for a returning
@@ -631,12 +665,41 @@ impl std::str::FromStr for PhalaInstanceType {
     }
 }
 
+#[cfg(hippius_preview)]
+#[derive(clap::Args)]
+pub(crate) struct CloudOptions {
+    /// Hippius defaults to read-only checks. The testnet canary requires separate opt-in.
+    #[arg(long, value_enum, default_value_t = Cloud::Phala)]
+    cloud: Cloud,
+    /// Two-letter Hippius region (defaults to FR).
+    #[arg(long)]
+    region: Option<String>,
+}
+
 /// Deploy flags shared by `gmcli deploy` (worker #1) and
-/// `gmcli worker add` (further capacity). Both submit one Phala CVM via
-/// the same plumbing; they differ only in which registry endpoint records
-/// the resulting worker.
+/// `gmcli worker add` (further capacity).
 #[derive(clap::Args)]
 pub(crate) struct DeployFlags {
+    #[cfg(hippius_preview)]
+    #[command(flatten)]
+    hosting: CloudOptions,
+
+    #[cfg(hippius_preview)]
+    /// Prepare a local Hippius plan and keys without contacting either cloud or the registry.
+    #[arg(long)]
+    prepare_only: bool,
+
+    #[cfg(hippius_preview)]
+    /// Billable operator testnet launch. Requires an approved image and explicit project.
+    #[arg(long, conflicts_with = "prepare_only", requires_all = ["yes", "image_ref"])]
+    launch_canary: Option<String>,
+
+    #[cfg(hippius_preview)]
+    /// Direct provider secret NAME for the plan, e.g. `OPENAI_API_KEY`. Repeat for more.
+    /// Never supply a value. The worker's node credential is generated automatically.
+    #[arg(long = "secret-name", requires = "prepare_only")]
+    secret_names: Vec<String>,
+
     /// Pre-built digest-pinned image reference (registry/repo@sha256:...).
     ///
     /// Overrides the default. When set (or `GM_IMAGE_REF` is in env), this
@@ -653,7 +716,14 @@ pub(crate) struct DeployFlags {
     #[arg(long)]
     pub(crate) version: Option<usize>,
 
-    /// Phala Cloud CVM name. Each worker needs its own name — a second
+    #[cfg_attr(
+        not(hippius_preview),
+        doc = " Phala Cloud CVM name. Each worker needs its own name — a second"
+    )]
+    #[cfg_attr(
+        hippius_preview,
+        doc = " Cloud app name. Each worker needs its own name — a second"
+    )]
     /// worker must pass e.g. `--app-name gm-miner-2`.
     #[arg(long, default_value = "gm-miner-1")]
     pub(crate) app_name: String,
@@ -661,6 +731,10 @@ pub(crate) struct DeployFlags {
     /// Staging directory for the rendered compose and pre-launch files (the
     /// full path used verbatim). Defaults to `dist/<app_name>` relative to
     /// the current directory. The secrets env file is never written here.
+    #[cfg_attr(
+        hippius_preview,
+        doc = " Hippius only exports public Compose when a directory is given."
+    )]
     #[arg(long)]
     pub(crate) dist_dir: Option<std::path::PathBuf>,
 
@@ -785,12 +859,71 @@ enum WorkerCommand {
     /// A suspended worker also reports when it is re-probed next and how many
     /// consecutive successful probes restore it; a worker whose upstream key
     /// failed to verify names the failing slot.
-    List,
+    List {
+        #[cfg(hippius_preview)]
+        /// Display only locally tracked workers and plans, without a network request.
+        #[arg(long)]
+        local: bool,
+    },
+
+    #[cfg(hippius_preview)]
+    /// Compare local Phala records with the live registry. Defaults to a preview.
+    /// No registry entries or VMs are deleted. Archived keys stay in the local config.
+    Reconcile {
+        /// Archive stale records locally after confirming the hotkey shown by the preview.
+        #[arg(long, value_name = "HOTKEY")]
+        archive_stale: Option<String>,
+    },
+
+    #[cfg(hippius_preview)]
+    /// Rehearse Hippius launch, guest verification, reboot recovery and cleanup offline.
+    /// Only the rehearsal journal changes. An explicit network applies to this run only.
+    Rehearse {
+        /// Local prepared Hippius app name.
+        app_name: String,
+        /// Synthetic account ID.
+        #[arg(long)]
+        account: String,
+        /// Synthetic project ID.
+        #[arg(long)]
+        project: String,
+        /// Fresh synthetic observations for one step. Omit to start or inspect.
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        /// Check the recovered VM and simulate one delete. Never delete anything.
+        #[arg(long, requires = "snapshot", value_name = "VM_ID")]
+        check_cleanup: Option<String>,
+    },
+
+    #[cfg(hippius_preview)]
+    /// Recover a Hippius plan without launching. Read-only unless provisioning is explicit.
+    Resume {
+        /// Local Hippius app name.
+        app_name: String,
+        /// Recover a known VM only if its name and measured Compose input match.
+        #[arg(long)]
+        vm_id: Option<String>,
+        /// Supply only the synthetic fixture to a verified testnet canary, never create a VM.
+        #[arg(long)]
+        provision_canary: bool,
+        #[command(flatten)]
+        exports: hosting::CanaryExports,
+        /// Poll read-only Compute records for an applied public IPv4 for up to six minutes.
+        #[arg(long)]
+        wait_ip: bool,
+        /// Re-export the public Compose bytes to this directory.
+        #[arg(long)]
+        dist_dir: Option<PathBuf>,
+    },
 
     /// Deregister a worker from the registry (`DELETE
     /// /miners/{hotkey}/workers/{worker_id}`), drop its local record, then
     /// delete its Phala CVM (`phala cvms delete <app_id>`).
     ///
+    #[cfg_attr(
+        hippius_preview,
+        doc = " For an unlinked Hippius plan, use its name and --keep-cvm to discard it and its keys. Only linked testnet canaries support --delete-canary.\n"
+    )]
     /// Before anything changes, gmcli checks that the `phala` CLI is installed
     /// and Phala Cloud accepts the credential via `phala whoami` (skipped with
     /// `--keep-cvm`). The
@@ -801,6 +934,16 @@ enum WorkerCommand {
         /// The registry `worker_id` (ULID) of the worker to remove, or the
         /// `app_id` / `app_name` of a provisional (never registered) worker.
         worker_id: String,
+
+        #[cfg(hippius_preview)]
+        /// Delete only the named testnet Hippius canary and its disks. Repeat to check release.
+        #[arg(long, value_name = "VM_ID", requires = "yes", conflicts_with_all = ["keep_cvm","phala_api_key"])]
+        delete_canary: Option<String>,
+
+        #[cfg(hippius_preview)]
+        /// Confirm irreversible removal of the exact testnet canary.
+        #[arg(long, requires = "delete_canary")]
+        yes: bool,
 
         /// Keep the worker's Phala CVM running; only deregister it.
         #[arg(long)]
@@ -928,6 +1071,7 @@ impl DispatchContext {
         Ok(RegistryClient::new(self.authenticated_config().await?))
     }
 
+    #[cfg(not(hippius_preview))]
     async fn deploy(&self, flags: DeployFlags) -> Result<()> {
         cmd_deploy_subcommand(
             self.authenticated_config().await?,
@@ -936,13 +1080,57 @@ impl DispatchContext {
         )
         .await
     }
+
+    #[cfg(hippius_preview)]
+    async fn deploy(&self, flags: DeployFlags) -> Result<()> {
+        hosting::deploy(self.config()?, flags, Registration::First).await
+    }
+
+    #[cfg(hippius_preview)]
+    async fn doctor(&self, options: &CloudOptions) -> Result<()> {
+        match options.cloud {
+            Cloud::Phala => {
+                hosting::phala_options(options)?;
+                cmd_doctor(self.config()?).await
+            }
+            Cloud::Hippius => hosting::doctor(&self.config()?, options).await,
+        }
+    }
+
+    #[cfg(hippius_preview)]
+    async fn onboard(self, options: CloudOptions, yes: bool) -> Result<()> {
+        match options.cloud {
+            Cloud::Phala => {
+                hosting::phala_options(&options)?;
+                cmd_init(self.network, self.api_url, yes).await
+            }
+            Cloud::Hippius => hosting::onboard(&self.config()?, &options).await,
+        }
+    }
+}
+
+#[cfg(hippius_preview)]
+fn start_hippius(local: bool, pilot: bool, canary: bool) -> Result<()> {
+    use gm_miner_cli::hippius_start::{run, Mode};
+    run(if canary {
+        Mode::Canary
+    } else if pilot {
+        Mode::Pilot
+    } else if local {
+        Mode::Local
+    } else {
+        Mode::Disabled
+    })
 }
 
 async fn dispatch(cli: Cli) -> Result<()> {
     let context = DispatchContext::from_cli(&cli);
     match cli.command {
         Command::SetApiKeys { flags } => flags.run(context.network),
+        #[cfg(not(hippius_preview))]
         Command::Init { yes } => cmd_init(context.network, context.api_url, yes).await,
+        #[cfg(hippius_preview)]
+        Command::Init { yes, hosting } => context.onboard(hosting, yes).await,
         Command::Gm => {
             cmd_gm();
             Ok(())
@@ -958,7 +1146,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Login { no_browser } => {
             cmd_login(context.network, context.api_url, !no_browser).await
         }
-        Command::Doctor => cmd_doctor(context.config()?).await,
+        #[cfg(not(hippius_preview))]
+        Command::Doctor { .. } => cmd_doctor(context.config()?).await,
+        #[cfg(hippius_preview)]
+        Command::Doctor { hosting } => context.doctor(&hosting).await,
         Command::CheckStreaming => cmd_check_streaming(context.authenticated_config().await?).await,
         Command::RegisterHotkey {
             hotkey_ss58,
@@ -975,6 +1166,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::SlotEnv { provider, env_var } => cmd_slot_env(&provider, &env_var),
         Command::StartEnv { command } => cmd_start_env(&command),
+        #[cfg(hippius_preview)]
+        Command::HippiusStart {
+            local_test,
+            pilot_test,
+            testnet_canary,
+        } => start_hippius(local_test, pilot_test, testnet_canary),
         Command::RenderEnvoy {
             template_dir,
             out,
@@ -1142,22 +1339,123 @@ async fn dispatch_notifications(
     }
 }
 
+#[cfg(hippius_preview)]
+impl WorkerCommand {
+    fn config(
+        &self,
+        explicit_network: Option<Network>,
+        api_url: Option<String>,
+    ) -> Result<gm_miner_cli::config::Config> {
+        if matches!(
+            self,
+            Self::Rehearse { .. }
+                | Self::Remove {
+                    delete_canary: Some(_),
+                    ..
+                }
+        ) {
+            let mut cfg = gm_miner_cli::config::load()?;
+            if let Some(network) = explicit_network {
+                cfg.set_network(network);
+            }
+            return Ok(cfg);
+        }
+        load_config(explicit_network, api_url)
+    }
+}
+
 /// Route worker subcommands after loading config and refreshing authentication.
 async fn dispatch_worker(
     command: WorkerCommand,
     explicit_network: Option<Network>,
     api_url: Option<String>,
 ) -> Result<()> {
+    #[cfg(hippius_preview)]
+    let cfg = command.config(explicit_network, api_url)?;
+    #[cfg(not(hippius_preview))]
     let cfg = load_config(explicit_network, api_url)?;
-    let cfg = ensure_fresh_token(cfg).await?;
     match command {
-        WorkerCommand::Add { flags } => cmd_worker_add(cfg, deploy_args_from_flags(*flags)).await,
-        WorkerCommand::List => cmd_worker_list(&mut RegistryClient::new(cfg)).await,
+        #[cfg(not(hippius_preview))]
+        WorkerCommand::Add { flags } => {
+            cmd_worker_add(
+                ensure_fresh_token(cfg).await?,
+                deploy_args_from_flags(*flags),
+            )
+            .await
+        }
+        #[cfg(hippius_preview)]
+        WorkerCommand::Add { flags } => hosting::deploy(cfg, *flags, Registration::Add).await,
+        #[cfg(hippius_preview)]
+        WorkerCommand::List { local: true } => {
+            hosting::list_local(&cfg).await;
+            Ok(())
+        }
+        WorkerCommand::List { .. } => {
+            #[cfg(hippius_preview)]
+            hosting::list_plans(&cfg, true).await;
+            cmd_worker_list(&mut RegistryClient::new(ensure_fresh_token(cfg).await?)).await
+        }
+        #[cfg(hippius_preview)]
+        WorkerCommand::Reconcile { archive_stale } => {
+            hosting::reconcile(ensure_fresh_token(cfg).await?, archive_stale.as_deref()).await
+        }
+        #[cfg(hippius_preview)]
+        WorkerCommand::Rehearse {
+            app_name,
+            account,
+            project,
+            snapshot,
+            check_cleanup,
+        } => hosting::rehearse(
+            &cfg,
+            &app_name,
+            &account,
+            &project,
+            snapshot.as_deref(),
+            check_cleanup.as_deref(),
+        ),
+        #[cfg(hippius_preview)]
+        WorkerCommand::Resume {
+            app_name,
+            vm_id,
+            dist_dir,
+            wait_ip,
+            provision_canary,
+            exports,
+        } => {
+            hosting::resume(
+                &cfg,
+                &app_name,
+                vm_id.as_deref(),
+                dist_dir.as_deref(),
+                wait_ip,
+                provision_canary,
+                &exports,
+            )
+            .await
+        }
         WorkerCommand::Remove {
             worker_id,
             keep_cvm,
             phala_api_key,
+            #[cfg(hippius_preview)]
+            delete_canary,
+            #[cfg(hippius_preview)]
+            yes,
         } => {
+            #[cfg(hippius_preview)]
+            if let Some(id) = delete_canary {
+                anyhow::ensure!(
+                    yes && explicit_network == Some(Network::Testnet),
+                    "Canary removal requires explicit --network testnet and --yes"
+                );
+                return hosting::remove_canary(&cfg, &worker_id, &id).await;
+            }
+            #[cfg(hippius_preview)]
+            if hosting::remove_local(&cfg, &worker_id, keep_cvm)? {
+                return Ok(());
+            }
+            let cfg = ensure_fresh_token(cfg).await?;
             let cvm = if keep_cvm {
                 CvmTeardown::Keep
             } else {
@@ -2244,7 +2542,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Worker {
-                command: WorkerCommand::List
+                command: WorkerCommand::List { .. }
             }
         ));
     }
@@ -2259,6 +2557,7 @@ mod tests {
                     worker_id,
                     keep_cvm,
                     phala_api_key,
+                    ..
                 },
         } = cli.command
         else {
@@ -2349,7 +2648,7 @@ mod tests {
             <Cli as clap::Parser>::try_parse_from(["gmcli", "doctor"])
                 .unwrap()
                 .command,
-            Command::Doctor
+            Command::Doctor { .. }
         ));
         assert!(matches!(
             <Cli as clap::Parser>::try_parse_from(["gmcli", "gm"])
