@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use super::deployment::{Allowlist, PolicyUse, ALLOWLIST};
-use super::evidence::QuoteFields;
+use super::evidence::{BootEvidence, QuoteFields};
 use super::{NearTarget, TARGETS};
 
 const TESTNET_URL: &str = "https://test-registry.saygm.com/attestations/near/checkpoint";
@@ -41,10 +41,6 @@ pub(super) struct View {
 }
 
 impl View {
-    pub fn is_for(&self, model: &str, instance: &str, boot: &str, key: &str) -> bool {
-        self.model == model && self.instance == instance && self.boot == boot && self.key == key
-    }
-
     fn valid_indices(&self) -> bool {
         self.visible
             .last()
@@ -95,15 +91,64 @@ pub(super) fn policy() -> String {
 }
 
 pub(super) fn boot(model: &QuoteFields, manager: &QuoteFields) -> String {
+    boot_digest(model, &model.rt_mr[3], manager, &manager.rt_mr[3])
+}
+
+pub(super) fn boot_digest(
+    model: &QuoteFields,
+    model_rtmr3: &[u8; 48],
+    manager: &QuoteFields,
+    manager_rtmr3: &[u8; 48],
+) -> String {
     let mut digest = Sha256::new();
-    for quote in [model, manager] {
+    for (quote, rtmr3) in [(model, model_rtmr3), (manager, manager_rtmr3)] {
         digest.update(quote.mr_config_id);
         digest.update(quote.mr_td);
-        for register in quote.rt_mr {
+        for register in &quote.rt_mr[..3] {
             digest.update(register);
         }
+        digest.update(rtmr3);
     }
     hex::encode(digest.finalize())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ViewIdentity<'a> {
+    pub model: &'a str,
+    pub instance: &'a str,
+    pub key: &'a str,
+}
+
+pub(super) struct MatchedView<'a> {
+    view: &'a View,
+    live_boot: String,
+}
+
+impl MatchedView<'_> {
+    pub fn advance(&self, current: &[Value], now: Duration) -> Result<View> {
+        let mut view = self.view.advance(current, now)?;
+        self.live_boot.clone_into(&mut view.boot);
+        Ok(view)
+    }
+}
+
+/// Reuse a signed view across trailing replica-key events in either verified quote.
+pub(super) fn matching_view<'a>(
+    views: &'a [View],
+    identity: &ViewIdentity<'_>,
+    evidence: &BootEvidence,
+) -> Option<MatchedView<'a>> {
+    // Validated checkpoints contain one view per (model, instance) at most.
+    let view = views.iter().find(|view| {
+        view.model == identity.model
+            && view.instance == identity.instance
+            && view.key == identity.key
+    })?;
+    let live_boot = evidence.boot();
+    evidence
+        .boots()
+        .any(|boot| boot.as_str() == view.boot)
+        .then_some(MatchedView { view, live_boot })
 }
 
 /// Bind every reported field by digest while publishing only the fields the
@@ -570,6 +615,89 @@ mod tests {
         let signature = hex::encode(key.sign(payload.as_bytes()).to_bytes());
         serde_json::to_vec(&serde_json::json!({"payload": payload, "signature": signature}))
             .unwrap()
+    }
+
+    #[test]
+    fn the_captured_glm_view_supplies_history_across_both_key_events() {
+        use crate::near_verify::{
+            evidence::tests::glm_replica, survey::Survey, target_for_model, NearVerifier,
+        };
+
+        let (replica, verified) = glm_replica();
+        let target = target_for_model(&replica.model_name).unwrap();
+        let actions = &replica.compose_manager_attestation.actions;
+        let evidence = &verified.boot_evidence;
+        let live_boot = evidence.boot();
+        let doc: Document = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/near/glm-checkpoint-19aea169.json"
+        ))
+        .unwrap();
+        let now = Duration::from_secs(doc.views[0].observed + 6 * 3600);
+        let key = SigningKey::from_bytes(&[41; 32]);
+        let approve = |doc: &Document| {
+            let (doc, deployments) = verify(
+                &signed_doc(&key, doc),
+                &key.verifying_key(),
+                now.as_secs(),
+                PolicyUse::Current,
+            )
+            .unwrap();
+            Approval {
+                doc,
+                deployments: deployments.unwrap(),
+            }
+        };
+        let history = |approval: &Approval| {
+            NearVerifier::checkpoint_actions(approval, target, &verified, actions, now).unwrap()
+        };
+
+        // The captured pair records the key event in both logs.
+        assert_eq!(
+            evidence.model.quote.rt_mr[3],
+            evidence.manager.quote.rt_mr[3]
+        );
+        let model_prefix = evidence.model.candidates().nth(1).unwrap();
+        let manager_prefix = evidence.manager.candidates().nth(1).unwrap();
+        assert_eq!(
+            doc.views[0].boot,
+            boot_digest(
+                &evidence.model.quote,
+                model_prefix,
+                &evidence.manager.quote,
+                manager_prefix,
+            )
+        );
+        let captured = approve(&doc);
+        let history = history(&captured);
+        assert!(history.starts_with(&captured.doc.views[0].history));
+        assert_ne!(history, project(actions).unwrap());
+        captured
+            .deployments
+            .check_live(&history, target.model)
+            .unwrap();
+        let error = captured
+            .deployments
+            .check_live(actions, target.model)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(
+                "compose_down for key holder proxy-glm53 has no earlier touching compose_up"
+            ),
+            "{error:#}"
+        );
+
+        let survey = Survey::new(
+            captured.deployments.clone(),
+            captured.doc.views.clone(),
+            None,
+        );
+        let policy = NearVerifier::verify_survey(&survey, target, &verified, actions, now).unwrap();
+        let renewed = policy.observed.unwrap();
+        assert_eq!(renewed.boot, live_boot);
+        survey
+            .deployments
+            .check_live(&renewed.history, target.model)
+            .unwrap();
     }
 
     #[test]
