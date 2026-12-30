@@ -4,7 +4,7 @@
 //! report, and every check then runs unchanged on that copy. A refused, failed
 //! or unreadable lookup leaves the version unreviewed, as before.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ const RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// A compose file path and its sha256.
 type Identity = (String, String);
-type Candidates = BTreeMap<Identity, Option<u64>>;
+type Candidates = BTreeMap<Identity, Option<DateTime<FixedOffset>>>;
 type Replicas = Vec<(String, Result<Authenticated>)>;
 
 pub(super) struct Client {
@@ -77,14 +77,13 @@ impl Client {
             }
             let logs = replicas.iter().filter_map(|(_, result)| {
                 let authenticated = result.as_ref().ok()?;
-                Some((
-                    authenticated.verified.instance_id.as_str(),
+                Some(
                     authenticated
                         .replica
                         .compose_manager_attestation
                         .actions
                         .as_slice(),
-                ))
+                )
             });
             let unknown = unreviewed(&signed, model, logs);
             Ok((replicas, unknown))
@@ -121,7 +120,14 @@ impl Client {
             return (approval, None);
         };
         let lookups = unknown.into_iter().filter_map(|((path, sha), first)| {
-            let cap = first?.checked_add(MAX_LEASED)?;
+            let first = first?;
+            if first > wall {
+                return None;
+            }
+            // Keep the start precise and round the key deadline down to a Unix second.
+            let cap = u64::try_from(first.timestamp())
+                .ok()?
+                .checked_add(MAX_LEASED)?;
             if cap <= now || !valid_identity(&path, &sha) {
                 return None;
             }
@@ -149,7 +155,7 @@ impl Client {
                         model,
                         version,
                         expires_at = grant.expires_at,
-                        "NEAR compose version leased"
+                        "NEAR registry granted a compose version lease"
                     );
                     grants.push((path, sha, grant.leased));
                 }
@@ -176,13 +182,17 @@ impl Client {
             doc.expires = expires_at;
             Ok(Approval {
                 doc,
-                deployments: signed.deployments.with_leases(grants),
+                deployments: signed.deployments.with_leases(grants)?,
             })
         })
         .await;
         match merged {
             Ok(merged) if Instant::now() < until => (Arc::new(merged), Some(until)),
-            _ => (approval, None),
+            Ok(_) => (approval, None),
+            Err(error) => {
+                warn!(model, error = %format!("{error:#}"), "NEAR compose leases did not apply");
+                (approval, None)
+            }
         }
     }
 
@@ -279,20 +289,17 @@ fn lease_time(raw: &str) -> Result<DateTime<FixedOffset>> {
     Ok(time)
 }
 
-fn action_time(action: &Value) -> Option<u64> {
-    let time = lease_time(action["timestamp"].as_str()?).ok()?;
-    time.timestamp().try_into().ok()
+fn action_time(action: &Value) -> Option<DateTime<FixedOffset>> {
+    lease_time(action["timestamp"].as_str()?).ok()
 }
 
 fn unreviewed<'a>(
     approval: &Approval,
     model: &str,
-    logs: impl Iterator<Item = (&'a str, &'a [Value])>,
+    logs: impl Iterator<Item = &'a [Value]>,
 ) -> Candidates {
     let mut earliest = Candidates::new();
-    let mut instances = BTreeSet::new();
-    for (instance, actions) in logs {
-        instances.insert(instance);
+    for actions in logs {
         for action in actions {
             let Some((path, sha)) = version(action) else {
                 continue;
@@ -314,10 +321,10 @@ fn unreviewed<'a>(
     if earliest.is_empty() {
         return earliest;
     }
-    // A previous manager lifetime can date a version even when its actions
-    // are no longer part of the deployment being checked.
+    // The window belongs to the version across replica and manager changes.
+    // Other views can date a candidate but cannot introduce one.
     for view in &approval.doc.views {
-        if view.model != model || !instances.contains(view.instance.to_ascii_lowercase().as_str()) {
+        if view.model != model {
             continue;
         }
         for action in &view.history {
@@ -443,8 +450,8 @@ pub(super) mod tests {
     fn scope() -> Value {
         json!({
             "kind": "serving",
-            "services": ["proxy"],
-            "serving": {MODEL: ["proxy"]},
+            "services": ["proxy-qwen38-27b"],
+            "serving": {MODEL: ["proxy-qwen38-27b"]},
             "later": true,
         })
     }
@@ -493,10 +500,10 @@ pub(super) mod tests {
                 "compose_repo": "nearai/cvm-compose-files",
                 "versions": {"prod/old.yaml": {"bb": {
                     "kind": "serving",
-                    "services": ["proxy"],
-                    "serving": {MODEL: ["proxy"]},
+                    "services": ["proxy-qwen38-27b"],
+                    "serving": {MODEL: ["proxy-qwen38-27b"]},
                 }}},
-                "targets": {MODEL: {"key_holders": ["proxy"]}},
+                "targets": {MODEL: {"key_holders": ["proxy-qwen38-27b"]}},
             })
             .to_string(),
         )
@@ -529,7 +536,7 @@ pub(super) mod tests {
         signed: Arc<Approval>,
         replicas: &[Vec<Value>],
     ) -> (Arc<Approval>, Option<Instant>) {
-        let logs = replicas.iter().map(|actions| ("i-1", actions.as_slice()));
+        let logs = replicas.iter().map(Vec::as_slice);
         let unknown = unreviewed(&signed, MODEL, logs);
         client.resolve(MODEL, signed, unknown, now).await
     }
@@ -771,7 +778,7 @@ pub(super) mod tests {
         static READS: AtomicUsize = AtomicUsize::new(0);
         let client = serve(replying(vec![(StatusCode::OK, answer(NOW + 1))])).await;
         let signed = approval();
-        let unknown = Candidates::from([((PATH.into(), SHA.into()), Some(NOW))]);
+        let unknown = Candidates::from([((PATH.into(), SHA.into()), Some(now().fixed_offset()))]);
         let (policy, until) = client
             .resolve(MODEL, Arc::clone(&signed), unknown, || {
                 if READS.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -814,7 +821,9 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_or_unreadable_lease_leaves_the_signed_policy() {
+    async fn a_refused_unreadable_or_out_of_scope_lease_leaves_the_signed_policy() {
+        let mut extra_target = answer(NOW + 600);
+        extra_target["scope"]["serving"]["example/other"] = json!(["proxy-qwen38-27b"]);
         for reply in [
             (
                 StatusCode::NOT_FOUND,
@@ -822,6 +831,7 @@ pub(super) mod tests {
             ),
             (StatusCode::OK, json!({"version": 2})),
             (StatusCode::OK, json!("x".repeat(RESPONSE_LIMIT))),
+            (StatusCode::OK, extra_target),
         ] {
             let registry = replying(vec![reply, (StatusCode::OK, answer(NOW + 600))]);
             let client = serve(Arc::clone(&registry)).await;
@@ -848,6 +858,23 @@ pub(super) mod tests {
         let (policy, deadline) = extend(&client, approval(), &replicas).await;
         assert!(!policy.deployments.reviews(PATH, SHA) && deadline.is_none());
         assert_eq!(registry.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_lease_window_starts_at_the_first_quoted_deployment() {
+        let registry = replying(vec![(StatusCode::OK, answer(NOW + 600))]);
+        let client = serve(Arc::clone(&registry)).await;
+        let mut future = up(PATH, SHA, NOW);
+        future["timestamp"] = json!((now() + Duration::from_nanos(1)).to_rfc3339());
+        let signed = approval();
+        let (policy, until) = extend(&client, Arc::clone(&signed), &[vec![future.clone()]]).await;
+        assert!(Arc::ptr_eq(&policy, &signed) && until.is_none());
+        assert_eq!(registry.calls.load(Ordering::SeqCst), 0);
+
+        let replicas = [vec![future], vec![up(PATH, SHA, NOW)]];
+        let (policy, _) = extend(&client, signed, &replicas).await;
+        assert!(policy.deployments.reviews(PATH, SHA));
+        assert_eq!(registry.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -878,6 +905,35 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn a_replica_change_keeps_the_first_deployment_date_for_the_same_version() {
+        let registry = replying(vec![(StatusCode::OK, answer(NOW + 600))]);
+        let client = serve(Arc::clone(&registry)).await;
+        let mut signed = approval();
+        Arc::get_mut(&mut signed)
+            .unwrap()
+            .doc
+            .views
+            .push(checkpoint::View {
+                model: MODEL.into(),
+                instance: "previous-replica".into(),
+                key: String::new(),
+                boot: String::new(),
+                observed: NOW,
+                visible: vec![0, 1, 2],
+                history: vec![
+                    up("prod/other.yaml", SHA, NOW - MAX_LEASED),
+                    up(PATH, SHA, NOW - MAX_LEASED + 30),
+                    up(PATH, &"b".repeat(64), NOW - 60),
+                ],
+            });
+        let replicas = [vec![up(PATH, SHA, NOW)]];
+        let (merged, _) = extend(&client, signed, &replicas).await;
+        assert!(merged.deployments.reviews(PATH, SHA));
+        assert_eq!(merged.doc.expires, NOW + 30);
+        assert_eq!(registry.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn signed_history_versions_and_reviewed_versions_are_handled() {
         let registry = replying(vec![]);
         let client = serve(Arc::clone(&registry)).await;
@@ -886,22 +942,22 @@ pub(super) mod tests {
         assert!(deadline.is_none());
         assert_eq!(registry.calls.load(Ordering::SeqCst), 0);
 
-        let base = approval();
-        let mut signed = Approval {
-            doc: base.doc.clone(),
-            deployments: base.deployments.clone(),
-        };
-        signed.doc.views.push(checkpoint::View {
-            model: MODEL.into(),
-            instance: "I-1".into(),
-            key: String::new(),
-            boot: String::new(),
-            observed: NOW,
-            visible: vec![],
-            history: vec![up(PATH, SHA, NOW - MAX_LEASED - 1)],
-        });
+        let mut signed = approval();
+        Arc::get_mut(&mut signed)
+            .unwrap()
+            .doc
+            .views
+            .push(checkpoint::View {
+                model: MODEL.into(),
+                instance: "I-1".into(),
+                key: String::new(),
+                boot: String::new(),
+                observed: NOW,
+                visible: vec![],
+                history: vec![up(PATH, SHA, NOW - MAX_LEASED - 1)],
+            });
         let replicas = [vec![up(PATH, SHA, NOW - 60)]];
-        let (_, deadline) = extend(&client, Arc::new(signed), &replicas).await;
+        let (_, deadline) = extend(&client, signed, &replicas).await;
         assert!(deadline.is_none(), "the signed history dates the version");
         assert_eq!(registry.calls.load(Ordering::SeqCst), 0);
     }

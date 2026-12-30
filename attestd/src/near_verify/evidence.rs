@@ -8,6 +8,8 @@
 //! used only when every listed replica that presents it passes, including its
 //! GPUs. The attested gateway supplies the replica list.
 
+use std::collections::VecDeque;
+
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -25,10 +27,12 @@ const GATEWAY_APP_ID: &str = "f550fdfb4eb8ad787c1bcd423f091cbb4a4431ae";
 /// dstack app id shared by NEAR's compose-manager model launchers.
 const MODEL_APP_ID: &str = "2c0a0c96cb6dbd659bf1446e2f3fce58172ff91b";
 /// Reviewed model launcher `app_compose` hashes (MRCONFIGID).
-const MODEL_LAUNCHER_COMPOSES: [&str; 3] = [
+const MODEL_LAUNCHER_COMPOSES: [&str; 5] = [
     "d7871cce53c04f1ceae14ec277e2c33b83d275ce0ee8158bac3362113d67f19b",
     "e4b83d924284eece9b972d8e18bd88dac4dd529031b00311ef5044eaa60ba8d9",
     "32e60a8437f1b78d3e1624020dabe28282308e6bdcdc2b4f60da681357db10fc",
+    "13c4fa81a54fa5744f004aa82ee8ce299deb45f0fdc25dac138db2f741930905",
+    "696db829bee32cb4d8af4625edfefe2c37a880932a848849888997eb12a5f994",
 ];
 
 /// A dstack OS image as it measures into a TD: its RTMR3 `os-image-hash`
@@ -71,6 +75,10 @@ const IDENTITY_EVENTS: [&str; 5] = [
     "os-image-hash",
     "key-provider",
 ];
+const REPLICA_REPORT_KEY_EVENT: &str = "nearai-replica-report-key-v1";
+/// Each quote contributes its live register and up to 64 recent key transitions.
+/// This bounds the joint search at 65 × 65 register pairs per replica.
+const MAX_KEY_PREFIXES: usize = 64;
 /// NEAR's dstack KMS root public key (DER SPKI). The KMS derives each app's
 /// keys, including the model key.
 const NEAR_KMS_ROOT: &str = "3059301306072a8648ce3d020106082a8648ce3d03010703420004394aaed2c745e6\
@@ -201,6 +209,18 @@ pub struct QuoteFields {
     pub rt_mr: [[u8; 48]; 4],
 }
 
+#[cfg(test)]
+impl Default for QuoteFields {
+    fn default() -> Self {
+        Self {
+            report_data: [0; 64],
+            mr_config_id: [0; 48],
+            mr_td: [0; 48],
+            rt_mr: [[0; 48]; 4],
+        }
+    }
+}
+
 impl QuoteFields {
     #[must_use]
     pub fn from_td_report(report: &dcap_qvl::quote::TDReport10) -> Self {
@@ -222,6 +242,51 @@ struct RuntimeEvents {
     os_image_hash: Option<String>,
 }
 
+#[derive(Debug, Default)]
+struct Rtmr3Replay {
+    runtime: RuntimeEvents,
+    replica_key_prefixes: VecDeque<Register>,
+}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(Default))]
+pub(super) struct Measured {
+    pub(super) quote: QuoteFields,
+    key_prefixes: VecDeque<Register>,
+}
+
+impl Measured {
+    pub(super) fn candidates(&self) -> impl Iterator<Item = &Register> {
+        std::iter::once(&self.quote.rt_mr[3]).chain(self.key_prefixes.iter())
+    }
+}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(Default))]
+pub(super) struct BootEvidence {
+    pub(super) model: Measured,
+    pub(super) manager: Measured,
+}
+
+impl BootEvidence {
+    pub(super) fn boot(&self) -> String {
+        super::checkpoint::boot(&self.model.quote, &self.manager.quote)
+    }
+
+    pub(super) fn boots(&self) -> impl Iterator<Item = String> + '_ {
+        self.model.candidates().flat_map(move |model_rtmr3| {
+            self.manager.candidates().map(move |manager_rtmr3| {
+                super::checkpoint::boot_digest(
+                    &self.model.quote,
+                    model_rtmr3,
+                    &self.manager.quote,
+                    manager_rtmr3,
+                )
+            })
+        })
+    }
+}
+
 /// One model replica that passed every check except its GPU appraisal.
 #[derive(Debug)]
 pub struct VerifiedReplica {
@@ -233,6 +298,7 @@ pub struct VerifiedReplica {
     /// Unix second the earliest evidence behind it expires; the caller
     /// narrows it as it appraises collateral and GPU evidence.
     pub expires_at: u64,
+    pub(super) boot_evidence: BootEvidence,
 }
 
 /// Check the gateway evidence against the live TLS key and the fresh nonce.
@@ -266,7 +332,8 @@ pub fn verify_gateway(
     };
     // NEAR re-registers the gateway compose often and E2EE v4 keeps content out of its reach, so
     // only the model key holder is checked against the reviewed allow-list.
-    let (events, _compose_hash) = verify_td(&td, nonce).context("NEAR gateway")?;
+    let (replay, _compose_hash) = verify_td(&td, nonce).context("NEAR gateway")?;
+    let events = &replay.runtime;
     ensure!(
         events.app_id.as_deref() == Some(GATEWAY_APP_ID),
         "NEAR gateway app id is not {GATEWAY_APP_ID}"
@@ -316,7 +383,8 @@ pub(super) fn verify_identity(
         info: &replica.info,
         event_log: &replica.event_log,
     };
-    let (events, compose_hash) = verify_td(&td, nonce).context("replica")?;
+    let (replay, compose_hash) = verify_td(&td, nonce).context("replica")?;
+    let events = &replay.runtime;
     ensure!(
         events.app_id.as_deref() == Some(MODEL_APP_ID),
         "replica app id is not the NEAR model launcher {MODEL_APP_ID}"
@@ -325,7 +393,7 @@ pub(super) fn verify_identity(
         MODEL_LAUNCHER_COMPOSES.contains(&compose_hash.as_str()),
         "replica launcher compose {compose_hash} is not reviewed"
     );
-    require_image(&events, quote)?;
+    require_image(events, quote)?;
     let instance_id = events
         .instance_id
         .as_deref()
@@ -335,10 +403,10 @@ pub(super) fn verify_identity(
         "replica reports instance {}, but RTMR3 records {instance_id}",
         replica.info.instance_id
     );
-    verify_compose_manager(
+    let manager_replay = verify_compose_manager(
         &replica.compose_manager_attestation,
         nonce,
-        (quote, &events),
+        (quote, events),
         manager_quote,
     )
     .context("replica compose-manager attestation")?;
@@ -348,6 +416,16 @@ pub(super) fn verify_identity(
         compose_hash,
         deployed: String::new(),
         expires_at: u64::MAX,
+        boot_evidence: BootEvidence {
+            model: Measured {
+                quote: *quote,
+                key_prefixes: replay.replica_key_prefixes,
+            },
+            manager: Measured {
+                quote: *manager_quote,
+                key_prefixes: manager_replay.replica_key_prefixes,
+            },
+        },
     })
 }
 
@@ -455,7 +533,7 @@ fn verify_compose_manager(
     nonce: &[u8; 32],
     (replica_quote, replica_events): (&QuoteFields, &RuntimeEvents),
     manager_quote: &QuoteFields,
-) -> Result<()> {
+) -> Result<Rtmr3Replay> {
     verify_manager_actions(manager, nonce, manager_quote)?;
     ensure!(
         manager_quote.mr_config_id == replica_quote.mr_config_id
@@ -463,17 +541,17 @@ fn verify_compose_manager(
             && manager_quote.rt_mr[..3] == replica_quote.rt_mr[..3],
         "compose-manager quote is not from the replica's TD"
     );
-    let events = replay_rtmr3(&manager.event_log, &manager_quote.rt_mr[3])
+    let replay = replay_rtmr3(&manager.event_log, &manager_quote.rt_mr[3])
         .context("compose-manager RTMR3")?;
     ensure!(
-        events.instance_id == replica_events.instance_id,
+        replay.runtime.instance_id == replica_events.instance_id,
         "compose-manager RTMR3 records another instance than the replica"
     );
     ensure!(
-        &events == replica_events,
+        &replay.runtime == replica_events,
         "compose-manager and replica runtime identities differ"
     );
-    Ok(())
+    Ok(replay)
 }
 
 fn require_nonce(reported: &str, nonce: &[u8; 32], what: &str) -> Result<()> {
@@ -494,14 +572,14 @@ struct Td<'a> {
 }
 
 /// Bind the TD's key, TLS key and nonce, replay RTMR3, and match its compose
-/// to MRCONFIGID. Returns the runtime events and the compose hash.
-fn verify_td(td: &Td<'_>, nonce: &[u8; 32]) -> Result<(RuntimeEvents, String)> {
+/// to MRCONFIGID. Returns the verified RTMR3 replay and the compose hash.
+fn verify_td(td: &Td<'_>, nonce: &[u8; 32]) -> Result<(Rtmr3Replay, String)> {
     require_report_data(td.quote, td.signing_key, td.tls_spki, nonce).context("report_data")?;
     let app_compose = app_compose(td.info)?;
-    let events = replay_rtmr3(td.event_log, &td.quote.rt_mr[3]).context("RTMR3")?;
-    let compose_hash =
-        require_compose(&events, &app_compose, &td.quote.mr_config_id).context("compose")?;
-    Ok((events, compose_hash))
+    let replay = replay_rtmr3(td.event_log, &td.quote.rt_mr[3]).context("RTMR3")?;
+    let compose_hash = require_compose(&replay.runtime, &app_compose, &td.quote.mr_config_id)
+        .context("compose")?;
+    Ok((replay, compose_hash))
 }
 
 fn require_report_data(
@@ -577,7 +655,7 @@ fn require_image(events: &RuntimeEvents, quote: &QuoteFields) -> Result<()> {
 
 /// Replay RTMR3 from a dstack event log, recomputing every runtime event's
 /// digest from its name and payload rather than trusting the stated digest.
-fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
+fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<Rtmr3Replay> {
     let parsed;
     let entries = match log {
         EventLog::Entries(entries) => entries,
@@ -587,11 +665,21 @@ fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
         }
     };
     let mut register: Register = [0; 48];
-    let mut events = RuntimeEvents::default();
+    let mut replay = Rtmr3Replay::default();
     let mut identities = 0_usize;
     let mut count = 0_usize;
     for entry in entries.iter().filter(|entry| entry.imr == 3) {
-        extend(&mut register, &event_digest(entry)?);
+        let digest = event_digest(entry)?;
+        // Replay the full log and retain the most recent pre-key registers first.
+        if entry.event == REPLICA_REPORT_KEY_EVENT {
+            if replay.replica_key_prefixes.len() == MAX_KEY_PREFIXES {
+                replay.replica_key_prefixes.pop_back();
+            }
+            replay.replica_key_prefixes.push_front(register);
+        } else {
+            replay.replica_key_prefixes.clear();
+        }
+        extend(&mut register, &digest);
         count += 1;
         let Some(position) = IDENTITY_EVENTS.iter().position(|name| *name == entry.event) else {
             continue;
@@ -602,7 +690,7 @@ fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
             entry.event
         );
         identities += 1;
-        events.record(position, entry)?;
+        replay.runtime.record(position, entry)?;
     }
     ensure!(count > 0, "event log has no RTMR3 events");
     if let Some(missing) = IDENTITY_EVENTS.get(identities) {
@@ -612,7 +700,7 @@ fn replay_rtmr3(log: &EventLog, quoted: &Register) -> Result<RuntimeEvents> {
         register == *quoted,
         "event log does not replay to the quoted RTMR3"
     );
-    Ok(events)
+    Ok(replay)
 }
 
 impl RuntimeEvents {
