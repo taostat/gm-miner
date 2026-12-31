@@ -26,6 +26,8 @@ use crate::tee_evidence::nras::{self, Jwks, NrasClient};
 
 const API_ORIGIN: &str = "https://api.chutes.ai";
 const API_TIMEOUT: Duration = Duration::from_secs(30);
+/// Chutes stops collecting evidence after 120 seconds and then answers with what it has.
+pub(super) const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(130);
 /// Matches the Envoy route timeout for the longest completions.
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(1_800);
 const MAX_DISCOVERY_BYTES: usize = 512 * 1024;
@@ -74,10 +76,12 @@ impl LiveChutes {
         path: &str,
         stage: &'static str,
         limit: usize,
+        timeout: Duration,
     ) -> Result<Vec<u8>, ChutesError> {
         let response = self
             .api
             .get(format!("{API_ORIGIN}{path}"))
+            .timeout(timeout)
             .bearer_auth(api_key)
             .send()
             .await
@@ -244,6 +248,7 @@ impl ChutesApi for LiveChutes {
                 &format!("/e2e/instances/{chute_id}"),
                 "discovery",
                 MAX_DISCOVERY_BYTES,
+                API_TIMEOUT,
             )
             .await?;
         Discovery::parse(&body).map_err(ChutesError::Rejected)
@@ -264,7 +269,13 @@ impl ChutesApi for LiveChutes {
         let nonce_hex = hex::encode(tee_evidence::random_bytes::<32>());
         let path = format!("/chutes/{chute_id}/evidence?nonce={nonce_hex}");
         let body = self
-            .get(api_key, &path, "evidence", MAX_EVIDENCE_BYTES)
+            .get(
+                api_key,
+                &path,
+                "evidence",
+                MAX_EVIDENCE_BYTES,
+                EVIDENCE_TIMEOUT,
+            )
             .await
             .map_err(|error| match error {
                 ChutesError::Upstream { stage, status } => {
