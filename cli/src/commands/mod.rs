@@ -8,6 +8,8 @@ pub mod deploy;
 pub mod doctor;
 pub mod earnings;
 pub mod fun;
+#[cfg(hippius_preview)]
+pub mod hosting;
 pub mod hotkey;
 pub mod keys;
 pub mod notifications;

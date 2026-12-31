@@ -95,6 +95,18 @@ pub fn render(
     selections: &BTreeMap<String, String>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String> {
+    let base = assemble(template_dir, selections, env)?;
+    // JSON, not YAML: every string is quoted, so no scalar can be retyped on
+    // the way into Envoy (unquoted YAML turns `2023-06-01` into a date and
+    // `on` into a bool). Envoy's YAML loader reads JSON as-is.
+    serde_json::to_string_pretty(&base).context("serialize rendered Envoy config")
+}
+
+pub(crate) fn assemble(
+    template_dir: &Path,
+    selections: &BTreeMap<String, String>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Value> {
     let upstreams = load_upstreams(&template_dir.join("upstreams"), selections, env)?;
     let slot_config = slot_config_lua(&upstreams, env);
     let base_env = |name: &str| {
@@ -118,10 +130,7 @@ pub fn render(
     }
     splice(&mut base, ROUTES_MARKER, routes)?;
     splice(&mut base, CLUSTERS_MARKER, clusters)?;
-    // JSON, not YAML: every string is quoted, so no scalar can be retyped on
-    // the way into Envoy (unquoted YAML turns `2023-06-01` into a date and
-    // `on` into a bool). Envoy's YAML loader reads JSON as-is.
-    serde_json::to_string_pretty(&base).context("serialize rendered Envoy config")
+    Ok(base)
 }
 
 fn load_upstreams(

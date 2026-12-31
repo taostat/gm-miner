@@ -383,7 +383,12 @@ pub(crate) fn persist_worker_record(network: &str, record: WorkerRecord) -> Resu
     config::with_config_lock(|| {
         let mut cfg = config::load().context("load gmcli config")?;
         cfg.active_network = Some(network.to_owned());
-        cfg.active_entry_mut().upsert_worker(record);
+        let entry = cfg.active_entry_mut();
+        #[cfg(hippius_preview)]
+        for id in [&record.app_name, &record.app_id, &record.worker_id] {
+            entry.check_phala_handle(id)?;
+        }
+        entry.upsert_worker(record);
         config::save(&cfg).context("persist worker record to gmcli config")
     })
 }

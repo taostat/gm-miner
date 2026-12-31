@@ -258,6 +258,10 @@ fn config_for(server: &MockServer) -> Config {
                 token_expires_at: None,
             }),
             workers: Vec::new(),
+            #[cfg(hippius_preview)]
+            hippius_workers: Vec::new(),
+            #[cfg(hippius_preview)]
+            archived_phala_workers: std::collections::BTreeMap::new(),
             legacy_node_secret: None,
             registered_hotkey: None,
         },

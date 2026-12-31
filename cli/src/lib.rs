@@ -13,6 +13,14 @@ pub mod deploy;
 pub mod earnings;
 pub mod env_rules;
 pub mod envoy_render;
+#[cfg(hippius_preview)]
+pub mod hippius;
+#[cfg(hippius_preview)]
+pub mod hippius_package;
+#[cfg(hippius_preview)]
+pub mod hippius_start;
+#[cfg(hippius_preview)]
+pub mod hosting;
 pub mod image;
 pub mod image_version;
 pub mod network;

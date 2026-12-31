@@ -66,9 +66,30 @@ jobs:
           GMCLI_BIN: target/${{ matrix.target }}/debug/gmcli
         run: scripts/test-image-version-request.sh "${GMCLI_BIN}"
 
+      - name: Verify the default CLI excludes the preview
+        run: cargo test --locked --target ${{ matrix.target }} -p gmcli --test hippius_gate_test
+
       - name: Test
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: cargo test --all-features
+
+      - name: Verify release builds exclude the preview even with all features
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+        run: cargo test --locked --release --all-features -p gmcli --test hippius_gate_test
+
+  hippius-testnet:
+    name: Hippius (synthetic testnet image)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build locally and check startup refusals and HTTP/2
+        run: scripts/hippius-local.sh --testnet
 
   envoy-validate:
     name: Envoy (validate rendered configs)

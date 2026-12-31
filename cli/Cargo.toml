@@ -50,6 +50,10 @@ path = "src/main.rs"
 name = "gm_miner_cli"
 path = "src/lib.rs"
 
+[features]
+# The build script additionally restricts the preview to development profiles.
+hippius-preview = ["dep:ring", "dep:ed25519-dalek", "rustix/fs", "rustix/process", "serde_json/raw_value"]
+
 [dependencies]
 clap         = { workspace = true }
 tokio        = { workspace = true }
@@ -61,6 +65,8 @@ tempfile     = "=3.27.0"
 # Keep YAML mapping order when rendering through serde_json::Value.
 serde_json   = { workspace = true, features = ["preserve_order"] }
 sha2         = { workspace = true }
+ring         = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, features = ["pkcs8", "alloc"], optional = true }
 hex          = { workspace = true }
 thiserror    = { workspace = true }
 anyhow       = { workspace = true }
