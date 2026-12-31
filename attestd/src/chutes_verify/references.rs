@@ -152,11 +152,11 @@ pub fn match_td<'a>(references: &'a [Reference], td: &TDReport10) -> Result<&'a 
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test fixtures fail the test")]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sha2::{Digest as _, Sha256};
 
-    fn td_for(reference: &Reference) -> TDReport10 {
+    pub(crate) fn td_for(reference: &Reference) -> TDReport10 {
         let quote = include_bytes!("../../tests/fixtures/dcap/tdx_quote");
         let dcap_qvl::quote::Report::TD10(mut td) =
             dcap_qvl::quote::Quote::parse(quote).unwrap().report

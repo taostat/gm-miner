@@ -1,19 +1,23 @@
 //! Chutes discovery and signed-evidence documents, and the checks that bind a
 //! discovered instance key to a TDX quote.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use dcap_qvl::quote::TDReport10;
 use ring::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use x509_parser::parse_x509_certificate;
 use x509_parser::public_key::PublicKey;
 
 use crate::chutes_verify::crypto::validate_public_key;
+use crate::chutes_verify::references::{self, Reference};
 use crate::tee_evidence;
 
 const MAX_INSTANCES: usize = 5;
@@ -98,12 +102,58 @@ impl Discovery {
 }
 
 /// `GET /chutes/{chute_id}/evidence?nonce=…`.
-#[derive(Debug, Deserialize)]
-pub struct EvidenceResponse {
-    pub evidence: Vec<EvidenceRow>,
+///
+/// Rows are decoded one at a time, so an unreadable row refuses only its own
+/// instance.
+#[derive(Debug)]
+pub struct EvidenceResponse<'a> {
+    rows: HashMap<String, &'a RawValue>,
 }
 
-#[derive(Debug, Deserialize)]
+impl<'a> EvidenceResponse<'a> {
+    /// Parse the response, keeping the first row served for each instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the body does not decode as an `evidence` list.
+    pub fn parse(body: &'a [u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Response<'a> {
+            #[serde(borrow)]
+            evidence: Vec<&'a RawValue>,
+        }
+        let response: Response = serde_json::from_slice(body).context("decode Chutes evidence")?;
+        let mut rows = HashMap::new();
+        for row in response.evidence {
+            // A map keeps the id readable in a row whose fields repeat, so that
+            // row is refused and not taken as missing.
+            let Ok(fields) = serde_json::from_str::<HashMap<String, &RawValue>>(row.get()) else {
+                continue;
+            };
+            let id = fields
+                .get("instance_id")
+                .map(|id| serde_json::from_str(id.get()));
+            if let Some(Ok(instance_id)) = id {
+                rows.entry(instance_id).or_insert(row);
+            }
+        }
+        Ok(Self { rows })
+    }
+
+    /// The row served for `instance_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// The inner result is an error when that row does not decode.
+    #[must_use]
+    pub fn row(&self, instance_id: &str) -> Option<Result<EvidenceRow>> {
+        self.rows
+            .get(instance_id)
+            .map(|row| EvidenceRow::parse(row.get()))
+    }
+}
+
+#[derive(Debug)]
 pub struct EvidenceRow {
     pub instance_id: Option<String>,
     pub quote: String,
@@ -115,6 +165,73 @@ pub struct EvidenceRow {
     pub workload: Option<Workload>,
     pub gpu_evidence_raw: Option<String>,
     pub nvswitch_evidence_raw: Option<String>,
+}
+
+impl EvidenceRow {
+    fn parse(row: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Served {
+            instance_id: Option<String>,
+            quote: String,
+            gpu_evidence: Option<Value>,
+            certificate: String,
+            signature: Option<String>,
+            attested_body: Option<String>,
+            workload: Option<Workload>,
+            gpu_evidence_raw: Option<String>,
+            nvswitch_evidence_raw: Option<String>,
+        }
+        // serde_json's message can quote the row, so only its position is kept.
+        let served: Served = serde_json::from_str(row).map_err(|error| {
+            let (line, column) = (error.line(), error.column());
+            anyhow::anyhow!("evidence row is malformed at line {line} column {column}")
+        })?;
+        let (gpu_evidence, gpu_evidence_raw) =
+            served_gpus(served.gpu_evidence, served.gpu_evidence_raw)?;
+        Ok(Self {
+            instance_id: served.instance_id,
+            quote: served.quote,
+            gpu_evidence,
+            certificate: served.certificate,
+            signature: served.signature,
+            attested_body: served.attested_body,
+            workload: served.workload,
+            gpu_evidence_raw,
+            nvswitch_evidence_raw: served.nvswitch_evidence_raw,
+        })
+    }
+}
+
+/// A row's GPU evidence and the exact text it was parsed from, when served.
+///
+/// Chutes serves the text as `gpu_evidence_raw`, and `gpu_evidence` as either
+/// the parsed list or that same text.
+fn served_gpus(
+    gpu_evidence: Option<Value>,
+    raw: Option<String>,
+) -> Result<(Vec<Value>, Option<String>)> {
+    let (list, text) = match gpu_evidence {
+        Some(Value::Array(list)) => (Some(list), raw),
+        Some(Value::String(text)) => {
+            ensure!(
+                raw.as_ref().is_none_or(|raw| *raw == text),
+                "gpu_evidence and gpu_evidence_raw differ"
+            );
+            (None, Some(text))
+        }
+        Some(_) => anyhow::bail!("gpu_evidence is neither a list nor a string"),
+        None => (None, raw),
+    };
+    let Some(text) = text else {
+        return Ok((list.context("evidence row has no GPU evidence")?, None));
+    };
+    let parsed: Vec<Value> = serde_json::from_str(&text)
+        .map_err(|_| anyhow::anyhow!("GPU evidence text is not a JSON list"))?;
+    ensure!(
+        list.is_none_or(|list| list == parsed),
+        "gpu_evidence and gpu_evidence_raw differ"
+    );
+    Ok((parsed, Some(text)))
 }
 
 /// What a workload-binding VM release says it runs.
@@ -338,6 +455,49 @@ fn signed_workload(body: &Value, row: &EvidenceRow) -> Result<Option<SignedWorkl
     }))
 }
 
+/// Require a verified quote to bind `nonce_hex`, `instance`'s key and the signed
+/// evidence, and to come from a published VM release running `chute_id`.
+///
+/// Returns the matched release and the [`key_binding`] the GPUs attest under.
+///
+/// # Errors
+///
+/// Returns an error naming the first failing check.
+pub fn check_quote(
+    td: &TDReport10,
+    signed: &SignedEvidence,
+    nonce_hex: &str,
+    chute_id: &str,
+    instance: &DiscoveredInstance,
+) -> Result<(&'static Reference, [u8; 32])> {
+    let binding = key_binding(nonce_hex, &instance.e2e_pubkey);
+    let report_binding = match &signed.workload {
+        Some(workload) => workload.report_binding(&binding)?,
+        None => binding,
+    };
+    // [0..32] binds our nonce to the ML-KEM key requests are encrypted to,
+    // and to the workload on releases that attest one;
+    // [32..64] binds the evidence certificate's key to the attested VM.
+    check_report_data(&td.report_data, &report_binding, &signed.spki_sha256)?;
+    let reference = references::match_td(references::published()?, td)?;
+    // The measured release decides which form is required, so neither can
+    // stand in for the other.
+    ensure!(
+        signed.workload.is_some() == reference.binds_workload,
+        "VM release {} {} a workload",
+        reference.version,
+        if reference.binds_workload {
+            "must attest"
+        } else {
+            "does not attest"
+        }
+    );
+    if let Some(workload) = &signed.workload {
+        workload.check_identity(chute_id, instance.config_id.as_deref())?;
+    }
+    Ok((reference, binding))
+}
+
 /// Require `report_data` to be `binding` in its first half and the evidence
 /// certificate's key in its second. `binding` is [`key_binding`], or
 /// [`SignedWorkload::report_binding`] over it for a workload-binding release.
@@ -370,6 +530,7 @@ pub fn check_report_data(
 mod tests {
     use super::*;
     use crate::chutes_verify::crypto::tests::Instance;
+    use crate::chutes_verify::references::tests::td_for;
 
     const NONCE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -434,6 +595,139 @@ mod tests {
             workload,
             gpu_evidence: GPUS.to_owned(),
             nvswitch_evidence: "[]".to_owned(),
+        }
+    }
+
+    fn served_row(instance_id: &str, gpu_evidence: &Value, raw: &Value) -> Value {
+        serde_json::json!({
+            "instance_id": instance_id,
+            "quote": "BAA=",
+            "gpu_evidence": gpu_evidence,
+            "certificate": CERTIFICATE,
+            "signature": null,
+            "attested_body": null,
+            "workload": workload_body()["workload"],
+            "gpu_evidence_raw": raw,
+            "nvswitch_evidence_raw": "[]",
+        })
+    }
+
+    fn response_with(rows: &[Value]) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"evidence": rows})).unwrap()
+    }
+
+    fn parse_row(gpu_evidence: &Value, raw: &Value) -> Result<EvidenceRow> {
+        let body = response_with(&[served_row("a", gpu_evidence, raw)]);
+        EvidenceResponse::parse(&body)?.row("a").unwrap()
+    }
+
+    #[test]
+    fn gpu_evidence_is_read_from_the_list_the_string_or_the_raw_text() {
+        let list: Value = serde_json::from_str(GPUS).unwrap();
+        for (gpu_evidence, raw) in [
+            (list.clone(), GPUS.into()),
+            (GPUS.into(), GPUS.into()),
+            (GPUS.into(), Value::Null),
+            (Value::Null, GPUS.into()),
+        ] {
+            let row = parse_row(&gpu_evidence, &raw).unwrap();
+            assert_eq!(Some(&row.gpu_evidence), list.as_array());
+            assert_eq!(row.gpu_evidence_raw.as_deref(), Some(GPUS));
+            let signed = check_attested_body(&body_with(&workload_body()), &row, NONCE)
+                .unwrap()
+                .unwrap();
+            assert_eq!(signed.gpu_evidence, GPUS);
+        }
+    }
+
+    #[test]
+    fn a_list_without_its_text_serves_only_releases_that_do_not_hash_it() {
+        let row = parse_row(&serde_json::from_str(GPUS).unwrap(), &Value::Null).unwrap();
+        assert_eq!(row.gpu_evidence_raw, None);
+        assert!(check_attested_body(&body_with(&workload_body()), &row, NONCE).is_err());
+        let unbound = EvidenceRow {
+            workload: None,
+            ..row
+        };
+        let body = body_with(&serde_json::json!({"quote": "BAA=", "nvtrust_evidence": GPUS}));
+        assert!(check_attested_body(&body, &unbound, NONCE)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn disagreeing_or_missing_gpu_evidence_fails_closed() {
+        let list: Value = serde_json::from_str(GPUS).unwrap();
+        let respaced = GPUS.replace(": ", ":");
+        for (gpu_evidence, raw) in [
+            (list.clone(), "[]".into()),
+            (serde_json::json!([]), GPUS.into()),
+            (list, "not JSON".into()),
+            (GPUS.into(), "[]".into()),
+            // The same evidence, but not the same text.
+            (GPUS.into(), respaced.into()),
+            ("{}".into(), Value::Null),
+            (serde_json::json!({}), GPUS.into()),
+            (Value::Null, Value::Null),
+        ] {
+            assert!(
+                parse_row(&gpu_evidence, &raw).is_err(),
+                "{gpu_evidence} {raw}"
+            );
+        }
+        let mut absent = served_row("a", &Value::Null, &Value::Null);
+        absent.as_object_mut().unwrap().remove("gpu_evidence");
+        absent.as_object_mut().unwrap().remove("gpu_evidence_raw");
+        let body = response_with(&[absent]);
+        let response = EvidenceResponse::parse(&body).unwrap();
+        assert!(response.row("a").unwrap().is_err());
+    }
+
+    #[test]
+    fn a_malformed_row_refuses_only_its_own_instance() {
+        let good = |id| served_row(id, &GPUS.into(), &GPUS.into());
+        let mut bad = good("bad");
+        bad["workload"]["config_id"] = Value::Null;
+        let mut unnamed = good("unnamed");
+        unnamed["instance_id"] = 7.into();
+        let body = response_with(&[
+            good("first"),
+            bad,
+            unnamed,
+            Value::Null,
+            good("last"),
+            good("bad"),
+        ]);
+        let response = EvidenceResponse::parse(&body).unwrap();
+        for id in ["first", "last"] {
+            response.row(id).unwrap().unwrap();
+        }
+        let error = response.row("bad").unwrap().unwrap_err();
+        assert!(error.to_string().contains("malformed"), "{error:#}");
+        assert!(response.row("unnamed").is_none());
+        assert!(response.row("unlisted").is_none());
+    }
+
+    #[test]
+    fn a_row_that_repeats_its_id_is_refused_and_not_missing() {
+        let good = served_row("a", &GPUS.into(), &GPUS.into()).to_string();
+        let repeated = good.replacen('{', r#"{"instance_id":"a","#, 1);
+        let body = format!(r#"{{"evidence":[{repeated},{good}]}}"#);
+        let response = EvidenceResponse::parse(body.as_bytes()).unwrap();
+        let error = response.row("a").unwrap().unwrap_err();
+        assert!(error.to_string().contains("malformed"), "{error:#}");
+    }
+
+    #[test]
+    fn an_unreadable_response_is_an_error() {
+        for body in [
+            "",
+            "[]",
+            "{}",
+            r#"{"evidence": null}"#,
+            r#"{"evidence": [{]}"#,
+        ] {
+            assert!(EvidenceResponse::parse(body.as_bytes()).is_err(), "{body}");
         }
     }
 
@@ -571,6 +865,152 @@ mod tests {
         assert_eq!(signed.quote, [4, 0]);
         let der = BASE64.decode(CERTIFICATE).unwrap();
         assert_eq!(signed.spki_sha256, tee_evidence::spki_sha256(&der).unwrap());
+    }
+
+    const KEY: &str = "S0VZ";
+    const SPKI: [u8; 32] = [7; 32];
+
+    fn instance(config_id: Option<&str>) -> DiscoveredInstance {
+        DiscoveredInstance {
+            instance_id: "instance".to_owned(),
+            e2e_pubkey: KEY.to_owned(),
+            config_id: config_id.map(str::to_owned),
+            nonces: Vec::new(),
+        }
+    }
+
+    fn evidence_for(workload: Option<Workload>) -> SignedEvidence {
+        SignedEvidence {
+            quote: Vec::new(),
+            gpu_evidence: Vec::new(),
+            workload: workload.map(signed),
+            spki_sha256: SPKI,
+            certificate_expires: 0,
+        }
+    }
+
+    /// A quote from `release` whose guest hashed `workload`, or only the nonce and key.
+    fn quote_from(release: &str, workload: Option<&Workload>) -> TDReport10 {
+        let reference = references::published()
+            .unwrap()
+            .iter()
+            .find(|reference| reference.version == release)
+            .unwrap();
+        let mut bound = Sha256::digest(format!("{NONCE}{KEY}")).to_vec();
+        if let Some(workload) = workload {
+            let mut preimage = bound;
+            preimage.extend(hex::decode(&workload.image_digest["sha256:".len()..]).unwrap());
+            for text in [&workload.chute_id, &workload.config_id, GPUS, "[]"] {
+                preimage.extend(Sha256::digest(text));
+            }
+            bound = Sha256::digest(preimage).to_vec();
+        }
+        let mut td = td_for(reference);
+        td.report_data[..32].copy_from_slice(&bound);
+        td.report_data[32..].copy_from_slice(&SPKI);
+        td
+    }
+
+    fn check(
+        td: &TDReport10,
+        workload: Option<Workload>,
+        instance: &DiscoveredInstance,
+    ) -> Result<(&'static Reference, [u8; 32])> {
+        let signed = evidence_for(workload);
+        check_quote(td, &signed, NONCE, CHUTE, instance)
+    }
+
+    #[test]
+    fn a_quote_is_accepted_in_the_form_its_release_attests() {
+        for (release, workload, config_id) in [
+            ("1.5.0", None, None),
+            ("1.5.0", None, Some(CONFIG)),
+            ("1.6.0", Some(workload()), Some(CONFIG)),
+            ("1.6.2", Some(workload()), Some(CONFIG)),
+        ] {
+            let td = quote_from(release, workload.as_ref());
+            let (reference, gpu_nonce) = check(&td, workload, &instance(config_id)).unwrap();
+            assert_eq!(reference.version, release);
+            assert_eq!(gpu_nonce, key_binding(NONCE, KEY));
+        }
+    }
+
+    #[test]
+    fn a_quote_in_the_other_releases_form_fails_closed() {
+        for (release, workload, cause) in [
+            ("1.6.0", None, "must attest"),
+            ("1.5.0", Some(workload()), "does not attest"),
+        ] {
+            let td = quote_from(release, workload.as_ref());
+            let error = check(&td, workload, &instance(Some(CONFIG))).unwrap_err();
+            assert!(error.to_string().contains(cause), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn a_quote_for_another_chute_or_launch_config_fails_closed() {
+        let other_chute = Workload {
+            chute_id: CONFIG.to_owned(),
+            ..workload()
+        };
+        let other_config = Workload {
+            config_id: CHUTE.to_owned(),
+            ..workload()
+        };
+        for (workload, config_id, cause) in [
+            (other_chute, Some(CONFIG), "another chute"),
+            (other_config, Some(CONFIG), "another launch config"),
+            (workload(), None, "lists no launch config"),
+        ] {
+            let td = quote_from("1.6.0", Some(&workload));
+            let error = check(&td, Some(workload), &instance(config_id)).unwrap_err();
+            assert!(error.to_string().contains(cause), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn a_quote_that_does_not_bind_the_evidence_fails_closed() {
+        let instance = instance(Some(CONFIG));
+        let other_image = Workload {
+            image_digest: format!("sha256:{}", "cd".repeat(32)),
+            ..workload()
+        };
+        // The workload is not hashed at all, or another one is.
+        for td in [
+            quote_from("1.6.0", None),
+            quote_from("1.6.0", Some(&other_image)),
+        ] {
+            let error = check(&td, Some(workload()), &instance).unwrap_err();
+            assert!(error.to_string().contains("does not bind"), "{error:#}");
+        }
+        for (release, workload) in [("1.5.0", None), ("1.6.0", Some(workload()))] {
+            let td = quote_from(release, workload.as_ref());
+            let signed = evidence_for(workload);
+            let refusal = |td: &TDReport10, nonce: &str, instance: &DiscoveredInstance| {
+                check_quote(td, &signed, nonce, CHUTE, instance)
+                    .unwrap_err()
+                    .to_string()
+            };
+            let rekeyed = DiscoveredInstance {
+                e2e_pubkey: "T1RIRVI=".to_owned(),
+                ..instance.clone()
+            };
+            let mut recertified = td;
+            recertified.report_data[32] ^= 1;
+            let mut remeasured = td;
+            remeasured.rt_mr3[0] ^= 1;
+            for (error, cause) in [
+                (
+                    refusal(&td, &NONCE.replace('0', "f"), &instance),
+                    "our nonce",
+                ),
+                (refusal(&td, NONCE, &rekeyed), "E2E key"),
+                (refusal(&recertified, NONCE, &instance), "certificate key"),
+                (refusal(&remeasured, NONCE, &instance), "RTMR0-3"),
+            ] {
+                assert!(error.contains(cause), "{error}");
+            }
+        }
     }
 
     #[test]

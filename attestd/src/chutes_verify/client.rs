@@ -103,38 +103,15 @@ impl LiveChutes {
         &self,
         chute_id: &str,
         instance: &DiscoveredInstance,
-        row: &EvidenceRow,
+        row: Result<EvidenceRow>,
         nonce_hex: &str,
         jwks: &Jwks,
     ) -> Result<u64> {
-        let signed = evidence::verify_signed_row(row, nonce_hex)?;
+        let signed = evidence::verify_signed_row(&row?, nonce_hex)?;
         let claims = tee_evidence::verify_quote(&self.collateral, &signed.quote).await?;
         let td = tee_evidence::td_report(&claims.report)?;
-        let binding = evidence::key_binding(nonce_hex, &instance.e2e_pubkey);
-        let report_binding = match &signed.workload {
-            Some(workload) => workload.report_binding(&binding)?,
-            None => binding,
-        };
-        // [0..32] binds our nonce to the ML-KEM key requests are encrypted to,
-        // and to the workload on releases that attest one;
-        // [32..64] binds the evidence certificate's key to the attested VM.
-        evidence::check_report_data(&td.report_data, &report_binding, &signed.spki_sha256)?;
-        let reference = references::match_td(references::published()?, td)?;
-        // The measured release decides which form is required, so neither can
-        // stand in for the other.
-        ensure!(
-            signed.workload.is_some() == reference.binds_workload,
-            "VM release {} {} a workload",
-            reference.version,
-            if reference.binds_workload {
-                "must attest"
-            } else {
-                "does not attest"
-            }
-        );
-        if let Some(workload) = &signed.workload {
-            workload.check_identity(chute_id, instance.config_id.as_deref())?;
-        }
+        let (reference, binding) =
+            evidence::check_quote(td, &signed, nonce_hex, chute_id, instance)?;
         let arch = reference.gpu_arch.with_context(|| {
             format!(
                 "reference {} names no known GPU architecture",
@@ -295,20 +272,14 @@ impl ChutesApi for LiveChutes {
                 }
                 other => other,
             })?;
-        let evidence: EvidenceResponse = serde_json::from_slice(&body)
-            .context("decode Chutes evidence")
-            .map_err(ChutesError::Rejected)?;
+        let evidence = EvidenceResponse::parse(&body).map_err(ChutesError::Rejected)?;
         let jwks =
             self.nras.jwks().await.map_err(|error| {
                 ChutesError::Unavailable(error.context("fetch NVIDIA NRAS keys"))
             })?;
         let mut verdicts = Vec::with_capacity(instances.len());
         for instance in instances {
-            let row = evidence
-                .evidence
-                .iter()
-                .find(|row| row.instance_id.as_deref() == Some(instance.instance_id.as_str()));
-            let Some(row) = row else {
+            let Some(row) = evidence.row(&instance.instance_id) else {
                 // Chutes lists instances its attestation proxy could not reach this time.
                 warn!(instance = %instance.instance_id, "Chutes served no evidence for the instance");
                 verdicts.push(Verdict {
