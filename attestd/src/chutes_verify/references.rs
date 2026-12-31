@@ -2,7 +2,7 @@
 //!
 //! The file is the verbatim body of `GET api.chutes.ai/servers/tee/measurements`
 //! and must hash to [`PUBLISHED_SHA256`]; a Chutes VM release is admitted only
-//! after gm commits the newer file. The current file was fetched 2026-12-26T14:27:24Z.
+//! after gm commits the newer file. The current file was fetched 2026-12-30T17:32:41Z.
 
 use std::sync::OnceLock;
 
@@ -10,9 +10,9 @@ use anyhow::{bail, Context, Result};
 use dcap_qvl::quote::TDReport10;
 use serde::Deserialize;
 
-const PUBLISHED: &[u8] = include_bytes!("../../references/chutes/measurements-2026-12-26.json");
+const PUBLISHED: &[u8] = include_bytes!("../../references/chutes/measurements-2026-12-30.json");
 pub const PUBLISHED_SHA256: &str =
-    "e0c7bc61423efb3db6063fb89f794bf18b670ec49b2ba8d94c7407c295b459f7";
+    "5fe31ef9ab49ea6686a397412a2318e55a76a82a02d61b5349e194fa81cf245c";
 
 /// One measured Chutes VM release on one hardware class.
 #[derive(Clone, Debug)]
@@ -172,7 +172,7 @@ pub(crate) mod tests {
     fn compiled_file_is_the_published_payload() {
         assert_eq!(hex::encode(Sha256::digest(PUBLISHED)), PUBLISHED_SHA256);
         let references = published().unwrap();
-        assert_eq!(references.len(), 132);
+        assert_eq!(references.len(), 136);
         assert!(references
             .iter()
             .all(|reference| reference.gpu_arch.is_some()));
