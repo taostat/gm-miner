@@ -26,6 +26,8 @@ use crate::tee_evidence::nras::{self, Jwks, NrasClient};
 
 const API_ORIGIN: &str = "https://api.chutes.ai";
 const API_TIMEOUT: Duration = Duration::from_secs(30);
+/// Chutes stops collecting evidence after 120 seconds and then answers with what it has.
+pub(super) const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(130);
 /// Matches the Envoy route timeout for the longest completions.
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(1_800);
 const MAX_DISCOVERY_BYTES: usize = 512 * 1024;
@@ -74,10 +76,12 @@ impl LiveChutes {
         path: &str,
         stage: &'static str,
         limit: usize,
+        timeout: Duration,
     ) -> Result<Vec<u8>, ChutesError> {
         let response = self
             .api
             .get(format!("{API_ORIGIN}{path}"))
+            .timeout(timeout)
             .bearer_auth(api_key)
             .send()
             .await
@@ -101,19 +105,17 @@ impl LiveChutes {
     /// proxy certificate and the Intel collateral.
     async fn admit_instance(
         &self,
+        chute_id: &str,
         instance: &DiscoveredInstance,
-        row: &EvidenceRow,
+        row: Result<EvidenceRow>,
         nonce_hex: &str,
         jwks: &Jwks,
     ) -> Result<u64> {
-        let signed = evidence::verify_signed_row(row, nonce_hex)?;
+        let signed = evidence::verify_signed_row(&row?, nonce_hex)?;
         let claims = tee_evidence::verify_quote(&self.collateral, &signed.quote).await?;
         let td = tee_evidence::td_report(&claims.report)?;
-        let binding = evidence::key_binding(nonce_hex, &instance.e2e_pubkey);
-        // [0..32] binds our nonce to the ML-KEM key requests are encrypted to;
-        // [32..64] binds the evidence certificate's key to the attested VM.
-        evidence::check_report_data(&td.report_data, &binding, &signed.spki_sha256)?;
-        let reference = references::match_td(references::published()?, td)?;
+        let (reference, binding) =
+            evidence::check_quote(td, &signed, nonce_hex, chute_id, instance)?;
         let arch = reference.gpu_arch.with_context(|| {
             format!(
                 "reference {} names no known GPU architecture",
@@ -246,6 +248,7 @@ impl ChutesApi for LiveChutes {
                 &format!("/e2e/instances/{chute_id}"),
                 "discovery",
                 MAX_DISCOVERY_BYTES,
+                API_TIMEOUT,
             )
             .await?;
         Discovery::parse(&body).map_err(ChutesError::Rejected)
@@ -266,7 +269,13 @@ impl ChutesApi for LiveChutes {
         let nonce_hex = hex::encode(tee_evidence::random_bytes::<32>());
         let path = format!("/chutes/{chute_id}/evidence?nonce={nonce_hex}");
         let body = self
-            .get(api_key, &path, "evidence", MAX_EVIDENCE_BYTES)
+            .get(
+                api_key,
+                &path,
+                "evidence",
+                MAX_EVIDENCE_BYTES,
+                EVIDENCE_TIMEOUT,
+            )
             .await
             .map_err(|error| match error {
                 ChutesError::Upstream { stage, status } => {
@@ -274,30 +283,28 @@ impl ChutesApi for LiveChutes {
                 }
                 other => other,
             })?;
-        let evidence: EvidenceResponse = serde_json::from_slice(&body)
-            .context("decode Chutes evidence")
-            .map_err(ChutesError::Rejected)?;
+        let evidence = EvidenceResponse::parse(&body).map_err(ChutesError::Rejected)?;
         let jwks =
             self.nras.jwks().await.map_err(|error| {
                 ChutesError::Unavailable(error.context("fetch NVIDIA NRAS keys"))
             })?;
         let mut verdicts = Vec::with_capacity(instances.len());
         for instance in instances {
-            let row = evidence
-                .evidence
-                .iter()
-                .find(|row| row.instance_id.as_deref() == Some(instance.instance_id.as_str()));
-            let Some(row) = row else {
+            let Some(row) = evidence.row(&instance.instance_id) else {
                 // Chutes lists instances its attestation proxy could not reach this time.
                 warn!(instance = %instance.instance_id, "Chutes served no evidence for the instance");
                 verdicts.push(Verdict {
                     instance_id: instance.instance_id.clone(),
                     e2e_pubkey: instance.e2e_pubkey.clone(),
+                    config_id: instance.config_id.clone(),
                     outcome: Outcome::NoEvidence,
                 });
                 continue;
             };
-            let outcome = match self.admit_instance(instance, row, &nonce_hex, &jwks).await {
+            let outcome = match self
+                .admit_instance(chute_id, instance, row, &nonce_hex, &jwks)
+                .await
+            {
                 Ok(expires) => Outcome::Admitted(deadline(anchor, anchor_wall, expires)),
                 Err(error) => {
                     let cause = format!("{error:#}");
@@ -308,6 +315,7 @@ impl ChutesApi for LiveChutes {
             verdicts.push(Verdict {
                 instance_id: instance.instance_id.clone(),
                 e2e_pubkey: instance.e2e_pubkey.clone(),
+                config_id: instance.config_id.clone(),
                 outcome,
             });
         }
